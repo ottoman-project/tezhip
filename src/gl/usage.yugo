@@ -1,0 +1,346 @@
+import conversion.target
+import core
+import io
+import raw
+import recording
+import sync
+
+// GPU work and the objects it uses. Each EGL display has one ordered queue: every
+// context's submissions go to the display's target device in the order they are flushed, each a
+// serial. A context records into a stream of its own and holds what its packets use.
+//
+// GPU memory a GL object owns (a surface's images, or an Allocation of a buffer, renderbuffer or texture,
+// objects.yugo) has a Usage: the contexts recording work that uses it (a bit each), the last submission
+// that does, and its references. Keeping an object in a context's recording takes a reference and sets the context's
+// bit; flushing stamps the object with the submission's serial, clears the bit and drops the
+// reference, so an object outlives the work a context will submit, and "the GPU may still use it" is
+// exact across contexts: a bit pending, or a serial not retired. Copies of the object's native
+// handles ride in each submission until it retires, as D3D9's queue holds them.
+
+// A GL object's GPU use, which the object holds; `release` frees `owner`, the object, when its last
+// reference goes.
+public struct Usage {
+    var pending: sync.Atomic<u32>
+    var serial: sync.Atomic<u64>
+    var refs: sync.Atomic<u32>
+    var owner: *mut Void
+    var release: unsafe (*mut Void) -> Void
+}
+
+func usage(_ release: unsafe (*mut Void) -> Void) -> Usage {
+    return Usage(pending: sync.atomic(u32(0)), serial: sync.atomic(u64(0)), refs: sync.atomic(u32(1)), owner: nil, release: release)
+}
+
+unsafe func usage_retain(_ u: *mut Usage) { _ = u.pointee.refs.fetch_add(1, ordering: .relaxed) }
+
+unsafe func usage_release(_ u: *mut Usage) {
+    if u.pointee.refs.fetch_subtract(1, ordering: .acquiring_and_releasing) == 1 {
+        let release = u.pointee.release
+        release(u.pointee.owner)
+    }
+}
+
+// The most contexts a display holds at once: each takes one bit of a Usage's pending mask.
+let context_bits: Int = 32
+
+struct Flight {
+    var job: *mut target.Submission
+    var serial: u64
+    var owners: core.Buffer<target.ResourceHandle>
+    var draws: u32             // the draws it carries (adapt_bound)
+
+    deinit { unsafe { target.drop_box(self.job) } }
+}
+
+// A display's ordered queue. Its lock covers submission and retirement.
+public struct GlQueue {
+    var flights: core.Deque<Flight>
+    var serial: u64            // the next submission's
+    var retired: sync.Atomic<u64>
+    var lost: Bool
+    var lock: sync.Atomic<u32>
+    var bound: u32             // the draws a submission carries at most now (adapt_bound), under the lock
+    var gpu_end: u64           // the last retired submission's GPU end (adapt_bound), microseconds
+}
+
+unsafe func create_gl_queue() -> *mut GlQueue {
+    guard let flights = core.try_deque<Flight>(capacity: 4, allocator: core.system_allocator()) else { return nil }
+    return target.box(GlQueue(flights: consume flights, serial: 1, retired: sync.atomic(u64(0)), lost: false, lock: sync.atomic(u32(0)), bound: submission_draws,
+        gpu_end: 0))
+}
+
+func lock_queue(_ q: *mut GlQueue) {
+    unsafe { while true { if case .ok(_) = q.pointee.lock.compare_exchange(expected: 0, desired: 1, ordering: .acquiring, failure_ordering: .relaxed) { return } } }
+}
+
+func unlock_queue(_ q: *mut GlQueue) { unsafe { q.pointee.lock.store(0, ordering: .releasing) } }
+
+// Whether the GPU may still use the object `u` describes: work recording or in flight.
+public unsafe func in_use(_ u: *mut Usage, _ q: *mut GlQueue) -> Bool {
+    return u.pointee.pending.load(ordering: .acquiring) != 0 || u.pointee.serial.load(ordering: .acquiring) > q.pointee.retired.load(ordering: .acquiring)
+}
+
+// A context's recording: its stream, the native handles its packets use, and the objects it keeps.
+public struct Recorder {
+    var stream: *mut recording.Stream
+    var owners: core.Buffer<target.ResourceHandle>
+    var spare: core.Buffer<target.ResourceHandle>
+    var kept: core.Buffer<*mut Usage>
+    var bit: u32
+    var pending: Bool          // recorded work no kept object marks
+    var submitted: u64         // the serial of its last submission
+    var id: u64                // this recording's, no other's (view_ids): new after each submission
+    var spent: Bool            // `kept` holds references its last flush let go of, to release unlocked
+    var ringed: core.Buffer<*mut target.ResourceHandle>   // transient ring chunks it carved, pending (last_use u64.max)
+    var draws: u32             // draws recorded since its last submission (submission_draws)
+    var bound: u32             // the queue's bound when it last submitted (full_recording)
+}
+
+// The most draws one submission carries: a recording that has this many is submitted before the next draw
+// (draw.yugo: full_recording), as a GL driver submits a full command buffer. It bounds the memory a recording
+// holds and how long one native command buffer runs. dEQP-GLES2's flush_finish cases calibrate a recording to
+// a second of GPU work (120,000-140,000 draws here); with other processes on the GPU, one command buffer that
+// long can exceed the GPU's hang timeout (kIOGPUCommandBufferCallbackErrorHang), whose recovery discards every
+// process's work in flight and loses their devices. 4,096 of those draws run in about 30 ms.
+let submission_draws: u32 = 4096
+
+// Heavier draws lower it (adapt_bound): dEQP-GLES3's flush_finish draws a quad of a long fragment loop, about
+// 0.3 ms each, so 1,024 of them ran 0.3 s of GPU time alone; beside five other dEQP processes that hung the GPU and
+// lost all six devices, while submissions of 64 of them did not. A submission running longer than this target
+// lowers the bound to the draws that fit in it at that submission's rate (never under submission_draws_least);
+// one the bound cut that ran under half the target doubles it again, up to submission_draws. Ordinary frames
+// stay well inside it and keep 4,096.
+let submission_target_us: u64 = 32000
+let submission_draws_least: u32 = 16
+
+unsafe func create_recorder(_ bit: u32) -> Optional<Recorder> {
+    let stream = recording.allocate_stream()
+    guard stream != nil, let owners = core.try_buffer<target.ResourceHandle>(capacity: 16, allocator: core.system_allocator()),
+        let spare = core.try_buffer<target.ResourceHandle>(capacity: 16, allocator: core.system_allocator()),
+        let kept = core.try_buffer<*mut Usage>(capacity: 16, allocator: core.system_allocator()),
+        let ringed = core.try_buffer<*mut target.ResourceHandle>(capacity: 4, allocator: core.system_allocator()) else {
+        if stream != nil { recording.destroy_stream(stream) }
+        return .none
+    }
+    _ = stream.pointee.begin()
+    return .some(Recorder(stream: stream, owners: consume owners, spare: consume spare, kept: consume kept, bit: bit, pending: false, submitted: 0, id: view_ids.fetch_add(1, ordering: .relaxed),
+        spent: false, ringed: consume ringed, draws: 0, bound: submission_draws))
+}
+
+extension Recorder {
+    // Keeps the object `u` describes, and its native `handles`, for the work this recording submits.
+    @inline(.always)
+    unsafe mutating func keep(_ u: *mut Usage, _ handles: ReadSpan<*mut target.ResourceHandle>) -> Bool {
+        if u.pointee.pending.load(ordering: .relaxed) & self.bit != 0 { return true }
+        return self.keep_new(u, handles)
+    }
+
+    // Keeps allocation `a` and its native handles, an image's view among them, for the work this recording submits.
+    @inline(.always)
+    unsafe mutating func keep_allocation(_ a: *mut Allocation) -> Bool {
+        if a.pointee.usage.pending.load(ordering: .relaxed) & self.bit != 0 { return true }
+        let handles: [*mut target.ResourceHandle; 2] = [a.pointee.handle, a.pointee.view]
+        return self.keep_new(&a.pointee.usage, core.read_span(handles))
+    }
+
+    @inline(.never)
+    unsafe mutating func keep_new(_ u: *mut Usage, _ handles: ReadSpan<*mut target.ResourceHandle>) -> Bool {
+        for h in handles {
+            if h == nil { continue }
+            if case .err(_) = self.owners.try_append(h.pointee) { return false }
+        }
+        if case .err(_) = self.kept.try_append(u) { return false }
+        _ = u.pointee.pending.fetch_or(self.bit, ordering: .acquiring_and_releasing)
+        usage_retain(u)
+        return true
+    }
+
+    // Holds a native handle no object describes (a staging buffer) for this recording's submission.
+    unsafe mutating func hold(_ handle: *mut target.ResourceHandle) -> Bool {
+        if case .err(_) = self.owners.try_append(handle.pointee) { return false }
+        self.pending = true
+        return true
+    }
+
+    // A transient ring chunk this recording carves: marked pending (no later allocation reuses it) until the
+    // flush stamps it with the submission's serial, and held for the submission.
+    unsafe mutating func hold_ring(_ chunk: *mut target.ResourceHandle) -> Bool {
+        if case .err(_) = self.ringed.try_append(chunk) { return false }
+        chunk.pointee.last_use = u64.max_value
+        return self.hold(chunk)
+    }
+
+    // Every pool of a full set cache, let go of by its context: held until this recording retires, as the submissions
+    // before it, which may use them too, retire first. Nothing is submitted or waited for, so a draw may do it midway.
+    unsafe mutating func retire_pools(_ pools: *mut core.Buffer<*mut target.ResourceHandle>) -> Bool {
+        for pool in pools.pointee.span() { if !self.hold(pool) { return false } }
+        for pool in pools.pointee.span() { target.drop_box(pool) }
+        pools.pointee.clear()
+        return true
+    }
+
+    func idle() -> Bool { return self.owners.count() == 0 && self.kept.count() == 0 && !self.pending }
+}
+
+let gl_submission_failed: u32 = 0x0505      // GL_OUT_OF_MEMORY, as a flush that cannot submit reports
+
+// Submits the recording's packets on `q`, in its order, then begins the stream again. 0, or a GL error.
+// The references the recording kept are let go of after the queue's lock: an object's release may
+// wait on the queue (a window surface's host surface goes after its presents).
+unsafe func flush_recorder(_ r: inout Recorder, _ q: *mut GlQueue, _ device: *target.Device) -> u32 {
+    if r.idle() { return 0 }
+    lock_queue(q)
+    let status = flush_locked(&r, q, device)
+    unlock_queue(q)
+    release_spent(&r)
+    return status
+}
+
+// The kept objects a flush let go of, released.
+unsafe func release_spent(_ r: inout Recorder) {
+    if !r.spent { return }
+    for u in r.kept.span() { usage_release(u) }
+    r.kept.clear()
+    r.spent = false
+}
+
+// Work that cannot be submitted is dropped: its objects are no longer pending here, and are released
+// once the lock is let go.
+unsafe func discard_locked(_ r: inout Recorder, _ q: *mut GlQueue) -> u32 {
+    // Set pools it holds (retire_pools) may serve its context's submissions still in flight.
+    retire_locked(q, r.submitted, true)
+    for u in r.kept.span() { _ = u.pointee.pending.fetch_and(~r.bit, ordering: .acquiring_and_releasing) }
+    r.spent = true
+    r.owners.clear()
+    r.id = view_ids.fetch_add(1, ordering: .relaxed)
+    r.pending = false
+    // Nothing reads the ring chunks it carved.
+    for chunk in r.ringed.span() { chunk.pointee.last_use = 0 }
+    r.ringed.clear()
+    r.draws = 0
+    _ = r.stream.pointee.begin()
+    return gl_submission_failed
+}
+
+unsafe func flush_locked(_ r: inout Recorder, _ q: *mut GlQueue, _ device: *target.Device) -> u32 {
+    if q.pointee.lost { return discard_locked(&r, q) }
+    if r.stream.pointee.end() != 0 { return discard_locked(&r, q) }
+    if !r.stream.pointee.ready() { return discard_locked(&r, q) }
+    let packets = r.stream.pointee.packets()
+    guard let empty = core.try_buffer<target.ResourceHandle>(capacity: 0, allocator: core.system_allocator()) else { return discard_locked(&r, q) }
+    let serial = q.pointee.serial
+    if case .err(_) = q.pointee.flights.try_push_back(Flight(job: nil, serial: serial, owners: consume empty, draws: r.draws)) { return discard_locked(&r, q) }
+    if recording.tracing(recording.trace_packets) {
+        if packets.count != 0 { recording.report_packets(packets) }
+        io.eprint_line("tezhip_owners retained=\(r.owners.count())")
+    }
+    let start: *recording.Packet = if packets.count == 0 { nil } else { &packets[0] }
+    let span = recording.PacketSpan(start: start, count: packets.count)
+    let batch = recording.Batch(spans: &span, count: 1)
+    let job = device.pointee.submit(&batch)
+    if job == nil {
+        _ = q.pointee.flights.pop_back()
+        // A target that refuses work may have lost its device, which the submissions before this one report.
+        retire_locked(q, u64.max_value, false)
+        return discard_locked(&r, q)
+    }
+    if let flight = q.pointee.flights.back_mut() {
+        flight.pointee.job = job
+        core.swap(&flight.pointee.owners, &r.owners)
+        core.swap(&r.owners, &r.spare)
+    }
+    q.pointee.serial = serial + 1
+    // The kept objects are the submission's now: stamped with its serial, then (unlocked) let go.
+    for u in r.kept.span() {
+        _ = u.pointee.serial.fetch_max(serial, ordering: .releasing)
+        _ = u.pointee.pending.fetch_and(~r.bit, ordering: .acquiring_and_releasing)
+    }
+    r.spent = true
+    r.pending = false
+    r.submitted = serial
+    r.id = view_ids.fetch_add(1, ordering: .relaxed)
+    for chunk in r.ringed.span() { chunk.pointee.last_use = serial }
+    r.ringed.clear()
+    r.draws = 0
+    _ = r.stream.pointee.begin()
+    retire_locked(q, u64.max_value, false)
+    r.bound = q.pointee.bound
+    return 0
+}
+
+// Retires submissions through `through`, waiting for them when `wait`.
+unsafe func retire_locked(_ q: *mut GlQueue, _ through: u64, _ wait: Bool) {
+    while q.pointee.retired.load(ordering: .relaxed) < through {
+        guard let flight = q.pointee.flights.front_mut() else { break }
+        let status = flight.pointee.job.pointee.poll(wait)
+        if status == 0 { return }
+        if status == 2 { q.pointee.lost = true }
+        if status == 1 { adapt_bound(q, flight.pointee.draws, flight.pointee.job.pointee.gpu_span()) }
+        q.pointee.retired.store(flight.pointee.serial, ordering: .releasing)
+        _ = q.pointee.flights.pop_front()
+    }
+}
+
+// The queue's draw bound after a submission of `draws` draws ran on the GPU over `span` (its start and end, (0, 0)
+// when not measured, as on host Vulkan): see submission_target_us. Its own time starts where the previous
+// submission's ended, if that is later than its start (the queue runs them in order).
+unsafe func adapt_bound(_ q: *mut GlQueue, _ draws: u32, _ span: (u64, u64)) {
+    let (start, end) = span
+    if end == 0 { return }
+    let from = core.max(start, q.pointee.gpu_end)
+    q.pointee.gpu_end = core.max(end, q.pointee.gpu_end)
+    if draws == 0 { return }
+    let us = if end > from { end - from } else { u64(0) }
+    let bound = q.pointee.bound
+    if us > submission_target_us {
+        let fitting = u64(draws) * submission_target_us / us
+        if fitting < u64(bound) { q.pointee.bound = core.max(u32(truncating: fitting), submission_draws_least) }
+    } else if us > 0 && draws >= bound && bound < submission_draws && us * 2 < submission_target_us {
+        q.pointee.bound = core.min(bound * 2, submission_draws)
+    }
+}
+
+// Submits the recording and waits for every submission on `q`: glFinish's, and a read's.
+unsafe func finish_recorder(_ r: inout Recorder, _ q: *mut GlQueue, _ device: *target.Device) -> u32 {
+    lock_queue(q)
+    var status: u32 = 0
+    if !r.idle() { status = flush_locked(&r, q, device) }
+    retire_locked(q, u64.max_value, true)
+    unlock_queue(q)
+    release_spent(&r)
+    return status
+}
+
+// Waits until submission `serial` on `q` retires.
+unsafe func wait_serial(_ q: *mut GlQueue, _ serial: u64) {
+    if serial == 0 || q.pointee.retired.load(ordering: .acquiring) >= serial { return }
+    lock_queue(q)
+    retire_locked(q, serial, true)
+    unlock_queue(q)
+}
+
+// Waits until the GPU no longer uses the object `u` describes (its submissions retired), submitting
+// this recording first when it uses it.
+unsafe func wait_idle(_ u: *mut Usage, _ r: inout Recorder, _ q: *mut GlQueue, _ device: *target.Device) -> u32 {
+    if !in_use(u, q) { return 0 }
+    lock_queue(q)
+    var status: u32 = 0
+    if u.pointee.pending.load(ordering: .relaxed) & r.bit != 0 { status = flush_locked(&r, q, device) }
+    retire_locked(q, u.pointee.serial.load(ordering: .relaxed), true)
+    unlock_queue(q)
+    release_spent(&r)
+    return status
+}
+
+// Discards a recording (its context is destroyed): what it kept is let go unsubmitted.
+unsafe func drop_recorder(_ r: inout Recorder) {
+    for u in r.kept.span() {
+        if !r.spent { _ = u.pointee.pending.fetch_and(~r.bit, ordering: .acquiring_and_releasing) }
+        usage_release(u)
+    }
+    r.spent = false
+    r.kept.clear()
+    r.owners.clear()
+    if r.stream != nil { recording.destroy_stream(r.stream) }
+    r.stream = nil
+}

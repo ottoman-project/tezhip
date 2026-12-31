@@ -1,0 +1,107 @@
+// Clears folded into the pass that follows them. Direct3D clears a target by a call of its own, which its front ends record as
+// a pass that clears its one attachment and draws nothing (recording.pass_clears). When the next pass attaches just what such a
+// pass clears, and loads it, replay clears as that pass loads: the GPU neither begins a pass for the clear alone nor waits for it.
+
+import conversion.neutral
+import core
+import raw
+import recording
+import vk
+
+// How many packets replay looks past a clearing pass for the pass it folds into.
+const fold_ahead = 64
+
+// What a pass's attachments (bit n of `mask` for color slot n, bit 8 for depth and stencil) take from clearing passes before it:
+// each color slot's words; and depth's clear value and stencil's, with `depth_ops` recording.pass_targets' bits for those cleared.
+struct FoldedClears {
+    var mask: u32
+    var words: [[u32; 4]; neutral.color_targets]
+    var depth: u32
+    var depth_ops: u32
+}
+
+func no_clears() -> FoldedClears { return FoldedClears(mask: 0, words: [[0; 4]; neutral.color_targets], depth: 0, depth_ops: 0) }
+
+// The one attachment the clearing pass `begin` has, by its place in Targets.levels, or -1 when it has others.
+unsafe func cleared_slot(_ targets: *mut Targets) -> Int {
+    if targets.pointee.texels || targets.pointee.formats.resolves != 0 || targets.pointee.depth_resolve != nil { return -1 }
+    let depth = targets.pointee.depth != nil
+    if targets.pointee.formats.count == 0 { return if depth { 8 } else { -1 } }
+    return if targets.pointee.formats.count == 1 && !depth && targets.pointee.colors[0] != nil { 0 } else { -1 }
+}
+
+unsafe func attached_image(_ targets: *mut Targets, _ slot: Int) -> *mut Image { return if slot == 8 { targets.pointee.depth } else { targets.pointee.colors[slot] } }
+
+// Whether packet `at` begins a pass that only clears its one attachment.
+unsafe func clears_alone(_ packets: ReadSpan<recording.Packet>, _ at: Int) -> Bool {
+    let begin = packets[at]
+    let marks = recording.pass_clears | recording.pass_targets
+    return begin.op == recording.Opcode.begin_pass.raw_value() && begin.values[7] & marks == marks && begin.values[7] & recording.pass_prepares == 0 &&
+        begin.length == 0 && begin.second == nil && at + 1 < packets.count && packets[at + 1].op == recording.Opcode.end_pass.raw_value() &&
+        cleared_slot(raw.from_void<Targets>(begin.first)) >= 0
+}
+
+// Leaves the pass at packet `at`, which clears_alone, to the pass that follows, in `folded`: false when another use of the image, a pass that
+// does not load exactly what it clears, or other work comes first, and the clear is encoded as any pass.
+@cold
+@inline(.never)
+unsafe func fold_clear(_ folded: inout FoldedClears, _ packets: ReadSpan<recording.Packet>, _ at: Int) -> Bool {
+    let clear = packets[at]
+    let from = raw.from_void<Targets>(clear.first)
+    let slot = cleared_slot(from)
+    let image = attached_image(from, slot)
+    var loads: [u32; neutral.color_targets] = [1; neutral.color_targets]
+    var i = at + 2
+    let end = core.min(packets.count, i + fold_ahead)
+    while i < end {
+        let packet = packets[i]
+        if packet.op == recording.Opcode.barrier.raw_value() {
+            if packet.first == raw.erase(image) { return false }
+            i += 1
+        } else if packet.op == recording.Opcode.pass_color.raw_value() {
+            if packet.values[4] == 0 || packet.values[4] >= u32(neutral.color_targets) { return false }
+            loads[Int(packet.values[4])] = packet.values[5]
+            i += 1
+        } else if clears_alone(packets, i) {
+            let other = raw.from_void<Targets>(packet.first)
+            if attached_image(other, cleared_slot(other)) == image { return false }
+            i += 2
+        } else if packet.op == recording.Opcode.begin_pass.raw_value() {
+            if packet.values[7] & recording.pass_targets == 0 || packet.length != 0 { return false }
+            loads[0] = packet.values[4]
+            return fold_into(&folded, clear, from, slot, raw.from_void<Targets>(packet.first), loads, packet.values[7])
+        } else { return false }
+    }
+    return false
+}
+
+unsafe func fold_into(_ folded: inout FoldedClears, _ clear: recording.Packet, _ from: *mut Targets, _ slot: Int, _ into: *mut Targets,
+    _ loads: [u32; neutral.color_targets], _ depth_ops: u32) -> Bool {
+    let image = attached_image(from, slot)
+    if into.pointee.texels || into.pointee.width != from.pointee.width || into.pointee.height != from.pointee.height ||
+        into.pointee.spans != from.pointee.spans { return false }
+    var found = -1
+    for k in 0..<9 {
+        if attached_image(into, k) != image { continue }
+        if found >= 0 { return false }
+        found = k
+    }
+    if found < 0 || (found == 8) != (slot == 8) || into.pointee.levels[found] != from.pointee.levels[slot] ||
+        into.pointee.bases[found] != from.pointee.bases[slot] { return false }
+    for image in into.pointee.resolves { if image == attached_image(from, slot) { return false } }
+    if slot == 8 {
+        // Its shaders may read a depth image the pass attaches read-only, in a layout a clear does not take.
+        if into.pointee.formats.read_only != 0 { return false }
+        let clears_depth = clear.values[7] & 3 == recording.load_clear
+        let clears_stencil = (clear.values[7] >> 3) & 3 == recording.load_clear
+        if (clears_depth && depth_ops & 3 != 1) || (clears_stencil && (depth_ops >> 3) & 3 != 1) { return false }
+        folded.depth = clear.values[6]
+        folded.depth_ops = clear.values[7]
+    } else {
+        // A view of another format would clear to other texels.
+        if loads[found] != 1 || clear.values[4] != recording.load_clear || into.pointee.formats.colors[found] != from.pointee.formats.colors[0] { return false }
+        for c in 0..<4 { folded.words[found][c] = clear.values[c] }
+    }
+    folded.mask |= u32(1) << u32(found)
+    return true
+}

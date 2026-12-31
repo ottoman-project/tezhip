@@ -1,0 +1,287 @@
+import conversion.neutral
+import core
+import conversion.vulkan
+import raw
+import recording
+import sync
+
+// D3D12's descriptor heaps and residency, on devices opened for them
+// (open_heaps).
+// - Metal: a heap is a buffer of 32-byte entries its stages read through a page of the entries'
+//   address (native/metal/heaps.mm); every allocation shaders may reach through one is in the
+//   device's residency set (make_resident), and the device's encoders wait for one another
+//   (Metal tracks no hazards for what heaps reach).
+// - Host Vulkan: a heap is a descriptor set of one update-after-bind array a descriptor type
+//   (vulkan.Heap); images its descriptors name are read in the general layout.
+// Stages laid out for them (d3d12_layout_shader) read set 0 (CBVs, SRVs, UAVs) and set 1
+// (samplers), which bind_set packets naming heaps' packet() bind, and the root block, the
+// push-constant block's 64 words.
+
+@extern("C") unsafe func tezhip_mtl_host_residency(_ device: *mut Void) -> u32
+@extern("C") unsafe func tezhip_mtl_host_heaps(_ device: *mut Void) -> u32
+@extern("C") unsafe func tezhip_mtl_host_descriptor_heap(_ device: *mut Void, _ count: u32, _ kind: u32) -> *mut Void
+@extern("C") unsafe func tezhip_mtl_heap_drop(_ heap: *mut Void)
+@extern("C") unsafe func tezhip_mtl_heap_set(_ heap: *mut Void) -> *mut Void
+@extern("C") unsafe func tezhip_mtl_heap_entries(_ heap: *mut Void) -> *mut Void
+@extern("C") unsafe func tezhip_mtl_heap_count(_ heap: *mut Void) -> u32
+@extern("C") unsafe func tezhip_mtl_host_image_id(_ image: *mut Void) -> u64
+@extern("C") unsafe func tezhip_mtl_host_sampler_id(_ sampler: *mut Void) -> u64
+@extern("C") unsafe func tezhip_mtl_host_sampler_bias(_ sampler: *mut Void) -> f32
+@extern("C") unsafe func tezhip_mtl_host_resident(_ device: *mut Void, _ kind: u32, _ object: *mut Void, _ add: u32)
+
+// Opens the backend `variable` names (as open) for D3D12's descriptor heaps: on Metal with a
+// residency set (macOS 15), on host Vulkan with descriptor indexing. Nil when the backend lacks
+// them.
+public unsafe func open_heaps(_ variable: *u8) -> *mut Device {
+    if names_metal(variable) {
+        let native = tezhip_mtl_host_open()
+        if native == nil { return nil }
+        if tezhip_mtl_host_heaps(native) == 0 {
+            tezhip_mtl_host_close(native)
+            return nil
+        }
+        return device_for(.metal(native))
+    }
+    if !names_vulkan(variable) { return nil }
+    let native = vulkan.open_heaps_with(vulkan.loader_lookup())
+    return if native != nil { device_for(.vulkan(native)) } else { nil }
+}
+
+// Takes a resource out of its device's residency set as it goes (Resource.resident).
+unsafe func evict(_ platform: borrowing sync.Shared<Platform>, _ native: NativeResource) {
+    guard case .metal(let device) = platform.pointee.backend else { return }
+    switch native {
+        case .metal_buffer(let value): tezhip_mtl_host_resident(device, 0, value, 0)
+        case .metal_image(let value): tezhip_mtl_host_resident(device, 1, value, 0)
+        case .metal_memory(let value): tezhip_mtl_host_resident(device, 2, value, 0)
+        default: {}
+    }
+}
+
+extension Device {
+    // A descriptor heap of `count` descriptors: CBVs, SRVs and UAVs, or (`samplers`) samplers.
+    // `visible`: whether the GPU reads it. Nil past what the target holds (host Vulkan's vulkan.Device.heap_capacity).
+    public unsafe func descriptor_heap(_ samplers: Bool, _ count: u32, visible: Bool = true) -> *mut ResourceHandle {
+        if count == 0 { return nil }
+        switch self.platform.pointee.backend {
+            case .metal(let device):
+                let value = tezhip_mtl_host_descriptor_heap(device, count, if samplers { 1 } else if visible { 0 } else { 2 })
+                return if value != nil { adopt(self.platform, .metal_heap(value)) } else { nil }
+            case .vulkan(let device):
+                let value = vulkan.create_heap(device, if samplers { vulkan.heap_samplers } else { vulkan.heap_resources }, count, visible: visible)
+                return if value != nil { adopt(self.platform, .vulkan_heap(value)) } else { nil }
+        }
+    }
+
+    // The device's static sampler set (set 2, heap_layouts): a sampler heap of Direct3D's 2,048
+    // samplers on Metal, and of vulkan.Device.static_capacity on host Vulkan.
+    public unsafe func static_sampler_heap() -> *mut ResourceHandle {
+        switch self.platform.pointee.backend {
+            case .metal(let device):
+                let value = tezhip_mtl_host_descriptor_heap(device, 2048, 1)
+                return if value != nil { adopt(self.platform, .metal_heap(value)) } else { nil }
+            case .vulkan(let device):
+                let value = vulkan.create_heap(device, vulkan.heap_statics, vulkan.heap_capacity(device, vulkan.heap_statics), visible: true)
+                return if value != nil { adopt(self.platform, .vulkan_heap(value)) } else { nil }
+        }
+    }
+
+    // Gives a device opened without heaps (D3D11's) a residency set, which make_resident then fills: tiled resources'
+    // memory (d3d11's tiles.yugo). True on host Vulkan, where nothing needs one; false where Metal has none.
+    public unsafe func open_residency() -> Bool {
+        guard case .metal(let device) = self.platform.pointee.backend else { return true }
+        return tezhip_mtl_host_residency(device) != 0
+    }
+
+    // Puts a buffer, image or memory in the device's residency set, where heap descriptors may
+    // reach it, until it goes (Metal; nothing to do on host Vulkan). False for other resources.
+    public unsafe func make_resident(_ handle: borrowing ResourceHandle) -> Bool {
+        let resource = handle.resource
+        guard case .metal(let device) = self.platform.pointee.backend else { return true }
+        let kind: u32
+        let object: *mut Void
+        switch resource.pointee.native {
+            case .metal_buffer(let value): kind = 0; object = value
+            case .metal_image(let value): kind = 1; object = value
+            case .metal_memory(let value): kind = 2; object = value
+            default: return false
+        }
+        if resource.pointee.resident.exchange(1, ordering: .relaxed) == 0 { tezhip_mtl_host_resident(device, kind, object, 1) }
+        return true
+    }
+
+    // The set layouts pipelines of D3D12 stages take (described_pipeline, compute_pipeline): the
+    // heaps' at sets 0 and 1, the static samplers' at set 2, set 3 empty. Metal's
+    // pipelines take none.
+    public unsafe func heap_layouts() -> [neutral.SetLayoutDesc; 4] {
+        var layouts = [neutral.empty_set_layout(); 4]
+        if case .vulkan(let device) = self.platform.pointee.backend {
+            layouts[0] = vulkan.heap_layout(device, vulkan.heap_resources)
+            layouts[1] = vulkan.heap_layout(device, vulkan.heap_samplers)
+            layouts[2] = vulkan.heap_layout(device, vulkan.heap_statics)
+        }
+        return layouts
+    }
+}
+
+// A Metal heap's entry `index` (four words: an MTLResourceID or a buffer's GPU address, aux,
+// counter, flat), or nil past its entries. `flat`, an image's alone, is the MTLResourceID shaders that declare plain 1D and 2D
+// textures read (rumi's kir_msl_flat): the first word's, or an array view of one layer's as a plain view.
+unsafe func metal_entry(_ heap: *mut Void, _ index: u32) -> *mut u64 {
+    if index >= tezhip_mtl_heap_count(heap) { return nil }
+    return raw.offset(raw.cast<Void, u64>(tezhip_mtl_heap_entries(heap)), by: 4 * Int(index))
+}
+
+unsafe func put_entry(_ entry: *mut u64, _ handle: u64, _ aux: u64, _ flat: u64 = 0) {
+    entry.pointee = handle
+    raw.offset(entry, by: 1).pointee = aux
+    raw.offset(entry, by: 2).pointee = 0
+    raw.offset(entry, by: 3).pointee = flat
+}
+
+// Descriptor heaps' writes and copies. D3D12 lets any thread write descriptors; the frontend
+// serializes writes to one heap (host Vulkan's sets ask it).
+extension ResourceHandle {
+    // How many descriptors the heap holds (0 for other resources).
+    public unsafe func heap_count() -> u32 {
+        switch self.resource.pointee.native {
+            case .metal_heap(let heap): return tezhip_mtl_heap_count(heap)
+            case .vulkan_heap(let heap): return vulkan.heap_count(heap)
+            default: return 0
+        }
+    }
+
+    // An image's or view's descriptor at `index`: a sampled image (an SRV), or with `storage` a
+    // storage image (a UAV). On Metal its aux word holds `min_lod`'s bits, the lowest level
+    // clamped samples read (Direct3D 12's ResourceMinLODClamp, relative to the view's first level), and its counter word
+    // `one`, 1 for a 2D view of a texture of one sample and 2 for a 2D array view of one, which shaders' multisampled
+    // reads take (rumi's kir_msl_one_sample); 0 for other views. `flat` is an array view of one layer's plain view (nil otherwise),
+    // for shaders that declare no array: Direct3D's hardware takes one for the other, Metal's does not.
+    public unsafe func heap_image(_ index: u32, _ image: borrowing ResourceHandle, _ storage: Bool, min_lod: f32 = 0, one: u32 = 0,
+        flat: *mut ResourceHandle) -> Bool {
+        switch (self.resource.pointee.native, image.resource.pointee.native) {
+            case (.metal_heap(let heap), .metal_image(let value)):
+                let entry = metal_entry(heap, index)
+                if entry == nil { return false }
+                let id = tezhip_mtl_host_image_id(value)
+                var plain = id
+                if flat != nil { if case .metal_image(let view) = flat.pointee.resource.pointee.native { plain = tezhip_mtl_host_image_id(view) } }
+                put_entry(entry, id, u64(core.bit_pattern32(min_lod)), plain)
+                if one != 0 { raw.offset(entry, by: 2).pointee = u64(one) }
+                return true
+            case (.vulkan_heap(let heap), .vulkan_image(let value)): return vulkan.heap_image(heap, index, value, nil, storage)
+            case (.vulkan_heap(let heap), .vulkan_view(let value)): return vulkan.heap_image(heap, index, nil, value, storage)
+            default: return false
+        }
+    }
+
+    // A buffer range's descriptor at `index`: a uniform buffer (a CBV), or with `storage` a
+    // storage buffer (raw and structured views), `size` bytes from `offset`.
+    public unsafe func heap_buffer(_ index: u32, _ buffer: borrowing ResourceHandle, _ offset: u64, _ size: u64, _ storage: Bool) -> Bool {
+        switch (self.resource.pointee.native, buffer.resource.pointee.native) {
+            case (.metal_heap(let heap), .metal_buffer(let value)):
+                let entry = metal_entry(heap, index)
+                if entry == nil { return false }
+                put_entry(entry, tezhip_mtl_host_buffer_address(value) + offset, size)
+                return true
+            case (.vulkan_heap(let heap), .vulkan_buffer(let value)): return vulkan.heap_buffer(heap, index, raw.as_const(value), offset, size, storage)
+            default: return false
+        }
+    }
+
+    // A UAV counter for the storage buffer descriptor at `index`: `offset` bytes into `buffer`, in
+    // the entry's counter word on Metal, the heap's counters on host Vulkan, which D3D12 stages read counters through.
+    public unsafe func heap_counter(_ index: u32, _ buffer: borrowing ResourceHandle, _ offset: u64) -> Bool {
+        switch (self.resource.pointee.native, buffer.resource.pointee.native) {
+            case (.metal_heap(let heap), .metal_buffer(let value)):
+                let entry = metal_entry(heap, index)
+                if entry == nil { return false }
+                raw.offset(entry, by: 2).pointee = tezhip_mtl_host_buffer_address(value) + offset
+                return true
+            case (.vulkan_heap(let heap), .vulkan_buffer(let value)): return vulkan.heap_counter(heap, index, raw.as_const(value), offset)
+            default: return false
+        }
+    }
+
+    // An acceleration structure's descriptor at `index`: its address alone, where a counter's would be, which is what shaders read.
+    public unsafe func heap_structure(_ index: u32, _ address: u64) -> Bool {
+        switch self.resource.pointee.native {
+            case .metal_heap(let heap):
+                let entry = metal_entry(heap, index)
+                if entry == nil { return false }
+                put_entry(entry, 0, 0)
+                raw.offset(entry, by: 2).pointee = address
+                return true
+            case .vulkan_heap(let heap): return vulkan.heap_structure(heap, index, address)
+            default: return false
+        }
+    }
+
+    // A texel buffer view's descriptor at `index` (target.Device.buffer_view's: typed buffer views),
+    // shaders writing it with `storage`. On Metal its first `skip` texels are not the view's (rumi's kir_msl_texel_skip).
+    public unsafe func heap_texels(_ index: u32, _ view: borrowing ResourceHandle, _ storage: Bool, skip: u32 = 0) -> Bool {
+        switch (self.resource.pointee.native, view.resource.pointee.native) {
+            case (.metal_heap(let heap), .metal_image(let value)):
+                let entry = metal_entry(heap, index)
+                if entry == nil { return false }
+                put_entry(entry, tezhip_mtl_host_image_id(value), u64(skip))
+                return true
+            case (.vulkan_heap(let heap), .vulkan_texels(let value)): return skip == 0 && vulkan.heap_texels(heap, index, value, storage)
+            default: return false
+        }
+    }
+
+    // A sampler's descriptor at `index` of a sampler heap.
+    public unsafe func heap_sampler(_ index: u32, _ sampler: borrowing ResourceHandle) -> Bool {
+        switch (self.resource.pointee.native, sampler.resource.pointee.native) {
+            case (.metal_heap(let heap), .metal_sampler(let value)):
+                let entry = metal_entry(heap, index)
+                if entry == nil { return false }
+                // Its LOD bias, which Rumi's heap modules add (kir_msl_heap_biased): Metal's samplers have none.
+                put_entry(entry, tezhip_mtl_host_sampler_id(value), u64(core.bit_pattern32(tezhip_mtl_host_sampler_bias(value))))
+                return true
+            case (.vulkan_heap(let heap), .vulkan_sampler(let value)): return vulkan.heap_sampler(heap, index, raw.as_const(value))
+            default: return false
+        }
+    }
+
+    // A null descriptor of the given neutral resource kind. Zero just retires the old
+    // entry before a replacement, with no extra host descriptor write.
+    public unsafe func heap_null(_ index: u32, kind: u32 = 0) {
+        switch self.resource.pointee.native {
+            case .metal_heap(let heap):
+                let entry = metal_entry(heap, index)
+                if entry != nil { put_entry(entry, 0, 0) }
+            case .vulkan_heap(let heap): vulkan.heap_forget(heap, index, kind)
+            default: {}
+        }
+    }
+
+    // Copies `count` descriptors from `source` at `from` to this heap at `index`, heaps of the
+    // same kind and backend.
+    public unsafe func heap_copy(_ index: u32, _ source: borrowing ResourceHandle, _ from: u32, _ count: u32) -> Bool {
+        switch (self.resource.pointee.native, source.resource.pointee.native) {
+            case (.metal_heap(let heap), .metal_heap(let other)):
+                let total = tezhip_mtl_heap_count(heap)
+                let available = tezhip_mtl_heap_count(other)
+                if index > total || count > total - index || from > available || count > available - from { return false }
+                if count == 0 { return true }
+                let to = metal_entry(heap, index)
+                let at = metal_entry(other, from)
+                // Overlapping ranges of one heap copy as if through a temporary.
+                let words = 4 * Int(count)
+                if raw.address(raw.as_const(to)) > raw.address(raw.as_const(at)) {
+                    var k = words
+                    while k > 0 {
+                        k -= 1
+                        raw.offset(to, by: k).pointee = raw.offset(at, by: k).pointee
+                    }
+                } else {
+                    for k in 0..<words { raw.offset(to, by: k).pointee = raw.offset(at, by: k).pointee }
+                }
+                return true
+            case (.vulkan_heap(let heap), .vulkan_heap(let other)): return vulkan.heap_copy(heap, index, other, from, count)
+            default: return false
+        }
+    }
+}

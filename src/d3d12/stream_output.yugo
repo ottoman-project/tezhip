@@ -1,0 +1,218 @@
+import conversion.target
+import core
+import d3d12_api as dx
+import raw
+import recording
+import rumi
+import rumi.dxbc
+import sync
+
+// Stream output: a pipeline's StreamOutput checked as Direct3D
+// checks it and resolved to its last stage before the rasterizer (the geometry stage, else the domain stage, else the
+// vertex stage) for Rumi (dxbc.DxbcStreamOutput; kir_from_dxbc's capture outputs). On Metal each of the pipeline's
+// variants takes a capture kernel of its stages (target.d3d12_capture_shader), which main's transform feedback runs
+// before the pass. SOSetTargets binds a list's targets: each a buffer range and the address of its filled size
+// (BufferFilledSizeLocation, whose low word is main's counter). A pass with targets bound and a pipeline that streams
+// opens a session at its first such draw, loading the counters, and closes it as it ends, storing them.
+
+let so_no_rasterized_stream: u32 = 0xffff_ffff
+let so_max_entries: u32 = 512    // D3D12_SO_STREAM_COUNT x D3D12_SO_OUTPUT_COMPONENT_COUNT
+let so_max_stride: u32 = 2048    // D3D12_SO_BUFFER_MAX_STRIDE_IN_BYTES
+let so_state: u32 = 0x100        // D3D12_RESOURCE_STATE_STREAM_OUT
+
+// A pipeline's resolved stream output.
+struct PipelineStream {
+    let declared: dxbc.DxbcStreamOutput
+    // Whether it rasterizes no stream (its draws are discarded after capture).
+    let discards: Bool
+}
+
+// A stream output target: its buffer's range and its filled size's buffer (none without one).
+struct SoTarget {
+    var buffer: sync.Shared<Allocation>? = .none
+    var offset: u64 = 0
+    var size: u64 = 0
+    var counter: sync.Shared<Allocation>? = .none
+    var counter_offset: u64 = 0
+}
+
+// The program type of DXBC bytecode (1 vertex, 2 geometry, 4 domain, ...), or .none (DXIL among others).
+func so_program(_ bytes: ReadSpan<u8>) -> u32? {
+    guard case .ok(let container) = dxbc.dxbc_parse(bytes) else { return .none }
+    if container.program_type > 5 { return .none }
+    return .some(container.program_type)
+}
+
+// `desc`'s entries for the last stage's bytecode `bytes` (of program type `program`), resolved, or .err(E_INVALIDARG) where
+// Direct3D refuses them (D3D11's rules at feature level 11, D3D11's resolve_stream_output): an entry's stream past the
+// program's or past 4, its slot past 4, a gap other than (NULL, 0, 0, count > 0), a semantic the signature lacks on the
+// entry's stream, components past the element's or 0 or past 4, a component captured twice, a slot of gaps alone or of
+// two streams, a used slot's stride of 0, not a multiple of 4, shorter than its record or past 2,048, more than 512
+// entries, a rasterized stream past the program's. Past 64 resolved entries, or a rasterized stream other than 0 or
+// none, E_NOTIMPL (Rumi's limit, and the side module's).
+unsafe func resolve_pipeline_stream(_ desc: dx.D3D12_STREAM_OUTPUT_DESC, _ bytes: ReadSpan<u8>, _ program: u32) -> Result<PipelineStream, i32> {
+    let count = desc.NumEntries
+    let strides = desc.pBufferStrides
+    let stride_count = desc.NumStrides
+    let entries = desc.pSODeclaration
+    if entries == nil || count == 0 || count > so_max_entries || stride_count > 4 || (stride_count > 0 && strides == nil) {
+        return .err(invalid_argument)
+    }
+    guard case .ok(let signature) = rumi.output_signature(bytes) else { return .err(invalid_argument) }
+    var streams: u32 = 1
+    if program == 2 { for e in signature.elements.span() { streams = core.max(streams, e.stream + 1) } }
+    let rasterized = desc.RasterizedStream
+    if rasterized != so_no_rasterized_stream && rasterized >= streams { return .err(invalid_argument) }
+    if rasterized != so_no_rasterized_stream && rasterized != 0 { return .err(not_implemented) }
+    let elements = signature.elements.span()
+    var captured = core.buffer_repeating(u32(0), count: elements.count)
+    var offsets: [u32; 4] = [0; 4]
+    var data: [Bool; 4] = [false; 4]
+    var used: [Bool; 4] = [false; 4]
+    var slot_stream: [i32; 4] = [-1; 4]
+    var resolved = [dxbc.DxbcStreamEntry(stream: 0, register: 0, start: 0, count: 0, slot: 0, offset: 0); 64]
+    var n = 0
+    for k in 0..<Int(count) {
+        let e = raw.offset_const(entries, by: k).pointee
+        if e.Stream >= 4 || e.Stream >= streams || u32(e.OutputSlot) >= 4 { return .err(invalid_argument) }
+        let slot = Int(e.OutputSlot)
+        if slot_stream[slot] >= 0 && slot_stream[slot] != i32(e.Stream) { return .err(invalid_argument) }
+        slot_stream[slot] = i32(e.Stream)
+        used[slot] = true
+        let components = u32(e.ComponentCount)
+        if e.SemanticName == nil {
+            // A gap: components the record skips.
+            if e.SemanticIndex != 0 || e.StartComponent != 0 || components == 0 { return .err(invalid_argument) }
+            offsets[slot] += 4 * components
+            continue
+        }
+        let start = u32(e.StartComponent)
+        if components == 0 || components > 4 || start + components > 4 { return .err(invalid_argument) }
+        var found = -1
+        let names = signature.names.span()
+        for i in 0..<elements.count {
+            let element = elements[i]
+            if element.semantic_index != e.SemanticIndex || element.stream != e.Stream || element.register == u32.max_value { continue }
+            if element.name_start < 0 || element.name_start + element.name_bytes > names.count { continue }
+            if so_same_semantic(e.SemanticName, names, element.name_start, element.name_bytes) { found = i; break }
+        }
+        if found < 0 { return .err(invalid_argument) }
+        let element = elements[found]
+        var first: u32 = 4
+        var last: u32 = 0
+        for c in 0..<4 { if element.mask & (u32(1) << u32(c)) != 0 { first = core.min(first, u32(c)); last = u32(c) } }
+        if first == 4 || start + components > last - first + 1 { return .err(invalid_argument) }
+        let bits = ((u32(1) << components) - 1) << (first + start)
+        if captured.span()[found] & bits != 0 { return .err(invalid_argument) }
+        captured.mutable_span()[found] |= bits
+        if n == 64 { return .err(not_implemented) }
+        resolved[n] = dxbc.DxbcStreamEntry(stream: e.Stream, register: element.register, start: first + start, count: components, slot: u32(slot),
+            offset: offsets[slot])
+        n += 1
+        data[slot] = true
+        offsets[slot] += 4 * components
+    }
+    var final_strides: [u32; 4] = [0; 4]
+    for slot in 0..<4 {
+        if !used[slot] { continue }
+        if !data[slot] { return .err(invalid_argument) }
+        if stride_count > 0 {
+            if u32(slot) >= stride_count { return .err(invalid_argument) }
+            let stride = raw.offset_const(strides, by: slot).pointee
+            if stride == 0 || stride % 4 != 0 || stride < offsets[slot] || stride > so_max_stride { return .err(invalid_argument) }
+            final_strides[slot] = stride
+        } else {
+            final_strides[slot] = offsets[slot]
+        }
+    }
+    return .ok(PipelineStream(declared: dxbc.DxbcStreamOutput(entries: resolved, count: n, strides: final_strides),
+        discards: rasterized == so_no_rasterized_stream))
+}
+
+// Whether the NUL-terminated `semantic` is the `bytes` bytes of `names` from `start`, ignoring ASCII case.
+unsafe func so_same_semantic(_ semantic: *i8, _ names: ReadSpan<u8>, _ start: Int, _ bytes: Int) -> Bool {
+    let text = raw.cast_const<i8, u8>(semantic)
+    for i in 0..<bytes {
+        let a = raw.offset_const(text, by: i).pointee
+        let b = names[start + i]
+        if a == 0 || so_lower(a) != so_lower(b) { return false }
+    }
+    return raw.offset_const(text, by: bytes).pointee == 0
+}
+
+func so_lower(_ c: u8) -> u8 { return if c >= 0x41 && c <= 0x5a { c | 0x20 } else { c } }
+
+extension DrawState {
+    // SOSetTargets: `count` views from slot `first` (a view of BufferLocation 0 unbinds its slot), each buffer range and
+    // filled-size address looked up in `registry`. The pass ends first, closing its session on the targets it opened
+    // with. Nothing changes unless every view is valid.
+    unsafe mutating func set_stream_targets(_ stream: *mut recording.Stream, _ registry: *ResourceRegistry, _ first: u32, _ count: u32,
+        _ views: *dx.D3D12_STREAM_OUTPUT_BUFFER_VIEW) -> i32 {
+        if first > 4 || count > 4 - first { return invalid_argument }
+        var fresh = [SoTarget(); 4]
+        for i in 0..<Int(count) {
+            if views == nil { continue }
+            let view = raw.offset_const(views, by: i).pointee
+            if view.BufferLocation == 0 { continue }
+            var offset: u64 = 0
+            guard let buffer = registry.pointee.buffer(u64(view.BufferLocation), &offset) else { return invalid_argument }
+            let room = u64(buffer.pointee.desc.Width) - offset
+            fresh[i].size = core.min(u64(view.SizeInBytes), room)
+            fresh[i].offset = offset
+            fresh[i].buffer = .some(buffer)
+            if view.BufferFilledSizeLocation != 0 {
+                var counter_offset: u64 = 0
+                guard let counter = registry.pointee.buffer(u64(view.BufferFilledSizeLocation), &counter_offset),
+                    u64(counter.pointee.desc.Width) - counter_offset >= 4 else { return invalid_argument }
+                fresh[i].counter_offset = counter_offset
+                fresh[i].counter = .some(counter)
+            }
+        }
+        self.end_pass(stream)
+        for i in 0..<Int(count) {
+            let slot = Int(first) + i
+            core.swap(&self.so_targets[slot], &fresh[i])
+            let bound = if case .some(_) = self.so_targets[slot].buffer { true } else { false }
+            if bound { self.so_bound |= u32(1) << u32(slot) } else { self.so_bound &= ~(u32(1) << u32(slot)) }
+        }
+        return 0
+    }
+
+    // A pass's session, at its first draw with a pipeline that streams and targets bound: the pass marked to prepare (Metal
+    // captures before it), each target bound by slot, begin, and each filled size loaded.
+    @inline(.never)
+    unsafe mutating func open_so_session(_ stream: *mut recording.Stream, _ work: inout RecordedWork) -> i32 {
+        stream.pointee.mark_prepares(self.pass_packet)
+        for i in 0..<4 {
+            guard case .some(let buffer) = inout self.so_targets[i].buffer else { continue }
+            let status = work.use_resource(buffer.pointee, so_state)
+            if status != 0 { return status }
+            stream.pointee.transform_feedback(recording.transform_feedback_bind, u32(i), buffer.pointee.pointee.storage.pointee.packet(),
+                self.so_targets[i].offset, self.so_targets[i].size)
+        }
+        stream.pointee.transform_feedback(recording.transform_feedback_begin, 0, nil, 0, 0)
+        for i in 0..<4 {
+            if case .none = self.so_targets[i].buffer { continue }
+            guard case .some(let counter) = inout self.so_targets[i].counter else { continue }
+            let status = work.use_resource(counter.pointee, so_state)
+            if status != 0 { return status }
+            stream.pointee.transform_feedback(recording.transform_feedback_load, u32(i), counter.pointee.pointee.storage.pointee.packet(),
+                self.so_targets[i].counter_offset, 4)
+        }
+        self.so_session = true
+        return 0
+    }
+
+    // As the pass ends: each filled size stored, and the session ended.
+    @inline(.never)
+    unsafe mutating func close_so_session(_ stream: *mut recording.Stream) {
+        for i in 0..<4 {
+            if case .none = self.so_targets[i].buffer { continue }
+            guard case .some(let counter) = inout self.so_targets[i].counter else { continue }
+            stream.pointee.transform_feedback(recording.transform_feedback_store, u32(i), counter.pointee.pointee.storage.pointee.packet(),
+                self.so_targets[i].counter_offset, 4)
+        }
+        stream.pointee.transform_feedback(recording.transform_feedback_end, 0, nil, 0, 0)
+        self.so_session = false
+    }
+}

@@ -1,0 +1,152 @@
+import core
+import raw
+
+// The transient ring allocates per-draw constants, user-pointer vertices and converted indices
+// in 4 MiB host-visible chunks. A chunk is reused once the last submission that read it
+// retired (its storage's last_use, which the frontend's queue stamps), so steady frames make no native
+// objects. Unlike D3D11's upload ring, nothing outlives its draw (no leases), and the ring
+// grows instead of falling back to a buffer a draw.
+//
+// Slices start on 256-byte boundaries (Metal's constant-buffer offset rule, and Vulkan's largest
+// minUniformBufferOffsetAlignment). A slice's uniform view is one of seven sizes (256 bytes to 16 KiB, made once a
+// chunk); the last 16 KiB of a chunk are never carved, so a view at any slice ends inside its chunk.
+const ring_chunk_bytes: u64 = 4 * 1024 * 1024
+const ring_view_sizes = 7
+public let ring_largest_view: u64 = 16384
+let ring_alignment: u64 = 256
+// Chunks at most (256 MiB): past them a draw fails rather than the ring growing further.
+let ring_chunks_most: Int = 64
+
+struct RingChunk {
+    let storage: *mut ResourceHandle
+    let mapping: *mut u8
+    var head: u64 = 0
+    var views: [*mut ResourceHandle; 7]
+
+    deinit {
+        unsafe {
+            for k in 0..<ring_view_sizes { drop_box(self.views[k]) }
+            drop_box(self.storage)
+        }
+    }
+}
+
+// A place in the ring: its chunk's storage (which a packet naming it keeps), memory and offset.
+public struct RingSlice {
+    public let chunk: Int
+    public let storage: *mut ResourceHandle
+    public let mapping: *mut u8
+    public let base: u64
+}
+
+// All that slices past 1 MiB (allocate_larger) may take together: past it a draw fails.
+let larger_most: u64 = 1024 * 1024 * 1024
+
+public struct TransientRing {
+    var chunks: core.Buffer<RingChunk>
+    // allocate_larger's, each a buffer for one slice, whose size is `head`.
+    var larger: core.Buffer<RingChunk>
+    var current: Int = -1
+
+    // A slice of `bytes` (at most 1 MiB; allocate_larger has more) no pending submission reads, or none without memory.
+    @inline(.always)
+    public unsafe mutating func allocate(_ device: *Device, _ bytes: u64, _ retired: u64) -> RingSlice? {
+        let size = (bytes + ring_alignment - 1) & ~(ring_alignment - 1)
+        if size == 0 || size > 1024 * 1024 { return .none }
+        if self.current < 0 || self.chunks.at(self.current).pointee.head + size > ring_chunk_bytes - ring_largest_view {
+            if !self.advance(device, retired) { return .none }
+        }
+        let chunk = self.chunks.at_mut(self.current)
+        let base = chunk.pointee.head
+        chunk.pointee.head = base + size
+        return .some(RingSlice(chunk: self.current, storage: chunk.pointee.storage, mapping: raw.offset(chunk.pointee.mapping, by: Int(base)),
+            base: base))
+    }
+
+    // A slice past what `allocate` takes: a buffer of its own, reused once retired. The caller marks its storage used by the
+    // submission before it takes another.
+    @cold
+    public unsafe mutating func allocate_larger(_ device: *Device, _ bytes: u64, _ retired: u64) -> RingSlice? {
+        if bytes == 0 || bytes > larger_most { return .none }
+        // Whole MiB, so that draws of slowly growing size share a buffer.
+        let size = (bytes + 0xf_ffff) & ~u64(0xf_ffff)
+        var total = size
+        var replaced = -1
+        for k in 0..<self.larger.count() {
+            let chunk = self.larger.at(k)
+            if chunk.pointee.storage.pointee.last_use <= retired {
+                if chunk.pointee.head >= bytes { return .some(self.larger_slice(k)) }
+                replaced = k
+            }
+            total += chunk.pointee.head
+        }
+        // One too small that nothing reads gives its place.
+        if replaced >= 0 { total -= self.larger.at(replaced).pointee.head }
+        if total > larger_most { return .none }
+        let storage = device.pointee.general_buffer(u32(size))
+        if storage == nil { return .none }
+        let made = RingChunk(storage: storage, mapping: raw.from_void<u8>(storage.pointee.mapping()), head: size, views: [nil; 7])
+        if replaced >= 0 {
+            self.larger.mutable_span()[replaced] = consume made
+            return .some(self.larger_slice(replaced))
+        }
+        if case .err(_) = self.larger.try_append(consume made) { return .none }
+        return .some(self.larger_slice(self.larger.count() - 1))
+    }
+    unsafe func larger_slice(_ k: Int) -> RingSlice {
+        let chunk = self.larger.at(k)
+        return RingSlice(chunk: -1, storage: chunk.pointee.storage, mapping: chunk.pointee.mapping, base: 0)
+    }
+
+    // Makes the next retired chunk current, or a new one.
+    @cold
+    unsafe mutating func advance(_ device: *Device, _ retired: u64) -> Bool {
+        let count = self.chunks.count()
+        var step = 1
+        while step <= count {
+            let k = (core.max(self.current, 0) + step) % count
+            step += 1
+            let chunk = self.chunks.at_mut(k)
+            if chunk.pointee.storage.pointee.last_use <= retired {
+                chunk.pointee.head = 0
+                self.current = k
+                return true
+            }
+        }
+        if count >= ring_chunks_most { return false }
+        let storage = device.pointee.general_buffer(u32(ring_chunk_bytes))
+        if storage == nil { return false }
+        let made = RingChunk(storage: storage, mapping: raw.from_void<u8>(storage.pointee.mapping()), views: [nil; 7])
+        if case .err(_) = self.chunks.try_append(consume made) { return false }
+        self.current = count
+        return true
+    }
+
+    // A uniform view over the slice's chunk at least `bytes` (at most 16 KiB) long, made once a size and chunk.
+    public unsafe mutating func view(_ device: *Device, _ slice: RingSlice, _ bytes: u32) -> *mut ResourceHandle {
+        var size: u32 = 256
+        var k = 0
+        while size < bytes && k < ring_view_sizes - 1 {
+            size <<= 1
+            k += 1
+        }
+        let chunk = self.chunks.at_mut(slice.chunk)
+        let found = chunk.pointee.views[k]
+        if found != nil { return found }
+        return self.make_view(device, slice.chunk, k, size)
+    }
+
+    @cold
+    unsafe mutating func make_view(_ device: *Device, _ index: Int, _ k: Int, _ size: u32) -> *mut ResourceHandle {
+        let chunk = self.chunks.at_mut(index)
+        let made = device.pointee.uniform(chunk.pointee.storage.pointee, 0, size)
+        chunk.pointee.views[k] = made
+        return made
+    }
+}
+
+public func open_transient_ring() -> TransientRing? {
+    guard let chunks = core.try_buffer<RingChunk>(capacity: 4, allocator: core.system_allocator()) else { return .none }
+    guard let larger = core.try_buffer<RingChunk>(capacity: 0, allocator: core.system_allocator()) else { return .none }
+    return .some(TransientRing(chunks: consume chunks, larger: consume larger))
+}

@@ -1,0 +1,867 @@
+import conversion.target
+import core
+import d3d11_api as dx
+import raw
+import recording
+import rumi.dxbc
+import sync
+
+// D3D11 queries.
+//
+// Occlusion queries and predicates count through the target's occlusion queries, which begin and
+// end inside one pass, one at a time. D3D11's may overlap and outlive passes, so the context counts
+// in segments: while any occlusion query is building, every pass counts into a segment, and a
+// segment ends when the pass does or when a query begins or ends. Segments are numbered in order and
+// take the slots of one ring pool in turn, so a query counts the segments from the one after its
+// Begin to the one its End closed, and its result is their sum. A ring chunk is used again once its
+// last work completes, after the queries still naming its segments have summed them.
+//
+// Pipeline statistics count on the CPU what draws and dispatches say (input-assembler vertices and
+// primitives, vertex shader and clipper invocations, the clipper's primitives as many as it takes, compute invocations;
+// indirect ones add nothing). Their pixel shader invocations are the samples their segments count, as occlusion's: a
+// draw without a pixel shader counts too, and a multisampled one its samples. Geometry and
+// tessellation counts stay 0.
+//
+// Timestamps are the GPU's time once the work before End completes, from the target's timestamp ring (target.TimestampRing).
+// End ends the pass, as the GPU samples between encoders. TIMESTAMP_DISJOINT gives their rate and is never disjoint. Where the
+// target has none, they are the CPU's monotonic nanoseconds and every TIMESTAMP_DISJOINT says they are disjoint.
+//
+// Stream output statistics and overflow predicates count through stream and primitives-generated queries,
+// which replay counts one at a time a stream. D3D11's overlap (SO_STATISTICS and SO_OVERFLOW_PREDICATE around
+// the same draws, say), so the context counts in segments, as occlusion does: while any stream output query builds, the
+// streams they count (SO_STATISTICS and its STREAM0 form stream 0, SO_OVERFLOW_PREDICATE every stream, the others their
+// own) count into a segment, and a segment ends when such a query begins or ends. A segment is a stream query of each
+// stream counted (written and generated while capturing), and a primitives-generated query of each while a building
+// query began with a declared shader bound. Segments are numbered in order and take chunks of pools in turn, each held
+// by the context while current and by the queries naming its segments; a query's result is its segments' sum.
+// Direct3D counts the primitives a declared shader would stream out, where main's generated queries count every draw's:
+// a query begun with a declared shader bound counts its streams' generated primitives so (Wine's
+// test_so_statistics_query: 5 needed with no targets bound), one begun without takes those its captures generated (none
+// for draws of no declared shader, as Direct3D has them; a declared shader bound later and drawn without targets is then
+// not counted).
+
+const query_event: u32 = 0
+const query_occlusion: u32 = 1
+const query_timestamp: u32 = 2
+const query_disjoint: u32 = 3
+const query_statistics: u32 = 4
+const query_predicate: u32 = 5
+const query_overflow: u32 = 7
+const query_kinds: u32 = 16
+
+// Pipeline statistics words, as D3D11_QUERY_DATA_PIPELINE_STATISTICS orders them.
+const statistics_words: Int = 11
+const stat_ia_vertices: Int = 0
+const stat_ia_primitives: Int = 1
+const stat_vs_invocations: Int = 2
+const stat_c_invocations: Int = 5
+const stat_c_primitives: Int = 6
+const stat_ps_invocations: Int = 7
+const stat_cs_invocations: Int = 10
+
+// The occlusion ring: slots, and the chunks they are reused in.
+const occlusion_slots: u32 = 8192
+const occlusion_chunk: u32 = 512
+const occlusion_chunks: Int = 16
+
+const invalid_call = i32(truncating: u32(0x887a0001))
+
+// Whether a query kind is a predicate (ID3D11Predicate): occlusion and stream-output overflow ones.
+func predicate_kind(_ kind: u32) -> Bool { return kind == query_predicate || (kind >= query_overflow && kind & 1 == 1) }
+
+// Whether its result counts occlusion.
+func counts_occlusion(_ kind: u32) -> Bool { return kind == query_occlusion || kind == query_predicate }
+// Whether it counts in occlusion's segments: occlusion, and pipeline statistics' pixel shader invocations.
+func counts_segments(_ kind: u32) -> Bool { return counts_occlusion(kind) || kind == query_statistics }
+// The result word a query's segments add to.
+func segment_word(_ kind: u32) -> Int { return if kind == query_statistics { stat_ps_invocations } else { 0 } }
+
+// Whether Begin starts it; event and timestamp queries take only End.
+func begins(_ kind: u32) -> Bool { return kind != query_event && kind != query_timestamp }
+
+// GetData's size for each kind: a BOOL for events and predicates, a UINT64 for occlusion and
+// timestamps, the D3D11_QUERY_DATA_* structures otherwise.
+func query_size(_ kind: u32) -> u32 {
+    if kind == query_event || predicate_kind(kind) { return 4 }
+    if kind == query_occlusion || kind == query_timestamp { return 8 }
+    if kind == query_statistics { return 8 * u32(statistics_words) }
+    return 16
+}
+
+struct QueryData {
+    let desc: dx.D3D11_QUERY_DESC
+    let kind: u32
+    // 0 never issued, 1 building (begun), 2 issued (ended): GetData answers only issued queries.
+    var phase: u32 = 0
+    // End's event: the result is ready once its work completes.
+    var state: EventState = EventState()
+    // Occlusion: the segments not yet summed, from `first` to `last` (once ended), and the
+    // context's tracking index while building or unsummed (-1 otherwise).
+    var first: u64 = 0
+    var last: u64 = 0
+    var tracked: Int = -1
+    // Whether `values` holds the result.
+    var resolved: Bool = false
+    // The result's words; while building, a statistics query's snapshot at Begin and an occlusion
+    // query's sum of the segments it has given up.
+    var values: [u64; 11] = [0; 11]
+    // Stream output queries (so_kind): the streams one counts, whether it began with a declared shader bound, and the
+    // chunk of its first segment (`first`; its last is `last` once ended) and the chunks from it it holds.
+    var so_streams: u32 = 0
+    var so_counted: Bool = false
+    // CreateQuery1's D3D11_CONTEXT_TYPE (D3D11.3): which engine's work a query measures; every query measures the one
+    // queue Tezhip has.
+    var context_type: u32 = 0
+    var so_chunk: *mut SoChunk
+    var so_chunks: Int = 0
+
+    deinit {
+        unsafe { release_chunks(self.so_chunk, self.so_chunks) }
+    }
+}
+
+// A chunk of stream output segments (so_chunk_segments): a stream query and a primitives-generated query a stream each
+// (slot 4 * segment + stream), the next chunk once one is, and its holders (the context while it is current, and the
+// queries naming its segments).
+let so_chunk_segments: u64 = 64
+
+public struct SoChunk {
+    var pairs: *mut target.ResourceHandle
+    var generated: *mut target.ResourceHandle
+    var next: *mut SoChunk
+    var refs: Int = 1
+
+    deinit {
+        unsafe {
+            target.drop_box(self.pairs)
+            target.drop_box(self.generated)
+        }
+    }
+}
+
+unsafe func release_chunk(_ chunk: *mut SoChunk) {
+    chunk.pointee.refs -= 1
+    if chunk.pointee.refs == 0 { target.drop_box(chunk) }
+}
+
+// `count` chunks from `first`, each released.
+unsafe func release_chunks(_ first: *mut SoChunk, _ count: Int) {
+    var chunk = first
+    for _ in 0..<count {
+        let next = chunk.pointee.next
+        release_chunk(chunk)
+        chunk = next
+    }
+}
+
+// Stream output statistics (6, 8, 10, 12, 14) and overflow predicates (7, 9, 11, 13, 15), and the streams each counts.
+func so_kind(_ kind: u32) -> Bool { return kind >= 6 && kind < query_kinds }
+func so_streams(_ kind: u32) -> u32 {
+    if kind == 6 { return 1 }
+    if kind == query_overflow { return 0xf }
+    return u32(1) << ((kind - 8) / 2)
+}
+
+typealias QueryObject = ChildObject<dx.ID3D11Query, QueryData>
+
+// The context's occlusion counting.
+public struct Occlusion {
+    let device: *target.Device
+    var pool: *mut target.ResourceHandle
+    // Segments opened so far; whether one is open (in the current pass).
+    var next: u64 = 0
+    var open: Bool = false
+    // Segments before this one have their slots ready to count.
+    var prepared: u64 = 0
+    // The begin_pass packet of the pass a command list's packets left open (lists.yugo), which its queries begin and end
+    // in; -1 for none.
+    var run_pass: Int = -1
+    // Building occlusion queries.
+    var active: u32 = 0
+    // The last serial using each chunk's slots, 0 for none since it was reset.
+    var serials: [u64; occlusion_chunks] = [0; occlusion_chunks]
+    // Queries building or ended with segments unsummed, each held.
+    var tracked: core.Buffer<*mut QueryObject>
+
+    deinit {
+        unsafe {
+            for k in 0..<self.tracked.count() {
+                let query = self.tracked.span()[k]
+                query.pointee.data.tracked = -1
+                release_binding(query)
+            }
+            target.drop_box(self.pool)
+        }
+    }
+
+    // Before a segment opens: its slot ready to count. 0 when it is, 1 when its chunk's last use
+    // has not been submitted (the caller flushes and asks again), 2 on failure.
+    unsafe mutating func ready(_ queue: *mut ImmediateQueue) -> u32 {
+        if self.pool == nil { return 2 }
+        return if self.next < self.prepared { 0 } else { self.prepare(queue, self.next) }
+    }
+
+    // Before a list's pass begins: the slots its queries' segments take in it are ready (at most list_pass_queries, less
+    // than a chunk), as a chunk within a pass cannot be waited for. As `ready`.
+    unsafe mutating func reserve(_ device: *target.Device, _ queue: *mut ImmediateQueue) -> u32 {
+        if !self.make_pool(device) { return 2 }
+        while self.prepared < self.next + u64(occlusion_chunk) {
+            let status = self.prepare(queue, core.max(self.next, self.prepared))
+            if status != 0 { return status }
+        }
+        return 0
+    }
+
+    // The pool, made when a query first counts.
+    unsafe mutating func make_pool(_ device: *target.Device) -> Bool {
+        if self.pool != nil { return true }
+        if !device.pointee.host_query_reset() { return false }
+        self.pool = device.pointee.query_pool(occlusion_slots)
+        return self.pool != nil
+    }
+
+    // Readies the chunk of segment `segment`, a chunk's first.
+    unsafe mutating func prepare(_ queue: *mut ImmediateQueue, _ segment: u64) -> u32 {
+        let slot = u32(segment % u64(occlusion_slots))
+        let chunk = Int(slot / occlusion_chunk)
+        let last = self.serials[chunk]
+        if last != 0 {
+            if last >= queue.pointee.serial { return 1 }
+            if queue.pointee.retire(last, true) != 0 { return 2 }
+            // Queries still naming the chunk's old segments sum them first.
+            let reused = segment - u64(occlusion_slots)
+            self.fold(reused + u64(occlusion_chunk))
+            self.serials[chunk] = 0
+        }
+        if !self.pool.pointee.reset_queries(slot, occlusion_chunk) { return 2 }
+        self.prepared = segment + u64(occlusion_chunk)
+        return 0
+    }
+
+    // Opens a segment in the pass whose begin_pass is packet `pass` (after ready).
+    unsafe mutating func open_segment(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ pass: Int) -> Bool {
+        if !queue.pointee.keep(self.pool) { return false }
+        let slot = u32(self.next % u64(occlusion_slots))
+        self.serials[Int(slot / occlusion_chunk)] = queue.pointee.serial
+        let packet = self.pool.pointee.packet()
+        stream.pointee.set_second(pass, packet)
+        stream.pointee.push(recording.Packet(op: recording.Opcode.begin_query.raw_value(), repeats: 1, first: packet, second: nil,
+            offset: 0, length: 0, values: [slot, 1, 0, 0, 0, 0, 0, 0]))
+        self.next += 1
+        self.open = true
+        return true
+    }
+
+    unsafe mutating func close_segment(_ stream: *mut recording.Stream) {
+        if !self.open { return }
+        self.open = false
+        let slot = u32((self.next - 1) % u64(occlusion_slots))
+        stream.pointee.push(recording.Packet(op: recording.Opcode.end_query.raw_value(), repeats: 1, first: self.pool.pointee.packet(),
+            second: nil, offset: 0, length: 0, values: [slot, 0, 0, 0, 0, 0, 0, 0]))
+    }
+
+    // The sum of segments `from` to `to`, whose work has completed.
+    unsafe func sum(_ from: u64, _ to: u64) -> u64 {
+        var total: u64 = 0
+        var at = from
+        var words: [u64; 64] = [0; 64]
+        while at < to {
+            let slot = u32(at % u64(occlusion_slots))
+            let count = u32(core.min(to - at, u64(core.min(u32(64), occlusion_slots - slot))))
+            if self.pool.pointee.query_results(slot, count, 8 * u64(count), raw.erase(&words[0]), 8, 1) == 0 {
+                for k in 0..<Int(count) { total = total &+ words[k] }
+            }
+            at += u64(count)
+        }
+        return total
+    }
+
+    // Every tracked query sums its segments before `bound` into its partial result.
+    unsafe mutating func fold(_ bound: u64) {
+        for k in 0..<self.tracked.count() {
+            let data = &self.tracked.mutable_span()[k].pointee.data
+            let end = core.min(bound, if data.pointee.phase == 2 { data.pointee.last } else { self.next })
+            if data.pointee.first >= end { continue }
+            let word = segment_word(data.pointee.kind)
+            data.pointee.values[word] = data.pointee.values[word] &+ self.sum(data.pointee.first, end)
+            data.pointee.first = end
+        }
+    }
+
+    unsafe mutating func track(_ query: *mut QueryObject) -> Bool {
+        if query.pointee.data.tracked >= 0 { return true }
+        let index = self.tracked.count()
+        if case .err(_) = self.tracked.try_append(query) { return false }
+        query.pointee.data.tracked = index
+        hold_binding(query)
+        return true
+    }
+
+    unsafe mutating func untrack(_ query: *mut QueryObject) {
+        let index = query.pointee.data.tracked
+        if index < 0 { return }
+        let last = self.tracked.count() - 1
+        let moved = self.tracked.span()[last]
+        self.tracked.mutable_span()[index] = moved
+        moved.pointee.data.tracked = index
+        self.tracked.truncate(count: last)
+        query.pointee.data.tracked = -1
+        release_binding(query)
+    }
+}
+
+// The context's timestamps: the ring they are taken from, and the queries ended whose values are not read yet, each held.
+public struct Timestamps {
+    var ring: target.TimestampRing
+    var tracked: core.Buffer<*mut QueryObject>
+
+    deinit {
+        unsafe {
+            for k in 0..<self.tracked.count() {
+                let query = self.tracked.span()[k]
+                query.pointee.data.tracked = -1
+                release_binding(query)
+            }
+        }
+    }
+
+    // `query`'s value read, its work complete; it is tracked no longer.
+    unsafe mutating func read(_ query: *mut QueryObject) {
+        let index = query.pointee.data.tracked
+        if index < 0 { return }
+        query.pointee.data.values[0] = self.ring.value(query.pointee.data.first)
+        query.pointee.data.resolved = true
+        let last = self.tracked.count() - 1
+        let moved = self.tracked.span()[last]
+        self.tracked.mutable_span()[index] = moved
+        moved.pointee.data.tracked = index
+        self.tracked.truncate(count: last)
+        query.pointee.data.tracked = -1
+        release_binding(query)
+    }
+
+    // Reads the queries naming timestamps before `bound`, whose slots are about to be taken again.
+    unsafe mutating func fold(_ bound: u64) {
+        var k = self.tracked.count()
+        while k > 0 {
+            k -= 1
+            let query = self.tracked.span()[k]
+            if query.pointee.data.first < bound { self.read(query) }
+        }
+    }
+}
+
+public unsafe func create_timestamps(_ device: *target.Device) -> *mut Timestamps {
+    return target.box(Timestamps(ring: target.timestamp_ring(device), tracked: core.buffer<*mut QueryObject>(capacity: 0)))
+}
+
+public unsafe func create_occlusion(_ device: *target.Device) -> *mut Occlusion {
+    return target.box(Occlusion(device: device, pool: nil, tracked: core.buffer<*mut QueryObject>(capacity: 0)))
+}
+
+extension ImmediateContext {
+    // The segment counting splits at a query's Begin or End: the open one closes, and while
+    // queries remain building and a pass is open, the next opens.
+    unsafe mutating func split_occlusion(_ reopen: Bool) -> Bool {
+        let occlusion = self.occlusion
+        occlusion.pointee.close_segment(self.stream)
+        if !reopen { return true }
+        if self.draw.pass == nil {
+            // In a pass a list's packets left open, whose slots are ready.
+            if occlusion.pointee.run_pass < 0 { return true }
+            return occlusion.pointee.ready(self.queue) == 0 && occlusion.pointee.open_segment(self.queue, self.stream, occlusion.pointee.run_pass)
+        }
+        switch occlusion.pointee.ready(self.queue) {
+            case 0: {}
+            // The chunk's last use is this batch: flushing ends the pass, and the next pass opens it.
+            case 1: return self.draw.flush(self.queue, self.stream, self.device()) == 0
+            default: return false
+        }
+        return occlusion.pointee.open_segment(self.queue, self.stream, self.draw.pass_packet)
+    }
+
+    public unsafe mutating func begin_query(_ input: *mut dx.ID3D11Asynchronous) {
+        let query = resolve_query(input, self.owner)
+        if query == nil { return }
+        let data = &query.pointee.data
+        let kind = data.pointee.kind
+        if !begins(kind) { return }
+        let restarting = data.pointee.phase == 1
+        data.pointee.phase = 1
+        data.pointee.resolved = false
+        data.pointee.state = EventState()
+        data.pointee.values = [0; 11]
+        if counts_segments(kind) {
+            let occlusion = self.occlusion
+            if !occlusion.pointee.make_pool(self.device()) { return }
+            if !occlusion.pointee.track(query) { return }
+            if !restarting { occlusion.pointee.active += 1 }
+            let _ = self.split_occlusion(true)
+            // The segment just opened, if the pass is open, else the next pass's.
+            data.pointee.first = if occlusion.pointee.open { occlusion.pointee.next - 1 } else { occlusion.pointee.next }
+        }
+        if kind == query_statistics {
+            if !restarting { self.statistics_active += 1 }
+            // The snapshot; its pixel shader word, which the CPU never counts, takes the segments.
+            data.pointee.values = self.statistics
+            data.pointee.values[stat_ps_invocations] = 0
+        } else if so_kind(kind) {
+            // A restart drops what it counted, as does a Begin of one ended and not read.
+            if restarting { self.close_so_query(query) }
+            release_chunks(data.pointee.so_chunk, data.pointee.so_chunks)
+            data.pointee.so_chunk = nil
+            data.pointee.so_chunks = 0
+            let _ = self.open_so_query(query)
+        }
+    }
+
+    // A stream output query's Begin: the segment counting now ends and the next counts its streams too; the query holds
+    // the next's chunk. It is held while it builds.
+    @inline(.never)
+    unsafe mutating func open_so_query(_ query: *mut QueryObject) -> Bool {
+        if self.draw.so == nil { self.draw.so = target.box(SoCounting(chunk: nil, building: core.buffer<*mut QueryObject>(capacity: 0))) }
+        let so = self.draw.so
+        let data = &query.pointee.data
+        let streams = so_streams(data.pointee.kind)
+        let counted = self.draw.stream_output() != nil
+        data.pointee.so_streams = streams
+        data.pointee.so_counted = counted
+        if !self.draw.so_roll(self.queue, self.stream, self.device(), self.draw.so_open | streams, so.pointee.generating || counted) { return false }
+        data.pointee.first = so.pointee.segments - 1
+        data.pointee.so_chunk = so.pointee.chunk
+        data.pointee.so_chunks = 1
+        so.pointee.chunk.pointee.refs += 1
+        hold_binding(query)
+        so.pointee.building.append(query)
+        return true
+    }
+
+    // Its End (or a restart's): the segment counting now is its last, and the next counts the streams the building
+    // queries still do.
+    @inline(.never)
+    unsafe mutating func close_so_query(_ query: *mut QueryObject) {
+        let so = self.draw.so
+        if so == nil { return }
+        var k = 0
+        while k < so.pointee.building.count() && so.pointee.building.span()[k] != query { k += 1 }
+        if k == so.pointee.building.count() { return }
+        let last = so.pointee.building.count() - 1
+        if k != last { let moved = so.pointee.building.span()[last]; so.pointee.building.mutable_span()[k] = moved }
+        let _ = so.pointee.building.pop()
+        query.pointee.data.last = so.pointee.segments - 1
+        var streams: u32 = 0
+        var generating = false
+        for q in so.pointee.building.span() {
+            streams |= q.pointee.data.so_streams
+            if q.pointee.data.so_counted { generating = true }
+        }
+        let _ = self.draw.so_roll(self.queue, self.stream, self.device(), streams, generating)
+        release_binding(query)
+    }
+}
+
+// Stream output counting (the header's segments): the chunk counting now (held), the segments begun so far, whether the
+// current one counts primitives generated, and the building stream output queries (held). The context owns it; its
+// bindings point at it, since submissions end a segment (main's stream queries count within one).
+public struct SoCounting {
+    var chunk: *mut SoChunk
+    var segments: u64 = 0
+    var generating: Bool = false
+    var building: core.Buffer<*mut QueryObject>
+
+    deinit {
+        unsafe {
+            for k in 0..<self.building.count() { release_binding(self.building.span()[k]) }
+            if self.chunk != nil { release_chunk(self.chunk) }
+        }
+    }
+}
+
+extension ImmediateBindings {
+    // Ends the segment counting now, if any, and begins the next on `streams` (counting primitives generated where
+    // `generating`), in a new chunk when the current one is full (held by the counting and the building queries).
+    unsafe mutating func so_roll(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ device: *target.Device, _ streams: u32,
+        _ generating: Bool) -> Bool {
+        // Host Vulkan's stream queries begin and end outside passes, counting those between.
+        if self.host_streams { self.end_pass(stream) }
+        let so = self.so
+        let before = self.so_open
+        if before != 0 && so.pointee.chunk != nil {
+            if self.pass != nil { stream.pointee.mark_prepares(self.pass_packet) }
+            so_queries(stream, so, recording.transform_feedback_query_end, recording.transform_feedback_generated_end, before, so.pointee.generating, self.raster_stream)
+        }
+        self.raster_stream = self.raster_next
+        self.so_open = 0
+        so.pointee.generating = false
+        if streams == 0 { return true }
+        if so.pointee.chunk == nil || so.pointee.segments % so_chunk_segments == 0 {
+            let pairs = device.pointee.stream_query_pool(u32(4 * so_chunk_segments), generated: false)
+            let generated = device.pointee.stream_query_pool(u32(4 * so_chunk_segments), generated: true)
+            if pairs == nil || generated == nil {
+                target.drop_box(pairs)
+                target.drop_box(generated)
+                return false
+            }
+            let chunk = target.box(SoChunk(pairs: pairs, generated: generated, next: nil))
+            chunk.pointee.refs = 1
+            for q in so.pointee.building.span() {
+                q.pointee.data.so_chunks += 1
+                chunk.pointee.refs += 1
+            }
+            if so.pointee.chunk != nil {
+                so.pointee.chunk.pointee.next = chunk
+                release_chunk(so.pointee.chunk)
+            }
+            so.pointee.chunk = chunk
+        }
+        if !queue.pointee.keep(so.pointee.chunk.pointee.pairs) || !queue.pointee.keep(so.pointee.chunk.pointee.generated) { return false }
+        if self.pass != nil { stream.pointee.mark_prepares(self.pass_packet) }
+        so.pointee.segments += 1
+        so_queries(stream, so, recording.transform_feedback_query_begin, recording.transform_feedback_generated_begin, streams, generating, self.raster_stream)
+        self.so_open = streams
+        so.pointee.generating = generating
+        return true
+    }
+
+    // A submission with stream output queries counting: the segment ends before it, and the next begins after
+    // (`resume`, with the streams `paused` answered).
+    @inline(.never)
+    unsafe mutating func so_pause(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ device: *target.Device) -> u32 {
+        let streams = self.so_open
+        let generating = self.so.pointee.generating
+        let _ = self.so_roll(queue, stream, device, 0, false)
+        return streams | (if generating { u32(16) } else { 0 })
+    }
+
+    @inline(.never)
+    unsafe mutating func so_resume(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ device: *target.Device, _ paused: u32) {
+        if !self.so_roll(queue, stream, device, paused & 15, paused & 16 != 0) { queue.pointee.lost = true }
+    }
+}
+
+// The current segment's stream queries (and primitives-generated ones where `generating`) of `streams` begun or ended, a host's
+// numbers traded for stream `rasterized` (rumi's dxbc_host_stream).
+unsafe func so_queries(_ stream: *mut recording.Stream, _ so: *mut SoCounting, _ kind: u32, _ generated_kind: u32, _ streams: u32,
+    _ generating: Bool, _ rasterized: u32) {
+    let base = u32((so.pointee.segments - 1) % so_chunk_segments) * 4
+    for s in 0..<4 {
+        if streams & (u32(1) << u32(s)) == 0 { continue }
+        let number = u64(dxbc.dxbc_host_stream(u32(s), rasterized))
+        stream.pointee.transform_feedback(kind, base + u32(s), so.pointee.chunk.pointee.pairs.pointee.packet(), number, 0)
+        if generating {
+            stream.pointee.transform_feedback(generated_kind, base + u32(s), so.pointee.chunk.pointee.generated.pointee.packet(), number, 0)
+        }
+    }
+}
+
+extension ImmediateContext {
+    // A timestamp query's End: the GPU's time once the work so far completes, or the CPU's now where the target has none.
+    @inline(.never)
+    unsafe mutating func take_timestamp(_ query: *mut QueryObject) {
+        let data = &query.pointee.data
+        let timestamps = self.timestamps
+        data.pointee.resolved = false
+        if timestamps.pointee.ring.frequency() == 0 || self.draw.prepare(self.queue, self.stream, self.device()) != 0 {
+            data.pointee.values[0] = u64(core.max(0, sync.monotonic_nanoseconds()))
+            data.pointee.resolved = true
+            return
+        }
+        self.draw.end_pass(self.stream)
+        let busy = timestamps.pointee.ring.busy()
+        if busy != 0 {
+            // The ring comes round: the chunk's last work completes, and the queries still naming it are read.
+            if busy >= self.queue.pointee.serial { let _ = self.draw.flush(self.queue, self.stream, self.device()) }
+            let _ = self.queue.pointee.retire(busy, true)
+            timestamps.pointee.fold(timestamps.pointee.ring.reused())
+            timestamps.pointee.ring.reset()
+        }
+        if data.pointee.tracked < 0 {
+            let index = timestamps.pointee.tracked.count()
+            if case .err(_) = timestamps.pointee.tracked.try_append(query) { return }
+            data.pointee.tracked = index
+            hold_binding(query)
+        }
+        if !self.queue.pointee.keep(timestamps.pointee.ring.handle()) { self.queue.pointee.lost = true }
+        data.pointee.first = timestamps.pointee.ring.take(self.stream, self.queue.pointee.serial, self.queue.pointee.inserts.count())
+    }
+
+    public unsafe mutating func end_query(_ input: *mut dx.ID3D11Asynchronous) {
+        let query = resolve_query(input, self.owner)
+        if query == nil { return }
+        let data = &query.pointee.data
+        let kind = data.pointee.kind
+        if begins(kind) && data.pointee.phase != 1 { return }
+        if counts_segments(kind) {
+            let occlusion = self.occlusion
+            if data.pointee.tracked >= 0 {
+                occlusion.pointee.active -= 1
+                let _ = self.split_occlusion(occlusion.pointee.active != 0)
+                data.pointee.last = if occlusion.pointee.open { occlusion.pointee.next - 1 } else { occlusion.pointee.next }
+            }
+        }
+        if kind == query_statistics {
+            self.statistics_active -= 1
+            // Its pixel shader word sums its segments as they are read (query_data).
+            for k in 0..<statistics_words {
+                if k != stat_ps_invocations { data.pointee.values[k] = self.statistics[k] &- data.pointee.values[k] }
+            }
+            if data.pointee.tracked < 0 { data.pointee.resolved = true }
+        } else if counts_occlusion(kind) {
+            // Summed as it is read (query_data).
+        } else if kind == query_timestamp {
+            self.take_timestamp(query)
+        } else if so_kind(kind) {
+            // Its counts are read once its work completes (query_data).
+            self.close_so_query(query)
+        } else {
+            data.pointee.resolved = true
+        }
+        data.pointee.phase = 2
+        data.pointee.state = self.queue.pointee.event()
+    }
+
+    // An issued query's result read, its work complete.
+    unsafe mutating func resolve_query(_ query: *mut QueryObject) {
+        let data = &query.pointee.data
+        let kind = data.pointee.kind
+        if kind == query_timestamp {
+            self.timestamps.pointee.read(query)
+        } else if so_kind(kind) {
+            read_so_counts(data)
+        } else {
+            // Its segments' work has completed.
+            let occlusion = self.occlusion
+            if data.pointee.tracked >= 0 && data.pointee.first < data.pointee.last {
+                let word = segment_word(kind)
+                data.pointee.values[word] = data.pointee.values[word] &+ occlusion.pointee.sum(data.pointee.first, data.pointee.last)
+            }
+            occlusion.pointee.untrack(query)
+            data.pointee.resolved = true
+        }
+    }
+
+    public unsafe mutating func query_data(_ input: *mut dx.ID3D11Asynchronous, _ output: *mut Void, _ size: u32,
+        _ flags: u32) -> i32 {
+        let query = resolve_query(input, self.owner)
+        if query == nil || flags & ~dx.D3D11_ASYNC_GETDATA_DONOTFLUSH != 0 { return invalid }
+        let data = &query.pointee.data
+        let kind = data.pointee.kind
+        if size != 0 && (output == nil || size != query_size(kind)) { return invalid }
+        if data.pointee.phase != 2 { return invalid_call }
+        let status = self.draw.wait_event(self.queue, self.stream, self.device(), data.pointee.state, flags == 0)
+        if status != 0 { return status }
+        if !data.pointee.resolved { self.resolve_query(query) }
+        if output == nil || size == 0 { return 0 }
+        let values = data.pointee.values
+        if kind == query_event {
+            raw.from_void<i32>(output).pointee = 1
+        } else if predicate_kind(kind) {
+            raw.from_void<i32>(output).pointee = if values[0] != 0 { 1 } else { 0 }
+        } else if kind == query_disjoint {
+            let rate = self.timestamps.pointee.ring.frequency()
+            raw.from_void<u64>(output).pointee = if rate != 0 { rate } else { 1_000_000_000 }
+            raw.offset(raw.from_void<i32>(output), by: 2).pointee = if rate != 0 { 0 } else { 1 }
+            raw.offset(raw.from_void<i32>(output), by: 3).pointee = 0
+        } else {
+            let words = raw.from_void<u64>(output)
+            for k in 0..<Int(size / 8) { raw.offset(words, by: k).pointee = values[k] }
+        }
+        return 0
+    }
+
+    // Pipeline statistics for a draw of `count` vertices or indices and `instances` instances,
+    // while a statistics query is building.
+    public mutating func count_draw(_ count: u32, _ instances: u32) {
+        if self.statistics_active == 0 { return }
+        let vertices = u64(count) * u64(instances)
+        let primitives = primitive_count(self.draw.topology, count) * u64(instances)
+        self.statistics[stat_ia_vertices] = self.statistics[stat_ia_vertices] &+ vertices
+        self.statistics[stat_vs_invocations] = self.statistics[stat_vs_invocations] &+ vertices
+        self.statistics[stat_ia_primitives] = self.statistics[stat_ia_primitives] &+ primitives
+        self.statistics[stat_c_invocations] = self.statistics[stat_c_invocations] &+ primitives
+        self.statistics[stat_c_primitives] = self.statistics[stat_c_primitives] &+ primitives
+    }
+
+    public unsafe mutating func count_dispatch(_ x: u32, _ y: u32, _ z: u32) {
+        if self.statistics_active == 0 { return }
+        let shader = self.draw.bound.compute
+        if shader == nil { return }
+        let size = shader.pointee.data.handle.pointee.summary().local_size
+        let threads = u64(size[0]) * u64(size[1]) * u64(size[2])
+        self.statistics[stat_cs_invocations] = self.statistics[stat_cs_invocations] &+ u64(x) * u64(y) * u64(z) * threads
+    }
+
+    // SetPredication (predication.yugo); a result whose work has completed is noted now, so that the draws after it need not
+    // look. GetPredication returns it.
+    public unsafe mutating func set_predication(_ input: *mut dx.ID3D11Predicate, _ value: i32) {
+        let query: *mut QueryObject = if input == nil { nil } else { resolve_query(raw.cast<dx.ID3D11Predicate, dx.ID3D11Asynchronous>(input), self.owner) }
+        if input != nil && (query == nil || !predicate_kind(query.pointee.data.kind)) { return }
+        if query != nil { hold_binding(query) }
+        if self.predicate != nil { release_binding(self.predicate) }
+        self.predicate = query
+        self.predicate_value = value
+        if query != nil && !query.pointee.data.resolved && query.pointee.data.phase == 2 { let _ = self.queue.pointee.retire(query.pointee.data.state.serial, false) }
+    }
+
+    public unsafe func get_predication(_ output: *mut *mut dx.ID3D11Predicate, _ value: *mut i32) {
+        if output != nil {
+            output.pointee = nil
+            if self.predicate != nil {
+                let _ = add_ref(self.predicate)
+                output.pointee = raw.cast<QueryObject, dx.ID3D11Predicate>(self.predicate)
+            }
+        }
+        if value != nil { value.pointee = if self.predicate != nil { self.predicate_value } else { 0 } }
+    }
+}
+
+// Primitives a draw of `count` vertices assembles in D3D11 topology `topology` (strip cuts aside).
+func primitive_count(_ topology: u32, _ count: u32) -> u64 {
+    let n = u64(count)
+    switch topology {
+        case 1: return n
+        case 2: return n / 2
+        case 3: return if n > 1 { n - 1 } else { 0 }
+        case 4: return n / 3
+        case 5: return if n > 2 { n - 2 } else { 0 }
+        case 10: return n / 4
+        case 11: return if n > 3 { n - 3 } else { 0 }
+        case 12: return n / 6
+        case 13: return if n > 5 { (n - 4) / 2 } else { 0 }
+        default:
+            // Patch lists of 1 to 32 control points.
+            if topology >= 33 && topology <= 64 { return n / u64(topology - 32) }
+            return 0
+    }
+}
+
+public unsafe func create_query_object(_ owner: *mut dx.ID3D11Device, _ input: *dx.D3D11_QUERY_DESC,
+    _ output: *mut *mut dx.ID3D11Query, _ predicate: Bool) -> i32 {
+    if output != nil { output.pointee = nil }
+    if input == nil { return invalid }
+    let desc = input.pointee
+    let kind = u32(desc.Query)
+    if kind >= query_kinds || desc.MiscFlags & ~u32(dx.D3D11_QUERY_MISC_PREDICATEHINT) != 0 { return invalid }
+    // CreatePredicate makes only the predicates that may predicate (not a stream's overflow).
+    if predicate && kind != query_predicate && kind != query_overflow { return invalid }
+    if output == nil { return 1 }
+    let status = publish_child(dx.ID3D11Query(lpVtbl: query_vtable()), owner, QueryData(desc: desc, kind: kind, so_chunk: nil), output)
+    // Direct3D 11's own kinds (the streams' statistics and overflow, 8 on) have no Direct3D 10 face.
+    if status == 0 && kind > 7 { raw.cast<dx.ID3D11Query, QueryObject>(output.pointee).pointee.face10.lpVtbl = nil }
+    return status
+}
+
+unsafe func query_query<I>(_ object: *mut I, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    let record = raw.cast<I, QueryObject>(object)
+    if id != nil && output != nil && same_iid(id.pointee, predicate_iid) {
+        output.pointee = nil
+        if !predicate_kind(record.pointee.data.kind) { return dx.E_NOINTERFACE }
+        let _ = add_ref(record)
+        output.pointee = raw.erase(record)
+        return 0
+    }
+    // ID3D10Predicate: the Direct3D 10 face of a predicate.
+    if id != nil && output != nil && same_iid(id.pointee, d10_iid(d10_predicate)) {
+        output.pointee = nil
+        if !predicate_kind(record.pointee.data.kind) || record.pointee.face10.lpVtbl == nil { return dx.E_NOINTERFACE }
+        let _ = add_ref(record)
+        output.pointee = raw.erase(&record.pointee.face10)
+        return 0
+    }
+    return query(record, id, output, query_iid, asynchronous_iid, newer: .some(query1_iid))
+}
+unsafe func query_data_size<I>(_ object: *mut I) -> u32 {
+    return query_size(raw.cast<I, QueryObject>(object).pointee.data.kind)
+}
+unsafe func query_desc<I>(_ object: *mut I, _ output: *mut dx.D3D11_QUERY_DESC) {
+    if output != nil { output.pointee = raw.cast<I, QueryObject>(object).pointee.data.desc }
+}
+// ID3D11Query1's GetDesc1 (D3D11.3): the description and the context type CreateQuery1 gave (ALL otherwise).
+unsafe func query_desc1<I>(_ object: *mut I, _ output: *mut dx.D3D11_QUERY_DESC1) {
+    if output == nil { return }
+    let data = &raw.cast<I, QueryObject>(object).pointee.data
+    output.pointee = dx.D3D11_QUERY_DESC1(Query: data.pointee.desc.Query, MiscFlags: data.pointee.desc.MiscFlags, ContextType: data.pointee.context_type)
+}
+static let query_methods: dx.ID3D11Query1Vtbl = dx.ID3D11Query1Vtbl(QueryInterface: query_query<dx.ID3D11Query1>,
+    AddRef: child_add_ref<dx.ID3D11Query1, QueryData>, Release: child_release<dx.ID3D11Query1, QueryData>,
+    GetDevice: child_device<dx.ID3D11Query1, QueryData>, GetPrivateData: get_private<dx.ID3D11Query1>,
+    SetPrivateData: set_private<dx.ID3D11Query1>, SetPrivateDataInterface: set_private_interface<dx.ID3D11Query1>,
+    GetDataSize: query_data_size<dx.ID3D11Query1>, GetDesc: query_desc<dx.ID3D11Query1>, GetDesc1: query_desc1<dx.ID3D11Query1>)
+// Queries' vtable, ID3D11Query1's (D3D11.3), as ID3D11Query's.
+@inline(.always)
+unsafe func query_vtable() -> *dx.ID3D11QueryVtbl { return raw.cast_const<dx.ID3D11Query1Vtbl, dx.ID3D11QueryVtbl>(&query_methods) }
+
+unsafe func resolve_query(_ query: *mut dx.ID3D11Asynchronous, _ owner: *mut dx.ID3D11Device) -> *mut QueryObject {
+    let object = raw.cast<dx.ID3D11Asynchronous, dx.ID3D11Query>(query)
+    if object == nil || !target.is_table(object.pointee.lpVtbl, query_vtable()) { return nil }
+    let record = raw.cast<dx.ID3D11Query, QueryObject>(object)
+    return if record.pointee.owner == owner { record } else { nil }
+}
+
+// Counters: Tezhip offers none (CheckCounterInfo reports no device-dependent ones).
+public unsafe func counter_info(_ output: *mut dx.D3D11_COUNTER_INFO) {
+    if output == nil { return }
+    output.pointee.LastDeviceDependentCounter = dx.D3D11_COUNTER(0)
+    output.pointee.NumSimultaneousCounters = 0
+    output.pointee.NumDetectableParallelUnits = 0
+}
+
+public unsafe func create_counter_object(_ input: *dx.D3D11_COUNTER_DESC, _ output: *mut *mut dx.ID3D11Counter) -> i32 {
+    if output != nil { output.pointee = nil }
+    if input == nil || input.pointee.MiscFlags != 0 { return invalid }
+    return if u32(input.pointee.Counter) >= 0x4000_0000 { unsupported } else { invalid }
+}
+
+// A stream output query's counts, its work complete: for each stream it counted, the sums over its segments of the
+// primitives written (its stream queries' first words) and generated (its primitives-generated queries' when it began
+// with a declared shader bound, else its stream queries' second words); a statistics query's are its stream's, a
+// predicate's whether any of its streams generated more than it wrote. Its chunks are released.
+unsafe func read_so_counts(_ data: *mut QueryData) {
+    var written: [u64; 4] = [0; 4]
+    var generated: [u64; 4] = [0; 4]
+    var pairs: [u64; 512] = [0; 512]
+    var counts: [u64; 256] = [0; 256]
+    let streams = data.pointee.so_streams
+    var chunk = data.pointee.so_chunk
+    var segment = data.pointee.first
+    if chunk != nil && data.pointee.last >= segment {
+        while true {
+            // This chunk's segments in the range: slots 4 * first to 4 * (last + 1).
+            let start = segment % so_chunk_segments
+            let end = core.min(data.pointee.last - (segment - start), so_chunk_segments - 1)
+            let slots = u32(end - start + 1) * 4
+            let first_slot = u32(start) * 4
+            // VK_QUERY_RESULT_64_BIT, the pairs' two words a query (recording.query_pairs).
+            let _ = chunk.pointee.pairs.pointee.query_results(first_slot, slots, u64(slots) * 16, raw.erase(&pairs[0]), 16, 1 | recording.query_pairs)
+            if data.pointee.so_counted {
+                let _ = chunk.pointee.generated.pointee.query_results(first_slot, slots, u64(slots) * 8, raw.erase(&counts[0]), 8, 1)
+            }
+            for k in 0..<Int(slots) {
+                let s = k & 3
+                if streams & (u32(1) << u32(s)) == 0 { continue }
+                written[s] = written[s] &+ pairs[2 * k]
+                generated[s] = generated[s] &+ (if data.pointee.so_counted { counts[k] } else { pairs[2 * k + 1] })
+            }
+            segment += end - start + 1
+            if segment > data.pointee.last { break }
+            chunk = chunk.pointee.next
+        }
+    }
+    var values: [u64; 11] = [0; 11]
+    if predicate_kind(data.pointee.kind) {
+        var overflow = false
+        for s in 0..<4 { if streams & (u32(1) << u32(s)) != 0 && generated[s] > written[s] { overflow = true } }
+        values[0] = if overflow { 1 } else { 0 }
+    } else {
+        for s in 0..<4 {
+            if streams & (u32(1) << u32(s)) == 0 { continue }
+            values[0] = written[s]
+            values[1] = generated[s]
+        }
+    }
+    data.pointee.values = values
+    data.pointee.resolved = true
+    release_chunks(data.pointee.so_chunk, data.pointee.so_chunks)
+    data.pointee.so_chunk = nil
+    data.pointee.so_chunks = 0
+}

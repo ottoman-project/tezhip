@@ -1,0 +1,1038 @@
+import conversion.d3d
+import conversion.neutral
+import conversion.target
+import core
+import d3d11_api as dx
+import raw
+import recording
+
+// Stages whose registers a context binds: the vertex and pixel stages, which draw, the compute
+// stage, and the geometry, hull and domain stages, which draw with the vertex stage, their
+// registers bound in its sets.
+public const vertex_stage = 0
+public const pixel_stage = 1
+public const compute_stage = 2
+public const geometry_stage = 3
+public const hull_stage = 4
+public const domain_stage = 5
+public const graphics_stages = 2
+public const stage_count = 6
+
+// A stage's registers: its constant buffers, shader resource views and samplers, with a bit a
+// register for those holding an object, so a scan visits only bound registers.
+struct StageObjects {
+    var constants: [*mut BufferObject; constant_registers]
+    // Each constant buffer's window (*SetConstantBuffers1), in bytes: its offset and size, both 0
+    // for the whole buffer.
+    var constant_offsets: [u32; constant_registers]
+    var constant_sizes: [u32; constant_registers]
+    var views: [*mut SampleView; view_registers]
+    var samplers: [*mut SamplerObject; sampler_registers]
+    // The pixel and compute stages' UAVs.
+    var uavs: [*mut UnorderedView; uav_registers]
+    var constant_mask: u32
+    var view_mask: [u64; 2]
+    var sampler_mask: u32
+    // The bound samplers with a LOD bias: a pixel stage's pipeline takes its biased variant while any is
+    // bound (widen_pixel, stage_policy).
+    var biased_mask: u32 = 0
+    // Bound views of RESOURCE_CLAMP textures: a pixel stage's pipeline takes its clamped variant while any is
+    // bound (widen_pixel), and their tables carry the textures' minimum LODs.
+    var clamped_views: u32 = 0
+    // Bound views of buffers, which a buffer's rename rebinds.
+    var buffer_views: u32
+}
+
+func empty_stage() -> StageObjects {
+    return StageObjects(constants: [nil; constant_registers], constant_offsets: [0; constant_registers],
+        constant_sizes: [0; constant_registers], views: [nil; view_registers], samplers: [nil; sampler_registers],
+        uavs: [nil; uav_registers],
+        constant_mask: 0, view_mask: [0, 0], sampler_mask: 0, buffer_views: 0)
+}
+
+// D3D11's 32 input slots: draws read the first d3d.vertex_slots (16), the shared layer's, which input layouts
+// stop at (inputs.yugo), so slots 16 to 31 are bindings alone, kept for the getters, ClearState and context
+// states. A call binding all 32 (often 32 NULLs, unbinding everything) was refused whole.
+public const api_vertex_slots = 32
+const upper_vertex_slots = api_vertex_slots - d3d.vertex_slots
+const api_vertex_count: u32 = u32(api_vertex_slots)
+
+// Context references keep children alive without retaining the device.
+struct BoundObjects {
+    var vertices: [*mut BufferObject; d3d.vertex_slots]
+    // Slots 16 to 31 (api_vertex_slots).
+    var upper: [*mut BufferObject; upper_vertex_slots]
+    var index: *mut BufferObject
+    var layout: *mut LayoutObject
+    var raster: *mut RasterObject
+    var blend: *mut BlendObject
+    var depth_state: *mut DepthStateObject
+    var colors: [*mut ColorView; neutral.color_targets]
+    var depth: *mut DepthView
+    var vertex: *mut VertexShader
+    var pixel: *mut PixelShader
+    var compute: *mut ComputeShader
+    var geometry: *mut GeometryShader
+    var hull: *mut HullShader
+    var domain: *mut DomainShader
+    var stages: [StageObjects; stage_count]
+    var stream: [*mut BufferObject; 4]
+    // A deferred context's shadow state, for its getters, borrows what its call log holds rather
+    // than taking references of its own: binds on several threads would contend on the same
+    // objects' counts.
+    var borrowed: Bool = false
+
+    deinit {
+        if self.borrowed { return }
+        unsafe {
+            for vertex in self.vertices { drop_bound(vertex) }
+            for vertex in self.upper { drop_bound(vertex) }
+            drop_bound(self.index)
+            drop_bound(self.layout)
+            drop_bound(self.raster)
+            drop_bound(self.blend)
+            drop_bound(self.depth_state)
+            for color in self.colors { drop_bound(color) }
+            drop_bound(self.depth)
+            drop_bound(self.vertex)
+            drop_bound(self.pixel)
+            drop_bound(self.compute)
+            drop_bound(self.geometry)
+            drop_bound(self.hull)
+            drop_bound(self.domain)
+            for target in self.stream { drop_bound(target) }
+            for s in 0..<stage_count {
+                for r in 0..<constant_registers { drop_bound(self.stages[s].constants[r]) }
+                for w in 0..<2 {
+                    var mask = self.stages[s].view_mask[w]
+                    while mask != 0 {
+                        let bit = core.trailing_zeros(mask)
+                        mask &= mask - 1
+                        drop_bound(self.stages[s].views[w * 64 + bit])
+                    }
+                }
+                for r in 0..<sampler_registers { drop_bound(self.stages[s].samplers[r]) }
+                for r in 0..<uav_registers { drop_bound(self.stages[s].uavs[r]) }
+            }
+        }
+    }
+}
+
+// Whether `view` is a texture view of a RESOURCE_CLAMP texture.
+unsafe func clamped_view(_ view: *mut SampleView) -> Bool {
+    return view != nil && view.pointee.data.texture != nil && texture_data(view.pointee.data.texture).pointee.clamped()
+}
+
+func empty_objects() -> BoundObjects {
+    return BoundObjects(vertices: [nil; d3d.vertex_slots], upper: [nil; upper_vertex_slots], index: nil, layout: nil, raster: nil, blend: nil, depth_state: nil,
+        colors: [nil; neutral.color_targets], depth: nil, vertex: nil, pixel: nil, compute: nil, geometry: nil, hull: nil, domain: nil,
+        stages: [empty_stage(); stage_count], stream: [nil, nil, nil, nil])
+}
+
+unsafe func drop_bound<I, D>(_ object: *mut ChildObject<I, D>) {
+    if object != nil { release_binding(object) }
+}
+
+unsafe func bind<I, D>(_ slot: inout *mut ChildObject<I, D>, _ object: *mut ChildObject<I, D>, _ counted: Bool = true) -> Bool {
+    if slot == object { return false }
+    if !counted { slot = object; return true }
+    if object != nil { hold_binding(object) }
+    let previous = slot
+    slot = object
+    drop_bound(previous)
+    return true
+}
+
+// A validated COM interface starts with its vtable pointer.
+unsafe func local_child<I, D, V>(_ object: *mut I, _ owner: *mut dx.ID3D11Device, _ table: *V) -> *mut ChildObject<I, D> {
+    if object == nil || !target.is_table(raw.cast<I, *V>(object).pointee, table) { return nil }
+    let record = child_object<I, D>(object)
+    return if record.pointee.owner == owner { record } else { nil }
+}
+
+// A render target or depth-stencil view of any Tezhip device, which OMSetRenderTargets binds as Windows' runtime does
+// (Wine's test_render_target_device_mismatch): another device's is kept for the getters and never rendered to
+// (set_targets).
+unsafe func target_child<I, D, V>(_ object: *mut I, _ table: *V) -> *mut ChildObject<I, D> {
+    if object == nil || !target.is_table(raw.cast<I, *V>(object).pointee, table) { return nil }
+    return child_object<I, D>(object)
+}
+
+unsafe func set_child<I, D, V>(_ slot: inout *mut ChildObject<I, D>, _ owner: *mut dx.ID3D11Device, _ value: *mut I, _ table: *V,
+    _ counted: Bool = true) -> Bool {
+    let record = local_child<I, D, V>(value, owner, table)
+    if value != nil && record == nil { return false }
+    return bind(&slot, record, counted)
+}
+
+unsafe func get_bound<I, D>(_ object: *mut ChildObject<I, D>, _ output: *mut *mut I) {
+    if output == nil { return }
+    if object != nil { let _ = add_ref(object) }
+    output.pointee = raw.cast<ChildObject<I, D>, I>(object)
+}
+
+unsafe func bindable_buffer(_ buffer: *mut dx.ID3D11Buffer, _ owner: *mut dx.ID3D11Device, _ flags: u32) -> *mut BufferObject {
+    let record = local_child<dx.ID3D11Buffer, OwnedResource<BufferData>, dx.ID3D11BufferVtbl>(buffer, owner, &buffer_methods)
+    if record == nil || !record.pointee.data.handle.pointee.can_bind(flags) { return nil }
+    return record
+}
+
+const vertex_count: u32 = u32(d3d.vertex_slots)
+
+extension ImmediateBindings {
+    public unsafe mutating func set_layout(_ owner: *mut dx.ID3D11Device, _ layout: *mut dx.ID3D11InputLayout) {
+        let counted = !self.bound.borrowed
+        if set_child(&self.bound.layout, owner, layout, &layout_methods, counted) { self.invalidate_pipeline(vertices_changed) }
+    }
+
+    public unsafe mutating func set_raster(_ owner: *mut dx.ID3D11Device, _ raster: *mut dx.ID3D11RasterizerState) {
+        let counted = !self.bound.borrowed
+        if set_child(&self.bound.raster, owner, raster, raster_vtable(), counted) {
+            self.invalidate_pipeline(scissor_changed)
+            // A state growing triangles takes them to the side path.
+            let grown = self.side_bound && self.grow != 0
+            if grown || (self.bound.raster != nil && self.bound.raster.pointee.data.grow != 0) { self.update_side() }
+        }
+    }
+
+    public unsafe mutating func set_vertex_buffers(_ owner: *mut dx.ID3D11Device, _ first: u32, _ count: u32,
+        _ buffers: **mut dx.ID3D11Buffer, _ strides: *u32, _ offsets: *u32) {
+        let counted = !self.bound.borrowed
+        if first > api_vertex_count || count > api_vertex_count - first || (count != 0 && (buffers == nil || strides == nil || offsets == nil)) { return }
+        for i in 0..<Int(count) {
+            let input = raw.offset_const(buffers, by: i).pointee
+            let next: *mut BufferObject = bindable_buffer(input, owner, dx.D3D11_BIND_VERTEX_BUFFER)
+            if input != nil && next == nil { continue }
+            let slot = first + u32(i)
+            let stride = raw.offset_const(strides, by: i).pointee
+            let offset = raw.offset_const(offsets, by: i).pointee
+            if slot >= vertex_count {
+                let upper = Int(slot - vertex_count)
+                let _ = bind(&self.bound.upper[upper], next, counted)
+                self.upper_vertices[upper] = BufferBinding(stride: stride, offset: offset)
+                continue
+            }
+            let changed = bind(&self.bound.vertices[Int(slot)], next, counted)
+            self.set_vertex(slot, stride, offset, changed)
+        }
+    }
+
+    // SOSetTargets: buffers made for stream output (others unbind their slot) and their offsets, the slots past them
+    // unbound.
+    public unsafe mutating func set_stream_targets(_ owner: *mut dx.ID3D11Device, _ count: u32, _ buffers: **mut dx.ID3D11Buffer,
+        _ offsets: *u32) {
+        if count > 4 { return }
+        let counted = !self.bound.borrowed
+        for i in 0..<4 {
+            let input = if i < Int(count) && buffers != nil { raw.offset_const(buffers, by: i).pointee } else { nil }
+            let next: *mut BufferObject = bindable_buffer(input, owner, 0x10)    // D3D11_BIND_STREAM_OUTPUT
+            let _ = bind(&self.bound.stream[i], next, counted)
+            self.stream_offsets[i] = if next != nil && offsets != nil { raw.offset_const(offsets, by: i).pointee } else { 0 }
+        }
+        self.update_capturing()
+    }
+    public unsafe func get_stream_targets(_ count: u32, _ output: *mut *mut dx.ID3D11Buffer, _ offsets: *mut u32) {
+        for i in 0..<Int(if count < 4 { count } else { u32(4) }) {
+            if output != nil { get_bound(self.bound.stream[i], raw.offset(output, by: i)) }
+            if offsets != nil { raw.offset(offsets, by: i).pointee = self.stream_offsets[i] }
+        }
+    }
+
+    public unsafe mutating func set_index_buffer(_ owner: *mut dx.ID3D11Device, _ input: *mut dx.ID3D11Buffer,
+        _ format: u32, _ offset: u32) {
+        let counted = !self.bound.borrowed
+        let next: *mut BufferObject = bindable_buffer(input, owner, dx.D3D11_BIND_INDEX_BUFFER)
+        if input != nil && next == nil { return }
+        if self.set_index(format, offset, next != nil, self.bound.index != next) { let _ = bind(&self.bound.index, next, counted) }
+    }
+
+    // The UAV registers (and counters) the vertex, hull, domain and geometry shaders bound use, which read the output
+    // merger's.
+    unsafe func graphics_uavs() -> u64 {
+        var used: u64 = 0
+        for s in [vertex_stage, hull_stage, domain_stage, geometry_stage] {
+            let plan = self.plan(s)
+            if plan != nil { used |= plan.pointee.uavs | plan.pointee.counters }
+        }
+        return used
+    }
+
+    // The plan of the shader bound at `stage`, nil for none.
+    unsafe func plan(_ stage: Int) -> *StagePlan {
+        if stage == vertex_stage { return if self.bound.vertex == nil { nil } else { &self.bound.vertex.pointee.data.plan } }
+        if stage == compute_stage { return if self.bound.compute == nil { nil } else { &self.bound.compute.pointee.data.plan } }
+        if stage == pixel_stage { return if self.bound.pixel == nil { nil } else { &self.bound.pixel.pointee.data.plan } }
+        return self.extra_plan(stage)
+    }
+
+    @inline(.never)
+    unsafe func extra_plan(_ stage: Int) -> *StagePlan {
+        if stage == geometry_stage { return if self.bound.geometry == nil { nil } else { &self.bound.geometry.pointee.data.plan } }
+        if stage == hull_stage { return if self.bound.hull == nil { nil } else { &self.bound.hull.pointee.data.plan } }
+        return if self.bound.domain == nil { nil } else { &self.bound.domain.pointee.data.plan }
+    }
+
+    // *SetConstantBuffers, and *SetConstantBuffers1 with `firsts` and `counts`: each buffer's
+    // window from constant firsts[i] (16 bytes each), counts[i] constants long, both multiples
+    // of 16 and the count at most 4,096; a slot given another is left as it was.
+    public unsafe mutating func set_constants(_ owner: *mut dx.ID3D11Device, _ stage: Int, _ first: u32, _ count: u32,
+        _ buffers: **mut dx.ID3D11Buffer, _ firsts: *u32, _ counts: *u32) {
+        let counted = !self.bound.borrowed
+        if first >= u32(constant_registers) || count > u32(constant_registers) - first || (count != 0 && buffers == nil) { return }
+        // A window off D3D11's grid (multiples of 16 constants, 16 to 4,096 of them), or offsets
+        // without counts or counts without offsets, voids the call.
+        if (firsts == nil) != (counts == nil) { return }
+        if firsts != nil && counts != nil {
+            for i in 0..<Int(count) {
+                if raw.offset_const(buffers, by: i).pointee == nil { continue }
+                let constant = raw.offset_const(firsts, by: i).pointee
+                let constants = raw.offset_const(counts, by: i).pointee
+                if constant % 16 != 0 || constants % 16 != 0 || constants == 0 || constants > 4096 || constant > 0x0fff_ffff { return }
+            }
+        }
+        let plan = self.plan(stage)
+        for i in 0..<Int(count) {
+            let input = raw.offset_const(buffers, by: i).pointee
+            let next: *mut BufferObject = bindable_buffer(input, owner, dx.D3D11_BIND_CONSTANT_BUFFER)
+            if input != nil && next == nil { continue }
+            let r = first + u32(i)
+            var offset: u32 = 0
+            var size: u32 = 0
+            if firsts != nil && counts != nil && next != nil {
+                let constant = raw.offset_const(firsts, by: i).pointee
+                let constants = raw.offset_const(counts, by: i).pointee
+                if constant % 16 != 0 || constants % 16 != 0 || constants == 0 || constants > 4096 || constant > 0x0fff_ffff { continue }
+                offset = constant * 16
+                size = constants * 16
+            }
+            let window = offset != self.bound.stages[stage].constant_offsets[Int(r)] || size != self.bound.stages[stage].constant_sizes[Int(r)]
+            self.bound.stages[stage].constant_offsets[Int(r)] = offset
+            self.bound.stages[stage].constant_sizes[Int(r)] = size
+            if !bind(&self.bound.stages[stage].constants[Int(r)], next, counted) && !window { continue }
+            let bit = u32(1) << r
+            if next != nil { self.bound.stages[stage].constant_mask |= bit } else { self.bound.stages[stage].constant_mask &= ~bit }
+            if plan == nil || plan.pointee.constants & bit != 0 { self.dirty |= constants_changed(stage) }
+        }
+    }
+
+    public unsafe mutating func set_blend(_ owner: *mut dx.ID3D11Device, _ blend: *mut dx.ID3D11BlendState, _ factor: *f32, _ mask: u32) {
+        let counted = !self.bound.borrowed
+        if set_child(&self.bound.blend, owner, blend, blend_vtable(), counted) { self.invalidate_pipeline(blend_factor_changed) }
+        var next: [f32; 4] = [1, 1, 1, 1]
+        if factor != nil { for k in 0..<4 { next[k] = raw.offset_const(factor, by: k).pointee } }
+        for k in 0..<4 {
+            if core.bit_pattern32(next[k]) != core.bit_pattern32(self.blend_factor[k]) { self.blend_factor = next; self.dirty |= blend_factor_changed; break }
+        }
+        // The mask is the pipeline's where it leaves a target's samples out (masked_samples).
+        if mask != self.sample_mask {
+            let before = self.masked_samples()
+            self.sample_mask = mask
+            // 8x targets take the mask from the pass (sample_mask packets, pushed as the pipeline binds).
+            if self.masked_samples() != before || self.formats.split != 0 { self.invalidate_pipeline(0) }
+        }
+    }
+
+    public unsafe mutating func set_depth_state(_ owner: *mut dx.ID3D11Device, _ state: *mut dx.ID3D11DepthStencilState, _ reference: u32) {
+        let counted = !self.bound.borrowed
+        if set_child(&self.bound.depth_state, owner, state, &depth_state_methods, counted) { self.invalidate_pipeline(stencil_changed) }
+        if reference != self.stencil_reference {
+            self.stencil_reference = reference
+            self.dirty |= stencil_changed
+        }
+    }
+
+    // Binds `count` render target views and a depth-stencil view, rendering through their targets
+    // (target.Device.attachments): a single render target view's or a depth-stencil view's own, or
+    // the cache's for a combination. Textures bound as targets are unbound as shader resources,
+    // a read-only depth-stencil view's excepted.
+    public unsafe mutating func set_targets(_ owner: *mut dx.ID3D11Device, _ stream: *mut recording.Stream, _ device: *target.Device,
+        _ pipelines: *mut PipelineCache, _ cache: *mut TargetsCache, _ count: u32, _ views: **mut dx.ID3D11RenderTargetView,
+        _ depth: *mut dx.ID3D11DepthStencilView) {
+        let counted = !self.bound.borrowed
+        if count > u32(neutral.color_targets) || (count != 0 && views == nil) { return }
+        var next: [*mut ColorView; neutral.color_targets] = [nil; neutral.color_targets]
+        for i in 0..<Int(count) {
+            let input = raw.offset_const(views, by: i).pointee
+            next[i] = target_child<dx.ID3D11RenderTargetView, View<dx.D3D11_RENDER_TARGET_VIEW_DESC>, dx.ID3D11RenderTargetViewVtbl>(input,
+                render_target_view_vtable())
+            if input != nil && next[i] == nil { return }
+        }
+        let depth_view = target_child<dx.ID3D11DepthStencilView, View<dx.D3D11_DEPTH_STENCIL_VIEW_DESC>, dx.ID3D11DepthStencilViewVtbl>(depth,
+            &depth_view_methods)
+        if depth != nil && depth_view == nil { return }
+        var changed = false
+        for i in 0..<neutral.color_targets { if bind(&self.bound.colors[i], next[i], counted) { changed = true } }
+        if bind(&self.bound.depth, depth_view, counted) { changed = true }
+        if !changed { return }
+        self.refresh_targets(owner, stream, device, pipelines, cache)
+    }
+
+    // A flip releases the immediate context's render target views of the presented buffer.
+    // Keep the other slots and the depth view in place, even when this leaves a hole.
+    unsafe mutating func unbind_presented(_ owner: *mut dx.ID3D11Device, _ stream: *mut recording.Stream, _ device: *target.Device,
+        _ pipelines: *mut PipelineCache, _ cache: *mut TargetsCache, _ back: *mut dx.ID3D11Texture2D) {
+        var changed = false
+        for i in 0..<neutral.color_targets {
+            let view = self.bound.colors[i]
+            if view == nil || view.pointee.data.texture != back { continue }
+            let _ = bind(&self.bound.colors[i], nil)
+            changed = true
+        }
+        if changed { self.refresh_targets(owner, stream, device, pipelines, cache) }
+    }
+
+    unsafe mutating func refresh_targets(_ owner: *mut dx.ID3D11Device, _ stream: *mut recording.Stream, _ device: *target.Device,
+        _ pipelines: *mut PipelineCache, _ cache: *mut TargetsCache) {
+        let depth_view = self.bound.depth
+        var formats = no_target_formats()
+        var key = TargetsKey(ids: [0; 9], count: 0)
+        var images: [*mut target.ResourceHandle; 9] = [nil; 9]
+        var textures: [*mut TextureData; 9] = [nil; 9]
+        var spans: [u64; 9] = [0; 9]
+        var levels: [u32; 9] = [0; 9]
+        var layers: [u32; 9] = [0; 9]
+        var extent: [u32; 2] = [u32.max_value, u32.max_value]
+        var n = 0
+        var present = 0
+        var split = false
+        for i in 0..<neutral.color_targets {
+            let view = self.bound.colors[i]
+            // Another device's view (target_child): bound, not rendered to.
+            if view == nil || view.pointee.owner != owner { continue }
+            let texture = texture_data(view.pointee.data.texture)
+            let plan = view.pointee.data.plan
+            formats.colors[i] = if plan.format != 0 { plan.format } else { texture.pointee.native }
+            // A BGRX view renders as BGRA, its alpha read as 1 (blending too).
+            if plan.swizzle == 0x0205_0403 { formats.opaque |= u32(1) << u32(i) }
+            // An A8_UNORM view (an R8 image read as (0, 0, 0, R)) renders alpha into red.
+            if plan.swizzle == alpha_only_swizzle { formats.alpha |= u32(1) << u32(i) }
+            formats.samples = texture.pointee.native_samples()
+            if texture.pointee.split == 2 { split = true; formats.split = 1 }
+            formats.count = u32(i + 1)
+            key.ids[i] = view.pointee.data.id
+            images[i] = texture.pointee.image()
+            textures[n] = texture
+            spans[n] = view_span(plan, 3)
+            levels[i] = plan.base_mip
+            layers[i] = plan.base_layer * texture.pointee.split
+            let e = texture.pointee.extent(plan.base_mip)
+            extent = [core.min(extent[0], e[0]), core.min(extent[1], e[1])]
+            n += 1
+            present += 1
+        }
+        // Another device's depth view (target_child): bound, not rendered to.
+        let local_depth = if depth_view != nil && depth_view.pointee.owner == owner { depth_view } else { nil }
+        if local_depth != nil {
+            let texture = texture_data(local_depth.pointee.data.texture)
+            let plan = local_depth.pointee.data.plan
+            formats.depth = texture.pointee.native
+            formats.samples = texture.pointee.native_samples()
+            if texture.pointee.split == 2 { split = true; formats.split = 1 }
+            formats.read_only = local_depth.pointee.data.desc.Flags
+            let depth_format = local_depth.pointee.data.desc.Format     // D24_UNORM_S8_UINT or D16_UNORM
+            formats.unorm = if depth_format == 45 || depth_format == 55 { 1 } else { 0 }
+            key.ids[8] = local_depth.pointee.data.id
+            images[8] = texture.pointee.image()
+            // A read-only view's texture may stay bound as a shader resource.
+            let writes = written_aspects(formats.read_only, neutral.has_stencil(texture.pointee.native))
+            if writes != 0 { textures[n] = texture; spans[n] = view_span(plan, writes) }
+            levels[8] = plan.base_mip
+            layers[8] = plan.base_layer * texture.pointee.split
+            let e = texture.pointee.extent(plan.base_mip)
+            extent = [core.min(extent[0], e[0]), core.min(extent[1], e[1])]
+            n += 1
+        }
+        key.count = formats.count
+        var targets: *mut target.ResourceHandle = nil
+        var odd: *mut target.ResourceHandle = nil
+        if present == 1 && formats.count == 1 && local_depth == nil {
+            targets = self.bound.colors[0].pointee.data.binding
+            odd = self.bound.colors[0].pointee.data.odd
+        } else if present == 0 && local_depth != nil {
+            targets = local_depth.pointee.data.binding
+            odd = local_depth.pointee.data.odd
+        } else if n != 0 {
+            targets = cache.pointee.find(key)
+            if targets == nil { targets = self.combined_targets(cache, device, key, images, levels, layers, extent, formats, if split { 1 } else { 0 }) }
+            // An 8x combination's twin on the odd layers, cached beside it (its key's count marked).
+            if split {
+                var twin_key = key
+                twin_key.count |= 0x100
+                odd = cache.pointee.find(twin_key)
+                if odd == nil {
+                    var odd_layers = layers
+                    for k in 0..<9 { if images[k] != nil { odd_layers[k] += 1 } }
+                    odd = self.combined_targets(cache, device, twin_key, images, levels, odd_layers, extent, formats, 2)
+                }
+            }
+        }
+        self.targets = targets
+        self.odd_targets = odd
+        self.target_images = images
+        self.target_textures = textures
+        self.target_spans = spans
+        self.target_count = n
+        self.formats = formats
+        self.targets_id = pipelines.pointee.targets_id(formats)
+        self.target_extent = if n != 0 { extent } else { [0, 0] }
+        self.target_changed(stream, raw.as_const(targets))
+        self.invalidate_pipeline(scissor_changed)
+        for k in 0..<9 {
+            let texture = textures[k]
+            if texture == nil { continue }
+            for s in 0..<stage_count { self.unbind_views_of(s, texture, spans[k]) }
+        }
+    }
+
+    // The targets of a combination of views, made and cached under `key`; `positions`: an 8x combination's half of D3D's
+    // 8x positions (target.ResourceHandle.set_sample_positions), 0 otherwise. Nil when they cannot be made.
+    @inline(.never)
+    unsafe func combined_targets(_ cache: *mut TargetsCache, _ device: *target.Device, _ key: TargetsKey, _ images: [*mut target.ResourceHandle; 9],
+        _ levels: [u32; 9], _ layers: [u32; 9], _ extent: [u32; 2], _ formats: TargetFormats, _ positions: u32) -> *mut target.ResourceHandle {
+        let colors: [*mut target.ResourceHandle; neutral.color_targets] = [images[0], images[1], images[2], images[3], images[4],
+            images[5], images[6], images[7]]
+        let none: [*mut target.ResourceHandle; 9] = [nil; 9]
+        let made = device.pointee.attachments(&colors[0], formats.count, images[8], levels, layers, extent[0], extent[1], &none[0],
+            [0; 9], [0; 9], 0, 1, formats.colors, [0; neutral.color_targets], 0, read_only: formats.read_only)
+        if made == nil { return nil }
+        if positions != 0 { made.pointee.set_sample_positions(positions) }
+        return cache.pointee.insert(key, made)
+    }
+
+    // Whether subresources of `texture` a shader resource view of `plan` reads are bound as a render
+    // target or a writable depth-stencil target.
+    unsafe func targets_texture(_ texture: *mut TextureData, _ plan: *ViewPlan) -> Bool {
+        for k in 0..<self.target_count {
+            if self.target_textures[k] == texture && spans_overlap(self.target_spans[k], sample_span(plan.pointee)) { return true }
+        }
+        return false
+    }
+
+    // Unbinds `stage`'s views of `texture` that read subresources of `span` (view_span), which it
+    // is now bound to write.
+    unsafe mutating func unbind_views_of(_ stage: Int, _ texture: *mut TextureData, _ span: u64) {
+        let counted = !self.bound.borrowed
+        let plan = self.plan(stage)
+        for w in 0..<2 {
+            var mask = self.bound.stages[stage].view_mask[w]
+            while mask != 0 {
+                let r = w * 64 + core.trailing_zeros(mask)
+                mask &= mask - 1
+                let view = self.bound.stages[stage].views[r]
+                if view.pointee.data.texture == nil || texture_data(view.pointee.data.texture) != texture ||
+                    !spans_overlap(sample_span(view.pointee.data.plan), span) { continue }
+                let was_clamped = clamped_view(view)
+                let _ = bind(&self.bound.stages[stage].views[r], nil, counted)
+                self.bound.stages[stage].view_mask[w] &= ~(u64(1) << u64(r & 63))
+                if was_clamped { self.count_clamped(stage, false) }
+                if plan == nil || plan.pointee.reads_view(u32(r)) { self.dirty |= table_changed(stage) }
+            }
+        }
+    }
+
+    public unsafe mutating func set_views(_ owner: *mut dx.ID3D11Device, _ stage: Int, _ first: u32, _ count: u32,
+        _ views: **mut dx.ID3D11ShaderResourceView) {
+        let counted = !self.bound.borrowed
+        if first >= u32(view_registers) || count > u32(view_registers) - first || (count != 0 && views == nil) { return }
+        let plan = self.plan(stage)
+        for i in 0..<Int(count) {
+            let input = raw.offset_const(views, by: i).pointee
+            let view: *mut SampleView = local_child<dx.ID3D11ShaderResourceView, View<dx.D3D11_SHADER_RESOURCE_VIEW_DESC>,
+                dx.ID3D11ShaderResourceViewVtbl>(input, owner, shader_resource_view_vtable())
+            if input != nil && view == nil { continue }
+            // A texture bound as a target is not bound as a shader resource.
+            let next: *mut SampleView = if view != nil && self.target_count != 0 && view.pointee.data.texture != nil &&
+                self.targets_texture(texture_data(view.pointee.data.texture), &view.pointee.data.plan) { nil }
+                else { view }
+            let r = first + u32(i)
+            // Read before binding, which may release the previous view.
+            let previous = self.bound.stages[stage].views[Int(r)]
+            let previous_buffer = previous != nil && previous.pointee.data.buffer != nil
+            let previous_clamped = clamped_view(previous)
+            if !bind(&self.bound.stages[stage].views[Int(r)], next, counted) { continue }
+            if previous_clamped { self.count_clamped(stage, false) }
+            if clamped_view(next) { self.count_clamped(stage, true) }
+            if previous_buffer { self.bound.stages[stage].buffer_views -= 1 }
+            if next != nil && next.pointee.data.buffer != nil { self.bound.stages[stage].buffer_views += 1 }
+            let bit = u64(1) << u64(r & 63)
+            if next != nil { self.bound.stages[stage].view_mask[Int(r >> 6)] |= bit } else { self.bound.stages[stage].view_mask[Int(r >> 6)] &= ~bit }
+            if plan == nil || plan.pointee.reads_view(r) { self.dirty |= table_changed(stage) }
+        }
+    }
+
+    // A view of a RESOURCE_CLAMP texture bound at `stage` (`added`) or unbound: the pixel stage's pipelines change
+    // variant (draw.yugo's key) as its first such view binds or its last unbinds.
+    unsafe mutating func count_clamped(_ stage: Int, _ added: Bool) {
+        let before = self.bound.stages[stage].clamped_views
+        self.bound.stages[stage].clamped_views = if added { before + 1 } else if before > 0 { before - 1 } else { 0 }
+        if stage == pixel_stage && (before == 0) != (self.bound.stages[stage].clamped_views == 0) { self.invalidate_pipeline(0) }
+    }
+
+    // SetResourceMinLOD: views of RESOURCE_CLAMP textures carry the minimum LOD in their tables, whose keys name it,
+    // so every stage's table is made again where one is bound.
+    public mutating func min_lod_changed() {
+        for stage in 0..<stage_count { if self.bound.stages[stage].clamped_views != 0 { self.dirty |= table_changed(stage) } }
+    }
+
+    public unsafe mutating func set_samplers(_ owner: *mut dx.ID3D11Device, _ stage: Int, _ first: u32, _ count: u32,
+        _ input: **mut dx.ID3D11SamplerState) {
+        let counted = !self.bound.borrowed
+        if first >= u32(sampler_registers) || count > u32(sampler_registers) - first || (count != 0 && input == nil) { return }
+        let plan = self.plan(stage)
+        for i in 0..<Int(count) {
+            let value = raw.offset_const(input, by: i).pointee
+            let r = first + u32(i)
+            let record = local_child<dx.ID3D11SamplerState, Sampler, dx.ID3D11SamplerStateVtbl>(value, owner, &sampler_methods)
+            if value != nil && record == nil { continue }
+            if !bind(&self.bound.stages[stage].samplers[Int(r)], record, counted) { continue }
+            let bit = u32(1) << r
+            if record != nil { self.bound.stages[stage].sampler_mask |= bit } else { self.bound.stages[stage].sampler_mask &= ~bit }
+            if plan == nil || plan.pointee.samplers & bit != 0 { self.dirty |= table_changed(stage) }
+            let biased = self.bound.stages[stage].biased_mask
+            let now = if record != nil && record.pointee.data.desc.MipLODBias != 0 { biased | bit } else { biased & ~bit }
+            if now != biased {
+                self.bound.stages[stage].biased_mask = now
+                // The pixel stage's pipelines change variant (draw.yugo's key) as its first biased sampler binds
+                // or its last unbinds.
+                if stage == pixel_stage && (now == 0) != (biased == 0) { self.invalidate_pipeline(0) }
+            }
+        }
+    }
+
+    // Binds UAVs at `stage`'s registers from `first`; an append or counter UAV's counter takes its
+    // initial count (-1 keeps the count), written before later work reads it.
+    // A deferred context's state (deferred.yugo): the render targets and UAVs bound, for its getters,
+    // without what the immediate context does for them as its calls replay (targets to begin passes
+    // on, initial counts).
+    public unsafe mutating func bind_targets(_ owner: *mut dx.ID3D11Device, _ count: u32, _ views: **mut dx.ID3D11RenderTargetView,
+        _ depth: *mut dx.ID3D11DepthStencilView) {
+        let counted = !self.bound.borrowed
+        if count > u32(neutral.color_targets) || (count != 0 && views == nil) { return }
+        var next: [*mut ColorView; neutral.color_targets] = [nil; neutral.color_targets]
+        for i in 0..<Int(count) {
+            let input = raw.offset_const(views, by: i).pointee
+            next[i] = target_child<dx.ID3D11RenderTargetView, View<dx.D3D11_RENDER_TARGET_VIEW_DESC>, dx.ID3D11RenderTargetViewVtbl>(input,
+                render_target_view_vtable())
+            if input != nil && next[i] == nil { return }
+        }
+        let depth_view = target_child<dx.ID3D11DepthStencilView, View<dx.D3D11_DEPTH_STENCIL_VIEW_DESC>, dx.ID3D11DepthStencilViewVtbl>(depth,
+            &depth_view_methods)
+        if depth != nil && depth_view == nil { return }
+        for i in 0..<neutral.color_targets { let _ = bind(&self.bound.colors[i], next[i], counted) }
+        let _ = bind(&self.bound.depth, depth_view, counted)
+        // The textures they write, whose shader resource views unbind, as set_targets does.
+        var textures: [*mut TextureData; 9] = [nil; 9]
+        var spans: [u64; 9] = [0; 9]
+        var n = 0
+        for i in 0..<neutral.color_targets {
+            if next[i] != nil && next[i].pointee.owner == owner {
+                textures[n] = texture_data(next[i].pointee.data.texture); spans[n] = view_span(next[i].pointee.data.plan, 3); n += 1
+            }
+        }
+        if depth_view != nil && depth_view.pointee.owner == owner {
+            let texture = texture_data(depth_view.pointee.data.texture)
+            let writes = written_aspects(depth_view.pointee.data.desc.Flags, neutral.has_stencil(texture.pointee.native))
+            if writes != 0 {
+                textures[n] = texture
+                spans[n] = view_span(depth_view.pointee.data.plan, writes)
+                n += 1
+            }
+        }
+        self.target_textures = textures
+        self.target_spans = spans
+        self.target_count = n
+        for k in 0..<n {
+            for s in 0..<stage_count { self.unbind_views_of(s, textures[k], spans[k]) }
+        }
+    }
+
+    public unsafe mutating func bind_uavs(_ owner: *mut dx.ID3D11Device, _ stage: Int, _ first: u32, _ count: u32,
+        _ views: **mut dx.ID3D11UnorderedAccessView) {
+        let counted = !self.bound.borrowed
+        let slots = uav_slots(rules_level(owner))
+        if first >= slots || count > slots - first || (count != 0 && views == nil) { return }
+        for i in 0..<Int(count) {
+            let input = raw.offset_const(views, by: i).pointee
+            let view: *mut UnorderedView = local_child<dx.ID3D11UnorderedAccessView, View<dx.D3D11_UNORDERED_ACCESS_VIEW_DESC>,
+                dx.ID3D11UnorderedAccessViewVtbl>(input, owner, unordered_view_vtable())
+            if input != nil && view == nil { continue }
+            let _ = bind(&self.bound.stages[stage].uavs[Int(first) + i], view, counted)
+        }
+    }
+
+    public unsafe mutating func set_uavs(_ owner: *mut dx.ID3D11Device, _ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream,
+        _ stage: Int, _ first: u32, _ count: u32, _ views: **mut dx.ID3D11UnorderedAccessView, _ initial: *u32) {
+        let counted = !self.bound.borrowed
+        let slots = uav_slots(rules_level(owner))
+        if first >= slots || count > slots - first || (count != 0 && views == nil) { return }
+        let plan = self.plan(stage)
+        // The output merger's UAVs are every graphics stage's (11_1): the vertex stage's table, which
+        // the hull, domain and geometry stages' share, follows them where those stages use them.
+        let others = if stage == pixel_stage { self.graphics_uavs() } else { u64(0) }
+        for i in 0..<Int(count) {
+            let input = raw.offset_const(views, by: i).pointee
+            let view: *mut UnorderedView = local_child<dx.ID3D11UnorderedAccessView, View<dx.D3D11_UNORDERED_ACCESS_VIEW_DESC>,
+                dx.ID3D11UnorderedAccessViewVtbl>(input, owner, unordered_view_vtable())
+            if input != nil && view == nil { continue }
+            let r = first + u32(i)
+            if bind(&self.bound.stages[stage].uavs[Int(r)], view, counted) {
+                if plan == nil || (plan.pointee.uavs | plan.pointee.counters) & (u64(1) << u64(r)) != 0 { self.dirty |= table_changed(stage) }
+                if others & (u64(1) << u64(r)) != 0 { self.dirty |= table_changed(vertex_stage) }
+            }
+            if view == nil || initial == nil || view.pointee.data.counter == nil { continue }
+            let value = raw.offset_const(initial, by: i).pointee
+            if value == u32.max_value { continue }
+            self.end_pass(stream)
+            if !queue.pointee.keep(view.pointee.data.counter) { queue.pointee.lost = true; return }
+            stream.pointee.push(recording.Packet(op: recording.Opcode.fill_buffer.raw_value(), repeats: 1,
+                first: view.pointee.data.counter.pointee.packet(), second: nil, offset: 0, length: 4, values: [value, 0, 0, 0, 0, 0, 0, 0]))
+        }
+    }
+
+    public unsafe mutating func set_compute_shader(_ owner: *mut dx.ID3D11Device, _ shader: *mut dx.ID3D11ComputeShader, _ classes: u32) {
+        let counted = !self.bound.borrowed
+        if classes == 0 && set_child(&self.bound.compute, owner, shader, &compute_methods, counted) {
+            self.dirty |= constants_changed(compute_stage) | table_changed(compute_stage)
+        }
+    }
+
+    public unsafe func get_compute_shader(_ output: *mut *mut dx.ID3D11ComputeShader, _ classes: *mut u32) {
+        if classes != nil { classes.pointee = 0 }
+        get_bound(self.bound.compute, output)
+    }
+
+    public unsafe func get_uavs(_ stage: Int, _ first: u32, _ count: u32, _ output: *mut *mut dx.ID3D11UnorderedAccessView) {
+        if output == nil { return }
+        for i in 0..<Int(count) {
+            let r = Int(first) + i
+            let value: *mut UnorderedView = if r < uav_registers { self.bound.stages[stage].uavs[r] } else { nil }
+            get_bound(value, raw.offset(output, by: i))
+        }
+    }
+
+    unsafe mutating func changed_shader(_ stage: Int) {
+        // Vertex buffers stay: the slots draws read are the input layout's.
+        self.invalidate_pipeline(constants_changed(stage) | table_changed(stage))
+        // The side layout follows the vertex, hull, domain and geometry shaders.
+        if stage != pixel_stage && stage != compute_stage {
+            self.side = nil
+            self.update_side()
+        }
+    }
+
+    public unsafe mutating func set_vertex_shader(_ owner: *mut dx.ID3D11Device, _ shader: *mut dx.ID3D11VertexShader, _ classes: u32) {
+        let counted = !self.bound.borrowed
+        if classes == 0 && set_child(&self.bound.vertex, owner, shader, &vertex_methods, counted) { self.changed_shader(vertex_stage) }
+    }
+
+    public unsafe mutating func set_pixel_shader(_ owner: *mut dx.ID3D11Device, _ shader: *mut dx.ID3D11PixelShader, _ classes: u32) {
+        let counted = !self.bound.borrowed
+        if classes == 0 && set_child(&self.bound.pixel, owner, shader, &pixel_methods, counted) { self.changed_shader(pixel_stage) }
+    }
+
+    // A geometry, hull or domain shader: its registers bind in the vertex stage's sets.
+    public unsafe mutating func set_geometry_shader(_ owner: *mut dx.ID3D11Device, _ shader: *mut dx.ID3D11GeometryShader, _ classes: u32) {
+        let counted = !self.bound.borrowed
+        if classes == 0 && set_child(&self.bound.geometry, owner, shader, &geometry_methods, counted) { self.changed_shader(geometry_stage) }
+    }
+    public unsafe mutating func set_hull_shader(_ owner: *mut dx.ID3D11Device, _ shader: *mut dx.ID3D11HullShader, _ classes: u32) {
+        let counted = !self.bound.borrowed
+        if classes == 0 && set_child(&self.bound.hull, owner, shader, &hull_methods, counted) { self.changed_shader(hull_stage) }
+    }
+    public unsafe mutating func set_domain_shader(_ owner: *mut dx.ID3D11Device, _ shader: *mut dx.ID3D11DomainShader, _ classes: u32) {
+        let counted = !self.bound.borrowed
+        if classes == 0 && set_child(&self.bound.domain, owner, shader, &domain_methods, counted) { self.changed_shader(domain_stage) }
+    }
+    public unsafe func get_geometry_shader(_ output: *mut *mut dx.ID3D11GeometryShader, _ count: *mut u32) {
+        if count != nil { count.pointee = 0 }
+        get_bound(self.bound.geometry, output)
+    }
+    public unsafe func get_hull_shader(_ output: *mut *mut dx.ID3D11HullShader, _ count: *mut u32) {
+        if count != nil { count.pointee = 0 }
+        get_bound(self.bound.hull, output)
+    }
+    public unsafe func get_domain_shader(_ output: *mut *mut dx.ID3D11DomainShader, _ count: *mut u32) {
+        if count != nil { count.pointee = 0 }
+        get_bound(self.bound.domain, output)
+    }
+
+    public unsafe mutating func clear_color(_ owner: *mut dx.ID3D11Device, _ queue: *mut ImmediateQueue,
+        _ stream: *mut recording.Stream, _ device: *target.Device, _ input: *mut dx.ID3D11RenderTargetView, _ clear: *f32) {
+        let view: *mut ColorView = local_child<dx.ID3D11RenderTargetView, View<dx.D3D11_RENDER_TARGET_VIEW_DESC>,
+            dx.ID3D11RenderTargetViewVtbl>(input, owner, render_target_view_vtable())
+        if view == nil || clear == nil || self.prepare(queue, stream, device) != 0 { return }
+        let texture = texture_data(view.pointee.data.texture)
+        // Integer formats clear to the colour's values truncated to integers, as D3D11 converts them.
+        let format = if view.pointee.data.plan.format != 0 { view.pointee.data.plan.format } else { texture.pointee.native }
+        var words: [f32; 4] = [0; 4]
+        for k in 0..<4 { words[k] = raw.offset_const(clear, by: k).pointee }
+        if neutral.integer_format(format) {
+            let signed = if let entry = neutral.color_format(format) { entry.numbers == neutral.numbers_sint } else { false }
+            for k in 0..<4 { words[k] = core.f32_from_bits(clear_integer(words[k], signed)) }
+        }
+        // An A8_UNORM view (made as R8) keeps the colour's alpha in red.
+        if view.pointee.data.plan.swizzle == alpha_only_swizzle { words[0] = words[3] }
+        if self.clears_inside(view.pointee.data.plan, texture.pointee.extent(view.pointee.data.plan.base_mip)) {
+            for slot in 0..<neutral.color_targets {
+                if self.bound.colors[slot] != view { continue }
+                self.push_clear(stream, 1, u32(slot), [core.bit_pattern32(words[0]), core.bit_pattern32(words[1]), core.bit_pattern32(words[2]),
+                    core.bit_pattern32(words[3])], 0, 0)
+                return
+            }
+        }
+        let image = texture.pointee.image()
+        if !self.start_pass(queue, stream, view.pointee.data.binding, &image, 1, raw.as_const(&words[0]), 0, 0, 1, view.pointee.data.odd) {
+            queue.pointee.lost = true
+        }
+    }
+
+    // ClearView of a render target view with `count` rectangles: each, within the view, cleared in a
+    // pass on the view's own targets, which loads what lies outside them.
+    public unsafe mutating func clear_color_rects(_ owner: *mut dx.ID3D11Device, _ queue: *mut ImmediateQueue,
+        _ stream: *mut recording.Stream, _ device: *target.Device, _ input: *mut dx.ID3D11RenderTargetView, _ clear: *f32,
+        _ rects: *dx.D3D11_RECT, _ count: u32) {
+        let view: *mut ColorView = local_child<dx.ID3D11RenderTargetView, View<dx.D3D11_RENDER_TARGET_VIEW_DESC>,
+            dx.ID3D11RenderTargetViewVtbl>(input, owner, render_target_view_vtable())
+        if view == nil || clear == nil || rects == nil || self.prepare(queue, stream, device) != 0 { return }
+        let texture = texture_data(view.pointee.data.texture)
+        let format = if view.pointee.data.plan.format != 0 { view.pointee.data.plan.format } else { texture.pointee.native }
+        var words: [u32; 4] = [0; 4]
+        for k in 0..<4 { words[k] = core.bit_pattern32(raw.offset_const(clear, by: k).pointee) }
+        if neutral.integer_format(format) {
+            let signed = if let entry = neutral.color_format(format) { entry.numbers == neutral.numbers_sint } else { false }
+            for k in 0..<4 { words[k] = clear_integer(raw.offset_const(clear, by: k).pointee, signed) }
+        }
+        if view.pointee.data.plan.swizzle == alpha_only_swizzle { words[0] = words[3] }
+        let extent = texture.pointee.extent(view.pointee.data.plan.base_mip)
+        let image = texture.pointee.image()
+        var started = false
+        // Within the open pass when it draws to the view (clears_inside).
+        var slot: u32 = 0
+        if self.clears_inside(view.pointee.data.plan, extent) {
+            for k in 0..<neutral.color_targets { if self.bound.colors[k] == view { slot = u32(k); started = true; break } }
+        }
+        for i in 0..<Int(count) {
+            let r = raw.offset_const(rects, by: i).pointee
+            let left = u32(core.max(r.left, 0))
+            let top = u32(core.max(r.top, 0))
+            let right = core.min(u32(core.max(r.right, 0)), extent[0])
+            let bottom = core.min(u32(core.max(r.bottom, 0)), extent[1])
+            if left >= right || top >= bottom { continue }
+            if !started {
+                if !self.start_pass(queue, stream, view.pointee.data.binding, &image, 1, nil, 0, 0, 1, view.pointee.data.odd) { queue.pointee.lost = true; return }
+                started = true
+            }
+            stream.pointee.push(recording.Packet(op: recording.Opcode.clear_attachments.raw_value(), repeats: 1, first: nil, second: nil,
+                offset: u64(left) | (u64(top) << 32), length: u64(right - left) | (u64(bottom - top) << 32),
+                values: [words[0], words[1], words[2], words[3], 0, 0, 1, slot]))
+        }
+    }
+
+    // Clears a depth-stencil view's depth and stencil as `flags` (D3D11_CLEAR_DEPTH 1, STENCIL 2)
+    // name, in a pass on the view's own targets; what is not cleared is loaded.
+    public unsafe mutating func clear_depth(_ owner: *mut dx.ID3D11Device, _ queue: *mut ImmediateQueue,
+        _ stream: *mut recording.Stream, _ device: *target.Device, _ input: *mut dx.ID3D11DepthStencilView, _ flags: u32,
+        _ depth: f32, _ stencil: u8) {
+        let view = local_child<dx.ID3D11DepthStencilView, View<dx.D3D11_DEPTH_STENCIL_VIEW_DESC>, dx.ID3D11DepthStencilViewVtbl>(input,
+            owner, &depth_view_methods)
+        if view == nil || flags & ~u32(3) != 0 || flags == 0 || self.prepare(queue, stream, device) != 0 { return }
+        let texture = texture_data(view.pointee.data.texture)
+        let image = texture.pointee.image()
+        let value: f32 = if depth < 0 { 0 } else if depth > 1 { 1 } else { depth }
+        if view == self.bound.depth && self.formats.read_only == 0 &&
+            self.clears_inside(view.pointee.data.plan, texture.pointee.extent(view.pointee.data.plan.base_mip)) {
+            let stencils = flags & 2 != 0 && neutral.has_stencil(texture.pointee.native)
+            let aspects = (if flags & 1 != 0 { u32(2) } else { 0 }) | (if stencils { u32(4) } else { 0 })
+            if aspects != 0 { self.push_clear(stream, aspects, 0, [0; 4], value, stencil) }
+            return
+        }
+        let depth_load = if flags & 1 != 0 { recording.load_clear } else { u32(1) }
+        let stencil_load = if flags & 2 != 0 { recording.load_clear } else { u32(1) }
+        let actions = depth_load | 4 | (stencil_load << 3) | 32 | (u32(stencil) << 8)
+        if !self.start_pass(queue, stream, view.pointee.data.binding, &image, 1, nil, value, actions, 0, view.pointee.data.odd) {
+            queue.pointee.lost = true
+        }
+    }
+
+    public unsafe mutating func renamed_buffer(_ buffer: *mut BufferData) {
+        for s in 0..<stage_count {
+            if self.bound.stages[s].buffer_views != 0 { self.renamed_views(s, buffer) }
+            var mask = self.bound.stages[s].constant_mask
+            while mask != 0 {
+                let r = core.trailing_zeros(mask)
+                mask &= mask - 1
+                if self.bound.stages[s].constants[r].pointee.data.handle == buffer { self.dirty |= constants_changed(s) }
+            }
+        }
+        if self.bound.index != nil && self.bound.index.pointee.data.handle == buffer { self.dirty |= index_changed }
+        for vertex in self.bound.vertices {
+            if vertex != nil && vertex.pointee.data.handle == buffer { self.dirty |= vertices_changed; break }
+        }
+    }
+
+    // Marks stage `stage`'s table for its views of `buffer`, which read its new contents.
+    @inline(.never)
+    unsafe mutating func renamed_views(_ stage: Int, _ buffer: *mut BufferData) {
+        for w in 0..<2 {
+            var views = self.bound.stages[stage].view_mask[w]
+            while views != 0 {
+                let r = w * 64 + core.trailing_zeros(views)
+                views &= views - 1
+                let view = self.bound.stages[stage].views[r]
+                if view.pointee.data.buffer != nil && buffer_data(view.pointee.data.buffer) == buffer { self.dirty |= table_changed(stage) }
+            }
+        }
+    }
+
+    public unsafe func get_layout(_ output: *mut *mut dx.ID3D11InputLayout) { get_bound(self.bound.layout, output) }
+    public unsafe func get_raster(_ output: *mut *mut dx.ID3D11RasterizerState) { get_bound(self.bound.raster, output) }
+
+    public unsafe func get_vertex_buffers(_ first: u32, _ count: u32, _ buffers: *mut *mut dx.ID3D11Buffer,
+        _ strides: *mut u32, _ offsets: *mut u32) {
+        for i in 0..<Int(count) {
+            let valid = first < api_vertex_count && u32(i) < api_vertex_count - first
+            let slot = if valid { Int(first) + i } else { 0 }
+            let upper = slot >= d3d.vertex_slots
+            if buffers != nil {
+                let buffer: *mut BufferObject = if !valid { nil } else if upper { self.bound.upper[slot - d3d.vertex_slots] }
+                    else { self.bound.vertices[slot] }
+                get_bound(buffer, raw.offset(buffers, by: i))
+            }
+            let entry = if !valid { empty_binding } else if upper { self.upper_vertices[slot - d3d.vertex_slots] } else { self.vertices[slot] }
+            if strides != nil { raw.offset(strides, by: i).pointee = entry.stride }
+            if offsets != nil { raw.offset(offsets, by: i).pointee = entry.offset }
+        }
+    }
+
+    public unsafe func get_index_buffer(_ output: *mut *mut dx.ID3D11Buffer, _ format: *mut u32, _ offset: *mut u32) {
+        get_bound(self.bound.index, output)
+        if format != nil {
+            format.pointee = if self.index.stride == 4 { dx.DXGI_FORMAT_R32_UINT }
+                else if self.index.stride == 2 { dx.DXGI_FORMAT_R16_UINT } else { dx.DXGI_FORMAT_UNKNOWN }
+        }
+        if offset != nil { offset.pointee = self.index.offset }
+    }
+
+    public unsafe func get_targets(_ count: u32, _ output: *mut *mut dx.ID3D11RenderTargetView,
+        _ depth: *mut *mut dx.ID3D11DepthStencilView) {
+        if output != nil {
+            for i in 0..<Int(count) {
+                let view: *mut ColorView = if i < neutral.color_targets { self.bound.colors[i] } else { nil }
+                get_bound(view, raw.offset(output, by: i))
+            }
+        }
+        if depth != nil { get_bound(self.bound.depth, depth) }
+    }
+
+    public unsafe func get_blend(_ output: *mut *mut dx.ID3D11BlendState, _ factor: *mut f32, _ mask: *mut u32) {
+        if output != nil { get_bound(self.bound.blend, output) }
+        if factor != nil { for k in 0..<4 { raw.offset(factor, by: k).pointee = self.blend_factor[k] } }
+        if mask != nil { mask.pointee = self.sample_mask }
+    }
+
+    public unsafe func get_depth_state(_ output: *mut *mut dx.ID3D11DepthStencilState, _ reference: *mut u32) {
+        if output != nil { get_bound(self.bound.depth_state, output) }
+        if reference != nil { reference.pointee = self.stencil_reference }
+    }
+
+    public unsafe func get_views(_ stage: Int, _ first: u32, _ count: u32, _ output: *mut *mut dx.ID3D11ShaderResourceView) {
+        if output == nil { return }
+        for i in 0..<Int(count) {
+            let r = Int(first) + i
+            let value: *mut SampleView = if r < view_registers { self.bound.stages[stage].views[r] } else { nil }
+            get_bound(value, raw.offset(output, by: i))
+        }
+    }
+
+    public unsafe func get_samplers(_ stage: Int, _ first: u32, _ count: u32, _ output: *mut *mut dx.ID3D11SamplerState) {
+        if output == nil { return }
+        for i in 0..<Int(count) {
+            let r = Int(first) + i
+            let value: *mut SamplerObject = if r < sampler_registers { self.bound.stages[stage].samplers[r] } else { nil }
+            get_bound(value, raw.offset(output, by: i))
+        }
+    }
+
+    // *GetConstantBuffers, and *GetConstantBuffers1 with each window's first constant and count
+    // (0 and 4,096 for a whole buffer).
+    public unsafe func get_constants(_ stage: Int, _ first: u32, _ count: u32, _ output: *mut *mut dx.ID3D11Buffer,
+        _ firsts: *mut u32, _ counts: *mut u32) {
+        for i in 0..<Int(count) {
+            let r = Int(first) + i
+            let value: *mut BufferObject = if r < constant_registers { self.bound.stages[stage].constants[r] } else { nil }
+            if output != nil { get_bound(value, raw.offset(output, by: i)) }
+            let size = if r < constant_registers { self.bound.stages[stage].constant_sizes[r] } else { 0 }
+            if firsts != nil { raw.offset(firsts, by: i).pointee = if value == nil { 0 } else { self.bound.stages[stage].constant_offsets[r] / 16 } }
+            // An empty register reports a whole buffer's window, 4,096 constants from 0, as D3D11 does.
+            if counts != nil { raw.offset(counts, by: i).pointee = if value == nil || size == 0 { 4096 } else { size / 16 } }
+        }
+    }
+
+    public unsafe func get_vertex_shader(_ output: *mut *mut dx.ID3D11VertexShader, _ classes: *mut u32) {
+        if classes != nil { classes.pointee = 0 }
+        get_bound(self.bound.vertex, output)
+    }
+
+    public unsafe func get_pixel_shader(_ output: *mut *mut dx.ID3D11PixelShader, _ classes: *mut u32) {
+        if classes != nil { classes.pointee = 0 }
+        get_bound(self.bound.pixel, output)
+    }
+
+    // The viewports set, up to *count of them (the rest of the array zeroed); *count becomes how
+    // many are set.
+    unsafe func get_viewports(_ count: *mut u32, _ output: *mut dx.D3D11_VIEWPORT) {
+        if count == nil { return }
+        let set = if case .some(_) = self.viewport { core.max(self.viewport_count, 1) } else { u32(0) }
+        if output != nil {
+            for i in 0..<Int(count.pointee) {
+                var value = raw.assume_init(raw.zeroed<dx.D3D11_VIEWPORT>())
+                if u32(i) < set {
+                    let v = if i == 0 { self.viewport ?? no_viewport } else { self.more_viewports[i - 1] }
+                    value = dx.D3D11_VIEWPORT(TopLeftX: v.x, TopLeftY: v.y, Width: v.width, Height: v.height, MinDepth: v.min_depth,
+                        MaxDepth: v.max_depth)
+                }
+                raw.offset(output, by: i).pointee = value
+            }
+        }
+        count.pointee = set
+    }
+
+    unsafe func get_scissors(_ count: *mut u32, _ output: *mut dx.D3D11_RECT) {
+        if count == nil { return }
+        let set = if case .some(_) = self.scissor { core.max(self.scissor_count, 1) } else { u32(0) }
+        if output != nil {
+            for i in 0..<Int(count.pointee) {
+                var value = raw.assume_init(raw.zeroed<dx.D3D11_RECT>())
+                if u32(i) < set {
+                    let r = if i == 0 { self.scissor ?? empty_scissor } else { self.more_scissors[i - 1] }
+                    value = dx.D3D11_RECT(left: r.left, top: r.top, right: r.right, bottom: r.bottom)
+                }
+                raw.offset(output, by: i).pointee = value
+            }
+        }
+        count.pointee = set
+    }
+}
+
+unsafe func get_single<T: Copyable>(_ value: T?, _ count: *mut u32, _ output: *mut T) {
+    if count == nil { return }
+    if output != nil {
+        let empty = raw.assume_init(raw.zeroed<T>())
+        for i in 0..<Int(count.pointee) { raw.offset(output, by: i).pointee = if i == 0 { value ?? empty } else { empty } }
+    }
+    count.pointee = if case .some(_) = value { 1 } else { 0 }
+}
+
+// A clear colour component as an integer format takes it: truncated toward zero and clamped to the
+// format's 32-bit range (NaN as 0), as its bits.
+func clear_integer(_ value: f32, _ signed: Bool) -> u32 {
+    if !(value == value) { return 0 }
+    if signed {
+        if value <= -2147483648.0 { return 0x8000_0000 }
+        if value >= 2147483647.0 { return 0x7fff_ffff }
+        return u32(truncating: i32(value))
+    }
+    if value <= 0 { return 0 }
+    if value >= 4294967295.0 { return u32.max_value }
+    return u32(value)
+}

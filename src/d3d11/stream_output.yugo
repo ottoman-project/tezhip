@@ -1,0 +1,390 @@
+import conversion.neutral
+import conversion.target
+import core
+import d3d11_api as dx
+import raw
+import recording
+import rumi
+import rumi.dxbc
+
+// Stream output: a geometry shader's declaration, made with CreateGeometryShaderWithStreamOutput
+// (D3D10's CreateGeometryShaderWithStreamOutput, effects' ConstructGSWithSO), checked as Direct3D checks it and resolved
+// to the program's output registers for Rumi (dxbc.DxbcStreamOutput; the capture outputs of kir_from_dxbc). A
+// declaration of vertex shader bytecode captures the vertex stage's outputs.
+
+let so_no_rasterized_stream: u32 = 0xffff_ffff
+let so_stream_count: u32 = 4
+let so_slot_count: u32 = 4
+let so_max_entries: u32 = 512   // D3D11_SO_STREAM_COUNT x D3D11_SO_OUTPUT_COMPONENT_COUNT
+let so_max_stride: u32 = 2048   // D3D11_SO_BUFFER_MAX_STRIDE_IN_BYTES
+
+// A shader's stream output: its declaration resolved, the stream rasterized (-1 for none), and whether its bytecode
+// is a vertex shader's (its pipelines capture the vertex stage).
+public struct StreamOutput {
+    public let declared: dxbc.DxbcStreamOutput
+    public let rasterized: Int
+    public let vertex: Bool
+    // The slots its entries capture to, a bit each.
+    public let slots: u32
+}
+
+// The streams a program's outputs name (its output signature's highest stream, plus one; 1 for a vertex program).
+func output_streams(_ signature: borrowing dxbc.DxbcSignature) -> u32 {
+    var most: u32 = 0
+    for e in signature.elements.span() { most = core.max(most, e.stream) }
+    return most + 1
+}
+
+// `count` entries of `entries` with strides `strides` (`stride_count` of them, none to compute them) and rasterized
+// stream `rasterized`, for bytecode `bytes` of program type `program` (1 vertex, 2 geometry), resolved, or
+// .err(E_INVALIDARG) where Direct3D refuses them (Wine's test_stream_output and test_fl10_stream_output_desc): an entry's
+// stream past the program's or past 4, its slot past 4, a gap other than (NULL, 0, 0, count > 0), a semantic the
+// signature lacks on the entry's stream, components past the element's or 0 or past 4, a component captured twice, a
+// slot of gaps alone or of two streams, a used slot's stride of 0, not a multiple of 4, shorter than its record or past
+// 2,048; and below feature level 11, more than one entry a slot where more than one slot is used. Past 64 resolved
+// entries, DXGI_ERROR_UNSUPPORTED (Rumi's limit). `native`: the declaration's own (dxbc.DxbcStreamOutput.native).
+unsafe func resolve_stream_output(_ bytes: ReadSpan<u8>, _ program: u32, _ entries: *dx.D3D11_SO_DECLARATION_ENTRY, _ count: u32,
+    _ strides: *u32, _ stride_count: u32, _ rasterized: u32, _ rules: u32, _ native: u64) -> Result<StreamOutput, i32> {
+    if entries == nil || count == 0 || count > so_max_entries || stride_count > so_slot_count || (stride_count > 0 && strides == nil) {
+        return .err(invalid)
+    }
+    if rasterized != so_no_rasterized_stream && rasterized >= so_stream_count { return .err(invalid) }
+    // Below 11_0, stream 0 is rasterized (none is refused), and every stride given is a multiple of 4, its slot used
+    // or not (Wine's test_fl10_stream_output_desc).
+    if rules < 0xb000 {
+        if rasterized != 0 { return .err(invalid) }
+        for k in 0..<Int(stride_count) { if raw.offset_const(strides, by: k).pointee % 4 != 0 { return .err(invalid) } }
+    }
+    guard case .ok(let signature) = rumi.output_signature(bytes) else { return .err(invalid) }
+    let streams = if program == 1 { u32(1) } else { output_streams(signature) }
+    let elements = signature.elements.span()
+    var captured = core.buffer_repeating(u32(0), count: elements.count)
+    var offsets: [u32; 4] = [0; 4]
+    var data: [Bool; 4] = [false; 4]
+    var used: [Bool; 4] = [false; 4]
+    var entries_in: [u32; 4] = [0; 4]
+    var slot_stream: [i32; 4] = [-1; 4]
+    var resolved = [dxbc.DxbcStreamEntry(stream: 0, register: 0, start: 0, count: 0, slot: 0, offset: 0); 64]
+    var n = 0
+    for k in 0..<Int(count) {
+        let e = raw.offset_const(entries, by: k).pointee
+        if e.Stream >= so_stream_count || e.Stream >= streams || u32(e.OutputSlot) >= so_slot_count { return .err(invalid) }
+        let slot = Int(e.OutputSlot)
+        if slot_stream[slot] >= 0 && slot_stream[slot] != i32(e.Stream) { return .err(invalid) }
+        slot_stream[slot] = i32(e.Stream)
+        used[slot] = true
+        entries_in[slot] += 1
+        let components = u32(e.ComponentCount)
+        if e.SemanticName == nil {
+            // A gap: components the record skips.
+            if e.SemanticIndex != 0 || e.StartComponent != 0 || components == 0 { return .err(invalid) }
+            offsets[slot] += 4 * components
+            continue
+        }
+        let start = u32(e.StartComponent)
+        if components == 0 || components > 4 || start + components > 4 { return .err(invalid) }
+        var found = -1
+        let names = signature.names.span()
+        for i in 0..<elements.count {
+            let element = elements[i]
+            if element.semantic_index != e.SemanticIndex || element.stream != e.Stream || element.register == u32.max_value { continue }
+            if element.name_start < 0 || element.name_start + element.name_bytes > names.count { continue }
+            if same_semantic(e.SemanticName, names, element.name_start, element.name_bytes) { found = i; break }
+        }
+        if found < 0 { return .err(invalid) }
+        let element = elements[found]
+        var first: u32 = 4
+        var last: u32 = 0
+        for c in 0..<4 { if element.mask & (u32(1) << u32(c)) != 0 { first = core.min(first, u32(c)); last = u32(c) } }
+        if first == 4 || start + components > last - first + 1 { return .err(invalid) }
+        let bits = ((u32(1) << components) - 1) << (first + start)
+        if captured.span()[found] & bits != 0 { return .err(invalid) }
+        captured.mutable_span()[found] |= bits
+        if n == 64 { return .err(unsupported) }
+        resolved[n] = dxbc.DxbcStreamEntry(stream: e.Stream, register: element.register, start: first + start, count: components, slot: u32(slot),
+            offset: offsets[slot])
+        n += 1
+        data[slot] = true
+        offsets[slot] += 4 * components
+    }
+    var slots = 0
+    for slot in 0..<4 { if used[slot] { slots += 1 } }
+    var final_strides: [u32; 4] = [0; 4]
+    for slot in 0..<4 {
+        if !used[slot] { continue }
+        if !data[slot] { return .err(invalid) }
+        if rules < 0xb000 && slots > 1 && entries_in[slot] != 1 { return .err(invalid) }
+        if stride_count > 0 {
+            if u32(slot) >= stride_count { return .err(invalid) }
+            let stride = raw.offset_const(strides, by: slot).pointee
+            if stride == 0 || stride % 4 != 0 || stride < offsets[slot] || stride > so_max_stride { return .err(invalid) }
+            final_strides[slot] = stride
+        } else {
+            final_strides[slot] = offsets[slot]
+        }
+    }
+    var slot_mask: u32 = 0
+    for slot in 0..<4 { if used[slot] { slot_mask |= u32(1) << u32(slot) } }
+    // A stream the shader has no outputs on rasterizes nothing.
+    var rasterized_stream = -1
+    for e in elements { if rasterized != so_no_rasterized_stream && e.stream == rasterized { rasterized_stream = Int(rasterized) } }
+    return .ok(StreamOutput(declared: dxbc.DxbcStreamOutput(entries: resolved, count: n, strides: final_strides, native: native), rasterized: rasterized_stream,
+        vertex: program == 1, slots: slot_mask))
+}
+
+// Whether the NUL-terminated `semantic` is the `bytes` bytes of `names` from `start`, ignoring ASCII case.
+unsafe func same_semantic(_ semantic: *i8, _ names: ReadSpan<u8>, _ start: Int, _ bytes: Int) -> Bool {
+    let text = raw.cast_const<i8, u8>(semantic)
+    for i in 0..<bytes {
+        let a = raw.offset_const(text, by: i).pointee
+        let b = names[start + i]
+        if a == 0 || ascii_lower(a) != ascii_lower(b) { return false }
+    }
+    return raw.offset_const(text, by: bytes).pointee == 0
+}
+
+func ascii_lower(_ c: u8) -> u8 { return if c >= 0x41 && c <= 0x5a { c | 0x20 } else { c } }
+
+// The program type of DXBC bytecode (dxbc.DxbcContainer.program_type: 1 vertex, 2 geometry, ...), or .none.
+func program_type(_ bytes: ReadSpan<u8>) -> u32? {
+    guard case .ok(let container) = dxbc.dxbc_parse(bytes) else { return .none }
+    return .some(container.program_type)
+}
+
+// Sessions: a pass with stream output targets bound and a shader capturing opens one at its first draw (the
+// pass's begin_pass marked to prepare, as Metal captures before it; each target bound by slot, its written bytes loaded
+// from its counter) and closes it as it ends (the written bytes stored back). SOSetTargets ends the pass, setting the
+// counters its offsets give.
+extension ImmediateBindings {
+    // A draw's session, outlined from the draw path: none in a deferred context's list yet. False
+    // when the draw is lost.
+    @inline(.never)
+    unsafe mutating func open_capture(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream) -> Bool {
+        if queue.pointee.deferred { return true }
+        if self.open_stream_session(queue, stream) { return true }
+        queue.pointee.lost = true
+        return false
+    }
+
+    unsafe mutating func open_stream_session(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream) -> Bool {
+        stream.pointee.mark_prepares(self.pass_packet)
+        for i in 0..<4 {
+            let object = self.bound.stream[i]
+            if object == nil { continue }
+            let buffer = object.pointee.data.handle
+            if buffer.pointee.stream_counter == nil || !buffer.pointee.hold(queue, false) || !queue.pointee.keep(buffer.pointee.stream_counter) {
+                return false
+            }
+            stream.pointee.transform_feedback(recording.transform_feedback_bind, u32(i), buffer.pointee.backing().pointee.packet(),
+                buffer.pointee.base, u64(buffer.pointee.desc.bytes))
+        }
+        stream.pointee.transform_feedback(recording.transform_feedback_begin, 0, nil, 0, 0)
+        for i in 0..<4 {
+            let object = self.bound.stream[i]
+            if object == nil { continue }
+            let counter = object.pointee.data.handle.pointee.stream_counter
+            stream.pointee.transform_feedback(recording.transform_feedback_load, u32(i), counter.pointee.packet(), 0, 4)
+        }
+        self.stream_session = true
+        if self.host_streams { self.stream_breaks = pipeline_changed }
+        return true
+    }
+
+    unsafe mutating func close_stream_session(_ stream: *mut recording.Stream) {
+        for i in 0..<4 {
+            let object = self.bound.stream[i]
+            if object == nil { continue }
+            let counter = object.pointee.data.handle.pointee.stream_counter
+            if counter != nil { stream.pointee.transform_feedback(recording.transform_feedback_store, u32(i), counter.pointee.packet(), 0, 4) }
+        }
+        stream.pointee.transform_feedback(recording.transform_feedback_end, 0, nil, 0, 0)
+        self.stream_session = false
+        self.stream_breaks = if self.so_open != 0 && self.raster_next != self.raster_stream { pipeline_changed } else { 0 }
+    }
+
+    // Before a draw whose pipeline changed (stream_breaks): its pass ends, closing a session, and the queries counting streams begin a
+    // new segment where another stream is rasterized. False when the draw is lost.
+    @inline(.never)
+    unsafe mutating func break_streams(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ device: *target.Device) -> Bool {
+        self.end_pass(stream)
+        if self.so_open != 0 && self.raster_next != self.raster_stream && !self.so_roll(queue, stream, device, self.so_open, self.so.pointee.generating) {
+            queue.pointee.lost = true
+            return false
+        }
+        self.stream_breaks = 0
+        return true
+    }
+
+    // After SOSetTargets: the pass ends (closing a session), each bound target has its counter (made at 0), and an offset
+    // other than -1 sets it (-1 appends to what the buffer holds).
+    unsafe mutating func stream_targets_set(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ device: *target.Device) {
+        self.end_pass(stream)
+        for i in 0..<4 {
+            let object = self.bound.stream[i]
+            if object == nil { continue }
+            let buffer = object.pointee.data.handle
+            var value = self.stream_offsets[i]
+            if buffer.pointee.stream_counter == nil {
+                buffer.pointee.stream_counter = device.pointee.video_buffer(16)
+                if buffer.pointee.stream_counter == nil { queue.pointee.lost = true; return }
+                if value == u32.max_value { value = 0 }
+            }
+            if value == u32.max_value { continue }
+            if !queue.pointee.keep(buffer.pointee.stream_counter) { queue.pointee.lost = true; return }
+            stream.pointee.push(recording.Packet(op: recording.Opcode.fill_buffer.raw_value(), repeats: 1,
+                first: buffer.pointee.stream_counter.pointee.packet(), second: nil, offset: 0, length: 4, values: [value, 0, 0, 0, 0, 0, 0, 0]))
+        }
+    }
+
+    // The bound geometry shader's serial where it has a declaration (PipelineKey.stream), else 0. Outlined, as the
+    // pipeline paths keep their cold code out of line.
+    @inline(.never)
+    unsafe func stream_serial() -> u64 {
+        if self.stream_output() == nil { return 0 }
+        // Host Vulkan's pipelines capture to the slots bound alone.
+        return self.bound.geometry.pointee.data.serial | (u64(self.stream_mask) << 60)
+    }
+
+    // Host Vulkan: the slots draws capture to, each bound and declared, which its pipelines are made for. (A declared slot
+    // without a target drops what it is given, where Vulkan wants every buffer a pipeline names bound.)
+    @inline(.never)
+    unsafe mutating func update_stream_mask() {
+        let so = self.stream_output()
+        var mask: u32 = 0
+        if so != nil {
+            for i in 0..<4 { if self.bound.stream[i] != nil { mask |= u32(1) << u32(i) } }
+            mask &= so.pointee.slots
+        }
+        self.capturing = mask != 0
+        // Queries counting streams follow the rasterized one's number (rumi's dxbc_host_stream) from the next draw on.
+        self.raster_next = if so != nil && so.pointee.rasterized > 0 { u32(so.pointee.rasterized) } else { 0 }
+        if self.so_open != 0 && self.raster_next != self.raster_stream {
+            self.stream_breaks = pipeline_changed
+            self.dirty |= pipeline_changed
+        }
+        if mask == self.stream_mask { return }
+        self.stream_mask = mask
+        self.invalidate_pipeline(0)
+    }
+
+    // The bound declaration's entries of the slots draws capture to.
+    unsafe func bound_declaration() -> dxbc.DxbcStreamOutput? {
+        let so = self.stream_output()
+        if so == nil { return .none }
+        let all: *dxbc.DxbcStreamOutput = &so.pointee.declared
+        // Without a slot to capture to, a rasterized stream past 0 still trades numbers with it.
+        if self.stream_mask == 0 {
+            return if so.pointee.rasterized > 0 { .some(dxbc.DxbcStreamOutput(entries: all.pointee.entries, count: 0, strides: all.pointee.strides, native: all.pointee.native)) }
+                else { .none }
+        }
+        var entries = all.pointee.entries
+        var n = 0
+        for k in 0..<all.pointee.count {
+            let e = all.pointee.entries[k]
+            if self.stream_mask & (u32(1) << e.slot) == 0 { continue }
+            entries[n] = e
+            n += 1
+        }
+        return .some(dxbc.DxbcStreamOutput(entries: entries, count: n, strides: all.pointee.strides, native: all.pointee.native))
+    }
+
+    // Host Vulkan's stage `stage` of `data` laid out by `policy`, capturing the bound declaration.
+    @inline(.never)
+    unsafe func capturing_stage(_ device: *target.Device, _ data: *ShaderData, _ stage: u32, _ policy: rumi.D3DLayoutPolicy,
+        _ output: *mut *mut target.ShaderHandle) -> Bool {
+        let code = data.pointee.code.span()
+        if code.count == 0 { return false }
+        let rasterized = if stage == rumi.spirv_geometry { self.stream_output().pointee.rasterized } else { 0 }
+        guard case .ok(let laid) = rumi.d3d_layout_stage(code, stage, false, policy, core.system_allocator(),
+            stream_output: self.bound_declaration(), rasterized_stream: rasterized) else { return false }
+        return device.pointee.d3d_stream_shader(stage, consume laid, output) == 0
+    }
+
+    // Host Vulkan's vertex stage capturing a declaration of vertex shader bytecode with a target bound, into `output`; true
+    // without one, or on Metal (attach_vertex_capture).
+    @inline(.never)
+    unsafe func capturing_vertex(_ device: *target.Device, _ output: *mut *mut target.ShaderHandle) -> Bool {
+        if self.stream_mask == 0 || !self.captures_vertex() { return true }
+        return self.capturing_stage(device, raw.as_const(&self.bound.vertex.pointee.data), 1, stage_policy(1, device), output)
+    }
+
+    // A plain pipeline of a declaration of vertex shader bytecode rasterizing no stream discards rasterization.
+    @inline(.never)
+    unsafe func vertex_capture_raster(_ desc: *mut neutral.PipelineDesc) {
+        let so = self.stream_output()
+        if so != nil && so.pointee.vertex && so.pointee.rasterized < 0 { desc.pointee.cull = 4 }
+    }
+
+    // A pipeline capturing its vertex stage (a declaration of vertex shader bytecode bound): the vertex shader's
+    // bytecode laid out as SPIR-V with the declaration, as its own stage is laid out, made Metal's capture kernel pulling
+    // the pipeline's attributes and attached to `pipeline`. True without such a declaration.
+    @inline(.never)
+    unsafe func attach_vertex_capture(_ device: *target.Device, _ pipeline: *mut target.ResourceHandle, _ desc: *neutral.PipelineDesc) -> Bool {
+        let so = self.stream_output()
+        if so == nil || !so.pointee.vertex { return true }
+        // Host Vulkan's captures through its own stage (capturing_vertex).
+        if self.host_streams {
+            if self.stream_mask != 0 { pipeline.pointee.mark_captures() }
+            return true
+        }
+        let code = self.bound.vertex.pointee.data.code.span()
+        if code.count == 0 { return false }
+        var fetch = pipeline_fetch(desc)
+        guard case .ok(let laid) = rumi.d3d_layout_stage(code, 1, false, stage_policy(1, device), core.system_allocator(),
+            stream_output: .some(so.pointee.declared)) else { return false }
+        let spirv = laid.stage.code.span()
+        let dynamic = self.bound.vertex.pointee.data.handle.pointee.summary().dynamic_bindings
+        var capture: *mut target.ShaderHandle = nil
+        if device.pointee.capture_shader(&spirv[0], spirv.count, 0, dynamic, 0, raw.as_const(&fetch[0]), &capture, nil, 0) != 0 { return false }
+        let attached = device.pointee.attach_capture(pipeline, capture.pointee)
+        target.drop_box(capture)
+        return attached
+    }
+}
+
+// The attributes a pipeline's description pulls (rumi.SpirvFetch by location), as side pipelines take them.
+func pipeline_fetch(_ desc: *neutral.PipelineDesc) -> [rumi.SpirvFetch; 16] {
+    var fetch = [rumi.SpirvFetch(binding: 0, offset: 0, format: 0, stride: 0, step: 0); 16]
+    unsafe {
+        for location in 0..<16 {
+            let input = desc.pointee.inputs[location]
+            if input.components == 0 || input.binding >= 16 { continue }
+            let binding = desc.pointee.bindings[Int(input.binding)]
+            fetch[location] = rumi.SpirvFetch(binding: input.binding, offset: input.offset, format: input.format, stride: binding.stride,
+                step: binding.per_instance)
+        }
+    }
+    return fetch
+}
+
+extension ImmediateBindings {
+    // DrawAuto: as many vertices as the buffer bound at input slot 0 holds past slot 0's offset, at slot 0's stride,
+    // from the written bytes stream output keeps for it (its counter, recording.draw_from_counter). A buffer stream output
+    // never wrote, or a stride of 0, draws nothing.
+    @inline(.never)
+    public unsafe mutating func draw_auto(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ device: *target.Device,
+        _ pipelines: *mut PipelineCache, _ tables: *mut TableCache, _ cache: *mut TargetsCache) {
+        if (neutral_topology(self.topology) > 4 && !self.side_bound) || queue.pointee.lost || self.bound.vertices[0] == nil { return }
+        let source = self.bound.vertices[0].pointee.data.handle
+        let counter = source.pointee.stream_counter
+        let binding = self.vertices[0]
+        if counter == nil || binding.stride == 0 || source.pointee.mapped { return }
+        guard let viewport = self.viewport, viewport.width != 0, viewport.height != 0 else { return }
+        let targets = if self.targets != nil { self.targets } else { self.free_targets(device, cache, viewport) }
+        if targets == nil { return }
+        if queue.pointee.sealed && self.flush(queue, stream, device) != 0 { return }
+        if self.dirty & self.stream_breaks != 0 && !self.break_streams(queue, stream, device) { return }
+        if !self.start_pass(queue, stream, targets, raw.as_const(&self.target_images[0]), 9, nil, 0, draw_actions, self.formats.count, self.odd_targets) {
+            queue.pointee.lost = true
+            return
+        }
+        if self.dirty & ~(index_changed | compute_changes) != 0 {
+            if !(if self.side_bound { self.apply_side(queue, stream, device, pipelines, tables, nil, viewport) }
+                else { self.apply(queue, stream, device, pipelines, tables, nil, viewport) }) { return }
+        }
+        if self.push_words != 0 { self.push_bases(stream, 0, 0) }
+        if !queue.pointee.keep(counter) { queue.pointee.lost = true; return }
+        if self.capturing && !self.stream_session && !self.open_capture(queue, stream) { return }
+        stream.pointee.draw_from_counter(counter.pointee.packet(), 0, 1, 0, binding.offset, binding.stride)
+    }
+}

@@ -1,0 +1,703 @@
+import conversion.d3d
+import conversion.neutral
+import core
+import raw
+import vk
+import rumi
+
+const register_sets = 3
+// Set slots a pipeline layout has: Direct3D uses the first three, Vulkan all four.
+const set_slots = 4
+let descriptor_types: [u32; register_sets] = [
+    vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, vk.VK_DESCRIPTOR_TYPE_SAMPLER
+]
+
+public struct Pipeline {
+    let device: vk.VkDevice
+    let fns: *vk.TezhipHostDevice
+    var state: vk.VkPipeline
+    // One ordinary compute pipeline, never shared across unrelated PSOs. After creation only read by GetCachedBlob.
+    var cache: vk.VkPipelineCache
+    // The device's (pushing_layout).
+    var layout: vk.VkPipelineLayout
+    var sets: [vk.VkDescriptorSetLayout; set_slots]
+    // Direct3D pipelines own their set layouts; described pipelines use the device's.
+    var owns_sets: Bool = true
+    // Whether the layout declares the push-constant range frontends push to.
+    var pushes: Bool = false
+    // Whether it draws with a mesh stage (draw_mesh_tasks), which other draws do not.
+    var meshes: Bool = false
+    // Whether it launches rays (rays.yugo), as only trace_rays packets do.
+    var rays: Bool = false
+    var used_sets: u32 = 0
+    // Whether it reads the host's own descriptor heaps (heap_memory.yugo), and so has no layout.
+    var direct: Bool = false
+    // One bit per vertex buffer slot the pipeline reads; draws need all of them bound.
+    var vertex_slots: u32 = 0
+    // Whether its draws take viewport and scissor 0 for an index past those set (PipelineDesc.viewports
+    // neutral.viewports_repeat): replay sets the rest as copies of the first.
+    var repeats: Bool = false
+    // Whether commands set its viewports' and scissors' counts (PipelineDesc.viewports 0): replay
+    // sets them with vkCmdSetViewportWithCountEXT and vkCmdSetScissorWithCountEXT.
+    var counted: Bool = false
+    // Whether its viewport is its own (PipelineDesc.fixed_viewport): binding it leaves the command buffer's unset.
+    var fixed: Bool = false
+    // Whether its last stage before the rasterizer captures stream output (mark_captures): the draws of a session begin
+    // transform feedback with such a pipeline bound (capture.yugo).
+    var captures: Bool = false
+    // What makes copies of it with viewports of their own (viewport_copies.yugo); nil where none are made.
+    var recipe: *mut Recipe
+
+    deinit {
+        unsafe {
+            if self.recipe != nil { drop_object(self.recipe) }
+            if self.state != nil { self.fns.pointee.vkDestroyPipeline(self.device, self.state, nil) }
+            if self.cache != nil { self.fns.pointee.vkDestroyPipelineCache(self.device, self.cache, nil) }
+            if self.owns_sets {
+                for i in 0..<set_slots {
+                    if self.sets[i] != nil { self.fns.pointee.vkDestroyDescriptorSetLayout(self.device, self.sets[i], nil) }
+                }
+            }
+        }
+    }
+}
+
+// Sets are allocated before any pipeline sees them, so every set layout names every
+// stage; a pipeline layout is then compatible with each set whichever stages read it.
+let set_stages: u32 = vk.VK_SHADER_STAGE_VERTEX_BIT | vk.VK_SHADER_STAGE_FRAGMENT_BIT | vk.VK_SHADER_STAGE_COMPUTE_BIT
+
+const pass_kinds = 6
+const pass_table = 24
+// The color formats' VkFormats, in color slot order (conversion.neutral.color_slot).
+let slot_formats: [u32; 4] = [vk.VK_FORMAT_R8G8B8A8_UNORM, vk.VK_FORMAT_R8G8B8A8_SRGB, vk.VK_FORMAT_B8G8R8A8_UNORM,
+    vk.VK_FORMAT_B8G8R8A8_SRGB]
+let load_ops: [u32; 3] = [vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE, vk.VK_ATTACHMENT_LOAD_OP_LOAD, vk.VK_ATTACHMENT_LOAD_OP_CLEAR]
+let store_ops: [u32; 2] = [vk.VK_ATTACHMENT_STORE_OP_DONT_CARE, vk.VK_ATTACHMENT_STORE_OP_STORE]
+// The load-and-store pass that framebuffers and pipelines are created against.
+const compatible_pass = 3
+
+func pass_index(_ load: u32, _ store: u32) -> Int? {
+    return if load < 3 && store < 2 { .some(Int(load) * 2 + Int(store)) } else { .none }
+}
+
+unsafe func make_render_pass(_ fns: *vk.TezhipHostDevice, _ device: vk.VkDevice, _ format: u32, _ load: u32,
+    _ store: u32) -> vk.VkRenderPass {
+    let color = vk.VkAttachmentDescription(flags: 0, format: format,
+        samples: vk.VK_SAMPLE_COUNT_1_BIT, loadOp: load, storeOp: store,
+        stencilLoadOp: vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE, stencilStoreOp: vk.VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        initialLayout: vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, finalLayout: vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+    let target = vk.VkAttachmentReference(attachment: 0, layout: vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+    var subpass = zero<vk.VkSubpassDescription>()
+    subpass.pipelineBindPoint = vk.VK_PIPELINE_BIND_POINT_GRAPHICS
+    subpass.colorAttachmentCount = 1
+    subpass.pColorAttachments = &target
+    var info = zero<vk.VkRenderPassCreateInfo>()
+    info.sType = vk.VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO
+    info.attachmentCount = 1
+    info.pAttachments = &color
+    info.subpassCount = 1
+    info.pSubpasses = raw.as_const(&subpass)
+    var pass: vk.VkRenderPass = nil
+    if fns.pointee.vkCreateRenderPass(device, raw.as_const(&info), nil, &pass) != vk.VK_SUCCESS { return nil }
+    return pass
+}
+
+// A pass's attachment formats: `count` color slots, each a color format or 0 for an
+// unused slot, and a depth format (124, 126 or 130) or 0 for none.
+public struct PassFormats {
+    public var colors: [u32; neutral.color_targets]
+    public var count: u32
+    public var depth: u32
+    // The attachments' samples, and the color slots that resolve into single-sampled
+    // attachments after the depth attachment (bit n for slot n).
+    public var samples: u32 = 1
+    public var resolves: u32 = 0
+    // A multiview subpass's view mask, 0 for none (the host's own multiview).
+    public var views: u32 = 0
+    // How the depth attachment resolves into a single-sampled one after the color resolves
+    // (neutral.resolve_depth_modes), 0 for no depth resolve; bit 16 when the resolve
+    // attachment is D32 of a D32S8 depth attachment, its depth alone.
+    public var depth_resolve: u32 = 0
+    // The depth attachment's aspects the pass only reads (neutral.Attachments.read_only), which picks its layout.
+    public var read_only: u32 = 0
+}
+
+// A depth attachment's layout, its pass only reading `read_only`'s aspects.
+func depth_layout(_ format: u32, _ read_only: u32) -> u32 {
+    let stencil = neutral.has_stencil(format)
+    if read_only & 1 != 0 && (read_only & 2 != 0 || !stencil) { return vk.VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL }
+    if read_only & 1 != 0 { return vk.VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL }
+    if read_only & 2 != 0 && stencil { return vk.VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL }
+    return vk.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+}
+
+// A depth resolve's modes in 4 bits: depth's (0 none, 1 sample zero, 2 min, 3 max), then
+// stencil's (sample zero), then whether it is the depth alone; none for modes the host
+// passes are not made with.
+func depth_resolve_code(_ modes: u32) -> u64? {
+    let depth = modes & 0xff
+    let stencil = (modes >> 8) & 0xff
+    if !neutral.depth_resolve_supported(depth) || !neutral.stencil_resolve_supported(stencil) || modes >> 17 != 0 { return .none }
+    let code: u64 = if depth == neutral.resolve_min { 2 } else if depth == neutral.resolve_max { 3 } else { u64(depth) }
+    return .some(code | (u64(stencil) << 2) | (u64(modes >> 16) << 3))
+}
+
+// Packet actions (load: 0 don't care, 1 load, 2 clear; store: 0 don't care, 1 store) for
+// each color slot, and for depth and stencil (stencil's only with a stencil format).
+public struct PassActions {
+    public var loads: [u32; neutral.color_targets]
+    public var stores: [u32; neutral.color_targets]
+    public var depth_load: u32
+    public var depth_store: u32
+    public var stencil_load: u32
+    public var stencil_store: u32
+}
+
+// Every action loading and storing, as a pass compatible with all others of its formats.
+public func loading_actions() -> PassActions {
+    return PassActions(loads: [1; neutral.color_targets], stores: [1; neutral.color_targets], depth_load: 1, depth_store: 1,
+        stencil_load: 1, stencil_store: 1)
+}
+
+// Passes other than the prebuilt ones: each distinct PassFormats (as formats_key with
+// its color count above bit 56) gets a family number, and a pass is keyed by its family
+// above bit 32 and its actions below (3 bits per color slot, then depth's and stencil's, then its read-only aspects).
+struct PassCache {
+    var families: core.HashMap<u64, u32>
+    var passes: core.HashMap<u64, vk.VkRenderPass>
+}
+
+// The slot of a depth-only pass, which has no color attachment, and of an image whose
+// color format is not one of the four with prebuilt passes.
+let no_color_slot: Int = 4
+let extended_slot: u32 = 5
+
+// The render pass for `formats` with `actions`, created on first use and kept for the
+// device's life. Its attachments are the used color slots in order, then the depth one;
+// passes differing only in actions are compatible.
+unsafe func attachment_pass(_ target: *mut Device, _ formats: borrowing PassFormats, _ actions: borrowing PassActions) -> vk.VkRenderPass {
+    if formats.count > u32(neutral.color_targets) { return nil }
+    var used = 0
+    var ops: u32 = 0
+    for i in 0..<Int(formats.count) {
+        let format = formats.colors[i]
+        if format == 0 { continue }
+        if !neutral.is_color(format) || actions.loads[i] > 2 || actions.stores[i] > 1 { return nil }
+        ops |= (actions.loads[i] | (actions.stores[i] << 2)) << u32(3 * i)
+        used += 1
+    }
+    let depth = formats.depth
+    let stencil = neutral.has_stencil(depth)
+    if (depth != 0 && neutral.depth_slot(depth) == .none) || actions.depth_load > 2 ||
+        actions.depth_store > 1 || actions.stencil_load > 2 || actions.stencil_store > 1 { return nil }
+    if depth != 0 {
+        ops |= (actions.depth_load << 24) | (actions.depth_store << 26)
+        if stencil { ops |= (actions.stencil_load << 27) | (actions.stencil_store << 29) }
+        ops |= (formats.read_only & 3) << 30
+    }
+    let family_key = neutral.formats_key(formats.colors, depth, formats.samples) | (u64(formats.resolves & 0xff) << 52) |
+        (u64(formats.count) << 60)
+    let cache = core.lock_mutex(target.pointee.pass_cache)
+    var family: u32 = 0
+    if let found = cache.pointee.families.get_mut(family_key) { family = found.pointee }
+    else {
+        family = u32(cache.pointee.families.count())
+        if case .err(_) = cache.pointee.families.try_insert(family_key, family) { return nil }
+    }
+    // A pass's key: its family, depth resolve (4 bits) and view mask above bit 32 (families
+    // stay below 2^20), its actions below.
+    guard let resolve_code = depth_resolve_code(formats.depth_resolve) else { return nil }
+    if family >= (u32(1) << 20) || formats.views > 0xff || (resolve_code != 0 && depth == 0) { return nil }
+    let key = ((u64(family) | (resolve_code << 20) | (u64(formats.views) << 24)) << 32) | u64(ops)
+    if let found = cache.pointee.passes.get_mut(key) { return found.pointee }
+    if resolve_code != 0 {
+        let made = resolving_pass(target, formats, actions)
+        if made == nil { return nil }
+        if case .err(_) = cache.pointee.passes.try_insert(key, made) {
+            target.pointee.fns.vkDestroyRenderPass(target.pointee.handle, made, nil)
+            return nil
+        }
+        return made
+    }
+    var attachments: [vk.VkAttachmentDescription; 17] = [zero<vk.VkAttachmentDescription>(); 17]
+    var references: [vk.VkAttachmentReference; neutral.color_targets] = [vk.VkAttachmentReference(attachment: vk.VK_ATTACHMENT_UNUSED, layout: vk.VK_IMAGE_LAYOUT_UNDEFINED); neutral.color_targets]
+    var count: u32 = 0
+    for i in 0..<Int(formats.count) {
+        if formats.colors[i] == 0 { continue }
+        attachments[Int(count)] = vk.VkAttachmentDescription(flags: 0, format: formats.colors[i], samples: formats.samples,
+            loadOp: load_ops[Int(actions.loads[i])], storeOp: store_ops[Int(actions.stores[i])],
+            stencilLoadOp: vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE, stencilStoreOp: vk.VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            initialLayout: vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, finalLayout: vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+        references[i] = vk.VkAttachmentReference(attachment: count, layout: vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+        count += 1
+    }
+    let depth_held = depth_layout(depth, formats.read_only)
+    let depth_reference = vk.VkAttachmentReference(attachment: count, layout: depth_held)
+    if depth != 0 {
+        attachments[Int(count)] = vk.VkAttachmentDescription(flags: 0, format: depth, samples: formats.samples,
+            loadOp: load_ops[Int(actions.depth_load)], storeOp: store_ops[Int(actions.depth_store)],
+            stencilLoadOp: load_ops[Int(if stencil { actions.stencil_load } else { 0 })],
+            stencilStoreOp: store_ops[Int(if stencil { actions.stencil_store } else { 0 })],
+            initialLayout: depth_held, finalLayout: depth_held)
+        count += 1
+    }
+    // Resolve attachments follow depth: single-sampled, of their slot's format, each written
+    // whole when the pass ends.
+    var resolve_references: [vk.VkAttachmentReference; neutral.color_targets] = [vk.VkAttachmentReference(attachment: vk.VK_ATTACHMENT_UNUSED, layout: vk.VK_IMAGE_LAYOUT_UNDEFINED); neutral.color_targets]
+    for i in 0..<Int(formats.count) {
+        if formats.resolves & (u32(1) << u32(i)) == 0 || formats.colors[i] == 0 { continue }
+        attachments[Int(count)] = vk.VkAttachmentDescription(flags: 0, format: formats.colors[i], samples: vk.VK_SAMPLE_COUNT_1_BIT,
+            loadOp: vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE, storeOp: vk.VK_ATTACHMENT_STORE_OP_STORE,
+            stencilLoadOp: vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE, stencilStoreOp: vk.VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            initialLayout: vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, finalLayout: vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+        resolve_references[i] = vk.VkAttachmentReference(attachment: count, layout: vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+        count += 1
+    }
+    var subpass = zero<vk.VkSubpassDescription>()
+    subpass.pipelineBindPoint = vk.VK_PIPELINE_BIND_POINT_GRAPHICS
+    subpass.colorAttachmentCount = formats.count
+    if formats.count != 0 { subpass.pColorAttachments = raw.as_const(&references[0]) }
+    if formats.resolves != 0 { subpass.pResolveAttachments = raw.as_const(&resolve_references[0]) }
+    if depth != 0 { subpass.pDepthStencilAttachment = &depth_reference }
+    var info = zero<vk.VkRenderPassCreateInfo>()
+    info.sType = vk.VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO
+    info.attachmentCount = count
+    info.pAttachments = raw.as_const(&attachments[0])
+    info.subpassCount = 1
+    info.pSubpasses = raw.as_const(&subpass)
+    // A multiview subpass renders view v into layer v of each attachment's view.
+    var multiview = zero<vk.VkRenderPassMultiviewCreateInfo>()
+    multiview.sType = vk.VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO
+    multiview.subpassCount = 1
+    multiview.pViewMasks = &formats.views
+    if formats.views != 0 { info.pNext = raw.as_const(raw.erase(&multiview)) }
+    var pass: vk.VkRenderPass = nil
+    if target.pointee.fns.vkCreateRenderPass(target.pointee.handle, raw.as_const(&info), nil, &pass) != vk.VK_SUCCESS { return nil }
+    if case .err(_) = cache.pointee.passes.try_insert(key, pass) {
+        target.pointee.fns.vkDestroyRenderPass(target.pointee.handle, pass, nil)
+        return nil
+    }
+    return pass
+}
+
+// A pass of `formats` with `actions` that resolves its depth attachment too, from the
+// extensible structures (VK_KHR_depth_stencil_resolve): attachments as attachment_pass
+// orders them, then the depth resolve. Nil when the host has none.
+@cold
+@inline(.never)
+unsafe func resolving_pass(_ target: *mut Device, _ formats: borrowing PassFormats, _ actions: borrowing PassActions) -> vk.VkRenderPass {
+    guard case .some(let commands) = target.pointee.renderpass2 else { return nil }
+    let depth = formats.depth
+    let stencil = neutral.has_stencil(depth)
+    let unused = vk.VkAttachmentReference2(sType: vk.VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, pNext: nil,
+        attachment: vk.VK_ATTACHMENT_UNUSED, layout: vk.VK_IMAGE_LAYOUT_UNDEFINED, aspectMask: 0)
+    var attachments: [vk.VkAttachmentDescription2; 18] = [zero<vk.VkAttachmentDescription2>(); 18]
+    var references: [vk.VkAttachmentReference2; neutral.color_targets] = [unused; neutral.color_targets]
+    var resolve_references: [vk.VkAttachmentReference2; neutral.color_targets] = [unused; neutral.color_targets]
+    var count: u32 = 0
+    for i in 0..<Int(formats.count) {
+        if formats.colors[i] == 0 { continue }
+        attachments[Int(count)] = attachment2(formats.colors[i], formats.samples, load_ops[Int(actions.loads[i])],
+            store_ops[Int(actions.stores[i])], vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE, vk.VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+        references[i] = reference2(count, vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, vk.VK_IMAGE_ASPECT_COLOR_BIT)
+        count += 1
+    }
+    let resolve_layout = vk.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+    let depth_aspects = vk.VK_IMAGE_ASPECT_DEPTH_BIT | (if stencil { vk.VK_IMAGE_ASPECT_STENCIL_BIT } else { 0 })
+    let depth_reference = reference2(count, resolve_layout, depth_aspects)
+    attachments[Int(count)] = attachment2(depth, formats.samples, load_ops[Int(actions.depth_load)], store_ops[Int(actions.depth_store)],
+        load_ops[Int(if stencil { actions.stencil_load } else { 0 })], store_ops[Int(if stencil { actions.stencil_store } else { 0 })],
+        resolve_layout)
+    count += 1
+    for i in 0..<Int(formats.count) {
+        if formats.resolves & (u32(1) << u32(i)) == 0 || formats.colors[i] == 0 { continue }
+        attachments[Int(count)] = attachment2(formats.colors[i], vk.VK_SAMPLE_COUNT_1_BIT, vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            vk.VK_ATTACHMENT_STORE_OP_STORE, vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE, vk.VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+        resolve_references[i] = reference2(count, vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, vk.VK_IMAGE_ASPECT_COLOR_BIT)
+        count += 1
+    }
+    // The depth resolve: the aspects it resolves are stored, the others left as they were; a
+    // D32 resolve of a D32S8 attachment has its depth alone.
+    let depth_mode = formats.depth_resolve & 0xff
+    let stencil_mode = (formats.depth_resolve >> 8) & 0xff
+    let depth_only = formats.depth_resolve >> 16 != 0
+    let resolve_stencil = stencil && !depth_only
+    attachments[Int(count)] = attachment2(if depth_only { neutral.format_d32 } else { depth }, vk.VK_SAMPLE_COUNT_1_BIT,
+        if depth_mode != 0 { vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE } else { vk.VK_ATTACHMENT_LOAD_OP_LOAD },
+        vk.VK_ATTACHMENT_STORE_OP_STORE,
+        if resolve_stencil && stencil_mode == 0 { vk.VK_ATTACHMENT_LOAD_OP_LOAD } else { vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE },
+        if resolve_stencil { vk.VK_ATTACHMENT_STORE_OP_STORE } else { vk.VK_ATTACHMENT_STORE_OP_DONT_CARE }, resolve_layout)
+    let resolve_reference = reference2(count, resolve_layout,
+        vk.VK_IMAGE_ASPECT_DEPTH_BIT | (if resolve_stencil { vk.VK_IMAGE_ASPECT_STENCIL_BIT } else { 0 }))
+    count += 1
+    var depth_resolve = zero<vk.VkSubpassDescriptionDepthStencilResolve>()
+    depth_resolve.sType = vk.VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE
+    depth_resolve.depthResolveMode = depth_mode
+    depth_resolve.stencilResolveMode = stencil_mode
+    depth_resolve.pDepthStencilResolveAttachment = &resolve_reference
+    var subpass = zero<vk.VkSubpassDescription2>()
+    subpass.sType = vk.VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2
+    subpass.pNext = raw.as_const(raw.erase(&depth_resolve))
+    subpass.pipelineBindPoint = vk.VK_PIPELINE_BIND_POINT_GRAPHICS
+    subpass.viewMask = formats.views
+    subpass.colorAttachmentCount = formats.count
+    if formats.count != 0 { subpass.pColorAttachments = raw.as_const(&references[0]) }
+    if formats.resolves != 0 { subpass.pResolveAttachments = raw.as_const(&resolve_references[0]) }
+    subpass.pDepthStencilAttachment = &depth_reference
+    var info = zero<vk.VkRenderPassCreateInfo2>()
+    info.sType = vk.VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2
+    info.attachmentCount = count
+    info.pAttachments = raw.as_const(&attachments[0])
+    info.subpassCount = 1
+    info.pSubpasses = raw.as_const(&subpass)
+    var pass: vk.VkRenderPass = nil
+    if commands.vkCreateRenderPass2KHR(target.pointee.handle, raw.as_const(&info), nil, &pass) != vk.VK_SUCCESS { return nil }
+    return pass
+}
+
+func attachment2(_ format: u32, _ samples: u32, _ load: u32, _ store: u32, _ stencil_load: u32, _ stencil_store: u32,
+    _ layout: u32) -> vk.VkAttachmentDescription2 {
+    return vk.VkAttachmentDescription2(sType: vk.VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2, pNext: nil, flags: 0, format: format,
+        samples: samples, loadOp: load, storeOp: store, stencilLoadOp: stencil_load, stencilStoreOp: stencil_store,
+        initialLayout: layout, finalLayout: layout)
+}
+
+func reference2(_ attachment: u32, _ layout: u32, _ aspects: u32) -> vk.VkAttachmentReference2 {
+    return vk.VkAttachmentReference2(sType: vk.VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, pNext: nil, attachment: attachment,
+        layout: layout, aspectMask: aspects)
+}
+
+// The pass for one color format (0 for none) and a depth format (0 for none), either but
+// not both 0, with the given actions.
+unsafe func format_pass(_ target: *mut Device, _ color_format: u32, _ depth: u32, _ load: u32, _ store: u32, _ depth_load: u32,
+    _ depth_store: u32, _ stencil_load: u32, _ stencil_store: u32) -> vk.VkRenderPass {
+    var formats = PassFormats(colors: [0; neutral.color_targets], count: if color_format != 0 { 1 } else { 0 }, depth: depth)
+    formats.colors[0] = color_format
+    var actions = PassActions(loads: [0; neutral.color_targets], stores: [0; neutral.color_targets], depth_load: depth_load,
+        depth_store: depth_store, stencil_load: stencil_load, stencil_store: stencil_store)
+    actions.loads[0] = load
+    actions.stores[0] = store
+    return attachment_pass(target, formats, actions)
+}
+
+// The color format of a color slot (no_color_slot for none).
+func slot_format(_ slot: Int) -> u32 { return if slot < neutral.color_formats { slot_formats[slot] } else { 0 } }
+
+unsafe func stage(_ shader: vk.VkShaderModule, _ role: u32) -> vk.VkPipelineShaderStageCreateInfo {
+    return vk.VkPipelineShaderStageCreateInfo(sType: vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        pNext: nil, flags: 0, stage: role, module_c: shader, pName: c_name("main"), pSpecializationInfo: nil)
+}
+
+// What a pipeline that generated commands run with chains (generated.yugo).
+let bindable: u64 = 0x40_0000_0000   // VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT
+// What a pipeline that reads the host's own descriptor heaps does (heap_memory.yugo).
+let reading_heaps: u64 = 0x10_0000_0000   // VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT
+
+// Creation flags past the first 32, which stand in for the structure's own.
+func wide_flags(_ flags: u64) -> vk.VkPipelineCreateFlags2CreateInfo {
+    return vk.VkPipelineCreateFlags2CreateInfo(sType: vk.VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO, pNext: nil, flags: UInt(flags))
+}
+
+// Creates the pipeline state against the compatible pass, with dynamic viewport and
+// scissor, once the pipeline's layout exists.
+unsafe func build_state(_ target: *mut Device, _ pipeline: inout Pipeline, _ vertex: vk.VkShaderModule,
+    _ fragment: vk.VkShaderModule, _ slots: ReadSpan<vk.VkVertexInputBindingDescription>,
+    _ elements: ReadSpan<vk.VkVertexInputAttributeDescription>, _ write_mask: u32, _ cull: u32,
+    _ counter_clockwise: Bool, _ pass: vk.VkRenderPass, _ desc: *neutral.PipelineDesc, _ control: vk.VkShaderModule,
+    _ evaluation: vk.VkShaderModule, _ geometry: vk.VkShaderModule, _ task: vk.VkShaderModule) -> Bool {
+    let device = target.pointee.handle
+    let fns = raw.as_const(&target.pointee.fns)
+    // The vertex stage, the fragment stage (a depth-only pipeline may have none), and the
+    // tessellation stages, where the device enabled them, for patches of desc.tessellation[0]
+    // control points, the domain's origin lower left with bit 31 of desc.tessellation[2] (which
+    // needs maintenance2, enabled with renderpass2).
+    var stages = [stage(vertex, vk.VK_SHADER_STAGE_VERTEX_BIT), stage(fragment, vk.VK_SHADER_STAGE_FRAGMENT_BIT),
+        stage(control, vk.VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT), stage(evaluation, vk.VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT),
+        stage(geometry, vk.VK_SHADER_STAGE_GEOMETRY_BIT)]
+    // A pipeline rasterizing nothing (cull 4) takes no fragment stage.
+    let discards = desc != nil && desc.pointee.cull == 4 && desc.pointee.dynamic_states & (neutral.dynamic_cull | neutral.dynamic_rasterizer_discard) == 0
+    var stage_count: u32 = if fragment != nil && !discards { 2 } else { 1 }
+    var origin = zero<vk.VkPipelineTessellationDomainOriginStateCreateInfo>()
+    origin.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_DOMAIN_ORIGIN_STATE_CREATE_INFO
+    origin.domainOrigin = vk.VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT
+    var ts = zero<vk.VkPipelineTessellationStateCreateInfo>()
+    ts.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO
+    if control != nil || evaluation != nil {
+        if control == nil || evaluation == nil || desc == nil || !target.pointee.tessellation { return false }
+        stages[Int(stage_count)] = stage(control, vk.VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)
+        stages[Int(stage_count) + 1] = stage(evaluation, vk.VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
+        stage_count += 2
+        ts.patchControlPoints = desc.pointee.tessellation[0]
+        if desc.pointee.tessellation[2] & 0x8000_0000 != 0 {
+            if case .none = target.pointee.renderpass2 { return false }
+            ts.pNext = raw.as_const(raw.erase(&origin))
+        }
+    }
+    if geometry != nil {
+        if !target.pointee.geometry { return false }
+        stages[Int(stage_count)] = stage(geometry, vk.VK_SHADER_STAGE_GEOMETRY_BIT)
+        stage_count += 1
+    }
+    // A mesh pipeline (PipelineDesc.mesh): `vertex` is its mesh stage, `task` its task stage or nil.
+    let meshing = desc != nil && desc.pointee.mesh[0] != 0
+    if meshing {
+        if case .none = target.pointee.meshes { return false }
+        if control != nil || geometry != nil { return false }
+        stages[0] = stage(vertex, vk.VK_SHADER_STAGE_MESH_BIT_EXT)
+        if task != nil {
+            stages[Int(stage_count)] = stage(task, vk.VK_SHADER_STAGE_TASK_BIT_EXT)
+            stage_count += 1
+        }
+    } else if task != nil { return false }
+    pipeline.meshes = meshing
+    var vi = zero<vk.VkPipelineVertexInputStateCreateInfo>()
+    vi.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO
+    vi.vertexBindingDescriptionCount = u32(slots.count)
+    vi.vertexAttributeDescriptionCount = u32(elements.count)
+    if slots.count != 0 { vi.pVertexBindingDescriptions = &slots[0] }
+    if elements.count != 0 { vi.pVertexAttributeDescriptions = &elements[0] }
+    // Instance divisors other than 1 (neutral.step_divisor), which only a device with the host's
+    // divisors (Device.divisors) is given.
+    let no_divisor = zero<vk.VkVertexInputBindingDivisorDescriptionKHR>()
+    var divided: [vk.VkVertexInputBindingDivisorDescriptionKHR; neutral.vertex_bindings] = [no_divisor; neutral.vertex_bindings]
+    var divided_count: u32 = 0
+    if desc != nil {
+        for b in 0..<neutral.vertex_bindings {
+            let step = desc.pointee.bindings[b].per_instance
+            if !neutral.binding_used(desc.pointee.bindings[b]) || !neutral.steps_by_instance(step) || neutral.step_divisor(step) == 1 { continue }
+            divided[Int(divided_count)] = vk.VkVertexInputBindingDivisorDescriptionKHR(binding: u32(b), divisor: neutral.step_divisor(step))
+            divided_count += 1
+        }
+    }
+    var divisor_state = zero<vk.VkPipelineVertexInputDivisorStateCreateInfoKHR>()
+    divisor_state.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_KHR
+    divisor_state.vertexBindingDivisorCount = divided_count
+    divisor_state.pVertexBindingDivisors = raw.as_const(&divided[0])
+    if divided_count != 0 {
+        if !target.pointee.divisors { return false }
+        vi.pNext = raw.as_const(raw.erase(&divisor_state))
+    }
+
+    var ia = zero<vk.VkPipelineInputAssemblyStateCreateInfo>()
+    ia.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO
+    ia.topology = if desc != nil { desc.pointee.topology } else { vk.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST }
+    ia.primitiveRestartEnable = if desc != nil { desc.pointee.primitive_restart } else { 0 }
+    var vp = zero<vk.VkPipelineViewportStateCreateInfo>()
+    vp.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO
+    // The pipeline's viewports and scissors, or none with their counts dynamic (PipelineDesc.viewports 0).
+    let repeats = desc != nil && desc.pointee.viewports == neutral.viewports_repeat
+    let counted = repeats || desc != nil && desc.pointee.viewports == 0
+    let views: u32 = if desc == nil || counted { 1 } else { desc.pointee.viewports }
+    // A pipeline whose clip z is [-w, w] (PipelineDesc.clip_half), which the device enabled (Offers.depth_clip_control).
+    var clip = zero<vk.VkPipelineViewportDepthClipControlCreateInfoEXT>()
+    clip.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT
+    clip.negativeOneToOne = 1
+    if desc != nil && desc.pointee.clip_half != 0 { vp.pNext = raw.as_const(raw.erase(&clip)) }
+    let own = desc != nil && desc.pointee.fixed_viewport != 0 && views == 1 && !counted
+    var fixed = zero<vk.VkViewport>()
+    if own {
+        let v = desc.pointee.viewport
+        fixed = vk.VkViewport(x: v[0], y: v[1], width: v[2], height: v[3], minDepth: v[4], maxDepth: v[5])
+        vp.pViewports = raw.as_const(&fixed)
+        pipeline.fixed = true
+    }
+    vp.viewportCount = if counted { 0 } else { views }
+    vp.scissorCount = if counted { 0 } else { views }
+    if counted {
+        if case .none = target.pointee.extended_dynamic { return false }
+        pipeline.counted = true
+        pipeline.repeats = repeats
+    }
+    var bias_units = zero<vk.VkDepthBiasRepresentationInfoEXT>()
+    bias_units.sType = vk.VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT
+    var rs = zero<vk.VkPipelineRasterizationStateCreateInfo>()
+    rs.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO
+    rs.lineWidth = 1
+    rs.polygonMode = if desc != nil && desc.pointee.polygon_mode != 0 { vk.VK_POLYGON_MODE_LINE } else { vk.VK_POLYGON_MODE_FILL }
+    if desc != nil {
+        let d = desc.pointee
+        rs.depthClampEnable = d.depth_clamp
+        rs.depthBiasEnable = if d.depth_bias != 0 { 1 } else { 0 }
+        rs.depthBiasConstantFactor = d.depth_bias_factors[0]
+        rs.depthBiasClamp = d.depth_bias_factors[1]
+        rs.depthBiasSlopeFactor = d.depth_bias_factors[2]
+        // An unsigned format's steps: a factor in depth itself, or the unsigned format's least step as the host counts it.
+        if d.depth_bias == neutral.depth_bias_unorm && target.pointee.bias_units != 0 {
+            let depths = target.pointee.bias_units == vk.VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT
+            bias_units.depthBiasRepresentation = target.pointee.bias_units
+            bias_units.depthBiasExact = if target.pointee.bias_exact { 1 } else { 0 }
+            let step: f32 = if d.depth_format == neutral.format_d16 { 1.0 / 65536.0 } else { 1.0 / 16777216.0 }
+            if depths { rs.depthBiasConstantFactor = d.depth_bias_factors[0] * step }
+            rs.pNext = raw.as_const(raw.erase(&bias_units))
+        }
+    }
+    rs.frontFace = if counter_clockwise { vk.VK_FRONT_FACE_COUNTER_CLOCKWISE } else { vk.VK_FRONT_FACE_CLOCKWISE }
+    rs.cullMode = switch cull {
+        case 1: vk.VK_CULL_MODE_FRONT_BIT
+        case 2: vk.VK_CULL_MODE_BACK_BIT
+        case 3: vk.VK_CULL_MODE_FRONT_AND_BACK
+        default: vk.VK_CULL_MODE_NONE
+    }
+    rs.rasterizerDiscardEnable = if cull == 4 { 1 } else { 0 }
+    var overestimated = zero<vk.VkPipelineRasterizationConservativeStateCreateInfoEXT>()
+    overestimated.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT
+    overestimated.conservativeRasterizationMode = vk.VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT
+    if desc != nil && desc.pointee.conservative != 0 {
+        overestimated.pNext = rs.pNext
+        rs.pNext = raw.as_const(raw.erase(&overestimated))
+    }
+    // Single-sampled lines by OpenGL's and Direct3D's rule (Device.diamond_lines), which sample shading and alpha's coverage exclude.
+    var lines = zero<vk.VkPipelineRasterizationLineStateCreateInfoEXT>()
+    if desc != nil && target.pointee.diamond_lines && desc.pointee.samples <= 1 && desc.pointee.raster_samples <= 1 &&
+        desc.pointee.alpha_to_coverage == 0 && desc.pointee.alpha_to_one == 0 && desc.pointee.min_sample_shading == 0 && desc.pointee.conservative == 0 {
+        lines.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT
+        lines.lineRasterizationMode = vk.VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT
+        lines.pNext = rs.pNext
+        rs.pNext = raw.as_const(raw.erase(&lines))
+    }
+    if desc != nil && (desc.pointee.conservative != 0 && target.pointee.traits.conservative == 0 ||
+        desc.pointee.raster_samples != 0 && !target.pointee.traits.forced || desc.pointee.logic != 0 && !target.pointee.traits.logic) { return false }
+    var ms = zero<vk.VkPipelineMultisampleStateCreateInfo>()
+    ms.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO
+    // The static sample mask, where it clears a sample (it outlives the create call below).
+    var sample_mask: u32 = if desc != nil { desc.pointee.sample_mask } else { 0xffff_ffff }
+    if sample_mask != 0xffff_ffff { ms.pSampleMask = raw.as_const(&sample_mask) }
+    ms.rasterizationSamples = if desc == nil { vk.VK_SAMPLE_COUNT_1_BIT } else if desc.pointee.raster_samples != 0 { desc.pointee.raster_samples }
+        else { desc.pointee.samples }
+    if desc != nil {
+        ms.alphaToCoverageEnable = desc.pointee.alpha_to_coverage
+        ms.alphaToOneEnable = desc.pointee.alpha_to_one
+        ms.sampleShadingEnable = if desc.pointee.min_sample_shading != 0 { u32(1) } else { u32(0) }
+        ms.minSampleShading = core.f32_from_bits(desc.pointee.min_sample_shading)
+    }
+    // One attachment with `write_mask` (D3D's), or the description's color slots, which a
+    // depth-only pipeline has none of.
+    var blends: [vk.VkPipelineColorBlendAttachmentState; neutral.color_targets] = [zero<vk.VkPipelineColorBlendAttachmentState>(); neutral.color_targets]
+    blends[0].colorWriteMask = write_mask
+    var cb = zero<vk.VkPipelineColorBlendStateCreateInfo>()
+    cb.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO
+    cb.attachmentCount = if desc != nil { desc.pointee.color_count } else { 1 }
+    var ds = zero<vk.VkPipelineDepthStencilStateCreateInfo>()
+    ds.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO
+    if desc != nil {
+        let d = desc.pointee
+        if d.color_count > u32(neutral.color_targets) { return false }
+        for i in 0..<Int(d.color_count) {
+            let c = d.colors[i]
+            blends[i] = zero<vk.VkPipelineColorBlendAttachmentState>()
+            if c.format == 0 { continue }
+            blends[i].colorWriteMask = c.mask
+            if c.blend != 0 {
+                blends[i].blendEnable = 1
+                blends[i].srcColorBlendFactor = c.blend_color[0]
+                blends[i].dstColorBlendFactor = c.blend_color[1]
+                blends[i].colorBlendOp = c.blend_color[2]
+                blends[i].srcAlphaBlendFactor = c.blend_alpha[0]
+                blends[i].dstAlphaBlendFactor = c.blend_alpha[1]
+                blends[i].alphaBlendOp = c.blend_alpha[2]
+            }
+        }
+        cb.blendConstants = d.blend_constants
+        if d.logic != 0 { cb.logicOpEnable = 1; cb.logicOp = d.logic - 1 }
+        ds.depthTestEnable = d.depth_test
+        ds.depthWriteEnable = d.depth_write
+        ds.depthCompareOp = d.depth_compare
+        ds.stencilTestEnable = d.stencil_test
+        for f in 0..<2 {
+            let s = d.stencil[f]
+            let face = vk.VkStencilOpState(failOp: s.fail, passOp: s.pass, depthFailOp: s.depth_fail, compareOp: s.compare,
+                compareMask: s.compare_mask, writeMask: s.write_mask, reference: s.reference)
+            if f == 0 { ds.front = face } else { ds.back = face }
+        }
+        ds.maxDepthBounds = 1
+        ds.depthBoundsTestEnable = if d.dynamic_states & neutral.dynamic_depth_bounds != 0 { 1 } else { 0 }
+    }
+    cb.pAttachments = raw.as_const(&blends[0])
+    // Viewport (but one of its own) and scissor always, and the state the description leaves to packets: at most 20 (2, then depth bias, blend
+    // constants, depth bounds and the 3 stencil values, extended dynamic state's 9 and extended dynamic state 2's 3).
+    var dynamic: [u32; 20] = [vk.VK_DYNAMIC_STATE_VIEWPORT, vk.VK_DYNAMIC_STATE_SCISSOR, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if counted {
+        dynamic[0] = vk.VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT_EXT
+        dynamic[1] = vk.VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT_EXT
+    }
+    var dynamic_count: u32 = 2
+    // A viewport of its own leaves the scissor alone dynamic.
+    if own {
+        dynamic[0] = vk.VK_DYNAMIC_STATE_SCISSOR
+        dynamic_count = 1
+    }
+    let packets = if desc != nil { desc.pointee.dynamic_states } else { 0 }
+    if packets & neutral.dynamic_depth_bias != 0 {
+        dynamic[Int(dynamic_count)] = vk.VK_DYNAMIC_STATE_DEPTH_BIAS
+        dynamic_count += 1
+    }
+    if packets & neutral.dynamic_blend_constants != 0 {
+        dynamic[Int(dynamic_count)] = vk.VK_DYNAMIC_STATE_BLEND_CONSTANTS
+        dynamic_count += 1
+    }
+    if packets & neutral.dynamic_depth_bounds != 0 {
+        dynamic[Int(dynamic_count)] = vk.VK_DYNAMIC_STATE_DEPTH_BOUNDS
+        dynamic_count += 1
+    }
+    if packets & neutral.dynamic_stencil_reference != 0 {
+        dynamic[Int(dynamic_count)] = vk.VK_DYNAMIC_STATE_STENCIL_REFERENCE
+        dynamic_count += 1
+    }
+    if packets & neutral.dynamic_stencil_compare_mask != 0 {
+        dynamic[Int(dynamic_count)] = vk.VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK
+        dynamic_count += 1
+    }
+    if packets & neutral.dynamic_stencil_write_mask != 0 {
+        dynamic[Int(dynamic_count)] = vk.VK_DYNAMIC_STATE_STENCIL_WRITE_MASK
+        dynamic_count += 1
+    }
+    // Extended dynamic state (VK_EXT_extended_dynamic_state), in neutral's bit order.
+    let extended: [u32; 9] = [vk.VK_DYNAMIC_STATE_CULL_MODE_EXT, vk.VK_DYNAMIC_STATE_FRONT_FACE_EXT, vk.VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY_EXT,
+        vk.VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT, vk.VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT, vk.VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT,
+        vk.VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE_EXT, vk.VK_DYNAMIC_STATE_STENCIL_OP_EXT, vk.VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE_EXT]
+    for k in 0..<9 {
+        if packets & (neutral.dynamic_cull << u32(k)) == 0 { continue }
+        dynamic[Int(dynamic_count)] = extended[k]
+        dynamic_count += 1
+    }
+    let extended2: [u32; 3] = [vk.VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE_EXT, vk.VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE_EXT,
+        vk.VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE_EXT]
+    for k in 0..<3 {
+        if packets & (neutral.dynamic_rasterizer_discard << u32(k)) == 0 { continue }
+        dynamic[Int(dynamic_count)] = extended2[k]
+        dynamic_count += 1
+    }
+    let dyn = vk.VkPipelineDynamicStateCreateInfo(sType: vk.VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+        pNext: nil, flags: 0, dynamicStateCount: dynamic_count, pDynamicStates: raw.as_const(&dynamic[0]))
+    var info = zero<vk.VkGraphicsPipelineCreateInfo>()
+    info.sType = vk.VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO
+    info.stageCount = stage_count
+    info.pStages = raw.as_const(&stages[0])
+    if control != nil { info.pTessellationState = raw.as_const(&ts) }
+    info.layout = pipeline.layout
+    info.renderPass = pass
+    if desc != nil && desc.pointee.depth_format != 0 { info.pDepthStencilState = raw.as_const(&ds) }
+    if !meshing {
+        info.pVertexInputState = raw.as_const(&vi)
+        info.pInputAssemblyState = raw.as_const(&ia)
+    }
+    info.pViewportState = raw.as_const(&vp)
+    info.pRasterizationState = raw.as_const(&rs)
+    info.pMultisampleState = raw.as_const(&ms)
+    info.pColorBlendState = raw.as_const(&cb)
+    info.pDynamicState = &dyn
+    info.basePipelineIndex = -1
+    let generated = desc != nil && desc.pointee.dynamic_states & neutral.dynamic_generated != 0
+    if generated { if case .none = target.pointee.generated { return false } }
+    var wide = wide_flags((if generated { bindable } else { 0 }) | (if pipeline.direct { reading_heaps } else { 0 }))
+    if wide.flags != 0 {
+        wide.pNext = info.pNext
+        info.pNext = raw.as_const(raw.erase(&wide))
+    }
+    var maps = heap_mappings(target)
+    var mapping = mapping_info(raw.as_const(&maps[0]))
+    if pipeline.direct { for k in 0..<Int(stage_count) { stages[k].pNext = raw.as_const(raw.erase(&mapping)) } }
+    return fns.pointee.vkCreateGraphicsPipelines(device, nil, 1, raw.as_const(&info), nil, &pipeline.state) == vk.VK_SUCCESS
+}

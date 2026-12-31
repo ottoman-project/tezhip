@@ -1,0 +1,389 @@
+import conversion.neutral
+import conversion.target
+import core
+import raw
+import recording
+
+// EGL surfaces: a color image and, by its config, a depth-stencil image, with the
+// attachments a pass on them takes. GL's rows are stored as the target's rows:
+// row 0 is window y 0, the bottom. A pbuffer draws offscreen; a window surface presents into a
+// CAMetalLayer: a present draws its image into the layer's drawable mirrored, converted to the drawable's
+// B8G8R8A8 on the way (recording's present_mirrored).
+
+public let surface_pbuffer: u32 = 1
+public let surface_window: u32 = 2
+
+// The B8G8R8A8 format presenters take, the drawables a presenter cycles through, and the presents a
+// window lets be in flight before eglSwapBuffers waits (as D3D9's default frame latency).
+let present_format: u32 = 44
+let presenter_images: u32 = 3
+let frame_latency: Int = 3
+
+// A surface's buffers whose contents are undefined until a pass gives them some (after a swap): their
+// next pass need not load them (bits: 1 color, 2 depth, 4 stencil).
+let fresh_color: u32 = 1
+let fresh_ancillary: u32 = 6
+// Images nothing was drawn to yet, whose memory may hold anything: the first pass clears what it would load, to black, the farthest depth
+// and stencil 0.
+let fresh_unwritten: u32 = 8
+
+// What a color buffer has: its image, the attachments a pass on it takes (the surface's depth-stencil among them), its single-sampled
+// color when it is multisampled, and its `fresh` bits.
+struct ColorBuffer {
+    var color: *mut target.ResourceHandle
+    var binding: *mut target.ResourceHandle
+    var resolved: *mut target.ResourceHandle
+    var fresh: u32
+}
+
+func no_buffer() -> ColorBuffer { return ColorBuffer(color: nil, binding: nil, resolved: nil, fresh: 0) }
+
+public struct Surface {
+    var usage: Usage
+    var display: *mut Display
+    var kind: u32
+    var config: i32
+    var width: u32
+    var height: u32
+    var color: *mut target.ResourceHandle
+    var depth: *mut target.ResourceHandle
+    var binding: *mut target.ResourceHandle
+    var swap_interval: i32
+    var slot: i32                // the display's slot, -1 once destroyed
+    // The current context that binds it (draw or read), nil when none: EGL binds a surface on one
+    // thread at a time.
+    var holder: *mut Context
+    var preserve: Bool           // EGL_SWAP_BEHAVIOR: EGL_BUFFER_PRESERVED, else destroyed
+    var fresh: u32
+    var render_buffer: i32       // EGL_RENDER_BUFFER as created
+    // A window's: the CAMetalLayer presented into and the layer it is a sublayer of (nil when the
+    // window was a CAMetalLayer), both retained; the host surface (host Vulkan); the presenter, and the
+    // vertical sync it was made for; the submissions of its last presents.
+    var layer: *mut Void
+    var parent: *mut Void
+    var window: *mut Void        // on Windows its HWND (native.windows.yugo)
+    var single: Bool             // single-buffered (WGL's): drawn to its front, which glFlush and glFinish show
+    // A double-buffered window (WGL's) has a front buffer too, made when a program first draws to it. The surface's color, binding,
+    // resolved and fresh are the buffer drawn to: `fronts` when that is the front one. `other` has the other's.
+    var fronted: Bool            // may have one
+    var two: Bool                // has one
+    var fronts: Bool
+    var other: ColorBuffer
+    var host: *mut Void
+    var presenter: *mut target.ResourceHandle
+    var synced: Bool
+    var frames: [u64; 3]
+    var frame: Int
+    // A multisampled surface's single-sampled color, which reads, copies and presents resolve into first.
+    var resolved: *mut target.ResourceHandle
+}
+
+unsafe func surface_usage(_ s: *mut Surface) -> *mut Usage { return &s.pointee.usage }
+
+// The surface's handles a recording that uses it keeps.
+unsafe func surface_handles(_ s: *mut Surface) -> [*mut target.ResourceHandle; 7] {
+    let o = s.pointee.other
+    return [s.pointee.color, s.pointee.depth, s.pointee.binding, s.pointee.resolved, o.color, o.binding, o.resolved]
+}
+
+// A surface read before anything was drawn to it is cleared first (fresh_unwritten), as a pass of its own. The recording keeps the surface.
+unsafe func settle_surface(_ c: *mut Context, _ s: *mut Surface) {
+    if s.pointee.fresh & fresh_unwritten == 0 || s.pointee.binding == nil { return }
+    end_pass(c)
+    s.pointee.fresh = 0
+    push_pass(c, s.pointee.binding.pointee.pass(), [0; 4], recording.load_clear, 2, 2, 0, 1)
+    c.pointee.pass_surface = s
+    c.pointee.pass_framebuffer = nil
+    end_pass(c)
+}
+
+// Whether the default framebuffer's reads take the buffer that is not drawn to. (A window without a front buffer of its own shows what its
+// back one had at the last swap, and reads of the front take that one.)
+unsafe func reads_other(_ c: *mut Context, _ s: *mut Surface) -> Bool {
+    return s.pointee.two && (c.pointee.default_read_buffer == GL_FRONT) != s.pointee.fronts
+}
+
+// The surface's color as reads and copies take it: its read buffer's.
+unsafe func readable_surface_color(_ c: *mut Context, _ s: *mut Surface) -> *mut target.ResourceHandle {
+    if !reads_other(c, s) { return drawn_surface_color(c, s) }
+    let front = s.pointee.fronts
+    _ = turn_surface(c, s, !front)
+    let color = drawn_surface_color(c, s)
+    _ = turn_surface(c, s, front)
+    return color
+}
+
+// The buffer drawn to becomes the front one, or the back one (WGL's double-buffered windows alone). The front buffer is made the first
+// time, with what the back one has: what the window shows, unless something was drawn since the last swap. False when memory runs out.
+unsafe func turn_surface(_ c: *mut Context, _ s: *mut Surface, _ front: Bool) -> Bool {
+    if s.pointee.fronts == front { return true }
+    end_pass(c)
+    if !s.pointee.two && s.pointee.binding != nil {
+        settle_surface(c, s)
+        var made = no_buffer()
+        if !make_buffer(s, &made) { return false }
+        s.pointee.other = made
+        let r = &c.pointee.recorder
+        let handles = surface_handles(s)
+        // A recording that keeps the surface already does not have the new images.
+        if !r.pointee.keep(surface_usage(s), core.read_span(handles)) || !r.pointee.hold(made.color) || !r.pointee.hold(made.binding) ||
+            (made.resolved != nil && !r.pointee.hold(made.resolved)) { drop_buffer(&s.pointee.other); return false }
+        copy_to_other(c, s)
+    }
+    s.pointee.two = true
+    let now = ColorBuffer(color: s.pointee.color, binding: s.pointee.binding, resolved: s.pointee.resolved, fresh: s.pointee.fresh & ~fresh_ancillary)
+    let next = s.pointee.other
+    s.pointee.color = next.color
+    s.pointee.binding = next.binding
+    s.pointee.resolved = next.resolved
+    // Depth and stencil are both buffers'.
+    s.pointee.fresh = next.fresh | (s.pointee.fresh & fresh_ancillary)
+    s.pointee.other = now
+    s.pointee.fronts = front
+    images_changed()
+    c.pointee.draw_state.drawn_surface = nil
+    mark_draw(c, dirty_pipeline)
+    return true
+}
+
+// The buffer drawn to copied to the other one. The recording keeps the surface, outside a pass.
+unsafe func copy_to_other(_ c: *mut Context, _ s: *mut Surface) {
+    c.pointee.recorder.stream.pointee.push(recording.Packet(op: recording.Opcode.copy_image.raw_value(), repeats: 1, first: s.pointee.color.pointee.packet(),
+        second: s.pointee.other.color.pointee.packet(), offset: 0, length: u64(neutral.copy_all), values: [0, 0, s.pointee.width, s.pointee.height, 0, 0, 0, 0]))
+    s.pointee.other.fresh = 0
+}
+
+// The color of the buffer drawn to, as reads and presents take it: a multisampled one resolved first (recorded
+// now, outside a pass; the recording keeps the surface).
+unsafe func drawn_surface_color(_ c: *mut Context, _ s: *mut Surface) -> *mut target.ResourceHandle {
+    settle_surface(c, s)
+    if s.pointee.resolved == nil { return s.pointee.color }
+    end_pass(c)
+    c.pointee.recorder.stream.pointee.push(recording.Packet(op: recording.Opcode.resolve_image.raw_value(), repeats: 1,
+        first: s.pointee.color.pointee.packet(), second: s.pointee.resolved.pointee.packet(), offset: 0, length: 0,
+        values: [0, 0, 0, 0, s.pointee.width, s.pointee.height, 0, 0]))
+    return s.pointee.resolved
+}
+
+unsafe func drop_buffer(_ b: *mut ColorBuffer) {
+    target.drop_box(b.pointee.binding)
+    target.drop_box(b.pointee.color)
+    target.drop_box(b.pointee.resolved)
+    b.pointee = no_buffer()
+}
+
+// The surface's images let go (their handles, which submissions still in flight hold copies of).
+unsafe func drop_images(_ s: *mut Surface) {
+    // Draws find their destination again (draw.yugo's draw_destination).
+    images_changed()
+    drop_buffer(&s.pointee.other)
+    target.drop_box(s.pointee.binding)
+    target.drop_box(s.pointee.color)
+    target.drop_box(s.pointee.depth)
+    target.drop_box(s.pointee.resolved)
+    s.pointee.resolved = nil
+    s.pointee.binding = nil
+    s.pointee.color = nil
+    s.pointee.depth = nil
+}
+
+unsafe func release_surface(_ owner: *mut Void) {
+    let s = raw.cast<Void, Surface>(owner)
+    drop_images(s)
+    if s.pointee.kind == surface_window {
+        let d = s.pointee.display
+        // A host swapchain goes once the work presenting through it completes, and its host surface
+        // after it (as DXGI's presenters do).
+        if s.pointee.host != nil || s.pointee.presenter != nil { wait_serial(d.pointee.queue, s.pointee.usage.serial.load(ordering: .acquiring)) }
+        target.drop_box(s.pointee.presenter)
+        if s.pointee.host != nil { d.pointee.device.pointee.close_surface(s.pointee.host) }
+        close_window(s.pointee.layer, s.pointee.parent)
+    }
+    target.drop_box(s)
+}
+
+// An image of `format`, a render target, sampled when `sampled`, of `samples` samples a texel.
+// `views`: it takes views of other formats of its class (an sRGB renderbuffer's linear twin's).
+unsafe func make_image(_ device: *mut target.Device, _ width: u32, _ height: u32, _ format: u32, _ sampled: Bool, samples: u32 = 1,
+    views: u32 = 0) -> *mut target.ResourceHandle {
+    let shape = neutral.ImageShape(mips: 1, layers: 1, cube: 0, dims: 2, depth: 1, samples: samples, storage: 0, formats: views, host: 0)
+    var size: u64 = 0
+    var alignment: u64 = 0
+    if !device.pointee.image_requirements(width, height, format, true, sampled, shape, &size, &alignment) { return nil }
+    let image = device.pointee.whole_image(size, width, height, format, true, sampled, shape)
+    return image
+}
+
+// The surface's images at `width` by `height` (none at a zero size, which EGL allows), replacing any
+// it has; a window's presenter too. False when memory runs out, the surface left
+// without images (a zero size).
+unsafe func size_surface(_ s: *mut Surface, _ width: u32, _ height: u32) -> Bool {
+    drop_images(s)
+    s.pointee.width = width
+    s.pointee.height = height
+    if width == 0 || height == 0 { return true }
+    let c = config_at(Int(s.pointee.config))
+    let device = s.pointee.display.pointee.device
+    let samples = core.max(u32(c.samples), 1)
+    if c.depth_format != 0 {
+        s.pointee.depth = make_image(device, width, height, c.depth_format, false, samples: samples)
+        if s.pointee.depth == nil { return unsized(s) }
+    }
+    var drawn = no_buffer()
+    if !make_buffer(s, &drawn) { return unsized(s) }
+    s.pointee.color = drawn.color
+    s.pointee.binding = drawn.binding
+    s.pointee.resolved = drawn.resolved
+    if s.pointee.two && !make_buffer(s, &s.pointee.other) { return unsized(s) }
+    if s.pointee.kind == surface_window && !make_presenter(s) { return unsized(s) }
+    s.pointee.fresh = fresh_unwritten
+    return true
+}
+
+// A color buffer of the surface's config and size, with its depth-stencil image. False when memory runs out, `out` left empty.
+unsafe func make_buffer(_ s: *mut Surface, _ out: *mut ColorBuffer) -> Bool {
+    let c = config_at(Int(s.pointee.config))
+    let device = s.pointee.display.pointee.device
+    let samples = core.max(u32(c.samples), 1)
+    let width = s.pointee.width
+    let height = s.pointee.height
+    out.pointee = no_buffer()
+    out.pointee.fresh = fresh_unwritten
+    out.pointee.color = make_image(device, width, height, c.color_format, samples == 1, samples: samples)
+    if out.pointee.color == nil { return false }
+    if samples > 1 {
+        out.pointee.resolved = make_image(device, width, height, c.color_format, true)
+        if out.pointee.resolved == nil { drop_buffer(out); return false }
+    }
+    let colors: [*mut target.ResourceHandle; 1] = [out.pointee.color]
+    let none: [*mut target.ResourceHandle; 9] = [nil; 9]
+    out.pointee.binding = device.pointee.attachments(&colors[0], 1, s.pointee.depth, [0; 9], [0; 9], width, height, &none[0], [0; 9], [0; 9], 0, 1,
+        [0; neutral.color_targets], [0; neutral.color_targets], 0)
+    if out.pointee.binding == nil { drop_buffer(out); return false }
+    return true
+}
+
+unsafe func unsized(_ s: *mut Surface) -> Bool {
+    drop_images(s)
+    s.pointee.width = 0
+    s.pointee.height = 0
+    return false
+}
+
+// Whether the window's next present waits for the display. What a program draws to the front buffer shows at once.
+unsafe func shown_synced(_ s: *mut Surface) -> Bool { return s.pointee.swap_interval != 0 && !s.pointee.fronts }
+
+// The window's presenter for its size and swap interval, replacing its previous one (a host swapchain
+// takes over from the one it replaces; submissions still presenting through that hold it).
+unsafe func make_presenter(_ s: *mut Surface) -> Bool {
+    let sync = shown_synced(s)
+    let device = s.pointee.display.pointee.device
+    let made = device.pointee.presenter(raw.as_const(s.pointee.layer), s.pointee.host, present_format, s.pointee.width, s.pointee.height,
+        presenter_images, s.pointee.presenter, sync: sync)
+    if made == nil { return false }
+    target.drop_box(s.pointee.presenter)
+    s.pointee.presenter = made
+    s.pointee.synced = sync
+    return true
+}
+
+func blank_surface(_ d: *mut Display, _ kind: u32, _ config: i32) -> Surface {
+    return Surface(usage: usage(release_surface), display: d, kind: kind, config: config, width: 0, height: 0, color: nil, depth: nil, binding: nil,
+        swap_interval: 1, slot: -1, holder: nil, preserve: false, fresh: 0, render_buffer: EGL_BACK_BUFFER, layer: nil, parent: nil, window: nil, single: false,
+        fronted: false, two: false, fronts: false, other: no_buffer(), host: nil,
+        presenter: nil, synced: true, frames: [0, 0, 0], frame: 0, resolved: nil)
+}
+
+// A pbuffer of `config` and size. nil when memory runs out.
+unsafe func create_pbuffer(_ d: *mut Display, _ config: i32, _ width: u32, _ height: u32) -> *mut Surface {
+    let s = target.box(blank_surface(d, surface_pbuffer, config))
+    if s == nil { return nil }
+    s.pointee.usage.owner = raw.erase(s)
+    if !size_surface(s, width, height) { release_surface(raw.erase(s)); return nil }
+    return s
+}
+
+// A window surface of `config` on `layer` (a CAMetalLayer, retained) and `parent` (the layer it is a
+// sublayer of, retained, or nil), which it takes over: sized as the layer is. nil when the target
+// cannot present into the layer or memory runs out, the layers let go.
+unsafe func create_window(_ d: *mut Display, _ config: i32, _ layer: *mut Void, _ parent: *mut Void, _ window: *mut Void) -> *mut Surface {
+    let s = target.box(blank_surface(d, surface_window, config))
+    if s == nil { close_window(layer, parent); return nil }
+    s.pointee.usage.owner = raw.erase(s)
+    s.pointee.layer = layer
+    s.pointee.parent = parent
+    s.pointee.window = window
+    let device = d.pointee.device
+    if !device.pointee.uses_metal() && !device.pointee.open_surface(raw.as_const(layer), &s.pointee.host) {
+        release_surface(raw.erase(s))
+        return nil
+    }
+    var width: u32 = 0
+    var height: u32 = 0
+    if !window_size(s, &width, &height) || !size_surface(s, width, height) {
+        release_surface(raw.erase(s))
+        return nil
+    }
+    return s
+}
+
+// eglSwapBuffers on window `s`, the draw surface of current context `c`: its image presented,
+// mirrored (GL's row 0 is the window's bottom), after the work recorded before it. Waits while
+// frame_latency presents of the window are in flight; then the surface follows the layer's size,
+// and its buffers are undefined until drawn (unless its swap behavior preserves the color). A compatibility context's depth and
+// stencil stay: programs that old fill the stencil once, when the window is sized, as other systems' windows kept it (one that clears
+// them each frame has nothing loaded). 0, or the EGL error.
+unsafe func swap_window(_ c: *mut Context, _ s: *mut Surface) -> EGLint {
+    end_pass(c)
+    if s.pointee.binding != nil {
+        place_window(s)
+        if s.pointee.synced != shown_synced(s) && !make_presenter(s) { return EGL_BAD_ALLOC }
+        let r = &c.pointee.recorder
+        let handles = surface_handles(s)
+        if !r.pointee.keep(surface_usage(s), core.read_span(handles)) || !r.pointee.hold(s.pointee.presenter) { return EGL_BAD_ALLOC }
+        // The color presented mirrored (GL's row 0 at the bottom), converted to the presenter's format on the way, in
+        // one pass.
+        let color = drawn_surface_color(c, s)
+        r.pointee.stream.pointee.push(recording.Packet(op: recording.Opcode.present.raw_value(), repeats: 1, first: s.pointee.presenter.pointee.packet(),
+            second: color.pointee.packet(), offset: 0, length: 0, values: [recording.present_mirrored, 0, 0, 0, 0, 0, 0, 0]))
+    }
+    let status = flush_context(c)
+    if status != 0 { return if queue_of(c).pointee.lost { EGL_CONTEXT_LOST } else { EGL_BAD_ALLOC } }
+    if s.pointee.binding != nil {
+        // The present frame_latency swaps back retired before this one is let go.
+        wait_serial(queue_of(c), s.pointee.frames[s.pointee.frame])
+        s.pointee.frames[s.pointee.frame] = c.pointee.recorder.submitted
+        s.pointee.frame = (s.pointee.frame + 1) % frame_latency
+    }
+    s.pointee.fresh = (if s.pointee.preserve { 0 } else { fresh_color }) | (if c.pointee.compat != nil { 0 } else { fresh_ancillary })
+    return follow_layer(s)
+}
+
+// SwapBuffers of a window that may have a front buffer: its back buffer presented, and what the front one then has.
+unsafe func swap_buffers(_ c: *mut Context, _ s: *mut Surface) -> EGLint {
+    if !s.pointee.two { return swap_window(c, s) }
+    let front = s.pointee.fronts
+    _ = turn_surface(c, s, false)
+    let status = swap_window(c, s)
+    if status == 0 && s.pointee.binding != nil && s.pointee.fresh & fresh_unwritten == 0 {
+        let handles = surface_handles(s)
+        if !c.pointee.recorder.keep(surface_usage(s), core.read_span(handles)) { return EGL_BAD_ALLOC }
+        copy_to_other(c, s)
+    }
+    _ = turn_surface(c, s, front)
+    return status
+}
+
+// A window takes its layer's size, when no recording holds its images. `locked`: the caller has EGL's lock. 0, or the EGL error.
+unsafe func follow_layer(_ s: *mut Surface, locked: Bool = false) -> EGLint {
+    if s.pointee.kind != surface_window { return 0 }
+    var width: u32 = 0
+    var height: u32 = 0
+    if !window_size(s, &width, &height) { return 0 }
+    if width == s.pointee.width && height == s.pointee.height { return 0 }
+    if s.pointee.usage.pending.load(ordering: .acquiring) != 0 { return 0 }
+    if !locked { lock_egl() }
+    let sized = size_surface(s, width, height)
+    if !locked { unlock_egl() }
+    return if sized { 0 } else { EGL_BAD_ALLOC }
+}

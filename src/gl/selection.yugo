@@ -1,0 +1,674 @@
+import core
+import raw
+
+// Selection and feedback (GL 4.6's compatibility profile, 21.2 and 21.3): under glRenderMode(GL_SELECT) and
+// GL_FEEDBACK nothing is drawn. Draws are taken whole (special_draw, old_lines.yugo) and their primitives transformed, clipped, culled and
+// lit here, on the CPU as raster.yugo does for one vertex, and what is left of each goes to the application's buffer.
+//
+// (Fixed function places the vertices: a program's vertex shader is not run, a recorded deviation as glRasterPos'.)
+
+let name_depth: Int = 64                      // GL_MAX_NAME_STACK_DEPTH: GL's least
+
+// A vertex's floats: its clip coordinates, eye coordinates, front color, unit 0's coordinates, whether it begins a boundary edge, and
+// its back color, which clipping interpolates; then its window coordinates and, as bits, the planes it is outside of.
+let fed_floats: Int = 25
+let fed_eye: Int = 4
+let fed_color: Int = 8
+let fed_coordinate: Int = 12
+let fed_edge: Int = 16
+let fed_back: Int = 17
+let fed_blended: Int = 21
+let fed_window: Int = 21
+let fed_outside: Int = 24
+
+// Where a draw's vertices have an attribute: floats a stride apart, one value for all, or an array of another type.
+struct FedAttribute {
+    var at: *f32
+    var stride: Int
+    var size: Int
+    var other: Bool
+    var value: [f32; 4]
+    var array: AttribArray
+}
+
+func no_attribute() -> FedAttribute { return FedAttribute(at: nil, stride: 0, size: 0, other: false, value: [0, 0, 0, 1], array: default_array()) }
+
+// What a draw's vertices share, worked out before the first.
+struct FedFrame {
+    var eye: Matrix                           // the model-view matrix, and with the projection
+    var clip: Matrix
+    var planes: u32                           // which planes clip: the view volume's six, those of the depth not under GL_DEPTH_CLAMP, then glClipPlane's
+    var places: Bool                          // eye coordinates are read
+    var colors: Bool
+    var lit: Bool
+    var coordinates: Bool
+    var zero_one: Bool
+    var scale: [f32; 3]                       // window coordinates from normalized ones
+    var offset: [f32; 3]
+    var from: [FedAttribute; 5]               // positions, normals, colors, unit 0's coordinates, edge flags
+}
+
+public struct SelectState {
+    var mode: GLenum                          // glRenderMode's
+    var names: [u32; 64]
+    var depth: Int
+    var hit: Bool                             // a primitive was within the volume since the last record, its depths from `near` to `far`
+    var near: f32
+    var far: f32
+    var hits: *mut u32                        // glSelectBuffer's
+    var hits_size: Int                        // ... values, -1 before one was given
+    var records: GLint
+    var values: *mut f32                      // glFeedbackBuffer's
+    var values_size: Int
+    var values_type: GLenum
+    var at: Int                               // the values written to the buffer in use
+    var over: Bool                            // and whether more were to be
+    var polygon: core.Buffer<f32>             // the polygon being clipped, and what a plane leaves of it
+    var clipped: core.Buffer<f32>
+    var frame: FedFrame
+    var cache: [f32; 125]                     // the last four vertices, by element, and element 0: strips and fans read theirs again
+    var cached: [Int; 5]
+}
+
+func no_selection() -> SelectState {
+    return SelectState(mode: GL_RENDER, names: [0; 64], depth: 0, hit: false, near: 1, far: 0, hits: nil, hits_size: -1, records: 0, values: nil, values_size: -1,
+        values_type: GL_2D, at: 0, over: false, polygon: core.buffer<f32>(capacity: 0), clipped: core.buffer<f32>(capacity: 0), frame: FedFrame(eye: identity, clip: identity, planes: 0, places: false,
+        colors: false, lit: false, coordinates: false, zero_one: false, scale: [0; 3], offset: [0; 3], from: [no_attribute(); 5]), cache: [0; 125], cached: [-1; 5])
+}
+
+// The commands
+
+public unsafe func select_buffer(_ c: *mut Context, _ size: GLsizei, _ buffer: *mut GLuint) {
+    let m = old_state(c)
+    if m == nil { return }
+    if size < 0 { record_error(c, GL_INVALID_VALUE); return }
+    if m.pointee.selection.mode == GL_SELECT { record_error(c, GL_INVALID_OPERATION); return }
+    m.pointee.selection.hits = buffer
+    m.pointee.selection.hits_size = Int(size)
+}
+
+public unsafe func feedback_buffer(_ c: *mut Context, _ size: GLsizei, _ type_: GLenum, _ buffer: *mut GLfloat) {
+    let m = old_state(c)
+    if m == nil { return }
+    if size < 0 { record_error(c, GL_INVALID_VALUE); return }
+    if type_ < GL_2D || type_ > GL_4D_COLOR_TEXTURE { record_error(c, GL_INVALID_ENUM); return }
+    if m.pointee.selection.mode == GL_FEEDBACK { record_error(c, GL_INVALID_OPERATION); return }
+    m.pointee.selection.values = buffer
+    m.pointee.selection.values_size = Int(size)
+    m.pointee.selection.values_type = type_
+}
+
+public unsafe func render_mode(_ c: *mut Context, _ mode: GLenum) -> GLint {
+    let m = old_state(c)
+    if m == nil { return 0 }
+    let s = &m.pointee.selection
+    if mode != GL_RENDER && mode != GL_SELECT && mode != GL_FEEDBACK { record_error(c, GL_INVALID_ENUM); return 0 }
+    if (mode == GL_SELECT && s.pointee.hits_size < 0) || (mode == GL_FEEDBACK && s.pointee.values_size < 0) { record_error(c, GL_INVALID_OPERATION); return 0 }
+    put_record(s)
+    let result: GLint = if s.pointee.mode == GL_RENDER { 0 } else if s.pointee.over { -1 } else if s.pointee.mode == GL_SELECT { s.pointee.records } else { GLint(s.pointee.at) }
+    s.pointee.mode = mode
+    s.pointee.depth = 0
+    s.pointee.records = 0
+    s.pointee.at = 0
+    s.pointee.over = false
+    c.pointee.draw_checks = if mode == GL_RENDER { c.pointee.draw_checks & ~draw_check_select } else { c.pointee.draw_checks | draw_check_select }
+    return result
+}
+
+public unsafe func init_names(_ c: *mut Context) {
+    let s = selecting(c)
+    if s != nil { s.pointee.depth = 0 }
+}
+
+public unsafe func load_name(_ c: *mut Context, _ name: GLuint) {
+    let s = selecting(c)
+    if s == nil { return }
+    if s.pointee.depth == 0 { record_error(c, GL_INVALID_OPERATION); return }
+    s.pointee.names[s.pointee.depth - 1] = name
+}
+
+public unsafe func push_name(_ c: *mut Context, _ name: GLuint) {
+    let s = selecting(c)
+    if s == nil { return }
+    if s.pointee.depth == name_depth { record_error(c, GL_STACK_OVERFLOW); return }
+    s.pointee.names[s.pointee.depth] = name
+    s.pointee.depth += 1
+}
+
+public unsafe func pop_name(_ c: *mut Context) {
+    let s = selecting(c)
+    if s == nil { return }
+    if s.pointee.depth == 0 { record_error(c, GL_STACK_UNDERFLOW); return }
+    s.pointee.depth -= 1
+}
+
+public unsafe func pass_through(_ c: *mut Context, _ token: GLfloat) {
+    let m = old_state(c)
+    if m == nil || m.pointee.selection.mode != GL_FEEDBACK { return }
+    feed(&m.pointee.selection, f32(GL_PASS_THROUGH_TOKEN))
+    feed(&m.pointee.selection, token)
+}
+
+// The state of a command on the name stack, the hits so far recorded under the names as they are; nil where it has no effect.
+unsafe func selecting(_ c: *mut Context) -> *mut SelectState {
+    let m = old_state(c)
+    if m == nil || m.pointee.selection.mode != GL_SELECT { return nil }
+    put_record(&m.pointee.selection)
+    return &m.pointee.selection
+}
+
+// The buffers
+
+// Adds a primitive's depth to the record to come.
+unsafe func hit_at(_ s: *mut SelectState, _ z: f32) {
+    if !s.pointee.hit { s.pointee.hit = true; s.pointee.near = z; s.pointee.far = z; return }
+    s.pointee.near = core.min(s.pointee.near, z)
+    s.pointee.far = core.max(s.pointee.far, z)
+}
+
+unsafe func put_record(_ s: *mut SelectState) {
+    if s.pointee.mode != GL_SELECT || !s.pointee.hit { return }
+    s.pointee.hit = false
+    put_hit(s, u32(s.pointee.depth))
+    put_hit(s, whole_depth(s.pointee.near))
+    put_hit(s, whole_depth(s.pointee.far))
+    for k in 0..<s.pointee.depth { put_hit(s, s.pointee.names[k]) }
+    if !s.pointee.over { s.pointee.records += 1 }
+}
+
+func whole_depth(_ z: f32) -> u32 { return u32(f64(clamp01(z)) * 4294967295.0 + 0.5) }
+
+unsafe func put_hit(_ s: *mut SelectState, _ value: u32) {
+    if s.pointee.hits == nil || s.pointee.at >= s.pointee.hits_size { s.pointee.over = true; return }
+    raw.offset(s.pointee.hits, by: s.pointee.at).pointee = value
+    s.pointee.at += 1
+}
+
+unsafe func feed(_ s: *mut SelectState, _ value: f32) {
+    if s.pointee.values == nil || s.pointee.at >= s.pointee.values_size { s.pointee.over = true; return }
+    raw.offset(s.pointee.values, by: s.pointee.at).pointee = value
+    s.pointee.at += 1
+}
+
+unsafe func feed_values(_ s: *mut SelectState, _ window: *f32, _ w: f32, _ color: *f32, _ coordinates: *f32) {
+    let type_ = s.pointee.values_type
+    let n = if type_ == GL_2D { 2 } else if type_ == GL_3D { 3 } else if type_ == GL_3D_COLOR { 7 } else if type_ == GL_3D_COLOR_TEXTURE { 11 } else { 12 }
+    var v: [f32; 12] = [0; 12]
+    v[0] = window.pointee
+    v[1] = raw.offset_const(window, by: 1).pointee
+    v[2] = raw.offset_const(window, by: 2).pointee
+    var at = 3
+    if n == 12 { v[3] = w; at = 4 }
+    if n > 3 { for k in 0..<4 { v[at + k] = raw.offset_const(color, by: k).pointee } }
+    if n > 7 { for k in 0..<4 { v[at + 4 + k] = raw.offset_const(coordinates, by: k).pointee } }
+    // (A block is written as far as it fits.)
+    let room = if s.pointee.values == nil { 0 } else { s.pointee.values_size - s.pointee.at }
+    if room < n { s.pointee.over = true }
+    let to = raw.offset(s.pointee.values, by: s.pointee.at)
+    for k in 0..<core.min(n, room) { raw.offset(to, by: k).pointee = v[k] }
+    s.pointee.at += core.min(n, room)
+}
+
+// A raster position given while selecting: a point that hits.
+@inline(.always)
+unsafe func hit_position(_ m: *mut CompatState) { if m.pointee.selection.mode == GL_SELECT { hit_at(&m.pointee.selection, m.pointee.raster.position[2]) } }
+
+// A bitmap or pixels while nothing is drawn: feedback has their token and the raster position. (Selection has the positions alone.)
+@inline(.never)
+unsafe func feed_pixels(_ m: *mut CompatState, _ token: GLenum) {
+    let s = &m.pointee.selection
+    let r = &m.pointee.raster
+    if s.pointee.mode != GL_FEEDBACK || !r.pointee.valid { return }
+    feed(s, f32(token))
+    feed_values(s, raw.as_const(&r.pointee.position[0]), r.pointee.position[3], raw.as_const(&r.pointee.color[0]), raw.as_const(&r.pointee.coordinates[0][0]))
+}
+
+unsafe func eye_normal(_ m: *mut CompatState, _ given: [f32; 4]) -> [f32; 3] {
+    let rows = normal_matrix(m)
+    var n: [f32; 3] = [0; 3]
+    for k in 0..<3 { n[k] = rows[k] * given[0] + rows[4 + k] * given[1] + rows[8 + k] * given[2] }
+    if m.pointee.caps & old_normalize != 0 { return unit3(n) }
+    if m.pointee.caps & old_rescale != 0 { let k = normal_scale(m); n = [n[0] * k, n[1] * k, n[2] * k] }
+    return n
+}
+
+unsafe func fed_attribute(_ c: *mut Context, _ m: *mut CompatState, _ slot: Int, _ out: *mut FedAttribute) {
+    let i = &m.pointee.immediate
+    out.pointee.at = nil
+    out.pointee.other = false
+    if i.pointee.drawing {
+        if i.pointee.kept & (u32(1) << u32(slot)) == 0 || m.pointee.lines.vertices == nil { out.pointee.value = current_value(c, m, slot); return }
+        out.pointee.at = raw.offset_const(raw.cast_const<u8, f32>(m.pointee.lines.vertices), by: Int(i.pointee.offsets[slot]))
+        out.pointee.stride = i.pointee.stride
+        out.pointee.size = Int(i.pointee.sizes[slot])
+        return
+    }
+    let generic = &c.pointee.vertex_array.pointee.attribs[0]
+    let array = if slot == old_vertex && generic.pointee.enabled { generic.pointee } else { old_array(c, slot) }
+    if !array.enabled { out.pointee.value = current_value(c, m, slot); return }
+    if array.buffer != nil && array.buffer.pointee.captured && !settle_captured(c, array.buffer) { out.pointee.value = [0, 0, 0, 1]; return }
+    out.pointee.other = true
+    out.pointee.array = array
+}
+
+unsafe func fed_value(_ c: *mut Context, _ f: *mut FedAttribute, _ index: Int) -> [f32; 4] {
+    if f.pointee.at != nil {
+        let at = raw.offset_const(f.pointee.at, by: index * f.pointee.stride)
+        let n = f.pointee.size
+        return [at.pointee, if n > 1 { raw.offset_const(at, by: 1).pointee } else { 0 }, if n > 2 { raw.offset_const(at, by: 2).pointee } else { 0 }, if n > 3 { raw.offset_const(at, by: 3).pointee } else { 1 }]
+    }
+    if !f.pointee.other { return f.pointee.value }
+    let a = f.pointee.array
+    // (An index past a buffer's end reads what GL leaves undefined: nothing.)
+    if a.buffer != nil && (a.buffer.pointee.storage == nil || a.buffer.pointee.mapped ||
+        u64(a.pointer) + u64(index) * u64(if a.stride > 0 { u32(a.stride) } else { element_bytes(a) }) + u64(element_bytes(a)) > a.buffer.pointee.size) { return [0, 0, 0, 1] }
+    return element_of(a, index)
+}
+
+unsafe func open_frame(_ c: *mut Context, _ m: *mut CompatState) {
+    let s = &m.pointee.selection
+    let f = &s.pointee.frame
+    let g = &c.pointee.state
+    f.pointee.eye = top_matrix(m, 0).pointee
+    f.pointee.clip = product(top_matrix(m, 1).pointee, f.pointee.eye)
+    f.pointee.planes = (if g.pointee.caps & cap_depth_clamp != 0 { 0x0f } else { 0x3f }) | (((g.pointee.caps >> clip_distance_shift) & 0xff) << 6)
+    let fed = s.pointee.mode == GL_FEEDBACK
+    f.pointee.colors = fed && s.pointee.values_type >= GL_3D_COLOR
+    f.pointee.lit = f.pointee.colors && m.pointee.caps & old_lighting != 0
+    f.pointee.coordinates = fed && s.pointee.values_type >= GL_3D_COLOR_TEXTURE
+    f.pointee.places = f.pointee.planes > 0x3f || f.pointee.lit || (f.pointee.coordinates && m.pointee.units[0].generated != 0)
+    f.pointee.zero_one = c.pointee.core_state.clip_zero_one
+    let view = g.pointee.viewport
+    let near = f32(g.pointee.depth_range[0])
+    let far = f32(g.pointee.depth_range[1])
+    f.pointee.scale = [f32(0.5 * view[2]), f32(0.5 * view[3]), if f.pointee.zero_one { far - near } else { 0.5 * (far - near) }]
+    f.pointee.offset = [f32(view[0] + 0.5 * view[2]), f32(view[1] + 0.5 * view[3]), if f.pointee.zero_one { near } else { 0.5 * (near + far) }]
+    fed_attribute(c, m, old_vertex, &f.pointee.from[0])
+    if f.pointee.places { fed_attribute(c, m, old_normal, &f.pointee.from[1]) }
+    if f.pointee.colors { fed_attribute(c, m, old_color, &f.pointee.from[2]) }
+    if f.pointee.coordinates { fed_attribute(c, m, old_coordinate, &f.pointee.from[3]) }
+    if fed { fed_attribute(c, m, old_edge, &f.pointee.from[4]) }
+}
+
+// The window coordinates of a vertex within the volume (GL 4.6, 13.8).
+unsafe func fed_place(_ f: *mut FedFrame, _ v: *mut f32) {
+    let over = 1 / raw.offset(v, by: 3).pointee
+    for k in 0..<2 { raw.offset(v, by: fed_window + k).pointee = raw.offset(v, by: k).pointee * over * f.pointee.scale[k] + f.pointee.offset[k] }
+    raw.offset(v, by: fed_window + 2).pointee = clamp01(raw.offset(v, by: 2).pointee * over * f.pointee.scale[2] + f.pointee.offset[2])
+}
+
+// Vertex `index` of what is drawn at `out`: with its colors and coordinates where feedback has them.
+unsafe func fed_vertex(_ c: *mut Context, _ m: *mut CompatState, _ index: Int, _ out: *mut f32) {
+    let s = &m.pointee.selection
+    let f = &s.pointee.frame
+    let v = fed_value(c, &f.pointee.from[0], index)
+    let a = &f.pointee.clip
+    var q: [f32; 4] = [0; 4]
+    for k in 0..<4 { q[k] = a.pointee[k] * v[0] + a.pointee[4 + k] * v[1] + a.pointee[8 + k] * v[2] + a.pointee[12 + k] * v[3] }
+    for k in 0..<4 { raw.offset(out, by: k).pointee = q[k] }
+    var e: [f32; 4] = [0, 0, 0, 1]
+    if f.pointee.places {
+        let b = &f.pointee.eye
+        for k in 0..<4 { e[k] = b.pointee[k] * v[0] + b.pointee[4 + k] * v[1] + b.pointee[8 + k] * v[2] + b.pointee[12 + k] * v[3]; raw.offset(out, by: fed_eye + k).pointee = e[k] }
+    }
+    // The planes it is outside of (no number is inside none).
+    let w = q[3]
+    var outside: u32 = 0
+    if !(q[0] >= -w) { outside |= 1 }
+    if !(q[0] <= w) { outside |= 2 }
+    if !(q[1] >= -w) { outside |= 4 }
+    if !(q[1] <= w) { outside |= 8 }
+    if !(q[2] >= (if f.pointee.zero_one { 0 } else { -w })) { outside |= 16 }
+    if !(q[2] <= w) { outside |= 32 }
+    outside &= f.pointee.planes
+    if f.pointee.planes > 0x3f { for k in 6..<14 { if (f.pointee.planes >> u32(k)) & 1 != 0 && !(fed_distance(m, raw.as_const(out), k) >= 0) { outside |= u32(1) << u32(k) } } }
+    raw.offset(out, by: fed_outside).pointee = core.f32_from_bits(outside)
+    if outside == 0 { fed_place(f, out) }
+    if s.pointee.mode != GL_FEEDBACK { return }
+    raw.offset(out, by: fed_edge).pointee = fed_value(c, &f.pointee.from[4], index)[0]
+    if !f.pointee.colors { return }
+    let given = fed_value(c, &f.pointee.from[2], index)
+    var front = clamped4(given)
+    var back = front
+    var place: [f32; 3] = [0; 3]
+    var n: [f32; 3] = [0, 0, 1]
+    if f.pointee.places {
+        place = if e[3] == 0 { [e[0], e[1], e[2]] } else { [e[0] / e[3], e[1] / e[3], e[2] / e[3]] }
+        n = eye_normal(m, fed_value(c, &f.pointee.from[1], index))
+    }
+    if f.pointee.lit { fed_lighting(c, m, index, given, place, n, &front, &back) }
+    for k in 0..<4 { raw.offset(out, by: fed_color + k).pointee = front[k]; raw.offset(out, by: fed_back + k).pointee = back[k] }
+    if !f.pointee.coordinates { return }
+    var t = fed_value(c, &f.pointee.from[3], index)
+    let unit = &m.pointee.units[0]
+    if unit.pointee.generated != 0 { t = generated_coordinates(unit, t, v, e, place, n) }
+    if m.pointee.matrices.changed_textures & 1 != 0 { t = applied(top_matrix(m, 2).pointee, t) }
+    for k in 0..<4 { raw.offset(out, by: fed_coordinate + k).pointee = t[k] }
+}
+
+// The colors of both faces, with the vertex's own materials: its color's, and those given between glBegin and glEnd.
+@inline(.never)
+unsafe func fed_lighting(_ c: *mut Context, _ m: *mut CompatState, _ index: Int, _ given: [f32; 4], _ place: [f32; 3], _ n: [f32; 3], _ front: *mut [f32; 4], _ back: *mut [f32; 4]) {
+    let held = m.pointee.materials
+    let follows = m.pointee.caps & old_color_material != 0
+    if follows {
+        let color = m.pointee.current
+        for k in 0..<4 { m.pointee.current[4 * old_color + k] = given[k] }
+        follow_color(m)
+        m.pointee.current = color
+    }
+    let i = &m.pointee.immediate
+    let own = i.pointee.drawing && i.pointee.materials
+    if own { for k in 0..<material_slots { if i.pointee.kept & (u32(1) << u32(old_material + k)) != 0 { put_material_value(m, k, vertex_value(c, m, old_material + k, index)) } } }
+    var r = first_raster()
+    lit_colors(m, place, n, &r)
+    front.pointee = r.color
+    if m.pointee.two_sides { lit_colors(m, place, [-n[0], -n[1], -n[2]], &r, face: 1) }
+    back.pointee = r.color
+    if follows || own { m.pointee.materials = held; old_changed(m, group_material) }
+}
+
+// What a draw's elements are: arrays' vertices from `first`, or `first` past the indices at `source`.
+struct FedElements {
+    var arrays: Bool
+    var first: Int
+    var source: *Void
+    var type_: GLenum
+    var flagged: Bool                         // its polygons' sides have edge flags: strips' and fans' are all boundaries
+}
+
+// Element `k`'s vertex, kept until four others were read.
+unsafe func fed_element(_ c: *mut Context, _ m: *mut CompatState, _ d: *mut FedElements, _ from: Int, _ k: Int) -> *mut f32 {
+    let s = &m.pointee.selection
+    let slot = if k == 0 { 4 } else { k & 3 }
+    let at = &s.pointee.cache[fed_floats * slot]
+    if s.pointee.cached[slot] != k {
+        s.pointee.cached[slot] = k
+        fed_vertex(c, m, d.pointee.first + (if d.pointee.arrays { from + k } else { Int(source_index(d.pointee.source, d.pointee.type_, 0, from + k)) }), at)
+    }
+    return at
+}
+
+// The planes
+
+// How far vertex `v` is inside plane `k`.
+unsafe func fed_distance(_ m: *mut CompatState, _ v: *f32, _ k: Int) -> f32 {
+    let w = raw.offset_const(v, by: 3).pointee
+    if k < 4 { let x = raw.offset_const(v, by: k / 2).pointee; return if k & 1 == 0 { w + x } else { w - x } }
+    let z = raw.offset_const(v, by: 2).pointee
+    if k == 4 { return if m.pointee.selection.frame.zero_one { z } else { w + z } }
+    if k == 5 { return w - z }
+    let p = m.pointee.planes[k - 6]
+    var d: f32 = 0
+    for j in 0..<4 { d += p[j] * raw.offset_const(v, by: fed_eye + j).pointee }
+    return d
+}
+
+@inline(.always)
+unsafe func fed_code(_ v: *f32) -> u32 { return core.bit_pattern32(raw.offset_const(v, by: fed_outside).pointee) }
+
+unsafe func fed_between(_ a: *f32, _ b: *f32, _ t: f32, _ out: *mut f32) {
+    for k in 0..<fed_blended { let x = raw.offset_const(a, by: k).pointee; raw.offset(out, by: k).pointee = x + (raw.offset_const(b, by: k).pointee - x) * t }
+}
+
+// Vertex `v`, its color from `color` (the provoking vertex's under GL_FLAT) at float `side`.
+unsafe func feed_vertex(_ s: *mut SelectState, _ v: *f32, _ color: *f32, _ side: Int) {
+    feed_values(s, raw.offset_const(v, by: fed_window), raw.offset_const(v, by: 3).pointee, raw.offset_const(color, by: side), raw.offset_const(v, by: fed_coordinate))
+}
+
+unsafe func hit_vertex(_ s: *mut SelectState, _ v: *f32) { hit_at(s, raw.offset_const(v, by: fed_window + 2).pointee) }
+
+unsafe func fed_point(_ m: *mut CompatState, _ v: *f32) {
+    if fed_code(v) != 0 || !(raw.offset_const(v, by: 3).pointee > 0) { return }
+    let s = &m.pointee.selection
+    if s.pointee.mode == GL_SELECT { hit_vertex(s, v); return }
+    feed(s, f32(GL_POINT_TOKEN))
+    feed_vertex(s, v, v, fed_color)
+}
+
+// `resets`: the line stipple starts at it. True when something of it was left.
+unsafe func fed_line(_ c: *mut Context, _ m: *mut CompatState, _ a: *f32, _ b: *f32, _ resets: Bool) -> Bool {
+    if fed_code(a) & fed_code(b) != 0 { return false }
+    let crossed = fed_code(a) | fed_code(b)
+    let s = &m.pointee.selection
+    var from = a
+    var to = b
+    var p: [f32; 25] = [0; 25]
+    var q: [f32; 25] = [0; 25]
+    if crossed != 0 {
+        var r: [f32; 2] = [0, 1]
+        for k in 0..<14 { if (crossed >> u32(k)) & 1 != 0 { keep_inside(fed_distance(m, a, k), fed_distance(m, b, k), &r) } }
+        if r[0] > r[1] { return false }
+        fed_between(a, b, r[0], &p[0])
+        fed_between(a, b, r[1], &q[0])
+        from = raw.as_const(&p[0])
+        to = raw.as_const(&q[0])
+    }
+    if !(raw.offset_const(from, by: 3).pointee > 0) || !(raw.offset_const(to, by: 3).pointee > 0) { return false }
+    if crossed != 0 { fed_place(&s.pointee.frame, &p[0]); fed_place(&s.pointee.frame, &q[0]) }
+    if s.pointee.mode == GL_SELECT { hit_vertex(s, from); hit_vertex(s, to); return true }
+    let flat = m.pointee.shade_flat
+    let provoking = if c.pointee.state.provoking == GL_FIRST_VERTEX_CONVENTION { a } else { b }
+    feed(s, f32(if resets { GL_LINE_RESET_TOKEN } else { GL_LINE_TOKEN }))
+    feed_vertex(s, from, if flat { provoking } else { from }, fed_color)
+    feed_vertex(s, to, if flat { provoking } else { to }, fed_color)
+    return true
+}
+
+// The `n` vertices at SelectState.polygon clipped by the planes of `crossed`: how many are left there, -1 without memory.
+@inline(.never)
+unsafe func fed_clip(_ m: *mut CompatState, _ vertices: Int, _ crossed: u32) -> Int {
+    let s = &m.pointee.selection
+    var n = vertices
+    for k in 0..<14 {
+        if (crossed >> u32(k)) & 1 == 0 { continue }
+        if n < 3 { return 0 }
+        // (A plane adds a vertex where an edge crosses it: one an edge at most.)
+        if !fed_room(&s.pointee.clipped, 2 * n) { return -1 }
+        let from = &s.pointee.polygon.mutable_span()[0]
+        let to = &s.pointee.clipped.mutable_span()[0]
+        var made = 0
+        for j in 0..<n {
+            let a = raw.offset(from, by: fed_floats * j)
+            let b = raw.offset(from, by: fed_floats * (if j + 1 == n { 0 } else { j + 1 }))
+            let x = fed_distance(m, raw.as_const(a), k)
+            let y = fed_distance(m, raw.as_const(b), k)
+            if x >= 0 { fed_copy(raw.offset(to, by: fed_floats * made), raw.as_const(a)); made += 1 }
+            if (x >= 0) == (y >= 0) { continue }
+            let v = raw.offset(to, by: fed_floats * made)
+            fed_between(raw.as_const(a), raw.as_const(b), x / (x - y), v)
+            // An edge along the plane is a boundary; what is left of one keeps its flag.
+            raw.offset(v, by: fed_edge).pointee = if x >= 0 { 1 } else { raw.offset(a, by: fed_edge).pointee }
+            made += 1
+        }
+        n = made
+        core.swap(&s.pointee.polygon, &s.pointee.clipped)
+    }
+    if n < 3 { return 0 }
+    let at = &s.pointee.polygon.mutable_span()[0]
+    for j in 0..<n { if raw.offset(at, by: fed_floats * j + 3).pointee > 0 { fed_place(&s.pointee.frame, raw.offset(at, by: fed_floats * j)) } else { return 0 } }
+    return n
+}
+
+// Room for `n` vertices in `b`, which then has as many. False without memory.
+unsafe func fed_room(_ b: *mut core.Buffer<f32>, _ n: Int) -> Bool {
+    let old = b.pointee.count()
+    if old >= n * fed_floats { return true }
+    if !b.pointee.try_reserve(capacity: n * fed_floats) { return false }
+    for _ in old..<(n * fed_floats) { b.pointee.append(0) }
+    return true
+}
+
+unsafe func fed_copy(_ to: *mut f32, _ from: *f32) { for k in 0..<fed_floats { raw.offset(to, by: k).pointee = raw.offset_const(from, by: k).pointee } }
+
+// Vertex `k` of those `at` says, or of those one after another at `first`.
+@inline(.always)
+unsafe func corner_of(_ at: *mut *mut f32, _ first: *mut f32, _ k: Int) -> *mut f32 {
+    return if at == nil { raw.offset(first, by: fed_floats * k) } else { raw.offset(at, by: k).pointee }
+}
+
+// A polygon of the `n` vertices at `corners`, whose flat color is `provoking`'s. False without memory.
+unsafe func fed_polygon(_ c: *mut Context, _ m: *mut CompatState, _ corners: *mut *mut f32, _ count: Int, _ provoking: *f32, _ flagged: Bool) -> Bool {
+    let s = &m.pointee.selection
+    var every = u32.max_value
+    var crossed: u32 = 0
+    for k in 0..<count { let code = fed_code(raw.as_const(raw.offset(corners, by: k).pointee)); every &= code; crossed |= code }
+    if every != 0 { return true }
+    let g = &c.pointee.state
+    let culls = g.pointee.caps & cap_cull_face != 0
+    // Selection of one wholly within, nearly all there is of it.
+    if crossed == 0 && s.pointee.mode == GL_SELECT && !culls {
+        for k in 0..<count { if !(raw.offset(raw.offset(corners, by: k).pointee, by: 3).pointee > 0) { return true } }
+        for k in 0..<count { hit_vertex(s, raw.as_const(raw.offset(corners, by: k).pointee)) }
+        return true
+    }
+    // They, one after another at `first`, or where `at` says.
+    var at = corners
+    var first: *mut f32 = nil
+    var n = count
+    if crossed != 0 {
+        if !fed_room(&s.pointee.polygon, count) { return false }
+        for k in 0..<count {
+            let to = &s.pointee.polygon.mutable_span()[fed_floats * k]
+            fed_copy(to, raw.as_const(raw.offset(corners, by: k).pointee))
+            if !flagged { raw.offset(to, by: fed_edge).pointee = 1 }
+        }
+        n = fed_clip(m, count, crossed)
+        if n <= 0 { return n == 0 }
+        at = nil
+        first = &s.pointee.polygon.mutable_span()[0]
+    }
+    // Which way it goes around, in the window.
+    var area: f32 = 0
+    var last = corner_of(at, first, n - 1)
+    for j in 0..<n {
+        let v = corner_of(at, first, j)
+        if !(raw.offset(v, by: 3).pointee > 0) { return true }
+        area += raw.offset(last, by: fed_window).pointee * raw.offset(v, by: fed_window + 1).pointee - raw.offset(v, by: fed_window).pointee * raw.offset(last, by: fed_window + 1).pointee
+        last = v
+    }
+    let back = if (area >= 0) == (g.pointee.front_face == GL_CCW) { 0 } else { 1 }
+    if culls && faces_of_enum(g.pointee.cull_mode) & (1 << back) != 0 { return true }
+    if s.pointee.mode == GL_SELECT {
+        for j in 0..<n { hit_vertex(s, raw.as_const(corner_of(at, first, j))) }
+        return true
+    }
+    let side = if back == 1 && m.pointee.caps & old_lighting != 0 && m.pointee.two_sides { fed_back } else { fed_color }
+    let mode = m.pointee.lines.modes[back]
+    if mode == GL_FILL { feed(s, f32(GL_POLYGON_TOKEN)); feed(s, f32(n)) }
+    var resets = true
+    for j in 0..<n {
+        let v = raw.as_const(corner_of(at, first, j))
+        let color = if m.pointee.shade_flat { provoking } else { v }
+        if mode != GL_FILL {
+            if (flagged || at == nil) && raw.offset_const(v, by: fed_edge).pointee == 0 { continue }
+            feed(s, f32(if mode == GL_POINT { GL_POINT_TOKEN } else if resets { GL_LINE_RESET_TOKEN } else { GL_LINE_TOKEN }))
+            resets = false
+        }
+        feed_vertex(s, v, color, side)
+        if mode == GL_LINE {
+            let k = if j + 1 == n { 0 } else { j + 1 }
+            let next = raw.as_const(corner_of(at, first, k))
+            feed_vertex(s, next, if m.pointee.shade_flat { color } else { next }, side)
+        }
+    }
+    return true
+}
+
+// A triangle or quadrilateral of elements (whose vertices SelectState.cache holds together), the last or (first vertex convention)
+// first of which the flat color is of.
+unsafe func fed_corners(_ c: *mut Context, _ m: *mut CompatState, _ d: *mut FedElements, _ from: Int, _ elements: [Int; 4], _ n: Int, _ provoking: Int) -> Bool {
+    var corners: [*mut f32; 4] = [nil; 4]
+    // (From the last corner on, as Apple's OpenGL gives these.)
+    corners[0] = fed_element(c, m, d, from, elements[n - 1])
+    for k in 1..<n { corners[k] = fed_element(c, m, d, from, elements[k - 1]) }
+    return fed_polygon(c, m, &corners[0], n, raw.as_const(fed_element(c, m, d, from, provoking)), d.pointee.flagged)
+}
+
+// `n` elements from `from` on, those of one draw or between two restarts.
+unsafe func fed_run(_ c: *mut Context, _ m: *mut CompatState, _ d: *mut FedElements, _ mode: GLenum, _ from: Int, _ n: Int) -> Bool {
+    let s = &m.pointee.selection
+    s.pointee.cached = [-1; 5]
+    let first = c.pointee.state.provoking == GL_FIRST_VERTEX_CONVENTION
+    switch mode {
+        case GL_POINTS: for k in 0..<n { fed_point(m, raw.as_const(fed_element(c, m, d, from, k))) }
+        case GL_LINES: for k in 0..<(n / 2) { _ = fed_line(c, m, raw.as_const(fed_element(c, m, d, from, 2 * k)), raw.as_const(fed_element(c, m, d, from, 2 * k + 1)), true) }
+        case GL_LINE_STRIP, GL_LINE_LOOP: {
+            if n < 2 { return true }
+            // (The first that is not clipped away, as Apple's OpenGL has it.)
+            var resets = true
+            for k in 1..<n { if fed_line(c, m, raw.as_const(fed_element(c, m, d, from, k - 1)), raw.as_const(fed_element(c, m, d, from, k)), resets) { resets = false } }
+            if mode == GL_LINE_LOOP { _ = fed_line(c, m, raw.as_const(fed_element(c, m, d, from, n - 1)), raw.as_const(fed_element(c, m, d, from, 0)), resets) }
+        }
+        case GL_TRIANGLES: for k in 0..<(n / 3) { if !fed_corners(c, m, d, from, [3 * k, 3 * k + 1, 3 * k + 2, 0], 3, if first { 3 * k } else { 3 * k + 2 }) { return false } }
+        case GL_TRIANGLE_STRIP: {
+            if n < 3 { return true }
+            for k in 0..<(n - 2) {
+                let e: [Int; 4] = if k & 1 == 0 { [k, k + 1, k + 2, 0] } else { [k + 1, k, k + 2, 0] }
+                if !fed_corners(c, m, d, from, e, 3, if first { k } else { k + 2 }) { return false }
+            }
+        }
+        case GL_TRIANGLE_FAN: {
+            if n < 3 { return true }
+            for k in 0..<(n - 2) { if !fed_corners(c, m, d, from, [0, k + 1, k + 2, 0], 3, if first { k + 1 } else { k + 2 }) { return false } }
+        }
+        case GL_QUADS: for k in 0..<(n / 4) { if !fed_corners(c, m, d, from, [4 * k, 4 * k + 1, 4 * k + 2, 4 * k + 3], 4, if first { 4 * k } else { 4 * k + 3 }) { return false } }
+        case GL_QUAD_STRIP: {
+            if n < 4 { return true }
+            for k in 0..<((n - 2) / 2) { if !fed_corners(c, m, d, from, [2 * k + 2, 2 * k, 2 * k + 1, 2 * k + 3], 4, if first { 2 * k } else { 2 * k + 3 }) { return false } }
+        }
+        default: {
+            if n < 3 { return true }
+            // (Its vertices, and where each is, kept apart: more than the cache has.)
+            guard var vertices = core.try_buffer<f32>(capacity: n * fed_floats, allocator: core.system_allocator()),
+                var corners = core.try_buffer<*mut f32>(capacity: n, allocator: core.system_allocator()) else { return false }
+            for _ in 0..<(n * fed_floats) { vertices.append(0) }
+            for k in 0..<n {
+                let to = &vertices.mutable_span()[fed_floats * k]
+                fed_copy(to, raw.as_const(fed_element(c, m, d, from, k)))
+                corners.append(to)
+            }
+            return fed_polygon(c, m, &corners.mutable_span()[0], n, raw.as_const(corners.span()[0]), d.pointee.flagged)
+        }
+    }
+    return true
+}
+
+// A draw while glRenderMode is not GL_RENDER.
+@inline(.never)
+unsafe func fed_draw(_ c: *mut Context, _ m: *mut CompatState, _ v: SpecialVertices) {
+    if v.mode > GL_POLYGON { if v.mode > GL_PATCHES { record_error(c, GL_INVALID_ENUM) }; return }
+    if v.count == 0 || v.instances == 0 { return }
+    if !m.pointee.immediate.drawing && !old_array(c, old_vertex).enabled && !c.pointee.vertex_array.pointee.attribs[0].enabled { return }
+    var d = FedElements(arrays: v.arrays, first: Int(v.first), source: v.indices, type_: v.type_,
+        flagged: v.mode == GL_TRIANGLES || v.mode == GL_QUADS || v.mode == GL_POLYGON)
+    var restart = u64.max_value
+    if !v.arrays {
+        if !index_type_valid(v.type_, c.pointee.api) { record_error(c, GL_INVALID_ENUM); return }
+        let b = c.pointee.element_buffer
+        if b != nil {
+            let offset = u64(raw.distance(raw.cast_const<Void, u8>(v.indices), from: nil))
+            if b.pointee.storage == nil || b.pointee.mapped || offset + u64(v.count) * u64(index_bytes(v.type_)) > b.pointee.size { record_error(c, GL_INVALID_OPERATION); return }
+            if b.pointee.captured && !settle_captured(c, b) { record_error(c, GL_OUT_OF_MEMORY); return }
+            d.source = raw.cast_const<u8, Void>(raw.offset_const(raw.as_const(b.pointee.storage.pointee.mapping), by: Int(offset)))
+        }
+        if d.source == nil { record_error(c, GL_INVALID_OPERATION); return }
+        if c.pointee.draw_checks & draw_check_restart != 0 { restart = restart_value(c, v.type_) }
+    }
+    open_frame(c, m)
+    let n = Int(v.count)
+    if restart == u64.max_value {
+        for _ in 0..<(if m.pointee.selection.mode == GL_SELECT { GLsizei(1) } else { v.instances }) { if !fed_run(c, m, &d, v.mode, 0, n) { record_error(c, GL_OUT_OF_MEMORY); return } }
+        return
+    }
+    for _ in 0..<v.instances {
+        var from = 0
+        for k in 0...n {
+            if k < n && u64(source_index(d.source, d.type_, 0, k)) != restart { continue }
+            if !fed_run(c, m, &d, v.mode, from, k - from) { record_error(c, GL_OUT_OF_MEMORY); return }
+            from = k + 1
+        }
+        // (Every instance is where the first is: a hit once is a hit.)
+        if m.pointee.selection.mode == GL_SELECT { return }
+    }
+}

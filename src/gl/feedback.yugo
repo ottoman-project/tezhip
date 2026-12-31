@@ -1,0 +1,595 @@
+import conversion.target
+import core
+import raw
+import recording
+import rumi
+
+// Transform feedback (GL ES 3.0, 2.15; GL 3.3 core with ARB_transform_feedback2's objects). A context's transform
+// feedback objects are its own (container objects), object 0 its default: four indexed
+// buffer bindings, whether it is active and paused, the primitive mode it began with, the program it captures with (a
+// reference held while active), and the bytes each binding has been written since it began.
+//
+// Captures run on Metal, where the draw's pipeline carries the program's capture kernel (make_pipeline); host Vulkan's
+// replay has no capture, so there transform feedback begins, checks and counts as it would and captures nothing (a
+// recorded deviation). A capture session is a pass's (Metal keeps its counters in the pass's scratch): the pass's first
+// capturing draw opens it, binding each buffer from its offset past the bytes written so far, and end_pass (or the end
+// of the capture, a pause) closes it. GL ES 3.0's and GL 3.3's draws all have counts the frontend knows, so it counts
+// primitives as the capture kernel advances them: a draw's primitives written while every buffer has room for them.
+//
+// A geometry program's draws emit as many primitives as its geometry stage decides, which only the GPU knows: an
+// object capturing with one keeps each buffer's written bytes in a counter buffer of its own (`counters`, four words), its
+// sessions binding the buffers whole, loading the counters at their start (but the first since it began) and storing
+// them at their end (the target's transform_feedback_load and _store, Vulkan's counter buffers).
+
+let feedback_slots: Int = 4
+// GL_MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS and _SEPARATE_COMPONENTS: the minimums, which Rumi's link holds to
+// (glsl_link_captures).
+let feedback_interleaved_components: Int = 64
+let feedback_separate_components: Int = 4
+
+public struct GlTransformFeedback {
+    var name: GLuint
+    var bindings: [BlockBinding; 4]
+    var active: Bool
+    var paused: Bool
+    var mode: GLenum                 // GL_POINTS, GL_LINES or GL_TRIANGLES, while active
+    var program: *mut GlCode         // the program it captures with, while active
+    var written: [u64; 4]            // each binding's bytes written since it began
+    var counters: *mut Allocation    // a geometry program's sessions' written bytes, a word a binding, made on first use
+    var stored: Bool                 // ... stored by a session since it began
+    // What glDrawTransformFeedback* draw (GL 4.0), as it last ended (`ended`: it has): each vertex stream's vertices, or, where
+    // the GPU counted them (`counted`), the counter of a buffer the stream's outputs went to and that buffer's stride (0: none).
+    var ended: Bool
+    var counted: Bool
+    var vertices: [u64; 4]
+    var sources: [u32; 4]
+    var strides: [u32; 4]
+}
+
+func blank_feedback(_ name: GLuint) -> GlTransformFeedback {
+    return GlTransformFeedback(name: name, bindings: [no_block_binding(); 4], active: false, paused: false, mode: 0, program: nil, written: [0; 4],
+        counters: nil, stored: false, ended: false, counted: false, vertices: [0; 4], sources: [0; 4], strides: [0; 4])
+}
+
+// Whether an object's captures are counted by the GPU: its program's geometry stage decides them.
+unsafe func counted_by_gpu(_ f: *mut GlTransformFeedback) -> Bool {
+    let p = f.pointee.program
+    return p != nil && p.pointee.between.count() > 0
+}
+
+// A context's default object (made with it), none without memory.
+unsafe func boxed_feedback() -> Optional<*mut GlTransformFeedback> {
+    let f = target.box(blank_feedback(0))
+    return if f != nil { .some(f) } else { .none }
+}
+
+// Whether the bound object captures (active, not paused).
+@inline(.always)
+unsafe func capturing(_ c: *mut Context) -> Bool {
+    let f = c.pointee.feedback
+    return f.pointee.active && !f.pointee.paused
+}
+
+// draw_checks' feedback bit: draws are checked and counted while the bound object captures or a primitive query is
+// active.
+unsafe func refresh_feedback_checks(_ c: *mut Context) {
+    var on = capturing(c)
+    for index in counted_indices { if c.pointee.active_queries[index] != nil { on = true } }
+    if c.pointee.gathered != 0 { on = true }
+    c.pointee.draw_checks = (c.pointee.draw_checks & ~draw_check_feedback) | (if on { draw_check_feedback } else { 0 })
+}
+
+// The buffers a program captures to: a varying each separately, one interleaved or as many as its gl_NextBuffers make.
+unsafe func capture_buffers(_ p: *mut GlCode) -> Int { return p.pointee.capture_count }
+
+// Buffer `k`'s stride: its captures' bytes a vertex, those skipped among them; 0 for one between two gl_NextBuffers, which
+// needs no buffer bound.
+unsafe func capture_stride(_ p: *mut GlCode, _ k: Int) -> u64 { return u64(p.pointee.capture_strides[k]) }
+
+// A binding's bytes: its range, as much of it as its buffer holds (its buffer from the offset for glBindBufferBase).
+unsafe func binding_bytes(_ binding: BlockBinding) -> u64 {
+    let b = binding.buffer
+    if b == nil || binding.offset >= b.pointee.size { return 0 }
+    let rest = b.pointee.size - binding.offset
+    return if binding.size == 0 { rest } else { core.min(binding.size, rest) }
+}
+
+// The vertices of a primitive of transform feedback's mode.
+func mode_vertices(_ mode: GLenum) -> u64 { return if mode == GL_POINTS { 1 } else if mode == GL_LINES { 2 } else { 3 } }
+
+// The mode a draw's primitives are captured as: its primitives' kind.
+func captured_mode(_ mode: GLenum) -> GLenum {
+    if mode == GL_POINTS { return GL_POINTS }
+    if mode == GL_LINES || mode == GL_LINE_STRIP || mode == GL_LINE_LOOP { return GL_LINES }
+    return GL_TRIANGLES
+}
+
+// The primitives `count` vertices of `mode` make (strips, loops and fans as their separate primitives).
+func primitive_count(_ mode: GLenum, _ count: u32) -> u64 {
+    let n = u64(count)
+    switch mode {
+        case GL_POINTS: return n
+        case GL_LINES: return n / 2
+        case GL_LINE_STRIP: return if n > 1 { n - 1 } else { 0 }
+        case GL_LINE_LOOP: return if n > 1 { n } else { 0 }
+        case GL_TRIANGLES: return n / 3
+        default: return if n > 2 { n - 2 } else { 0 }
+    }
+}
+
+// While the bound object captures: GL ES 3.0 draws arrays alone, in transform feedback's mode, as many vertices as fit
+// in every buffer (GL_INVALID_OPERATION otherwise); core's draws, and ES 3.1's with geometry shaders (GL_EXT_geometry_shader
+// lifts those rules), are of its mode's kind. True to draw.
+@inline(.never)
+unsafe func feedback_drawable(_ c: *mut Context, _ mode: GLenum, _ count: u32, _ instances: u32, _ indexed: Bool) -> Bool {
+    if !capturing(c) { return true }
+    let f = c.pointee.feedback
+    if !geometry_api(c) {
+        if indexed || mode != f.pointee.mode { record_error(c, GL_INVALID_OPERATION); return false }
+        let p = f.pointee.program
+        let n = mode_vertices(mode)
+        let vertices = (u64(count) / n) * n * u64(instances)
+        for k in 0..<capture_buffers(p) {
+            let bytes = binding_bytes(f.pointee.bindings[k])
+            let written = core.min(f.pointee.written[k], bytes)
+            if vertices * capture_stride(p, k) > bytes - written { record_error(c, GL_INVALID_OPERATION); return false }
+        }
+        return true
+    }
+    // A geometry or tessellation program's emitted primitives' kind (GL 3.3 core, 2.15.2), else the draw's.
+    let p = c.pointee.program
+    let drawn = if p != nil && p.pointee.between.count() > 0 { captured_mode(p.pointee.emitted) } else { captured_mode(mode) }
+    if drawn != f.pointee.mode { record_error(c, GL_INVALID_OPERATION); return false }
+    return true
+}
+
+// As a draw of `count` vertices of `mode`, `each` primitives, `instances` times, is checked while draw_check_feedback is
+// on (draw_checked, before it records): its primitives counted by an active primitives-generated query, and, while the bound object
+// captures, the primitives that fit in every buffer written there (and counted by an active primitives-written query).
+// The draw's counts are kept (Context.counted_generated, counted_fit) for open_capture, which binds the buffers from
+// before them, and for feedback_undrawn, should the draw fail.
+unsafe func feedback_drawn(_ c: *mut Context, _ mode: GLenum, _ count: u32, _ instances: u32, _ each: u64) {
+    c.pointee.counted_generated = 0
+    c.pointee.counted_fit = 0
+    // A geometry program's primitives are the GPU's to count (queries.yugo's count segments); another program's draw
+    // closes them, the frontend counting it.
+    let drawing = c.pointee.program
+    if c.pointee.gathered != 0 { gather_draw(c, mode, count, instances, each, false) }
+    if drawing != nil && drawing.pointee.between.count() > 0 {
+        count_geometry_draw(c)
+        return
+    }
+    if c.pointee.counting_open != 0 { count_close(c) }
+    let primitives = each * u64(instances)
+    let generated = c.pointee.active_queries[query_generated]
+    if generated != nil { generated.pointee.value = generated.pointee.value &+ primitives }
+    c.pointee.counted_generated = primitives
+    c.pointee.counted_fit = 0
+    if !capturing(c) { return }
+    let f = c.pointee.feedback
+    let p = f.pointee.program
+    let n = mode_vertices(f.pointee.mode)
+    var fit = primitives
+    for k in 0..<capture_buffers(p) {
+        if capture_stride(p, k) == 0 { continue }
+        let bytes = binding_bytes(f.pointee.bindings[k])
+        let written = core.min(f.pointee.written[k], bytes)
+        fit = core.min(fit, (bytes - written) / (n * capture_stride(p, k)))
+    }
+    for k in 0..<capture_buffers(p) { f.pointee.written[k] += fit * n * capture_stride(p, k) }
+    let counted = c.pointee.active_queries[query_written]
+    if counted != nil { counted.pointee.value = counted.pointee.value &+ fit }
+    c.pointee.counted_fit = fit
+    if c.pointee.gathered != 0 { gather_overflow(c, primitives - fit, false) }
+}
+
+// A draw feedback_drawn counted failed: its counts taken back.
+@inline(.never)
+unsafe func feedback_undrawn(_ c: *mut Context) {
+    let generated = c.pointee.active_queries[query_generated]
+    if generated != nil { generated.pointee.value = generated.pointee.value &- c.pointee.counted_generated }
+    let fit = c.pointee.counted_fit
+    if c.pointee.gathered != 0 {
+        let draw = c.pointee.gathered_draw
+        gather_draw(c, draw[0], draw[1], draw[2], c.pointee.gathered_each, true)
+        if capturing(c) { gather_overflow(c, c.pointee.counted_generated - fit, true) }
+    }
+    c.pointee.counted_generated = 0
+    c.pointee.counted_fit = 0
+    if fit == 0 || !capturing(c) { return }
+    let f = c.pointee.feedback
+    let p = f.pointee.program
+    for k in 0..<capture_buffers(p) { f.pointee.written[k] -= fit * mode_vertices(f.pointee.mode) * capture_stride(p, k) }
+    let counted = c.pointee.active_queries[query_written]
+    if counted != nil { counted.pointee.value = counted.pointee.value &- fit }
+}
+
+// The pass recording's capture session, opened at its first capturing draw (Metal): each buffer bound past the bytes
+// written so far, as long as the rest of its range, then the session begun (its counters at 0). A buffer without memory
+// leaves the pass capturing nothing, as the counts have it. False without memory.
+@inline(.never)
+unsafe func open_capture(_ c: *mut Context) -> Bool {
+    let f = c.pointee.feedback
+    let p = f.pointee.program
+    let buffers = capture_buffers(p)
+    for k in 0..<buffers {
+        let b = f.pointee.bindings[k].buffer
+        if capture_stride(p, k) != 0 && (b == nil || b.pointee.storage == nil) { return true }
+    }
+    let stream = c.pointee.recorder.stream
+    // A geometry program's: its counters.
+    let gpu = counted_by_gpu(f)
+    if gpu {
+        if f.pointee.counters == nil { f.pointee.counters = buffer_memory(device_of(c), 16) }
+        if f.pointee.counters == nil || !c.pointee.recorder.keep_allocation(f.pointee.counters) { return false }
+    }
+    stream.pointee.mark_prepares(c.pointee.pass_packet)
+    for k in 0..<buffers {
+        if capture_stride(p, k) == 0 { continue }
+        let binding = f.pointee.bindings[k]
+        let storage = binding.buffer.pointee.storage
+        if !c.pointee.recorder.keep_allocation(storage) { return false }
+        let bytes = binding_bytes(binding)
+        // From before the draw opening it, which feedback_drawn counted already (whole, the counters placing a geometry
+        // program's captures).
+        let drawing = c.pointee.counted_fit * mode_vertices(f.pointee.mode) * capture_stride(p, k)
+        let written = if gpu { u64(0) } else { core.min(f.pointee.written[k] - drawing, bytes) }
+        stream.pointee.transform_feedback(recording.transform_feedback_bind, u32(k), storage.pointee.handle.pointee.packet(), binding.offset + written,
+            bytes - written)
+        // The GPU writes it: host reads and writes settle its work first (settle_captured), and conversions and index scans
+        // of it are made again.
+        binding.buffer.pointee.captured = true
+        binding.buffer.pointee.version &+= 1
+        binding.buffer.pointee.restart = 0
+    }
+    stream.pointee.transform_feedback(recording.transform_feedback_begin, 0, nil, 0, 0)
+    if gpu && f.pointee.stored {
+        let counters = f.pointee.counters.pointee.handle.pointee.packet()
+        for k in 0..<buffers { stream.pointee.transform_feedback(recording.transform_feedback_load, u32(k), counters, u64(4 * k), 4) }
+    }
+    c.pointee.capture_open = true
+    return true
+}
+
+// Closes the pass recording's capture session; the bound pipeline let go, so the next capturing draw binds its pipeline
+// and opens a session (record_draw).
+@inline(.never)
+unsafe func close_capture(_ c: *mut Context) {
+    if !c.pointee.capture_open { return }
+    c.pointee.capture_open = false
+    let stream = c.pointee.recorder.stream
+    // A geometry program's written bytes kept for the next session.
+    let f = c.pointee.feedback
+    if counted_by_gpu(f) && f.pointee.counters != nil {
+        let counters = f.pointee.counters.pointee.handle.pointee.packet()
+        for k in 0..<capture_buffers(f.pointee.program) { stream.pointee.transform_feedback(recording.transform_feedback_store, u32(k), counters, u64(4 * k), 4) }
+        f.pointee.stored = true
+    }
+    stream.pointee.transform_feedback(recording.transform_feedback_end, 0, nil, 0, 0)
+    c.pointee.draw_state.pipeline = nil
+}
+
+// A buffer transform feedback wrote: its queued work (captures among it) retired before the host reads or writes its
+// memory, this context's recording flushed first. False on failure.
+unsafe func settle_captured(_ c: *mut Context, _ b: *mut GlBuffer, drawing: Bool = false) -> Bool {
+    if b == nil || !b.pointee.captured { return true }
+    let storage = b.pointee.storage
+    if storage != nil && storage_busy(storage, queue_of(c)) {
+        end_pass(c)
+        if !settle_usage(c, &storage.pointee.usage, drawing: drawing) { return false }
+    }
+    b.pointee.captured = false
+    return true
+}
+
+// Whether active object `f` captures with program `p`, or with a pair `p`'s stage is in (pipelines.yugo).
+unsafe func captures_with(_ f: *mut GlTransformFeedback, _ p: *mut GlCode) -> Bool {
+    let x = f.pointee.program
+    return x == p || (p.pointee.executable_id != 0 && id_among(x.pointee.part_ids, p.pointee.executable_id))
+}
+
+// Whether an active object of this context captures with program `p` (which is then not linked again).
+unsafe func feedback_holds(_ c: *mut Context, _ p: *mut GlCode) -> Bool {
+    let f = c.pointee.default_feedback
+    if f.pointee.active && captures_with(f, p) { return true }
+    var objects = core.buffer<*mut GlTransformFeedback>(capacity: 4)
+    c.pointee.feedbacks.each(&objects)
+    for o in objects.span() { if o.pointee.active && captures_with(o, p) { return true } }
+    return false
+}
+
+// glGenTransformFeedbacks, glDeleteTransformFeedbacks, glIsTransformFeedback, glBindTransformFeedback.
+public unsafe func gen_transform_feedbacks(_ c: *mut Context, _ n: GLsizei, _ names: *mut GLuint) {
+    if !newer_api(c) { return }
+    if n < 0 { record_error(c, GL_INVALID_VALUE); return }
+    if !c.pointee.feedbacks.generate(Int(n), names) { record_error(c, GL_OUT_OF_MEMORY) }
+}
+
+public unsafe func delete_transform_feedbacks(_ c: *mut Context, _ n: GLsizei, _ names: *GLuint) {
+    if !newer_api(c) { return }
+    if n < 0 { record_error(c, GL_INVALID_VALUE); return }
+    // An active object is not deleted (none of them is).
+    for k in 0..<Int(n) {
+        let f = c.pointee.feedbacks.object(raw.offset_const(names, by: k).pointee)
+        if f != nil && f.pointee.active { record_error(c, GL_INVALID_OPERATION); return }
+    }
+    let g = c.pointee.share
+    for k in 0..<Int(n) {
+        let name = raw.offset_const(names, by: k).pointee
+        if name == 0 { continue }
+        let f = c.pointee.feedbacks.free(name)
+        if f == nil { continue }
+        // The bound object deleted: the default bound.
+        if c.pointee.feedback == f { c.pointee.feedback = c.pointee.default_feedback }
+        lock_share(g)
+        drop_feedback_bindings(f)
+        unlock_share(g)
+        storage_release(f.pointee.counters)
+        target.drop_box(f)
+    }
+}
+
+// An object's buffer bindings let go. Share lock held.
+unsafe func drop_feedback_bindings(_ f: *mut GlTransformFeedback) {
+    for k in 0..<feedback_slots {
+        if f.pointee.bindings[k].buffer != nil { release_buffer(f.pointee.bindings[k].buffer) }
+        f.pointee.bindings[k] = no_block_binding()
+    }
+}
+
+public unsafe func is_transform_feedback(_ c: *mut Context, _ name: GLuint) -> GLboolean {
+    if c.pointee.api == api_es2 || name == 0 { return 0 }
+    return if c.pointee.feedbacks.object(name) != nil { 1 } else { 0 }
+}
+
+public unsafe func bind_transform_feedback(_ c: *mut Context, _ target_: GLenum, _ name: GLuint) {
+    if !newer_api(c) { return }
+    if target_ != GL_TRANSFORM_FEEDBACK { record_error(c, GL_INVALID_ENUM); return }
+    if capturing(c) { record_error(c, GL_INVALID_OPERATION); return }
+    var f = c.pointee.default_feedback
+    if name != 0 {
+        if !c.pointee.feedbacks.taken(name) { record_error(c, GL_INVALID_OPERATION); return }
+        f = c.pointee.feedbacks.object(name)
+        if f == nil {
+            f = target.box(blank_feedback(name))
+            if f == nil || !c.pointee.feedbacks.put(name, f) { target.drop_box(f); record_error(c, GL_OUT_OF_MEMORY); return }
+        }
+    }
+    c.pointee.feedback = f
+    refresh_feedback_checks(c)
+    mark_draw(c, dirty_pipeline)
+}
+
+// glBeginTransformFeedback: the bound object captures the current program's varyings as primitives of `mode`, each
+// buffer it captures to bound.
+public unsafe func begin_transform_feedback(_ c: *mut Context, _ mode: GLenum) {
+    if !newer_api(c) { return }
+    if mode != GL_POINTS && mode != GL_LINES && mode != GL_TRIANGLES { record_error(c, GL_INVALID_ENUM); return }
+    if c.pointee.draw_checks & draw_check_pipeline != 0 && !pipeline_drawable(c) { record_error(c, GL_INVALID_OPERATION); return }
+    let f = c.pointee.feedback
+    if !half_ready(c, mode == GL_POINTS) { return }
+    let p = c.pointee.program
+    if f.pointee.active || p == nil || p.pointee.captures.count() == 0 { record_error(c, GL_INVALID_OPERATION); return }
+    for k in 0..<capture_buffers(p) { if capture_stride(p, k) != 0 && f.pointee.bindings[k].buffer == nil { record_error(c, GL_INVALID_OPERATION); return } }
+    let g = c.pointee.share
+    lock_share(g)
+    p.pointee.refs += 1
+    unlock_share(g)
+    f.pointee.active = true
+    f.pointee.paused = false
+    f.pointee.mode = mode
+    f.pointee.program = p
+    f.pointee.written = [0; 4]
+    f.pointee.stored = false
+    part_capture(c)
+    refresh_feedback_checks(c)
+    mark_draw(c, dirty_pipeline)
+}
+
+public unsafe func end_transform_feedback(_ c: *mut Context) {
+    if !newer_api(c) { return }
+    let f = c.pointee.feedback
+    if !f.pointee.active { record_error(c, GL_INVALID_OPERATION); return }
+    close_capture(c)
+    keep_counts(f)
+    f.pointee.active = false
+    f.pointee.paused = false
+    let g = c.pointee.share
+    lock_share(g)
+    release_code(g, f.pointee.program)
+    unlock_share(g)
+    f.pointee.program = nil
+    refresh_feedback_checks(c)
+    mark_draw(c, dirty_pipeline)
+}
+
+// What an object captured, for glDrawTransformFeedback*, as it ends.
+unsafe func keep_counts(_ f: *mut GlTransformFeedback) {
+    let p = f.pointee.program
+    f.pointee.ended = true
+    f.pointee.counted = counted_by_gpu(f)
+    f.pointee.vertices = [0; 4]
+    f.pointee.strides = [0; 4]
+    for k in 0..<capture_buffers(p) {
+        let stride = capture_stride(p, k)
+        let stream = Int(p.pointee.capture_streams[k])
+        if stride == 0 || f.pointee.strides[stream] != 0 || (f.pointee.counted && !f.pointee.stored) { continue }
+        f.pointee.strides[stream] = u32(stride)
+        f.pointee.sources[stream] = u32(k)
+        if !f.pointee.counted { f.pointee.vertices[stream] = f.pointee.written[k] / stride }
+    }
+}
+
+// glDrawTransformFeedback and glDrawTransformFeedbackStream (GL 4.0), and their instanced forms (4.2): glDrawArraysInstanced
+// from vertex 0 of as many vertices as object `name` last captured of a vertex stream.
+public unsafe func draw_transform_feedback(_ c: *mut Context, _ mode: GLenum, _ name: GLuint) { if core40_api(c) { draw_captured(c, mode, name, 0, 1) } }
+public unsafe func draw_transform_feedback_stream(_ c: *mut Context, _ mode: GLenum, _ name: GLuint, _ stream: GLuint) {
+    if core40_api(c) { draw_captured(c, mode, name, stream, 1) }
+}
+public unsafe func draw_transform_feedback_instanced(_ c: *mut Context, _ mode: GLenum, _ name: GLuint, _ instances: GLsizei) {
+    draw_transform_feedback_stream_instanced(c, mode, name, 0, instances)
+}
+public unsafe func draw_transform_feedback_stream_instanced(_ c: *mut Context, _ mode: GLenum, _ name: GLuint, _ stream: GLuint, _ instances: GLsizei) {
+    if c.pointee.core < 42 { record_error(c, GL_INVALID_OPERATION); return }
+    draw_captured(c, mode, name, stream, instances)
+}
+
+unsafe func draw_captured(_ c: *mut Context, _ mode: GLenum, _ name: GLuint, _ stream: GLuint, _ instances: GLsizei) {
+    if !mode_valid(mode) && !adjacency_drawable(c, mode) { return }
+    let f = if name == 0 { c.pointee.default_feedback } else { c.pointee.feedbacks.object(name) }
+    if f == nil || stream >= vertex_streams || instances < 0 { record_error(c, GL_INVALID_VALUE); return }
+    if !f.pointee.ended { record_error(c, GL_INVALID_OPERATION); return }
+    let stride = f.pointee.strides[Int(stream)]
+    var vertices = f.pointee.vertices[Int(stream)]
+    // The GPU's count: its own draw where the draw needs no indices made (draws_unseen), else waited for.
+    if f.pointee.counted && stride != 0 {
+        let checked = arrays_drawable(c, mode, 0, instances, false, 0, nil)
+        if checked == no_draw { return }
+        if !full_recording(c) { return }
+        let g = c.pointee.share
+        lock_share(g)
+        defer { unlock_share(g) }
+        let counters = f.pointee.counters
+        let at = u64(4 * f.pointee.sources[Int(stream)])
+        if instances != 0 && storage_busy(counters, queue_of(c)) && draws_unseen(c, mode, 0) {
+            let error = if c.pointee.recorder.keep_allocation(counters) { record_draw_captured(c, mode, counters.pointee.handle, at, stride, u32(instances)) }
+                else { GL_OUT_OF_MEMORY }
+            if error != 0 { record_locked_error(c, error) }
+            return
+        }
+        end_pass(c)
+        if !settle_usage(c, &counters.pointee.usage) { record_locked_error(c, GL_OUT_OF_MEMORY); return }
+        vertices = u64(raw.offset_const(raw.cast_const<u8, u32>(raw.as_const(counters.pointee.mapping)), by: Int(at / 4)).pointee) / u64(stride)
+    }
+    arrays_draw_shared(c, mode, 0, GLsizei(core.min(vertices, 0x7fff_ffff)), instances)
+}
+
+public unsafe func pause_transform_feedback(_ c: *mut Context) {
+    if !newer_api(c) { return }
+    if !capturing(c) { record_error(c, GL_INVALID_OPERATION); return }
+    close_capture(c)
+    c.pointee.feedback.pointee.paused = true
+    refresh_feedback_checks(c)
+    mark_draw(c, dirty_pipeline)
+}
+
+// glResumeTransformFeedback: its program current again.
+public unsafe func resume_transform_feedback(_ c: *mut Context) {
+    if !newer_api(c) { return }
+    let f = c.pointee.feedback
+    if c.pointee.draw_checks & draw_check_pipeline != 0 && !pipeline_drawable(c) { record_error(c, GL_INVALID_OPERATION); return }
+    if !half_ready(c, f.pointee.mode == GL_POINTS) { return }
+    if !f.pointee.active || !f.pointee.paused || c.pointee.program != f.pointee.program { record_error(c, GL_INVALID_OPERATION); return }
+    f.pointee.paused = false
+    part_capture(c)
+    refresh_feedback_checks(c)
+    mark_draw(c, dirty_pipeline)
+}
+
+// Before a session captures: the target captures a pass's draws before the pass, so one that has drawn ends here if this
+// recording uses a buffer captured to, which its draws may read as it was. (A pass of draws that rasterize nothing reads
+// its vertices as it captures, in order.)
+unsafe func part_capture(_ c: *mut Context) {
+    if c.pointee.pass == nil || !c.pointee.pass_rasterizes { return }
+    for binding in c.pointee.feedback.pointee.bindings {
+        let b = binding.buffer
+        if b == nil || b.pointee.storage == nil || b.pointee.storage.pointee.usage.pending.load(ordering: .relaxed) & c.pointee.recorder.bit == 0 { continue }
+        end_pass(c)
+        return
+    }
+}
+
+// glTransformFeedbackVaryings: the varyings the program's next link captures, interleaved or separately.
+public unsafe func transform_feedback_varyings(_ c: *mut Context, _ program: GLuint, _ count: GLsizei, _ varyings: **GLchar, _ mode: GLenum) {
+    if !newer_api(c) { return }
+    if count < 0 { record_error(c, GL_INVALID_VALUE); return }
+    if mode != GL_INTERLEAVED_ATTRIBS && mode != GL_SEPARATE_ATTRIBS { record_error(c, GL_INVALID_ENUM); return }
+    if mode == GL_SEPARATE_ATTRIBS && Int(count) > feedback_slots { record_error(c, GL_INVALID_VALUE); return }
+    let g = c.pointee.share
+    lock_share(g)
+    let p = code_named(c, program, code_program)
+    if p == nil { unlock_share(g); return }
+    // GL 4.0's names of no varying are interleaved captures', which reach the four buffers alone.
+    if c.pointee.core >= 40 {
+        var nexts = 0
+        for k in 0..<Int(count) {
+            let text = raw.offset_const(varyings, by: k).pointee
+            if text == nil { continue }
+            let next = named(text, "gl_NextBuffer")
+            if next { nexts += 1 }
+            if (mode == GL_SEPARATE_ATTRIBS && (next || named(text, "gl_SkipComponents1") || named(text, "gl_SkipComponents2") ||
+                named(text, "gl_SkipComponents3") || named(text, "gl_SkipComponents4"))) || nexts == feedback_slots {
+                unlock_share(g)
+                record_error(c, GL_INVALID_OPERATION)
+                return
+            }
+        }
+    }
+    p.pointee.capture_names.clear()
+    p.pointee.capture_slots.clear()
+    p.pointee.capture_separate = mode == GL_SEPARATE_ATTRIBS
+    for k in 0..<Int(count) {
+        let text = raw.cast_const<i8, u8>(raw.offset_const(varyings, by: k).pointee)
+        if text == nil { continue }
+        let first = i32(p.pointee.capture_names.count())
+        var at = 0
+        while raw.offset_const(text, by: at).pointee != 0 {
+            p.pointee.capture_names.append(raw.offset_const(text, by: at).pointee)
+            at += 1
+        }
+        p.pointee.capture_slots.append(rumi.GlslSlot(first: first, count: i32(at), value: 0))
+    }
+    unlock_share(g)
+}
+
+// glGetTransformFeedbackVarying: captured varying `index` of the program's last link, its name, array size and type.
+public unsafe func get_transform_feedback_varying(_ c: *mut Context, _ program: GLuint, _ index: GLuint, _ size: GLsizei, _ length: *mut GLsizei,
+    _ count: *mut GLsizei, _ type_: *mut GLenum, _ name: *mut GLchar) {
+    if !newer_api(c) { return }
+    let g = c.pointee.share
+    lock_share(g)
+    let p = code_named(c, program, code_program)
+    if p == nil { unlock_share(g); return }
+    if Int(index) >= p.pointee.captures.count() || size < 0 { unlock_share(g); record_error(c, GL_INVALID_VALUE); return }
+    let capture = p.pointee.captures.span()[Int(index)]
+    copy_text_range(p.pointee.names.span(), Int(capture.first), shown_length(p, capture.count), size, length, name)
+    if count != nil { count.pointee = capture.size }
+    if type_ != nil { type_.pointee = capture.gl_type }
+    unlock_share(g)
+}
+
+// glGetProgramiv's transform feedback values of a program's last link (-1 for none of them).
+unsafe func feedback_program_value(_ p: *mut GlCode, _ pname: GLenum) -> i64 {
+    if pname == GL_TRANSFORM_FEEDBACK_BUFFER_MODE { return i64(if p.pointee.linked_separate { GL_SEPARATE_ATTRIBS } else { GL_INTERLEAVED_ATTRIBS }) }
+    if pname == GL_TRANSFORM_FEEDBACK_VARYINGS { return i64(p.pointee.captures.count()) }
+    if pname == GL_TRANSFORM_FEEDBACK_VARYING_MAX_LENGTH {
+        var most: i64 = 0
+        for capture in p.pointee.captures.span() { most = core.max(most, i64(capture.count) + 1) }
+        return i64(shown_most(p, GLint(most)))
+    }
+    return -1
+}
+
+// The context's objects let go, as it goes. Share lock held.
+unsafe func free_feedbacks(_ c: *mut Context) {
+    let g = c.pointee.share
+    var objects = core.buffer<*mut GlTransformFeedback>(capacity: 4)
+    c.pointee.feedbacks.each(&objects)
+    objects.append(c.pointee.default_feedback)
+    for f in objects.span() {
+        if f.pointee.program != nil { release_code(g, f.pointee.program) }
+        drop_feedback_bindings(f)
+        storage_release(f.pointee.counters)
+        target.drop_box(f)
+    }
+    if c.pointee.feedback_buffer != nil { release_buffer(c.pointee.feedback_buffer); c.pointee.feedback_buffer = nil }
+}
+
+// A deleted buffer leaves this context's generic binding and its bound object's bindings. Share lock held.
+unsafe func unbind_feedback_buffer(_ c: *mut Context, _ b: *mut GlBuffer) {
+    if c.pointee.feedback_buffer == b { c.pointee.feedback_buffer = nil; release_buffer(b) }
+    let f = c.pointee.feedback
+    for k in 0..<feedback_slots {
+        if f.pointee.bindings[k].buffer == b { f.pointee.bindings[k] = no_block_binding(); release_buffer(b) }
+    }
+}

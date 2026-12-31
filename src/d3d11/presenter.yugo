@@ -1,0 +1,370 @@
+import conversion.d3d
+import conversion.target
+import core
+import d3d11_api as dx
+import raw
+import recording
+import sync
+
+// D3D11's part of DXGI's swap chains (libtezhip_dxgi, src/dxgi/swapchain.yugo; the interfaces are
+// conversion/d3d/presenting.yugo). The device answers QueryInterface for d3d.presenting_device_iid
+// with its PresentingFace, whose presenters hold a swap chain's back buffer and present it
+// (present.yugo). A swap chain owns one back buffer, buffer 0, whatever its buffer count: D3D11
+// renames buffer 0 to the current back buffer, so views of it stay valid across presents.
+
+// DXGI's buffer usages, and the swap effects whose other buffers D3D11 never lets a program read.
+let usage_shader_input: u32 = 0x10
+let usage_render_target: u32 = 0x20
+let usage_unordered: u32 = 0x400
+let effect_discard: u32 = 0
+let effect_flip_sequential: u32 = 3
+let effect_flip_discard: u32 = 4
+let effect_sequential: u32 = 1
+let present_do_not_sequence: u32 = 2
+// The host swapchain images a presenter takes on host Vulkan.
+const presenter_images: u32 = 3
+
+// The device's PresentingDevice, inside its DeviceObject as its IDXGIDevice is.
+@repr(ordered) struct PresentingFace {
+    let interface: d3d.PresentingDevice
+    var owner: *mut dx.ID3D11Device
+}
+
+unsafe func presenting_face() -> PresentingFace {
+    return PresentingFace(interface: d3d.PresentingDevice(methods: &presenting_methods), owner: nil)
+}
+
+unsafe func face_owner(_ this: *mut d3d.PresentingDevice) -> *mut dx.ID3D11Device {
+    return raw.cast<d3d.PresentingDevice, PresentingFace>(this).pointee.owner
+}
+
+unsafe func face_query(_ this: *mut d3d.PresentingDevice, _ id: *Void, _ output: *mut *mut Void) -> i32 {
+    return device_query(face_owner(this), raw.cast_const<Void, dx.GUID>(id), output)
+}
+unsafe func face_retain(_ this: *mut d3d.PresentingDevice) -> u32 { return device_retain(face_owner(this)) }
+unsafe func face_release(_ this: *mut d3d.PresentingDevice) -> u32 { return device_release(face_owner(this)) }
+
+// A presenter of buffer 0, made at the swap chain's size through the device's texture creation.
+unsafe func face_create_presenter(_ this: *mut d3d.PresentingDevice, _ input: *Void, _ layer: *mut Void,
+    _ output: *mut *mut d3d.Presenter) -> i32 {
+    output.pointee = nil
+    let device = face_owner(this)
+    let desc = raw.cast_const<Void, dx.DXGI_SWAP_CHAIN_DESC1>(input).pointee
+    // Below 10_0 a format displays only where the device's level offers it (Wine's d3d11 tests,
+    // test_swapchain_formats): DXGI checked the format, the device checks its level.
+    let rules = rules_level(device)
+    if rules < 0xa000 && level_format_support(rules, desc.Format) & dx.D3D11_FORMAT_SUPPORT_DISPLAY == 0 { return dx.E_INVALIDARG }
+    // Block-compressed formats are no targets at any level (Wine's d3d11 tests, test_create_device).
+    if (desc.Format >= 70 && desc.Format <= 84) || (desc.Format >= 94 && desc.Format <= 99) { return dx.E_INVALIDARG }
+    // R10G10B10_XR_BIAS_A2_UNORM, which DXGI leaves to the device: a display format from 10_0, which the
+    // flip effects refuse. Presents convert it as other formats than BGRA8 (presenter_present).
+    if desc.Format == 89 && (device_format_support(rules, 89, packed: false) &
+        dx.D3D11_FORMAT_SUPPORT_DISPLAY == 0 || desc.SwapEffect == 3 || desc.SwapEffect == 4) { return dx.DXGI_ERROR_INVALID_CALL }
+    var buffer: *mut dx.ID3D11Texture2D = nil
+    let status = make_back_buffer(device, desc, desc.Width, desc.Height, &buffer)
+    if status != 0 { return status }
+    let _ = device_retain(device)
+    let object = target.box(PresenterObject(interface: d3d.Presenter(methods: &presenter_methods), refs: sync.atomic(u32(1)),
+        device: device, desc: desc, buffer: buffer, layer: layer, surface: nil, presenter: nil, presenter_size: [0, 0], synced: true,
+        staging: nil, resolved: nil, more: [nil; 15], spare: nil))
+    if object == nil {
+        release_binding(as_texture(buffer))
+        let _ = device_release(device)
+        return dx.E_OUTOFMEMORY
+    }
+    output.pointee = raw.cast<PresenterObject, d3d.Presenter>(object)
+    return 0
+}
+
+unsafe func face_api(_ this: *mut d3d.PresentingDevice) -> u32 { return 11 }
+
+static let presenting_methods: d3d.PresentingDeviceMethods = d3d.PresentingDeviceMethods(query: face_query, add_ref: face_retain,
+    release: face_release, create_presenter: face_create_presenter, api: face_api)
+
+// Makes buffer 0, `width` by `height`, through the device's own texture creation. The presenter
+// holds it as a binding does (held_ref), so the program's references alone are its count, as DXGI's.
+unsafe func make_back_buffer(_ device: *mut dx.ID3D11Device, _ desc: dx.DXGI_SWAP_CHAIN_DESC1, _ width: u32, _ height: u32,
+    _ output: *mut *mut dx.ID3D11Texture2D) -> i32 {
+    var bind: u32 = 0
+    if desc.BufferUsage & usage_render_target != 0 { bind |= dx.D3D11_BIND_RENDER_TARGET }
+    if desc.BufferUsage & usage_shader_input != 0 { bind |= dx.D3D11_BIND_SHADER_RESOURCE }
+    if desc.BufferUsage & usage_unordered != 0 { bind |= dx.D3D11_BIND_UNORDERED_ACCESS }
+    // A back buffer may be blitted to be presented, which samples it: one of a format other than
+    // B8G8R8A8 always, any other once SetSourceSize presents a region of it.
+    let info = dx.D3D11_TEXTURE2D_DESC(Width: width, Height: height, MipLevels: 1, ArraySize: 1, Format: desc.Format,
+        SampleDesc: desc.SampleDesc, Usage: dx.D3D11_USAGE_DEFAULT, BindFlags: bind, CPUAccessFlags: 0, MiscFlags: misc_present_source)
+    let status = device_create_texture(device, &info, nil, output)
+    // A format or shape Tezhip's textures do not take yet.
+    if status != 0 { return if status == unsupported || status == dx.E_NOTIMPL { dx.DXGI_ERROR_UNSUPPORTED } else { status } }
+    let made = as_texture(output.pointee)
+    hold_binding(made)
+    let _ = release_ref(made)
+    return 0
+}
+
+@repr(ordered) struct PresenterObject {
+    let interface: d3d.Presenter
+    let refs: sync.Atomic<u32>
+    // The device, which it holds.
+    let device: *mut dx.ID3D11Device
+    var desc: dx.DXGI_SWAP_CHAIN_DESC1
+    var buffer: *mut dx.ID3D11Texture2D
+    // The window's layer (DXGI holds it while the swap chain lives), its host surface (host Vulkan;
+    // nil on Metal), the presenter (nil until the first Present) and the size and vertical sync it
+    // was made for, and the B8G8R8A8 texture a back buffer of another format is blitted into (nil
+    // until needed).
+    let layer: *mut Void
+    var surface: *mut Void
+    var presenter: *mut target.ResourceHandle
+    var presenter_size: [u32; 2]
+    var synced: Bool
+    var staging: *mut dx.ID3D11Texture2D
+    // A multisampled back buffer's resolution, single-sampled, which is presented (nil until needed).
+    var resolved: *mut dx.ID3D11Texture2D
+    // A SEQUENTIAL swap chain's buffers 1 to BufferCount - 1 and a spare of their description, made when the
+    // program first asks for one; each Present rotates their contents with buffer 0's as DXGI does (buffer 1's become
+    // buffer 0's, buffer 0's the last's), through copies: the program's texture objects and views stay theirs.
+    var more: [*mut dx.ID3D11Texture2D; 15]
+    var spare: *mut dx.ID3D11Texture2D
+
+    deinit {
+        unsafe {
+            if self.staging != nil { let _ = self.staging.pointee.lpVtbl.pointee.Release(self.staging) }
+            if self.resolved != nil { let _ = self.resolved.pointee.lpVtbl.pointee.Release(self.resolved) }
+            target.drop_box(self.presenter)
+            if self.surface != nil {
+                // The presenter's host swapchain goes when the work presenting through it
+                // completes, which comes before its surface goes.
+                let device = device_object(self.device)
+                with_immediate(device, { [] consuming (state: inout *mut ImmediateContext) -> () in
+                    unsafe { state.pointee.drain() }
+                    return ()
+                })
+                device.pointee.platform.pointee.close_surface(self.surface)
+            }
+            if self.buffer != nil { release_binding(as_texture(self.buffer)) }
+            for k in 0..<15 { if self.more[k] != nil { release_binding(as_texture(self.more[k])) } }
+            if self.spare != nil { release_binding(as_texture(self.spare)) }
+            let _ = device_release(self.device)
+        }
+    }
+}
+
+unsafe func presenter_object(_ this: *mut d3d.Presenter) -> *mut PresenterObject { return raw.cast<d3d.Presenter, PresenterObject>(this) }
+
+unsafe func presenter_retain(_ this: *mut d3d.Presenter) -> u32 {
+    return presenter_object(this).pointee.refs.fetch_add(1, ordering: .relaxed) + 1
+}
+
+unsafe func presenter_release(_ this: *mut d3d.Presenter) -> u32 {
+    let object = presenter_object(this)
+    let count = object.pointee.refs.fetch_subtract(1, ordering: .acquiring_and_releasing) - 1
+    if count == 0 { target.drop_box(object) }
+    return count
+}
+
+// Buffer 0 is the current back buffer. The discard effects let a program read no other; a SEQUENTIAL chain's further
+// buffers are made when first asked for (make_further_buffers); FLIP_SEQUENTIAL keeps buffer 0 alone.
+unsafe func presenter_buffer(_ this: *mut d3d.Presenter, _ index: u32, _ id: *Void, _ output: *mut *mut Void) -> i32 {
+    let object = presenter_object(this)
+    let effect = object.pointee.desc.SwapEffect
+    if index > 0 && (effect == effect_discard || effect == effect_flip_discard) { return dx.DXGI_ERROR_INVALID_CALL }
+    if index > 0 && effect != effect_sequential { return dx.DXGI_ERROR_UNSUPPORTED }
+    if index > 0 && object.pointee.more[0] == nil {
+        let made = make_further_buffers(object)
+        if made != 0 { return made }
+    }
+    let buffer = if index == 0 { object.pointee.buffer } else { object.pointee.more[Int(index - 1)] }
+    return buffer.pointee.lpVtbl.pointee.QueryInterface(buffer, raw.cast_const<Void, dx.GUID>(id), output)
+}
+
+// A SEQUENTIAL swap chain's buffers past 0 and their spare, of buffer 0's description (PresenterObject.more).
+unsafe func make_further_buffers(_ object: *mut PresenterObject) -> i32 {
+    let desc = object.pointee.desc
+    let count = core.min(desc.BufferCount, u32(16))
+    for k in 0..<Int(count) {
+        let into: *mut *mut dx.ID3D11Texture2D = if k + 1 < Int(count) { &object.pointee.more[k] } else { &object.pointee.spare }
+        let made = make_back_buffer(object.pointee.device, desc, desc.Width, desc.Height, into)
+        if made != 0 { release_further_buffers(object); return made }
+        if k + 1 < Int(count) { texture_of(into.pointee).pointee.further = true }
+    }
+    return 0
+}
+
+unsafe func release_further_buffers(_ object: *mut PresenterObject) {
+    for k in 0..<15 {
+        if object.pointee.more[k] != nil { release_binding(as_texture(object.pointee.more[k])) }
+        object.pointee.more[k] = nil
+    }
+    if object.pointee.spare != nil { release_binding(as_texture(object.pointee.spare)) }
+    object.pointee.spare = nil
+}
+
+// D3D11 renders into buffer 0, always the current one.
+unsafe func presenter_current(_ this: *mut d3d.Presenter) -> u32 { return 0 }
+
+// Buffer 0 shown in the window's layer, its region of `width` by `height` stretched to it, with
+// vertical sync unless the interval is 0 (Metal; host Vulkan presents as its host does). A
+// multisampled back buffer resolves first, into a texture of the presenter's.
+unsafe func presenter_present(_ this: *mut d3d.Presenter, _ interval: u32, _ flags: u32, _ width: u32, _ height: u32,
+    _ signaled: *mut u64) -> i32 {
+    let object = presenter_object(this)
+    let device = device_object(object.pointee.device)
+    let platform = device.pointee.platform
+    var back = texture_of(object.pointee.buffer)
+    let desc = object.pointee.desc
+    let multisampled = back.pointee.shape.samples > 1
+    if multisampled && object.pointee.resolved == nil {
+        // Blitted to be presented, as a back buffer may be (make_back_buffer).
+        let info = dx.D3D11_TEXTURE2D_DESC(Width: desc.Width, Height: desc.Height, MipLevels: 1, ArraySize: 1, Format: desc.Format,
+            SampleDesc: dx.DXGI_SAMPLE_DESC(Count: 1, Quality: 0), Usage: dx.D3D11_USAGE_DEFAULT, BindFlags: dx.D3D11_BIND_RENDER_TARGET,
+            CPUAccessFlags: 0, MiscFlags: misc_present_source)
+        let status = device_create_texture(object.pointee.device, &info, nil, &object.pointee.resolved)
+        if status != 0 { return status }
+    }
+    if multisampled { back = texture_of(object.pointee.resolved) }
+    let sync = interval != 0
+    if object.pointee.presenter == nil || object.pointee.presenter_size[0] != desc.Width || object.pointee.presenter_size[1] != desc.Height ||
+        object.pointee.synced != sync {
+        if object.pointee.surface == nil && !platform.pointee.uses_metal() &&
+            !platform.pointee.open_surface(raw.as_const(object.pointee.layer), &object.pointee.surface) { return dx.DXGI_ERROR_UNSUPPORTED }
+        let srgb = desc.Format == dx.DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || desc.Format == dx.DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        let format = if srgb { present_srgb } else { present_unorm }
+        let made = platform.pointee.presenter(raw.as_const(object.pointee.layer), object.pointee.surface, format, desc.Width, desc.Height,
+            presenter_images, object.pointee.presenter, sync: sync)
+        if made == nil { return dx.DXGI_ERROR_UNSUPPORTED }
+        target.drop_box(object.pointee.presenter)
+        object.pointee.presenter = made
+        object.pointee.presenter_size = [desc.Width, desc.Height]
+        object.pointee.synced = sync
+    }
+    var staging: *TextureData = nil
+    let source: [u32; 2] = [width, height]
+    let stretched = source[0] != desc.Width || source[1] != desc.Height
+    if stretched || (desc.Format != dx.DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format != dx.DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+        if object.pointee.staging == nil {
+            let srgb = desc.Format == dx.DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || desc.Format == dx.DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            let info = dx.D3D11_TEXTURE2D_DESC(Width: desc.Width, Height: desc.Height, MipLevels: 1, ArraySize: 1,
+                Format: if srgb { dx.DXGI_FORMAT_B8G8R8A8_UNORM_SRGB } else { dx.DXGI_FORMAT_B8G8R8A8_UNORM },
+                SampleDesc: dx.DXGI_SAMPLE_DESC(Count: 1, Quality: 0), Usage: dx.D3D11_USAGE_DEFAULT, BindFlags: dx.D3D11_BIND_RENDER_TARGET,
+                CPUAccessFlags: 0, MiscFlags: 0)
+            let status = device_create_texture(object.pointee.device, &info, nil, &object.pointee.staging)
+            if status != 0 { return status }
+        }
+        staging = raw.as_const(texture_of(object.pointee.staging))
+    }
+    let presenter = object.pointee.presenter
+    let latency = device.pointee.dxgi.latency.load(ordering: .relaxed)
+    let multisample_resource: *mut dx.ID3D11Resource = if multisampled { raw.cast<dx.ID3D11Texture2D, dx.ID3D11Resource>(object.pointee.buffer) } else { nil }
+    let target_resource: *mut dx.ID3D11Resource = if multisampled { raw.cast<dx.ID3D11Texture2D, dx.ID3D11Resource>(object.pointee.resolved) } else { nil }
+    let format = desc.Format
+    let multisample_source = multisample_resource
+    // Buffer 0, then a SEQUENTIAL chain's further buffers and their spare, whose contents rotate after the Present.
+    var chain: [*mut dx.ID3D11Resource; 17] = [nil; 17]
+    var links = 0
+    if object.pointee.more[0] != nil {
+        chain[0] = raw.cast<dx.ID3D11Texture2D, dx.ID3D11Resource>(object.pointee.buffer)
+        links = 1
+        for k in 0..<15 {
+            if object.pointee.more[k] == nil { break }
+            chain[links] = raw.cast<dx.ID3D11Texture2D, dx.ID3D11Resource>(object.pointee.more[k])
+            links += 1
+        }
+        chain[links] = raw.cast<dx.ID3D11Texture2D, dx.ID3D11Resource>(object.pointee.spare)
+    }
+    let flip = desc.SwapEffect == effect_flip_discard || desc.SwapEffect == effect_flip_sequential
+    let unbind: *mut dx.ID3D11Texture2D = if flip && flags & present_do_not_sequence == 0 { object.pointee.buffer } else { nil }
+    return with_immediate(device, { [back, staging, presenter, latency, multisample_source, target_resource, format, source, signaled,
+        chain, links, unbind, platform] consuming (state: inout *mut ImmediateContext) -> i32 in
+        unsafe {
+            state.pointee.presenting = true
+            if multisample_source != nil { state.pointee.resolve(target_resource, 0, multisample_source, 0, format) }
+            let status = state.pointee.present(raw.as_const(back), staging, presenter, latency, source, signaled)
+            if status == 0 && unbind != nil {
+                state.pointee.draw.unbind_presented(state.pointee.owner, state.pointee.stream, platform, state.pointee.pipelines,
+                    state.pointee.targets, unbind)
+            }
+            // Buffer 0's contents to the spare, each next buffer's down one, the spare's to the last.
+            if links > 1 && status >= 0 {
+                let none: *recording.Box = nil
+                state.pointee.copy(chain[links], 0, 0, 0, 0, chain[0], 0, none, true)
+                for k in 0..<(links - 1) { state.pointee.copy(chain[k], 0, 0, 0, 0, chain[k + 1], 0, none, true) }
+                state.pointee.copy(chain[links - 1], 0, 0, 0, 0, chain[links], 0, none, true)
+            }
+            state.pointee.presenting = false
+            return status
+        }
+    })
+}
+
+unsafe func texture_of(_ texture: *mut dx.ID3D11Texture2D) -> *mut TextureData {
+    return raw.cast<dx.ID3D11Texture2D, TextureObject>(texture).pointee.data.handle
+}
+
+// Whether the program still holds buffer 0 (or a view of it), which ResizeBuffers refuses.
+unsafe func presenter_busy(_ this: *mut d3d.Presenter) -> u32 {
+    let object = presenter_object(this)
+    let texture = raw.cast<dx.ID3D11Texture2D, TextureObject>(object.pointee.buffer)
+    if texture.pointee.refs.load(ordering: .acquiring) != held_ref { return 1 }
+    // And a SEQUENTIAL chain's further buffers.
+    for k in 0..<15 {
+        if object.pointee.more[k] == nil { break }
+        if raw.cast<dx.ID3D11Texture2D, TextureObject>(object.pointee.more[k]).pointee.refs.load(ordering: .acquiring) != held_ref { return 1 }
+    }
+    return 0
+}
+
+// D3D11 presents on its one immediate context: ResizeBuffers1 names no queues.
+unsafe func presenter_takes_queues(_ this: *mut d3d.Presenter) -> u32 { return 0 }
+
+// A new buffer 0 of `input`; the staging and resolve textures of the old size or format go, and
+// the presenter is made again at the next Present.
+unsafe func presenter_resize(_ this: *mut d3d.Presenter, _ input: *Void, _ masks: *u32, _ queues: **mut Void) -> i32 {
+    if queues != nil { return dx.DXGI_ERROR_INVALID_CALL }
+    let object = presenter_object(this)
+    let desc = raw.cast_const<Void, dx.DXGI_SWAP_CHAIN_DESC1>(input).pointee
+    // R10G10B10_XR_BIAS_A2_UNORM where the device displays it (face_create_presenter).
+    let device = object.pointee.device
+    if desc.Format == 89 && device_format_support(rules_level(device), 89, packed: false) &
+        dx.D3D11_FORMAT_SUPPORT_DISPLAY == 0 { return dx.DXGI_ERROR_INVALID_CALL }
+    var replacement: *mut dx.ID3D11Texture2D = nil
+    let made = make_back_buffer(device, desc, desc.Width, desc.Height, &replacement)
+    if made != 0 { return made }
+    release_binding(as_texture(object.pointee.buffer))
+    object.pointee.buffer = replacement
+    object.pointee.desc = desc
+    // A SEQUENTIAL chain's further buffers are made again when the program next asks for one.
+    release_further_buffers(object)
+    if object.pointee.staging != nil {
+        let _ = object.pointee.staging.pointee.lpVtbl.pointee.Release(object.pointee.staging)
+        object.pointee.staging = nil
+    }
+    if object.pointee.resolved != nil {
+        let _ = object.pointee.resolved.pointee.lpVtbl.pointee.Release(object.pointee.resolved)
+        object.pointee.resolved = nil
+    }
+    return 0
+}
+
+// A waitable object's wait: the device timeline's (present.yugo signals it with presents' serials).
+unsafe func presenter_wait(_ this: *mut d3d.Presenter, _ serial: u64, _ nanoseconds: u64) -> u32 {
+    let device = device_object(presenter_object(this).pointee.device)
+    return if device.pointee.platform.pointee.wait_timeline(serial, nanoseconds) { 1 } else { 0 }
+}
+
+unsafe func presenter_device(_ this: *mut d3d.Presenter, _ id: *Void, _ output: *mut *mut Void) -> i32 {
+    return device_query(presenter_object(this).pointee.device, raw.cast_const<Void, dx.GUID>(id), output)
+}
+
+// The device's adapter, with a reference for DXGI.
+unsafe func presenter_adapter(_ this: *mut d3d.Presenter) -> *mut Void {
+    let adapter = device_object(presenter_object(this).pointee.device).pointee.dxgi.adapter
+    if adapter == nil { return nil }
+    let _ = adapter.pointee.lpVtbl.pointee.AddRef(adapter)
+    return raw.erase(adapter)
+}
+
+static let presenter_methods: d3d.PresenterMethods = d3d.PresenterMethods(add_ref: presenter_retain, release: presenter_release,
+    buffer: presenter_buffer, current: presenter_current, present: presenter_present, busy: presenter_busy,
+    takes_queues: presenter_takes_queues, resize: presenter_resize, wait: presenter_wait, device: presenter_device,
+    adapter: presenter_adapter)

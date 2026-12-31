@@ -1,0 +1,351 @@
+import core
+import rumi.kir as kir
+
+// Ray queries (SPV_KHR_ray_query) as Metal's intersection_query over instance acceleration
+// structures. A ray query variable g<v> is an intersection_query<instancing, triangle_data>
+// (which no struct may hold, metal::array included: an array of queries is a C array), with its
+// state beside it in gf<v> (rumi_rq, shaped alike): its ray flags and maximum distance, which
+// Metal does not report, and its structure's side data. A query is a function or private
+// variable, an element of one, or a function's parameter (p<n>, its state pf<n>), passed with its
+// state by reference (kir_msl_query_parameter); an array of them is passed whole only as a
+// private variable (functions' shared parameters). An acceleration structure is a
+// rumi_as: Metal's structure (its resource id) and the Vulkan address of Tezhip's side data for
+// it (native/metal/acceleration.mm), its set's 16-byte member as Tezhip writes it, a main0 local
+// passed to functions as other globals are.
+//
+// Metal reports a box to a query whether or not the ray crosses it, so proceeding skips the box
+// candidates the ray misses (rumi_rq_next, rumi_rq_box): an instance structure's side data
+// names each instance's structure (and its shader binding table offset, which Metal's queries do
+// not report), whose side data holds each geometry's first box and the boxes,
+// against which the candidate's object-space ray is tested over the query's distances (its
+// minimum to its committed intersection's, or its maximum).
+//
+// Metal finds nothing on a ray whose minimum and maximum distances are equal, which Vulkan's
+// queries take (ray_query.inside_aabbs.ray_end_tmax_zero: a ray from inside a box, both 0), so
+// such a ray reaches Metal a float's step longer (FLT_EPSILON relative, FLT_MIN at 0); box tests
+// keep its own maximum, and only a triangle in that step past it is found that should not be.
+//
+// Metal's query reports a triangle more than once (a non-opaque one, from each leaf of its
+// structure's hierarchy holding it: ray_query.watertightness.singlehit, where skipping repeats of
+// the committed triangle alone leaves 297 of 5,073 pixels hit twice), and a ray crossing an edge
+// (or vertex) that triangles share through each of them (build/tools/probe/rt_edge.mm: at the edge
+// alone, not a float's step off it), where Vulkan reports a triangle once (for queries, as a
+// geometry with NO_DUPLICATE_ANY_HIT; Tezhip's queries regardless) and a shared edge's crossing
+// through one triangle. Proceeding skips a triangle that the last one it reported or the committed
+// one is (instance, geometry, primitive: its state's last_*), and a hit on an edge (a barycentric
+// within 2^-20 of 0) after one on an edge at a distance within 2^-20 of it, relatively (the
+// triangles' planes round apart), of any instance and geometry (ray_tracing_pipeline.watertightness.
+// closedFan and closedFan2: a fan's triangles each a geometry, or each an instance, its centre and
+// shared edges' crossings reported once). A repeat after another triangle reported between is still
+// reported, and two triangles crossed exactly on an edge at one distance report one.
+//
+// Vulkan's ray flags map to Metal's intersection_params (rumi_rq_params): opaque and no-opaque
+// force opacity; terminate on first hit accepts any intersection; culling back- or front-facing
+// triangles, opaque or non-opaque geometry, and skipping triangles or boxes cull them. Candidate
+// intersection types are Metal's less one (triangle 0, box 1), committed ones Metal's (none 0,
+// triangle 1, generated 2); custom indices are Metal's user instance ids.
+
+func kir_msl_ray_prelude(_ m: inout KirMsl) {
+    // A ray tracing pipeline's stages sit in namespaces, below the pipeline's header, which holds
+    // these (kir_msl_ray_begin).
+    if m.role == kir_msl_ray_call { return }
+    kir_msl_put(&m, "#include <metal_raytracing>\nusing namespace metal::raytracing;\n")
+    kir_msl_ray_text(&m.out)
+}
+
+// The ray query types and helpers (rumi_as, rumi_rq, rumi_rq_init, rumi_rq_next), after
+// Metal's ray tracing header.
+func kir_msl_ray_text(_ out: inout core.Buffer<u8>) {
+    kir_rp_put(&out, "struct rumi_as { instance_acceleration_structure as; ulong side; };\n")
+    // A structure from its Vulkan address (OpConvertUToAccelerationStructureKHR): the resource id in
+    // its side data's header there, its side data past it (Tezhip's tezhip_side_header); 0 a null one.
+    kir_rp_put(&out, "struct rumi_as_header { instance_acceleration_structure as; ulong unused; };\n")
+    // A triangle's vertex positions (position fetch): in its primitive structure's side data (a build
+    // allowing data access keeps them: each geometry's first float, then nine a triangle), which the
+    // instance structure's side data names for each instance.
+    kir_rp_put(&out, "static inline array<float3, 3> rumi_positions(ulong side, uint instance, uint geometry, uint primitive)\n{\n")
+    kir_rp_put(&out, "    device const uint* blas = (device const uint*)(((device const ulong*)side)[2u * instance]);\n")
+    kir_rp_put(&out, "    device const float* p = (device const float*)blas + blas[geometry] + 9u * primitive;\n")
+    kir_rp_put(&out, "    return { float3(p[0], p[1], p[2]), float3(p[3], p[4], p[5]), float3(p[6], p[7], p[8]) };\n}\n")
+    kir_rp_put(&out, "static inline rumi_as rumi_as_at(ulong a) { rumi_as r = {}; if (a != 0ul) { r.as = ((device const rumi_as_header*)a)->as; r.side = a + 16ul; } return r; }\n")
+    // A descriptor array of structures (kir_msl_acceleration_array): its binding's two parts, the
+    // elements' resource ids and side data's addresses, an element its index clamped to the set's
+    // last (the header 16 bytes before part 0, as rumi_last reads).
+    kir_rp_put(&out, "template <typename I, typename S> struct rumi_as_array\n{\n    constant I* ids; constant S* sides;\n")
+    kir_rp_put(&out, "    rumi_as operator[](uint i) const { uint k = min(i, ((constant uint*)ids)[-4]); return rumi_as{ ids[k].e, sides[k].e }; }\n};\n")
+    kir_rp_put(&out, "struct rumi_rq { uint flags; float t_max; ulong side; float last_t; uint last_instance; uint last_geometry; uint last_primitive; bool last_edge; };\n")
+    kir_rp_put(&out, "static inline intersection_params rumi_rq_params(uint flags)\n{\n    intersection_params p;\n")
+    kir_rp_put(&out, "    if (flags & 1u) { p.force_opacity(forced_opacity::opaque); } else if (flags & 2u) { p.force_opacity(forced_opacity::non_opaque); }\n")
+    kir_rp_put(&out, "    if (flags & 4u) { p.accept_any_intersection(true); }\n")
+    kir_rp_put(&out, "    if (flags & 16u) { p.set_triangle_cull_mode(triangle_cull_mode::back); } else if (flags & 32u) { p.set_triangle_cull_mode(triangle_cull_mode::front); }\n")
+    kir_rp_put(&out, "    if (flags & 64u) { p.set_opacity_cull_mode(opacity_cull_mode::opaque); } else if (flags & 128u) { p.set_opacity_cull_mode(opacity_cull_mode::non_opaque); }\n")
+    kir_rp_put(&out, "    if (flags & 256u) { p.set_geometry_cull_mode(geometry_cull_mode::triangle); } else if (flags & 512u) { p.set_geometry_cull_mode(geometry_cull_mode::bounding_box); }\n")
+    kir_rp_put(&out, "    return p;\n}\n")
+    kir_rp_put(&out, "static inline void rumi_rq_init(thread intersection_query<instancing, triangle_data>& q, thread rumi_rq& s, rumi_as as, uint flags, uint mask, float3 origin, float t_min, float3 direction, float t_max)\n{\n")
+    kir_rp_put(&out, "    ray r(origin, direction, t_min, t_max > t_min ? t_max : t_max + max(abs(t_max) * FLT_EPSILON, FLT_MIN));\n")
+    kir_rp_put(&out, "    q.reset(r, as.as, mask & 0xffu, rumi_rq_params(flags));\n")
+    kir_rp_put(&out, "    s.flags = flags; s.t_max = t_max; s.side = as.side; s.last_instance = 0xffffffffu; s.last_edge = false;\n}\n")
+    kir_rp_put(&out, "static inline bool rumi_rq_box(thread intersection_query<instancing, triangle_data>& q, thread const rumi_rq& s)\n{\n")
+    kir_rp_put(&out, "    device const uint* blas = (device const uint*)(((device const ulong*)s.side)[2u * q.get_candidate_instance_id()]);\n")
+    kir_rp_put(&out, "    device const float* box = (device const float*)blas + blas[q.get_candidate_geometry_id()] + 6u * q.get_candidate_primitive_id();\n")
+    kir_rp_put(&out, "    float3 o = q.get_candidate_ray_origin(); float3 d = q.get_candidate_ray_direction();\n")
+    kir_rp_put(&out, "    float near = q.get_ray_min_distance();\n")
+    kir_rp_put(&out, "    float far = q.get_committed_intersection_type() == intersection_type::none ? s.t_max : q.get_committed_distance();\n")
+    kir_rp_put(&out, "    for (int k = 0; k < 3; ++k) {\n")
+    kir_rp_put(&out, "        if (d[k] == 0.0f) { if (o[k] < box[k] || o[k] > box[3 + k]) { return false; } continue; }\n")
+    kir_rp_put(&out, "        float a = (box[k] - o[k]) / d[k]; float b = (box[3 + k] - o[k]) / d[k];\n")
+    kir_rp_put(&out, "        near = max(near, min(a, b)); far = min(far, max(a, b));\n    }\n    return near <= far;\n}\n")
+    kir_rp_put(&out, "static inline bool rumi_rq_next(thread intersection_query<instancing, triangle_data>& q, thread rumi_rq& s)\n{\n")
+    kir_rp_put(&out, "    while (q.next()) {\n")
+    kir_rp_put(&out, "        if (q.get_candidate_intersection_type() == intersection_type::bounding_box) { if (rumi_rq_box(q, s)) { return true; } continue; }\n")
+    kir_rp_put(&out, "        uint instance = q.get_candidate_instance_id(); uint geometry = q.get_candidate_geometry_id(); uint primitive = q.get_candidate_primitive_id();\n")
+    kir_rp_put(&out, "        bool same = instance == s.last_instance && geometry == s.last_geometry;\n")
+    kir_rp_put(&out, "        if (same && primitive == s.last_primitive) { continue; }\n")
+    kir_rp_put(&out, "        if (q.get_committed_intersection_type() == intersection_type::triangle && primitive == q.get_committed_primitive_id() && instance == q.get_committed_instance_id() && geometry == q.get_committed_geometry_id()) { continue; }\n")
+    kir_rp_put(&out, "        float2 b = q.get_candidate_triangle_barycentric_coord(); float t = q.get_candidate_triangle_distance();\n")
+    kir_rp_put(&out, "        bool edge = min(min(b.x, b.y), 1.0f - b.x - b.y) <= 0x1p-20f;\n")
+    kir_rp_put(&out, "        if (edge && s.last_edge && abs(t - s.last_t) <= 0x1p-20f * max(abs(t), 1.0f)) { continue; }\n")
+    kir_rp_put(&out, "        s.last_t = t; s.last_instance = instance; s.last_geometry = geometry; s.last_primitive = primitive; s.last_edge = edge;\n")
+    kir_rp_put(&out, "        return true;\n    }\n")
+    kir_rp_put(&out, "    return false;\n}\n")
+}
+
+// Whether the module traces rays (an acceleration structure or ray query type), which its prelude
+// then supports.
+func kir_msl_traces(_ s: borrowing kir.KirShader) -> Bool {
+    for t in s.types.span() {
+        if t.kind == .acceleration || t.kind == .ray_query { return true }
+    }
+    return false
+}
+
+// Whether variable `v` is an acceleration structure descriptor.
+func kir_msl_acceleration_variable(_ s: borrowing kir.KirShader, _ v: Int) -> Bool {
+    let variable = s.variables.span()[v]
+    return variable.function < 0 && variable.storage == 0 && s.types.span()[s.types.span()[variable.type_].element].kind == .acceleration
+}
+
+// Whether variable v is a descriptor array of acceleration structures (of two or more, or of a
+// runtime length; Tezhip's layouts keep an array of one as its one descriptor, which Rumi does not
+// take): its binding's parts hold its elements' resource ids and side data's addresses, a main0
+// local rumi_as_array reads.
+func kir_msl_acceleration_array(_ s: borrowing kir.KirShader, _ v: Int) -> Bool {
+    let variable = s.variables.span()[v]
+    if variable.function >= 0 || variable.storage != 0 { return false }
+    let t = s.types.span()[s.types.span()[variable.type_].element]
+    return ((t.kind == .array && t.count > 1) || t.kind == .runtime_array) && s.types.span()[t.element].kind == .acceleration
+}
+
+// Whether `type_` is a ray query or an array (of arrays) of them.
+func kir_msl_query_type(_ s: borrowing kir.KirShader, _ type_: Int) -> Bool {
+    var t = type_
+    while s.types.span()[t].kind == .array { t = s.types.span()[t].element }
+    return s.types.span()[t].kind == .ray_query
+}
+
+// Whether variable `v` is a ray query or an array of them.
+func kir_msl_ray_query_variable(_ s: borrowing kir.KirShader, _ v: Int) -> Bool {
+    return kir_msl_query_type(s, s.types.span()[s.variables.span()[v].type_].element)
+}
+
+// The C array bounds of a query type (`[n]` each array level).
+func kir_msl_query_bounds(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ type_: Int) {
+    var t = type_
+    while s.types.span()[t].kind == .array {
+        kir_msl_put(&m, "["); kir_msl_int(&m, s.types.span()[t].count); kir_msl_put(&m, "]")
+        t = s.types.span()[t].element
+    }
+}
+
+// Declares ray query variable `v` and its state, which take no initializer.
+func kir_msl_query_declaration(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ v: Int) {
+    let pointee = s.types.span()[s.variables.span()[v].type_].element
+    kir_msl_line(&m); kir_msl_name(&m, "intersection_query<instancing, triangle_data> g", v); kir_msl_query_bounds(&m, s, pointee)
+    kir_msl_name(&m, "; rumi_rq gf", v); kir_msl_query_bounds(&m, s, pointee); kir_msl_put(&m, " = {};")
+}
+
+// A parameter for a query (or an array of them) of type `pointee` named `prefix`<n>, and its
+// state's (`prefix`f<n>), by reference.
+func kir_msl_query_parameter(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ pointee: Int, _ prefix: StaticString, _ state: StaticString, _ n: Int) {
+    let array = s.types.span()[pointee].kind == .array
+    kir_msl_put(&m, "thread intersection_query<instancing, triangle_data> "); kir_msl_put(&m, if array { "(&" } else { "& " })
+    kir_msl_name(&m, prefix, n); if array { kir_msl_put(&m, ")"); kir_msl_query_bounds(&m, s, pointee) }
+    kir_msl_put(&m, ", thread rumi_rq "); kir_msl_put(&m, if array { "(&" } else { "& " })
+    kir_msl_name(&m, state, n); if array { kir_msl_put(&m, ")"); kir_msl_query_bounds(&m, s, pointee) }
+}
+
+// Whether `r` names a query MSL can name: a variable, a parameter, or an element of either.
+func kir_msl_query_place(_ s: borrowing kir.KirShader, _ r: kir.KirRef) -> Bool {
+    if kir.kir_is_deref(s, r) {
+        let d = s.instructions.span()[r.index]
+        if case .deref(let kind) = d.op { if case .struct_ = kind { return false } }
+        return kir_msl_query_place(s, s.operands.span()[d.first])
+    }
+    return r.kind == .variable || r.kind == .parameter
+}
+
+// The query `r` names (kir_msl_query_place), or with `state` its state.
+func kir_msl_query(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ r: kir.KirRef, _ state: Bool) {
+    if kir.kir_is_deref(s, r) {
+        let d = s.instructions.span()[r.index]
+        kir_msl_query(&m, s, s.operands.span()[d.first], state)
+        kir_msl_put(&m, "["); kir_msl_value(&m, s, s.operands.span()[d.first + 1]); kir_msl_put(&m, "]")
+        return
+    }
+    if r.kind == .parameter { kir_msl_name(&m, if state { "pf" } else { "p" }, r.index) }
+    else { kir_msl_name(&m, if state { "gf" } else { "g" }, r.index) }
+}
+
+// Metal's mesh and object functions trace no rays (their queries find nothing: build/tools/probe/
+// rt_mesh.mm, M2 Pro, macOS 26; Metal binds no acceleration structure to those stages), so code
+// that runs in one (geometry, mesh and task stages, and the vertex and evaluation stages a geometry
+// stage's mesh function calls) is refused rather than missing every hit.
+func kir_msl_mesh_code(_ m: borrowing KirMsl) -> Bool {
+    return m.role == kir_msl_geometry || m.role == kir_msl_mesh_shader || m.role == kir_msl_task_shader || m.role == kir_msl_vertex_call ||
+        (m.role == kir_msl_tess_evaluation && m.tess_call)
+}
+
+// A trace (OpTraceRayKHR), in a ray tracing pipeline's stage: the next ray level's rumi_trace with
+// the stage's ray context, its operands, and its payload's address (kir_to_msl_raypipe, which
+// writes each stage once a level). Past the pipeline's depth it traces nothing, as Vulkan leaves
+// such a trace undefined.
+func kir_msl_trace(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ at: Int) -> Result<(), kir.ShaderError> {
+    let i = s.instructions.span()[at]
+    if m.role != kir_msl_ray_call { return .err(kir.spv_error(.unsupported, .instruction, i.word)) }
+    kir_msl_line(&m)
+    if m.ray_level >= m.ray_depth { kir_msl_put(&m, "/* a trace past the pipeline's depth */"); return .ok(()) }
+    let next = m.ray_level + 1
+    kir_msl_name(&m, "rumi_trace_", next); kir_msl_put(&m, "(rumi_ray")
+    for k in 0..<10 { kir_msl_put(&m, ", "); kir_msl_value(&m, s, s.operands.span()[i.first + k]) }
+    kir_msl_put(&m, ", (thread void*)&"); kir_msl_lvalue(&m, s, s.operands.span()[i.first + 10]); kir_msl_put(&m, ");")
+    return .ok(())
+}
+
+// Whether a ray tracing stage ends early from a function its entry calls: an any-hit stage's
+// ignored or terminating hit (a kill), or an intersection stage's report whose any-hit stage
+// terminated the ray (KirMsl.killing).
+func kir_msl_ray_kills(_ s: borrowing kir.KirShader) -> Bool {
+    for i in s.instructions.span() {
+        if i.block < 0 { continue }
+        if case .jump(.kill) = i.op { return true }
+        if case .ray(.report) = i.op { return true }
+    }
+    return false
+}
+
+// The stage's end after its ray was terminated: its callers told (killed), then a return.
+func kir_msl_ray_end_stage(_ m: inout KirMsl, _ s: borrowing kir.KirShader) {
+    if m.function != s.entry.function && m.killing { kir_msl_line(&m); kir_msl_put(&m, "killed = true;") }
+    kir_msl_return(&m, s, kir.kir_none())
+}
+
+// A callable's call (rumi_call: the callable stages of the caller's level, or a callable stage's
+// of the next, none past the pipeline's levels), a report (rumi_report, kir_to_msl_raypipe; an
+// any-hit stage's terminating the ray ends the intersection stage), and an any-hit stage's hit
+// fate (its status: 1 ignored, 2 the ray terminated).
+func kir_msl_ray_stage_op(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ at: Int, _ ray: kir.KirRay) -> Result<(), kir.ShaderError> {
+    let i = s.instructions.span()[at]
+    if m.role != kir_msl_ray_call { return .err(kir.spv_error(.unsupported, .instruction, i.word)) }
+    kir_msl_line(&m)
+    let level = m.ray_level
+    switch ray {
+        case .call:
+            let callee = if s.entry.stage == .callable { level + 1 } else { level }
+            if callee > m.ray_depth { kir_msl_put(&m, "/* a callable's call, past the pipeline's levels */"); return .ok(()) }
+            kir_msl_name(&m, "rumi_call_", callee); kir_msl_put(&m, "(rumi_ray, "); kir_msl_value(&m, s, s.operands.span()[i.first])
+            kir_msl_put(&m, ", (thread void*)&"); kir_msl_lvalue(&m, s, s.operands.span()[i.first + 1]); kir_msl_put(&m, ");")
+        case .report:
+            if s.entry.stage != .intersection { return .err(kir.spv_error(.malformed, .instruction, i.word)) }
+            kir_msl_name(&m, "v", at); kir_msl_name(&m, " = rumi_report_", level); kir_msl_put(&m, "(rumi_ray, ")
+            kir_msl_value(&m, s, s.operands.span()[i.first])
+            kir_msl_put(&m, ", "); kir_msl_value(&m, s, s.operands.span()[i.first + 1]); kir_msl_put(&m, ");")
+            kir_msl_line(&m); kir_msl_put(&m, "if (*rumi_ray.status == 2u) {")
+            m.indent += 1; kir_msl_ray_end_stage(&m, s); m.indent -= 1
+            kir_msl_line(&m); kir_msl_put(&m, "}")
+        case .ignore_hit: kir_msl_put(&m, "*rumi_ray.status = 1u;")
+        default: kir_msl_put(&m, "*rumi_ray.status = 2u;")
+    }
+    return .ok(())
+}
+
+func kir_msl_ray(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ at: Int, _ ray: kir.KirRay) -> Result<(), kir.ShaderError> {
+    switch ray {
+        case .trace: return kir_msl_trace(&m, s, at)
+        case .call, .report, .ignore_hit, .terminate_ray: return kir_msl_ray_stage_op(&m, s, at, ray)
+        case .positions:
+            let i = s.instructions.span()[at]
+            if kir_msl_mesh_code(m) { return .err(kir.spv_error(.unsupported, .instruction, i.word)) }
+            let query = s.operands.span()[i.first]
+            if !kir_msl_query_place(s, query) { return .err(kir.spv_error(.unsupported, .instruction, i.word)) }
+            let committed = (kir.kir_plain_constant(s, s.operands.span()[i.first + 1]) ?? 0) == 1
+            let side: StaticString = if committed { ".get_committed_" } else { ".get_candidate_" }
+            kir_msl_line(&m); kir_msl_name(&m, "v", at); kir_msl_put(&m, " = rumi_positions("); kir_msl_query(&m, s, query, true)
+            kir_msl_put(&m, ".side, "); kir_msl_query(&m, s, query, false); kir_msl_put(&m, side); kir_msl_put(&m, "instance_id(), ")
+            kir_msl_query(&m, s, query, false); kir_msl_put(&m, side); kir_msl_put(&m, "geometry_id(), ")
+            kir_msl_query(&m, s, query, false); kir_msl_put(&m, side); kir_msl_put(&m, "primitive_id());")
+            return .ok(())
+        case .from_address:
+            let i = s.instructions.span()[at]
+            if kir_msl_mesh_code(m) { return .err(kir.spv_error(.unsupported, .instruction, i.word)) }
+            let operand = s.operands.span()[i.first]
+            let vector = s.types.span()[kir.kir_ref_type(s, operand)].kind == .vector
+            kir_msl_line(&m); kir_msl_name(&m, "v", at); kir_msl_put(&m, if vector { " = rumi_as_at(as_type<ulong>(" } else { " = rumi_as_at(ulong(" })
+            kir_msl_value(&m, s, operand); kir_msl_put(&m, "));")
+            return .ok(())
+        default: {}
+    }
+    let i = s.instructions.span()[at]
+    if kir_msl_mesh_code(m) { return .err(kir.spv_error(.unsupported, .instruction, i.word)) }
+    let query = s.operands.span()[i.first]
+    if !kir_msl_query_place(s, query) { return .err(kir.spv_error(.unsupported, .instruction, i.word)) }
+    let committed = i.count > 1 && (kir.kir_plain_constant(s, s.operands.span()[i.first + 1]) ?? 0) == 1
+    let side: StaticString = if committed { "committed" } else { "candidate" }
+    kir_msl_line(&m)
+    switch ray {
+        case .initialize:
+            kir_msl_put(&m, "rumi_rq_init("); kir_msl_query(&m, s, query, false); kir_msl_put(&m, ", "); kir_msl_query(&m, s, query, true)
+            for k in 1..<8 { kir_msl_put(&m, ", "); kir_msl_value(&m, s, s.operands.span()[i.first + k]) }
+            kir_msl_put(&m, ");")
+            return .ok(())
+        case .terminate: kir_msl_query(&m, s, query, false); kir_msl_put(&m, ".abort();"); return .ok(())
+        case .generate:
+            kir_msl_query(&m, s, query, false); kir_msl_put(&m, ".commit_bounding_box_intersection("); kir_msl_value(&m, s, s.operands.span()[i.first + 1])
+            kir_msl_put(&m, ");")
+            return .ok(())
+        case .confirm: kir_msl_query(&m, s, query, false); kir_msl_put(&m, ".commit_triangle_intersection();"); return .ok(())
+        default: {}
+    }
+    kir_msl_name(&m, "v", at); kir_msl_put(&m, " = "); kir_msl_type(&m, s, i.type_); kir_msl_put(&m, "(")
+    switch ray {
+        case .proceed: kir_msl_put(&m, "rumi_rq_next("); kir_msl_query(&m, s, query, false); kir_msl_put(&m, ", "); kir_msl_query(&m, s, query, true); kir_msl_put(&m, ")")
+        case .intersection_type:
+            kir_msl_put(&m, "uint("); kir_msl_query(&m, s, query, false); kir_msl_put(&m, ".get_"); kir_msl_put(&m, side)
+            kir_msl_put(&m, if committed { "_intersection_type())" } else { "_intersection_type()) - 1u" })
+        case .t_min: kir_msl_query(&m, s, query, false); kir_msl_put(&m, ".get_ray_min_distance()")
+        case .flags: kir_msl_query(&m, s, query, true); kir_msl_put(&m, ".flags")
+        case .t:
+            kir_msl_query(&m, s, query, false); kir_msl_put(&m, if committed { ".get_committed_distance()" } else { ".get_candidate_triangle_distance()" })
+        case .aabb_opaque: kir_msl_put(&m, "!"); kir_msl_query(&m, s, query, false); kir_msl_put(&m, ".is_candidate_non_opaque_bounding_box()")
+        case .world_direction: kir_msl_query(&m, s, query, false); kir_msl_put(&m, ".get_world_space_ray_direction()")
+        case .world_origin: kir_msl_query(&m, s, query, false); kir_msl_put(&m, ".get_world_space_ray_origin()")
+        case .front_face: kir_msl_query(&m, s, query, false); kir_msl_put(&m, ".is_"); kir_msl_put(&m, side); kir_msl_put(&m, "_triangle_front_facing()")
+        case .sbt_offset:
+            kir_msl_put(&m, "((device const ulong*)"); kir_msl_query(&m, s, query, true); kir_msl_put(&m, ".side)[2u * "); kir_msl_query(&m, s, query, false)
+            kir_msl_put(&m, ".get_"); kir_msl_put(&m, side); kir_msl_put(&m, "_instance_id() + 1u]")
+        default:
+            let getter: StaticString = switch ray {
+                case .custom_index: "_user_instance_id()"
+                case .instance_id: "_instance_id()"
+                case .geometry_index: "_geometry_id()"
+                case .primitive_index: "_primitive_id()"
+                case .barycentrics: "_triangle_barycentric_coord()"
+                case .object_direction: "_ray_direction()"
+                case .object_origin: "_ray_origin()"
+                case .object_to_world: "_object_to_world_transform()"
+                default: "_world_to_object_transform()"
+            }
+            kir_msl_query(&m, s, query, false); kir_msl_put(&m, ".get_"); kir_msl_put(&m, side); kir_msl_put(&m, getter)
+    }
+    kir_msl_put(&m, ");")
+    return .ok(())
+}

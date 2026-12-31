@@ -1,0 +1,872 @@
+import conversion.neutral
+import conversion.target
+import core
+import d3d12_api as dx
+import raw
+import recording
+import sync
+
+// The device lock serializes allocator and list state. Atomics allow a
+// shared allocator to be updated through a borrowed reference under that lock.
+struct AllocatorState {
+    let generation: sync.Atomic<u64>
+    let recording: sync.Atomic<u32>
+    let last_use: sync.Atomic<u64>
+    // The scratch its lists record into (predication.yugo).
+    let scratch: Mutex<ScratchPool>
+    // The driver's memory for their commands generated on the GPU (indirect.yugo).
+    let generated: Mutex<ScratchPool>
+    // The bytes their packets point to (rays.yugo).
+    let records: Mutex<RecordArena>
+
+    func reset(_ retired: u64) -> i32 {
+        if self.recording.load(ordering: .relaxed) != 0 || self.last_use.load(ordering: .relaxed) > retired {
+            return target_failure
+        }
+        let generation = self.generation.load(ordering: .relaxed)
+        self.generation.store(generation + 1, ordering: .relaxed)
+        self.rewind_scratch()
+        core.lock_mutex(self.records).pointee.rewind()
+        return 0
+    }
+
+    func abandon() { self.recording.store(0, ordering: .relaxed) }
+}
+
+// Direct, compute and copy queues and lists. Every queue's work goes to the device's one target
+// queue, in submission order.
+public func command_list_type(_ kind: i32) -> Bool {
+    return kind == dx.D3D12_COMMAND_LIST_TYPE_DIRECT || kind == dx.D3D12_COMMAND_LIST_TYPE_COMPUTE ||
+        kind == dx.D3D12_COMMAND_LIST_TYPE_COPY
+}
+
+struct ListState {
+    var generation: u64 = 0
+    var last_execution: u64 = 0
+    var recording: Bool = false
+    var error: i32 = 0
+
+    // Reset starts afresh, whatever error the list's last recording had. A list still recording
+    // fails (E_FAIL); an allocator another list records into is an invalid argument, as Direct3D
+    // answers both.
+    unsafe mutating func begin(_ allocator: borrowing AllocatorState, _ stream: *mut recording.Stream) -> i32 {
+        if self.recording { return target_failure }
+        if allocator.recording.load(ordering: .relaxed) != 0 { return invalid_argument }
+        if stream.pointee.begin() != 0 { return target_failure }
+        self = ListState(generation: allocator.generation.load(ordering: .relaxed), recording: true)
+        allocator.recording.store(1, ordering: .relaxed)
+        return 0
+    }
+
+    unsafe mutating func close(_ allocator: borrowing AllocatorState, _ stream: *mut recording.Stream) -> i32 {
+        let status = stream.pointee.end()
+        self.recording = false
+        allocator.abandon()
+        if status != 0 && self.error >= 0 { self.error = target_failure }
+        return self.error
+    }
+
+    func can_submit(_ allocator: borrowing AllocatorState, _ retired: u64) -> Bool {
+        return self.generation == allocator.generation.load(ordering: .relaxed) && self.last_execution <= retired
+    }
+
+    mutating func submitted(_ allocator: borrowing AllocatorState, _ serial: u64) {
+        self.last_execution = serial
+        allocator.last_use.store(serial, ordering: .relaxed)
+    }
+}
+
+struct RecordedAccess {
+    let source: sync.Shared<Allocation>
+    let before: u32
+    let after: u32
+    let transition: Bool
+    // A transition of one subresource of several.
+    let partial: Bool
+}
+
+enum RecordedReference {
+    case heap(sync.Shared<DescriptorHeap>)
+    case pipeline(target.ResourceHandle)
+    // A targets object of several views (TargetsCache), which the list's cache may drop.
+    case targets(target.ResourceHandle)
+    // A query heap the list begins, ends or resolves queries of.
+    case queries(sync.Shared<QueryHeapData>)
+    // A scratch chunk of its allocator's (predication.yugo).
+    case scratch(sync.Shared<Allocation>)
+    // A swap chain's present (presenter.yugo): the image shown or blitted, and the presenter.
+    case presented(sync.Shared<Allocation>)
+    case presenter(target.ResourceHandle)
+}
+
+// The uses a list remembers, by a hash of the allocation's id and its state; a power of two. A use whose place another took is recorded again.
+const seen_uses = 256
+
+struct SeenUse {
+    var id: u64 = 0
+    var state: u32 = 0
+    var epoch: u32 = 0
+}
+
+struct RecordedWork {
+    var accesses: core.Buffer<RecordedAccess>
+    var references: core.Buffer<RecordedReference>
+    // The heaps this list bound last, by base address, which it already retains.
+    var heaps: [u64; 2] = [0; 2]
+    // Its resource uses since the last transition: those of this `epoch`. Repeating one
+    // changes nothing at execution, so it is not recorded again.
+    var seen: [SeenUse; seen_uses] = [SeenUse(); seen_uses]
+    var epoch: u32 = 1
+    // The pipeline this list last retained, by native identity.
+    var retained_pipeline: *mut Void
+    // The acceleration structures its builds and copies write (rays.yugo).
+    var built: core.Buffer<StructureEntry>
+
+    mutating func reset() {
+        self.accesses.truncate(count: 0)
+        self.references.truncate(count: 0)
+        self.built.truncate(count: 0)
+        self.heaps = [0; 2]
+        self.forget_uses()
+        self.retained_pipeline = nil
+    }
+
+    mutating func forget_uses() {
+        self.epoch = self.epoch &+ 1
+        if self.epoch == 0 {
+            // Every number has been used: those of long ago would count again.
+            self.seen = [SeenUse(); seen_uses]
+            self.epoch = 1
+        }
+    }
+
+    mutating func access(_ source: sync.Shared<Allocation>, _ before: u32, _ after: u32, _ transition: Bool = false,
+        _ partial: Bool = false) -> i32 {
+        if transition { self.forget_uses() }
+        let value = RecordedAccess(source: consume source, before: before, after: after, transition: transition, partial: partial)
+        if case .err(_) = self.accesses.try_append(consume value) { return out_of_memory }
+        return 0
+    }
+
+    mutating func use_resource(_ resource: borrowing sync.Shared<Allocation>, _ state: u32) -> i32 {
+        let id = resource.pointee.id
+        let place = Int(((id ^ (u64(state) << 20)) &* 0x9e37_79b9_7f4a_7c15) >> 56) % seen_uses
+        let last = self.seen[place]
+        if last.id == id && last.state == state && last.epoch == self.epoch { return 0 }
+        let status = self.access(resource, state, state)
+        if status == 0 { self.seen[place] = SeenUse(id: id, state: state, epoch: self.epoch) }
+        return status
+    }
+
+    mutating func use_copy(_ dest: borrowing sync.Shared<Allocation>, _ source: borrowing sync.Shared<Allocation>) -> i32 {
+        let status = self.use_resource(source, copy_source)
+        if status != 0 { return status }
+        return self.use_resource(dest, copy_dest)
+    }
+
+    // Keeps a heap the list binds alive until its executions retire.
+    mutating func use_heap(_ heap: borrowing sync.Shared<DescriptorHeap>) -> i32 {
+        let id = heap.pointee.base
+        if id == self.heaps[0] || id == self.heaps[1] { return 0 }
+        if case .err(_) = self.references.try_append(.heap(heap)) { return out_of_memory }
+        self.heaps[1] = self.heaps[0]
+        self.heaps[0] = id
+        return 0
+    }
+
+    unsafe mutating func use_queries(_ heap: borrowing sync.Shared<QueryHeapData>) -> i32 {
+        if case .err(_) = self.references.try_append(.queries(heap)) { return out_of_memory }
+        return 0
+    }
+
+    unsafe mutating func use_scratch(_ chunk: borrowing sync.Shared<Allocation>) -> i32 {
+        if case .err(_) = self.references.try_append(.scratch(chunk)) { return out_of_memory }
+        return 0
+    }
+
+    unsafe mutating func use_targets(_ targets: borrowing target.ResourceHandle) -> i32 {
+        if case .err(_) = self.references.try_append(.targets(targets)) { return out_of_memory }
+        return 0
+    }
+
+    unsafe mutating func use_pipeline(_ pipeline: borrowing target.ResourceHandle) -> i32 {
+        let identity = pipeline.packet()
+        if identity == self.retained_pipeline { return 0 }
+        if case .err(_) = self.references.try_append(.pipeline(pipeline)) { return out_of_memory }
+        self.retained_pipeline = identity
+        return 0
+    }
+}
+
+public struct RecordedList {
+    let stream: *mut recording.Stream
+    public var draw: DrawState
+    var work: RecordedWork
+    var graphics: GraphicsHandle? = .none
+    var root: RootHandle? = .none
+    // The objects `graphics` and `root` keep alive, for per-draw calls. Reading
+    // through these takes no owner updates, which recording threads would
+    // otherwise contend on because lists share pipelines and root signatures.
+    var graphics_state: *GraphicsState
+    var root_layout: *RootLayout
+    // Compute state, kept apart from graphics state as Direct3D 12 keeps it.
+    var compute: ComputeArgs
+    // Its allocator's state while it records (scratch), the scratch chunk it last retained, and the
+    // predicate SetPredication latched (predication.yugo).
+    var allocator_state: *AllocatorState
+    var scratch_retained: u64 = 0
+    var predicate: Predicate? = .none
+    // Whether the next build waits for those before it: the first, and the first past a barrier.
+    var builds_ordered: Bool = true
+    // Whether the next dispatch waits for those before it (recording.dispatch_overlaps): the first does, and the first past a
+    // barrier of unordered access or of a buffer. A texture's transition orders that texture alone.
+    public var dispatches_ordered: Bool = true
+    // The state object's stack size, while one is set (SetPipelineState1).
+    var rays: sync.Shared<RayStack>? = .none
+    // Targets objects of several views, which the list keeps across recordings.
+    var combinations: TargetsCache
+
+    deinit { unsafe { recording.destroy_stream(self.stream) } }
+
+    unsafe mutating func begin(_ list: *mut ListState, _ allocator: borrowing AllocatorState, _ pipeline: *PipelineHandle) -> i32 {
+        let status = list.pointee.begin(allocator, self.stream)
+        if status != 0 { return status }
+        self.draw.reset()
+        self.work.reset()
+        self.allocator_state = &allocator
+        self.scratch_retained = 0
+        self.predicate = .none
+        self.builds_ordered = true
+        self.dispatches_ordered = true
+        self.rays = .none
+        self.graphics = .none
+        self.graphics_state = nil
+        self.root = .none
+        self.root_layout = nil
+        self.compute = empty_compute()
+        if pipeline != nil { self.set_pipeline(pipeline) }
+        return 0
+    }
+
+    unsafe mutating func close(_ list: *mut ListState, _ allocator: borrowing AllocatorState) -> i32 {
+        if !list.pointee.recording { return target_failure }
+        let open = self.draw.open_pass != nil
+        self.draw.end_pass(self.stream)
+        if open { self.stream.pointee.mark_list_end() }
+        return list.pointee.close(allocator, self.stream)
+    }
+
+    public unsafe mutating func end_pass() { self.draw.end_pass(self.stream) }
+
+    // A barrier: ends the pass. One before a list's first work leaves a packet, so that a pass of the list before it does
+    // not go on past it (recording.pass_list_end).
+    public unsafe mutating func order() {
+        self.builds_ordered = true
+        self.draw.end_pass(self.stream)
+        if self.stream.pointee.position() == 0 {
+            self.stream.pointee.push(recording.Packet(op: recording.Opcode.barrier.raw_value(), repeats: 1, first: nil, second: nil,
+                offset: 0, length: 0, values: [0; 8]))
+        }
+    }
+
+    public unsafe mutating func set_pipeline(_ pipeline: *PipelineHandle) {
+        switch pipeline.pointee {
+            case .graphics(let next):
+                if &next.state.pointee == self.graphics_state { return }
+                self.graphics_state = &next.state.pointee
+                self.graphics = .some(next)
+                self.draw.pipeline_changed()
+            case .compute(let next):
+                if &next.state.pointee == self.compute.state { return }
+                self.compute.state = &next.state.pointee
+                self.compute.pipeline = .some(next)
+                self.compute.bind_pipeline = true
+        }
+    }
+
+    public unsafe mutating func set_compute_root(_ root: *RootHandle) {
+        if root == nil {
+            self.compute.root = .none
+            self.compute.root_layout = nil
+        } else {
+            let next = root.pointee
+            if &next.layout.pointee == self.compute.root_layout { return }
+            self.compute.root_layout = &next.layout.pointee
+            self.compute.root = .some(next)
+        }
+        self.compute.args.rebind(self.compute.root_layout)
+    }
+
+    public unsafe mutating func set_compute_table(_ parameter: u32, _ address: u64) -> i32 {
+        if self.compute.root_layout == nil { return invalid_argument }
+        return self.compute.args.set_table(self.compute.root_layout, &self.draw.heaps, parameter, address)
+    }
+
+    public unsafe mutating func set_compute_address(_ parameter: u32, _ kind: u32, _ address: u64) -> i32 {
+        if self.compute.root_layout == nil { return invalid_argument }
+        return self.compute.args.set_address(self.compute.root_layout, parameter, kind, address)
+    }
+
+    public unsafe mutating func set_compute_constants(_ parameter: u32, _ offset: u32, _ count: u32, _ values: *u32) -> i32 {
+        if self.compute.root_layout == nil { return invalid_argument }
+        return self.compute.args.set_constants(self.compute.root_layout, parameter, offset, count, values)
+    }
+
+    // WriteBufferImmediate: `value` at `offset` of buffer `owner`, ordered as copies are.
+    public unsafe mutating func write_word(_ owner: borrowing sync.Shared<Allocation>, _ offset: u64, _ value: u32) -> i32 {
+        if offset % 4 != 0 || offset + 4 > u64(owner.pointee.desc.Width) { return invalid_argument }
+        let used = self.work.use_resource(owner, dx.D3D12_RESOURCE_STATE_COPY_DEST)
+        if used != 0 { return used }
+        self.draw.end_pass(self.stream)
+        self.stream.pointee.push(recording.Packet(op: recording.Opcode.fill_buffer.raw_value(), repeats: 1,
+            first: owner.pointee.storage.pointee.packet(), second: nil, offset: offset, length: 4, values: [value, 0, 0, 0, 0, 0, 0, 0]))
+        return 0
+    }
+
+    // Dispatch: outside passes, the compute pipeline, the heaps' sets (and the static samplers'),
+    // the root block's words set since, then the dispatch.
+    public unsafe mutating func dispatch(_ device: *target.Device, _ x: u32, _ y: u32, _ z: u32) -> i32 {
+        if x == 0 || y == 0 || z == 0 { return 0 }
+        if case .some(_) = self.predicate { return self.predicated_dispatch(device, x, y, z) }
+        let status = self.prepare_dispatch()
+        if status != 1 { return status }
+        self.stream.pointee.push(recording.Packet(op: recording.Opcode.dispatch.raw_value(), repeats: 1, first: nil, second: nil,
+            offset: 0, length: 0, values: [x, y, z, 0, 0, 0, if self.dispatches_ordered { 0 } else { recording.dispatch_overlaps }, 0]))
+        self.dispatches_ordered = false
+        if self.draw.counting != 0 { self.count_dispatch(x, y, z) }
+        return 0
+    }
+
+    // DispatchMesh (GraphicsCommandList6): x by y by z thread groups, each at most 65,535 and
+    // 2^22 in all (Direct3D leaves more undefined; Tezhip draws nothing), with a mesh pipeline.
+    public unsafe mutating func dispatch_mesh(_ device: *target.Device, _ x: u32, _ y: u32, _ z: u32) -> i32 {
+        if x == 0 || y == 0 || z == 0 || x > 65535 || y > 65535 || z > 65535 || u64(x) * u64(y) * u64(z) > (u64(1) << 22) { return 0 }
+        if self.graphics_state == nil || self.root_layout == nil || !self.graphics_state.pointee.mesh { return 0 }
+        if case .some(_) = self.predicate { return self.predicated_mesh(device, x, y, z) }
+        if self.draw.target_pass == nil {
+            let status = self.bare_pass(device)
+            if status != 0 { return status }
+        }
+        return self.draw.dispatch_mesh(self.stream, device, self.graphics_state.pointee, self.root_layout, x, y, z, &self.work)
+    }
+
+    // A dispatch's compute shader invocations, for pipeline statistics.
+    @inline(.never)
+    unsafe mutating func count_dispatch(_ x: u32, _ y: u32, _ z: u32) {
+        let size = self.compute.state.pointee.kernel.stage.pointee.summary().local_size
+        let threads = u64(size[0]) * u64(size[1]) * u64(size[2])
+        self.draw.statistics[10] = self.draw.statistics[10] &+ u64(x) * u64(y) * u64(z) * threads
+    }
+
+    // ExecuteIndirect's dispatches: `count` of them, their workgroup counts in buffer `packet` from
+    // `offset`, `stride` bytes apart.
+    unsafe mutating func dispatch_indirect(_ packet: *mut Void, _ offset: u64, _ count: u32, _ stride: u32) -> i32 {
+        let status = self.prepare_dispatch()
+        if status != 1 { return status }
+        for i in 0..<count {
+            let overlap: u32 = if self.dispatches_ordered { 0 } else { recording.dispatch_overlaps }
+            self.stream.pointee.push(recording.Packet(op: recording.Opcode.dispatch_indirect.raw_value(), repeats: 1, first: packet,
+                second: nil, offset: offset + u64(i) * u64(stride), length: 0, values: [0, 0, 0, 0, 0, 0, overlap, 0]))
+            self.dispatches_ordered = false
+        }
+        return 0
+    }
+
+    // Readies a dispatch: 1 when it goes ahead, 0 when it dispatches nothing, or an error.
+    // `rays`: a DispatchRays, which a state object's pipeline alone runs, as it runs nothing else.
+    unsafe mutating func prepare_dispatch(rays: Bool = false) -> i32 {
+        let state = self.compute.state
+        let root = self.compute.root_layout
+        // A dispatch without a pipeline, a root signature it takes, or the root arguments it reads
+        // (an unset address would be read) dispatches nothing, as Direct3D's draws without state.
+        if state == nil || root == nil || state.pointee.rays != rays || !state.pointee.accepts(root) { return 0 }
+        if state.pointee.root_words & root.pointee.required_words & ~self.compute.args.words_set != 0 { return 0 }
+        self.draw.end_pass(self.stream)
+        let handle = state.pointee.pipeline.handle
+        if self.compute.bind_pipeline {
+            let retained = self.work.use_pipeline(handle.pointee)
+            if retained != 0 { return retained }
+            self.stream.pointee.compute(.bind_compute, handle.pointee.packet(), 0, 0)
+            self.compute.bind_pipeline = false
+        }
+        // The heaps after they change (and at a list's first dispatch).
+        if self.compute.heaps_epoch != self.draw.heaps_epoch + 1 {
+            for k in 0..<2 {
+                guard case .some(let heap) = inout self.draw.heaps[k] else { continue }
+                self.stream.pointee.compute(.compute_set, heap.pointee.pointee.native.pointee.packet(), u32(k), 0)
+            }
+            self.compute.heaps_epoch = self.draw.heaps_epoch + 1
+        }
+        if !self.compute.statics_bound && state.pointee.used_sets & 4 != 0 && self.draw.statics != nil {
+            self.stream.pointee.compute(.compute_set, self.draw.statics.pointee.packet(), 2, 0)
+            self.compute.statics_bound = true
+        }
+        if self.compute.args.words_dirty != 0 { self.compute.args.push(self.stream, true) }
+        return 1
+    }
+
+    public unsafe mutating func set_root(_ root: *RootHandle) {
+        if root == nil {
+            if case .none = self.root { return }
+            self.root = .none
+            self.root_layout = nil
+        } else {
+            let next = root.pointee
+            if &next.layout.pointee == self.root_layout { return }
+            self.root_layout = &next.layout.pointee
+            self.root = .some(next)
+        }
+        self.draw.args.rebind(self.root_layout)
+        self.draw.ready = false
+    }
+
+    public unsafe mutating func set_heaps(_ handles: ReadSpan<*HeapHandle>) -> i32 {
+        return self.draw.set_heaps(handles, &self.work)
+    }
+
+    // SetGraphicsRootConstantBufferView, ShaderResourceView and UnorderedAccessView: root descriptor
+    // `parameter` of `kind` (rumi.d3d12_parameter_cbv, srv, uav) at GPU address `address`.
+    public unsafe mutating func set_address(_ parameter: u32, _ kind: u32, _ address: u64) -> i32 {
+        if self.root_layout == nil { return invalid_argument }
+        return self.draw.args.set_address(self.root_layout, parameter, kind, address)
+    }
+
+    // A descriptor table; needs_registry while no heap of its kind is bound (adopt_heap, then again).
+    public unsafe mutating func set_table(_ parameter: u32, _ address: u64) -> i32 {
+        if self.root_layout == nil { return invalid_argument }
+        return self.draw.set_table(self.root_layout, parameter, address)
+    }
+
+    public unsafe mutating func adopt_heap(_ registry: *ResourceRegistry, _ address: u64) -> i32 {
+        return self.draw.adopt_heap(registry, address, &self.work)
+    }
+
+    // ClearState: the list as Reset leaves it, with `pipeline` (nil for none); what it recorded stays.
+    public unsafe mutating func clear_state(_ pipeline: *PipelineHandle) {
+        self.draw.clear_state(self.stream)
+        self.predicate = .none
+        self.rays = .none
+        self.graphics = .none
+        self.graphics_state = nil
+        self.root = .none
+        self.root_layout = nil
+        self.compute = empty_compute()
+        if pipeline != nil { self.set_pipeline(pipeline) }
+    }
+
+    public unsafe mutating func set_constants(_ parameter: u32, _ offset: u32, _ count: u32, _ values: *u32) -> i32 {
+        if self.root_layout == nil { return invalid_argument }
+        return self.draw.set_constants(self.root_layout, parameter, offset, count, values)
+    }
+
+    public unsafe mutating func draw_indexed(_ device: *target.Device, _ command: recording.Draw) -> i32 {
+        if command.indices == 0 || command.instances == 0 { return 0 }
+        // A draw without a pipeline or root signature draws nothing, as Direct3D drops it.
+        if self.graphics_state == nil || self.root_layout == nil { return 0 }
+        if case .some(_) = self.predicate {
+            let index = self.draw.index
+            if index.stride == 0 || !recording.draw_fits(command.first_index, command.indices, index.stride, 0, u64(index.size)) {
+                return invalid_argument
+            }
+            return self.predicated_draw(device, [command.indices, command.instances, command.first_index,
+                u32(truncating: i64(command.base_vertex)), command.first_instance, 0, 0, 0], true)
+        }
+        if self.draw.target_pass == nil {
+            let status = self.bare_pass(device)
+            if status != 0 { return status }
+        }
+        return self.draw.draw(self.stream, device, self.graphics_state.pointee, self.root_layout, command, &self.work)
+    }
+
+    public unsafe mutating func draw_vertices(_ device: *target.Device, _ vertices: u32, _ instances: u32, _ first_vertex: u32,
+        _ first_instance: u32) -> i32 {
+        if vertices == 0 || instances == 0 { return 0 }
+        // A draw without a pipeline or root signature draws nothing, as Direct3D drops it.
+        if self.graphics_state == nil || self.root_layout == nil { return 0 }
+        if case .some(_) = self.predicate {
+            return self.predicated_draw(device, [vertices, instances, first_vertex, first_instance, 0, 0, 0, 0], false)
+        }
+        if self.draw.target_pass == nil {
+            let status = self.bare_pass(device)
+            if status != 0 { return status }
+        }
+        return self.draw.draw_vertices(self.stream, device, self.graphics_state.pointee, self.root_layout, vertices, instances,
+            first_vertex, first_instance, &self.work)
+    }
+
+    // With no targets bound: a pass without attachments covering the viewport (UAV-only
+    // rendering), from the list's cache, retained when it changes; none without a viewport.
+    @inline(.never)
+    unsafe mutating func bare_pass(_ device: *target.Device) -> i32 {
+        guard let viewport = self.draw.viewport else {
+            self.draw.bare_pass = nil
+            return 0
+        }
+        let width = u32(core.min(core.max(viewport.x + viewport.width, 1.0), 16384.0) + 0.999)
+        let height = u32(core.min(core.max(viewport.y + viewport.height, 1.0), 16384.0) + 0.999)
+        let targets = self.combinations.bare(device, width, height)
+        if targets == nil { return target_failure }
+        let pass = targets.pointee.pass()
+        if pass != self.draw.bare_pass {
+            let status = self.work.use_targets(targets.pointee)
+            if status != 0 { return status }
+            self.draw.bare_pass = pass
+        }
+        return 0
+    }
+
+    // OMSetRenderTargets: render targets at the RTV handles `colors` (a null view's slot renders
+    // nothing) and a depth-stencil target at `depth` (0 for none). One render target alone, or a
+    // depth-stencil target alone, renders through its view's targets object; others through one
+    // made for them, which the list caches.
+    public unsafe mutating func set_targets(_ device: *target.Device, _ registry: *ResourceRegistry, _ colors: ReadSpan<u64>,
+        _ depth: u64) -> i32 {
+        // Each texture is held once and moved into the draw state: recording threads contend on
+        // the owner counts of the targets they share.
+        var held: [sync.Shared<Allocation>?; 9] = [.none; 9]
+        var states: [u32; 9] = [0; 9]
+        var views = [no_target_view(); 9]
+        var words: [u64; 9] = [0; 9]
+        var extent: [u32; 3] = [u32.max_value, u32.max_value, u32.max_value]
+        var used = 0
+        var has_depth = false
+        for i in 0..<colors.count {
+            let slot = registry.pointee.rtv_slot(colors[i])
+            if slot == nil { return invalid_argument }
+            if !registry.pointee.take_view(slot, &held[i], &views[i]) { continue }
+            states[i] = render_target
+            used += 1
+        }
+        if depth != 0 {
+            let slot = registry.pointee.dsv_slot(depth)
+            if slot == nil { return invalid_argument }
+            if registry.pointee.take_view(slot, &held[8], &views[8]) {
+                // A view reading depth and stencil alone (or depth alone, without stencil) needs
+                // DEPTH_READ; others DEPTH_WRITE.
+                let flags = views[8].flags
+                let read_only = flags == 3 || (flags == 1 && !neutral.has_stencil(views[8].format))
+                states[8] = if read_only { dx.D3D12_RESOURCE_STATE_DEPTH_READ } else { dx.D3D12_RESOURCE_STATE_DEPTH_WRITE }
+                has_depth = true
+            }
+        }
+        for i in 0..<9 {
+            guard case .some(let a) = held[i] else { continue }
+            let b = views[i]
+            words[i] = view_word(b.level, b.layer, b.layers, b.format)
+            let e = a.pointee.extent(b.level)
+            extent = [core.min(extent[0], e[0]), core.min(extent[1], e[1]), core.min(extent[2], b.layers)]
+        }
+        var pass: *mut Void = nil
+        var count = u32(colors.count)
+        if colors.count == 1 && used == 1 && depth == 0 {
+            pass = views[0].targets.pointee.pass()
+        } else if used == 0 && colors.count == 0 {
+            if has_depth { pass = views[8].targets.pointee.pass() }
+        } else if used != 0 || has_depth {
+            let targets = self.combinations.targets(device, held, views, u32(colors.count))
+            if targets == nil { return target_failure }
+            let status = self.work.use_targets(targets.pointee)
+            if status != 0 { return status }
+            pass = targets.pointee.pass()
+        } else {
+            count = 0
+        }
+        if pass == nil { count = 0 }
+        self.draw.set_targets(self.stream, pass, count, &held, states, if has_depth && pass != nil { views[8].format } else { 0 }, words, extent)
+        return 0
+    }
+
+    // ClearRenderTargetView: the whole view by a pass on its own targets that clears it, or with
+    // `count` rectangles, a pass that loads it and clears each rectangle (clipped to the view) in
+    // each of its layers.
+    public unsafe mutating func clear_target(_ registry: *ResourceRegistry, _ address: u64, _ clear: *f32, _ count: u32,
+        _ rects: *dx.D3D12_RECT) -> i32 {
+        guard clear != nil, let bound = registry.pointee.render_target(address) else { return invalid_argument }
+        if count != 0 && rects == nil { return invalid_argument }
+        if let slot = self.draw.clears_inside(bound) {
+            let words = target_clear_words(bound.format, clear)
+            if count == 0 { self.clear_all(1, words, 0, 0, u32(slot)) } else { self.clear_rects(bound, count, rects, 1, words, 0, 0, u32(slot)) }
+            return 0
+        }
+        self.draw.end_pass(self.stream)
+        let status = self.work.use_resource(bound.allocation, render_target)
+        if status != 0 { return status }
+        let words = target_clear_words(bound.format, clear)
+        if count == 0 {
+            // begin_pass takes the words as its clear values' bits.
+            var values: [f32; 4] = [0.0; 4]
+            for i in 0..<4 { values[i] = core.f32_from_bits(words[i]) }
+            self.draw.begin_pass(self.stream, bound.targets.pointee.pass(), raw.as_const(&values[0]), 1,
+                waits: bound.allocation.pointee.desc.Flags & dx.D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS == 0)
+            return 0
+        }
+        self.draw.begin_pass(self.stream, bound.targets.pointee.pass(), nil, 1)
+        self.clear_rects(bound, count, rects, 1, words, 0, 0)
+        return 0
+    }
+
+    // Clears `aspects` (as clear_rects names them) of the whole open pass, every layer.
+    unsafe mutating func clear_all(_ aspects: u32, _ words: [u32; 4], _ depth: u32, _ stencil: u32, _ slot: u32) {
+        let extent = self.draw.target_extent
+        self.stream.pointee.push(recording.Packet(op: recording.Opcode.clear_attachments.raw_value(), repeats: 1, first: nil, second: nil,
+            offset: 0, length: u64(extent[0]) | (u64(extent[1]) << 32),
+            values: [words[0], words[1], words[2], words[3], depth, stencil, aspects | ((extent[2] - 1) << 20), slot]))
+    }
+
+    // clear_attachments packets in the open pass for each of `count` rectangles clipped to the
+    // view `bound`: the aspects `aspects` names (bit 0 color attachment 0, 1 depth, 2 stencil) to
+    // `words`, `depth`'s bits and `stencil`, in each of the view's layers.
+    unsafe mutating func clear_rects(_ bound: borrowing BoundTarget, _ count: u32, _ rects: *dx.D3D12_RECT, _ aspects: u32,
+        _ words: [u32; 4], _ depth: u32, _ stencil: u32, _ slot: u32 = 0) {
+        self.clear_area(bound.allocation.pointee.extent(bound.level), bound.layers, count, rects, aspects, words, depth, stencil, slot)
+    }
+
+    // clear_rects for a view `extent` wide and high, of `view_layers` layers.
+    unsafe mutating func clear_area(_ extent: [u32; 2], _ view_layers: u32, _ count: u32, _ rects: *dx.D3D12_RECT, _ aspects: u32,
+        _ words: [u32; 4], _ depth: u32, _ stencil: u32, _ slot: u32 = 0) {
+        let layers = (u32(0) << 8) | ((core.max(view_layers, 1) - 1) << 20)
+        for i in 0..<Int(count) {
+            let r = raw.offset_const(rects, by: i).pointee
+            let left = i64(core.max(r.left, 0))
+            let top = i64(core.max(r.top, 0))
+            let right = core.min(i64(r.right), i64(extent[0]))
+            let bottom = core.min(i64(r.bottom), i64(extent[1]))
+            if right <= left || bottom <= top { continue }
+            self.stream.pointee.push(recording.Packet(op: recording.Opcode.clear_attachments.raw_value(), repeats: 1, first: nil,
+                second: nil, offset: u64(left) | (u64(top) << 32), length: u64(right - left) | (u64(bottom - top) << 32),
+                values: [words[0], words[1], words[2], words[3], depth, stencil, aspects | layers, slot]))
+        }
+    }
+
+    // ClearDepthStencilView: the depth (D3D12_CLEAR_FLAG_DEPTH) and stencil (STENCIL) of a DSV's
+    // target, by a pass on its own targets object that clears them.
+    public unsafe mutating func clear_depth(_ registry: *ResourceRegistry, _ address: u64, _ flags: u32, _ depth: f32, _ stencil: u8,
+        _ count: u32, _ rects: *dx.D3D12_RECT) -> i32 {
+        if flags == 0 || flags > 3 || (count != 0 && rects == nil) { return invalid_argument }
+        guard let bound = registry.pointee.depth_target(address) else { return invalid_argument }
+        if let _ = self.draw.clears_inside(bound) {
+            let aspects = (if flags & 1 != 0 { u32(2) } else { 0 }) | (if flags & 2 != 0 && neutral.has_stencil(bound.format) { u32(4) } else { 0 })
+            if aspects == 0 { return 0 }
+            if count == 0 { self.clear_all(aspects, [0; 4], core.bit_pattern32(depth), u32(stencil), 0) }
+            else { self.clear_rects(bound, count, rects, aspects, [0; 4], core.bit_pattern32(depth), u32(stencil)) }
+            return 0
+        }
+        self.draw.end_pass(self.stream)
+        let status = self.work.use_resource(bound.allocation, dx.D3D12_RESOURCE_STATE_DEPTH_WRITE)
+        if status != 0 { return status }
+        if count != 0 {
+            // A pass that keeps depth and stencil, cleared within each rectangle.
+            self.draw.begin_pass(self.stream, bound.targets.pointee.pass(), nil, 0)
+            let aspects = (if flags & 1 != 0 { u32(2) } else { 0 }) | (if flags & 2 != 0 && neutral.has_stencil(bound.format) { u32(4) } else { 0 })
+            if aspects != 0 { self.clear_rects(bound, count, rects, aspects, [0; 4], core.bit_pattern32(depth), u32(stencil)) }
+            return 0
+        }
+        let depth_load: u32 = if flags & 1 != 0 { recording.load_clear } else { 1 }
+        let stencil_load: u32 = if flags & 2 != 0 { recording.load_clear } else { 1 }
+        let ops = depth_load | 4 | (stencil_load << 3) | (1 << 5) | (u32(stencil) << 8)
+        self.draw.begin_pass(self.stream, bound.targets.pointee.pass(), nil, 0, core.bit_pattern32(depth), ops, waits: true)
+        return 0
+    }
+
+    public unsafe mutating func copy_buffer(_ dest: *AllocationHandle, _ to: u64, _ source: *AllocationHandle,
+        _ from: u64, _ size: u64) -> i32 {
+        self.draw.end_pass(self.stream)
+        if dest == nil || source == nil { return invalid_argument }
+        let dst = dest.pointee.allocation
+        let src = source.pointee.allocation
+        if dst.pointee.id == src.pointee.id || !dst.pointee.buffer() || !src.pointee.buffer() ||
+            !copy_fits(u64(dst.pointee.desc.Width), to, u64(src.pointee.desc.Width), from, size) { return invalid_argument }
+        let status = self.work.use_copy(dst, src)
+        if status != 0 { return status }
+        return self.stream.pointee.copy_buffer(dst.pointee.storage.pointee.packet(), src.pointee.storage.pointee.packet(), to, from, size)
+    }
+
+    public unsafe mutating func transition(_ handle: *AllocationHandle, _ subresource: u32, _ before: u32, _ after: u32) -> i32 {
+        if handle == nil { return invalid_argument }
+        let allocation = handle.pointee.allocation
+        let buffer = allocation.pointee.buffer()
+        let flags = allocation.pointee.desc.Flags
+        let heap = allocation.pointee.heap.Type
+        // A buffer has one subresource; a texture's barrier may name one of its subresources.
+        let total: u64 = if buffer { 1 } else { allocation.pointee.subresource_total() }
+        if !heap_allows_transitions(heap) || (subresource != u32.max_value && u64(subresource) >= total) ||
+            before == after || !resource_state(buffer, flags, heap, before) || !resource_state(buffer, flags, heap, after) {
+            return invalid_argument
+        }
+        let partial = subresource != u32.max_value && total > 1
+        // A texture's barrier names it: host Vulkan moves it to the general layout its heap
+        // descriptors read it in, and Metal's encoders after it wait for those before (the
+        // device's serial fence). The caller ended any pass.
+        if buffer {
+            self.dispatches_ordered = true
+        } else {
+            self.stream.pointee.push(recording.Packet(op: recording.Opcode.barrier.raw_value(), repeats: 1,
+                first: allocation.pointee.storage.pointee.packet(), second: nil, offset: 0, length: 0,
+                values: [if partial { 0 } else { barrier_use(before, after) }, 0, 0, 0, 0, 0, 0, 0]))
+        }
+        return self.work.access(allocation, before, after, true, partial)
+    }
+}
+
+// What a barrier of a whole texture says of it (recording.barrier_reads). The common state says nothing: a texture may be
+// promoted from it to any use. Enhanced barriers' layouts come as these states too.
+func barrier_use(_ before: u32, _ after: u32) -> u32 {
+    let attached = [state_render_target, state_depth_write, state_copy_dest, state_copy_source, state_resolve_dest, state_resolve_source]
+    var use: u32 = 0
+    for state in attached { if after == state { use = recording.barrier_attaches } }
+    if use == 0 {
+        if after == common || after & ~read_states != 0 { return 0 }
+        use = recording.barrier_reads
+    }
+    return use | (if before == common || before == state_unordered_access { recording.barrier_wrote } else { 0 })
+}
+
+unsafe func create_recorded_list() -> RecordedList? {
+    let system = core.system_allocator()
+    guard let accesses = core.try_buffer<RecordedAccess>(capacity: 0, allocator: system),
+        let references = core.try_buffer<RecordedReference>(capacity: 0, allocator: system) else { return .none }
+    let stream = recording.allocate_stream()
+    if stream == nil { return .none }
+    let work = RecordedWork(accesses: consume accesses, references: consume references, retained_pipeline: nil, built: core.buffer<StructureEntry>(capacity: 0))
+    guard let combinations = targets_cache() else { return .none }
+    return .some(RecordedList(stream: stream, draw: empty_draw(), work: consume work, graphics_state: nil, root_layout: nil,
+        compute: empty_compute(), allocator_state: nil, combinations: consume combinations))
+}
+
+// A list's compute state: its pipeline and root signature (kept alive by `pipeline` and `root`, read
+// through the pointers per dispatch), their arguments, and what its dispatches have bound.
+struct ComputeArgs {
+    var pipeline: ComputeHandle? = .none
+    var state: *ComputeState
+    var root: RootHandle? = .none
+    var root_layout: *RootLayout
+    var args: RootArgs
+    var bind_pipeline: Bool = false
+    // The draw state's heap epoch plus one when the heaps were last bound for compute; 0 before.
+    var heaps_epoch: u64 = 0
+    var statics_bound: Bool = false
+}
+
+func empty_compute() -> ComputeArgs { return ComputeArgs(state: nil, root_layout: nil, args: RootArgs()) }
+
+// Targets objects of several views, by their textures' ids and views: a list's, kept across its
+// recordings. Executions retain the objects their passes began on (RecordedWork.use_targets), so
+// the cache may drop any; it empties when full.
+const combinations_capacity = 64
+
+// A target view's level, first layer, layers and format, packed.
+func view_word(_ level: u32, _ layer: u32, _ layers: u32, _ format: u32) -> u64 {
+    return u64(level) | (u64(layer) << 8) | (u64(layers) << 24) | (u64(format) << 40)
+}
+
+struct TargetsKey: core.Hashable {
+    // Each slot's (colors 0-7, depth-stencil 8) texture id, 0 for none, and its level, first
+    // layer, layers and format packed.
+    var ids: [u64; 9]
+    var views: [u64; 9]
+    var count: u32
+
+    func hash_into(_ hasher: inout core.Hasher) {
+        var word = UInt(self.count)
+        for i in 0..<9 { word = (word ^ UInt(self.ids[i]) ^ (UInt(self.views[i]) << 1)) &* 0x9E37_79B9_7F4A_7C15 }
+        hasher.combine_uint(word)
+    }
+
+    func equals(_ other: borrowing Self) -> Bool {
+        if self.count != other.count { return false }
+        for i in 0..<9 { if self.ids[i] != other.ids[i] || self.views[i] != other.views[i] { return false } }
+        return true
+    }
+}
+
+struct CachedTargets {
+    let handle: *mut target.ResourceHandle
+
+    deinit { unsafe { target.drop_box(self.handle) } }
+}
+
+struct TargetsCache {
+    var entries: core.HashMap<TargetsKey, CachedTargets>
+
+    // The targets object of `views` (colors 0 to `count` - 1, depth-stencil 8), made at its first
+    // use; nil when it cannot be.
+    unsafe mutating func targets(_ device: *target.Device, _ held: borrowing [sync.Shared<Allocation>?; 9],
+        _ views: borrowing [TargetView; 9], _ count: u32) -> *mut target.ResourceHandle {
+        var key = TargetsKey(ids: [0; 9], views: [0; 9], count: count)
+        for i in 0..<9 {
+            guard case .some(let a) = held[i] else { continue }
+            let b = views[i]
+            key.ids[i] = a.pointee.id
+            key.views[i] = view_word(b.level, b.layer, b.layers, b.format)
+        }
+        if let found = self.entries.get(key) { return found.pointee.handle }
+        var colors: [*mut target.ResourceHandle; 9] = [nil; 9]
+        var levels: [u32; 9] = [0; 9]
+        var layers: [u32; 9] = [0; 9]
+        var formats: [u32; neutral.color_targets] = [0; neutral.color_targets]
+        var depth: *mut target.ResourceHandle = nil
+        var width = u32.max_value
+        var height = u32.max_value
+        var framebuffer_layers = u32.max_value
+        for i in 0..<9 {
+            guard case .some(let a) = held[i] else { continue }
+            let b = views[i]
+            if i == 8 { depth = a.pointee.storage } else {
+                colors[i] = a.pointee.storage
+                formats[i] = if b.format == a.pointee.native { 0 } else { b.format }
+            }
+            levels[i] = b.level
+            layers[i] = b.layer
+            let extent = a.pointee.extent(b.level)
+            width = core.min(width, extent[0])
+            height = core.min(height, extent[1])
+            framebuffer_layers = core.min(framebuffer_layers, b.layers)
+        }
+        if width == u32.max_value { return nil }
+        let none: [*mut target.ResourceHandle; 9] = [nil; 9]
+        let made = device.pointee.attachments(raw.as_const(&colors[0]), count, depth, levels, layers, width, height, &none[0], [0; 9],
+            [0; 9], 0, framebuffer_layers, formats, [0; neutral.color_targets], 0)
+        if made == nil { return nil }
+        if self.entries.count() >= combinations_capacity { self.entries.clear() }
+        if case .err(_) = self.entries.try_insert(key, CachedTargets(handle: made)) { return nil }
+        return made
+    }
+}
+
+extension TargetsCache {
+    // The targets of a pass resolving `source`'s layer `layer` into `dest`'s `level` and `to_layer` as `format` reads both.
+    unsafe mutating func resolving(_ device: *target.Device, _ source: borrowing Allocation, _ layer: u32, _ dest: borrowing Allocation,
+        _ level: u32, _ to_layer: u32, _ width: u32, _ height: u32, _ format: u32) -> *mut target.ResourceHandle {
+        var key = TargetsKey(ids: [0; 9], views: [0; 9], count: 0x1_0000)
+        key.ids[0] = source.id
+        key.ids[1] = dest.id
+        key.views[0] = u64(layer) | (u64(format) << 32)
+        key.views[1] = u64(level) | (u64(to_layer) << 32)
+        if let found = self.entries.get(key) { return found.pointee.handle }
+        let made = device.pointee.resolving_attachments(source.storage, layer, dest.storage, level, to_layer, width, height, format)
+        if made == nil { return nil }
+        if self.entries.count() >= combinations_capacity { self.entries.clear() }
+        if case .err(_) = self.entries.try_insert(key, CachedTargets(handle: made)) { return nil }
+        return made
+    }
+
+    // A targets object without attachments, `width` by `height` (UAV-only rendering).
+    unsafe mutating func bare(_ device: *target.Device, _ width: u32, _ height: u32) -> *mut target.ResourceHandle {
+        var key = TargetsKey(ids: [0; 9], views: [0; 9], count: u32.max_value)
+        key.views[0] = u64(width) | (u64(height) << 32)
+        if let found = self.entries.get(key) { return found.pointee.handle }
+        let none: [*mut target.ResourceHandle; 9] = [nil; 9]
+        let made = device.pointee.attachments(&none[0], 0, nil, [0; 9], [0; 9], width, height, &none[0], [0; 9], [0; 9], 0, 1,
+            [0; neutral.color_targets], [0; neutral.color_targets], 0)
+        if made == nil { return nil }
+        if self.entries.count() >= combinations_capacity { self.entries.clear() }
+        if case .err(_) = self.entries.try_insert(key, CachedTargets(handle: made)) { return nil }
+        return made
+    }
+}
+
+func targets_cache() -> TargetsCache? {
+    guard let entries = core.try_hash_map<TargetsKey, CachedTargets>(capacity: 0, allocator: core.system_allocator())
+        else { return .none }
+    return .some(TargetsCache(entries: consume entries))
+}

@@ -1,0 +1,425 @@
+import conversion.neutral
+import conversion.target
+import core
+import raw
+import rumi
+
+// Each stage's table: a descriptor set holding the shader
+// resources, samplers and UAVs its shader reads, numbered densely. Tables are cached by content,
+// so returning to a combination of shader layout and views binds the set written for it before.
+// A set is rewritten for another combination only after the last submission binding it retires.
+//
+// A draw changing textures finds its table first through a hint, the slot its view last bound
+// (SampleView's), checked against the slot's key, and only then by hashing the key.
+
+// Sets in each pool. Pools are made while the cache warms up, never in a steady frame.
+const table_pool_sets: u32 = 64
+// Tables kept before a miss reuses the least recently bound retired one.
+const table_capacity = 1024
+// A full cache rewrites only tables no submission (a deferred context's list) has bound for this many, so that a frame
+// binding more tables than the capacity keeps them all, and looks at this many sets for the least recently found.
+const table_idle: u64 = 16
+const table_window = 16
+// Descriptors a narrow table holds, and the ids its key holds inline.
+public const table_entries = 16
+// Descriptors a wide table holds at most (neutral.layout_bindings, past which d3d_layout_stage
+// refuses a stage). Wide tables are cached apart (TableCache.wide_cache), in pools of fewer sets,
+// their keys' ids past table_entries kept apart (TableKey.more).
+public const table_limit = 128
+const wide_pool_sets: u32 = 8
+const wide_capacity = 128
+// A wide table's slot as ImmediateBindings.table_slots remembers it.
+public let wide_table: u32 = 0x8000_0000
+// A hint naming no slot.
+public const no_table: u32 = 0xffff_ffff
+
+// A table's content: its layout's key (neutral.SetLayoutDesc.key, exact for layouts without
+// arrays below 16 bindings) and the id of the object at each binding.
+public struct TableKey: core.Hashable {
+    public var layout: u64
+    public var count: u32
+    public var ids: [u64; table_entries]
+    // A wide table's ids past table_entries (count - table_entries of them), else nil: a lookup's
+    // are its cache's scratch, a cached key's a copy the cache owns.
+    public var more: *mut u64
+
+    public func id(_ b: Int) -> u64 {
+        if b < table_entries { return self.ids[b] }
+        var value: u64 = 0
+        unsafe { value = raw.offset(self.more, by: b - table_entries).pointee }
+        return value
+    }
+
+    public mutating func set_id(_ b: Int, _ value: u64) {
+        if b < table_entries { self.ids[b] = value; return }
+        unsafe { raw.offset(self.more, by: b - table_entries).pointee = value }
+    }
+
+    // Sets id `b`, of a narrow key (b below table_entries) unless `wide`.
+    @inline(.always)
+    public mutating func put(_ b: Int, _ value: u64, _ wide: Bool) {
+        if wide { self.set_id(b, value) } else { self.ids[b] = value }
+    }
+
+    public func hash_into(_ hasher: inout core.Hasher) {
+        var word = UInt(self.layout) ^ UInt(self.count)
+        if Int(self.count) <= table_entries {
+            for i in 0..<Int(self.count) { word = (word ^ UInt(self.ids[i])) &* 0x9E37_79B9_7F4A_7C15 }
+        } else {
+            for i in 0..<Int(self.count) { word = (word ^ UInt(self.id(i))) &* 0x9E37_79B9_7F4A_7C15 }
+        }
+        hasher.combine_uint(word)
+    }
+
+    public func equals(_ other: borrowing Self) -> Bool {
+        if self.layout != other.layout || self.count != other.count { return false }
+        if Int(self.count) <= table_entries {
+            for i in 0..<Int(self.count) { if self.ids[i] != other.ids[i] { return false } }
+            return true
+        }
+        for i in 0..<Int(self.count) { if self.id(i) != other.id(i) { return false } }
+        return true
+    }
+}
+
+// Frees a cached key's ids past table_entries.
+unsafe func free_more(_ key: borrowing TableKey) {
+    if key.more != nil && Int(key.count) > table_entries {
+        raw.deallocate(key.more, count: Int(key.count) - table_entries, allocator: raw.system_allocator())
+    }
+}
+
+public func empty_table_key() -> TableKey { return TableKey(layout: 0, count: 0, ids: [0; table_entries], more: nil) }
+
+// What a table's binding holds, of neutral descriptor kind `kind`: a view (`image`, a texel
+// buffer's among them), a sampler, `range` bytes of a buffer from `offset`, or for none of them no
+// resource (TableCache.nulls).
+public struct TableWrite {
+    public let kind: u32
+    public let image: *mut target.ResourceHandle
+    public let sampler: *mut target.ResourceHandle
+    public let buffer: *mut target.ResourceHandle
+    public let offset: u64
+    public let range: u64
+}
+
+public func image_write(_ kind: u32, _ image: *mut target.ResourceHandle) -> TableWrite {
+    return TableWrite(kind: kind, image: image, sampler: nil, buffer: nil, offset: 0, range: 0)
+}
+public func sampler_write(_ kind: u32, _ sampler: *mut target.ResourceHandle) -> TableWrite {
+    return TableWrite(kind: kind, image: nil, sampler: sampler, buffer: nil, offset: 0, range: 0)
+}
+public func buffer_write(_ kind: u32, _ buffer: *mut target.ResourceHandle, _ offset: u64, _ range: u64) -> TableWrite {
+    return TableWrite(kind: kind, image: nil, sampler: nil, buffer: buffer, offset: offset, range: range)
+}
+
+// The id a table's key gives an unbound sampler register, which reads the default sampler.
+public let default_sampler_id: u64 = u64.max_value
+// The zeros' size and id in a table key.
+public const zero_bytes: u32 = 65536
+public let zeros_id: u64 = u64.max_value - 1
+
+// A constant buffer whose offset is part of its descriptor, including a side stage's.
+// Renaming a buffer can change only the offset within the same upload chunk.
+func fixed_constant_id(_ backing: u64, _ offset: u64, _ range: u64) -> u64 {
+    var key = backing &* 0x9E37_79B9_7F4A_7C15
+    key = (key ^ (key >> 29) ^ offset) &* 0xBF58_476D_1CE4_E5B9
+    key = (key ^ (key >> 32) ^ range) &* 0x94D0_49BB_1331_11EB
+    return (key ^ (key >> 31)) | 1
+}
+
+// A constant register's buffer (nil for none) and window, also recorded by command lists.
+public struct ConstantBinding {
+    let buffer: *mut BufferData
+    let offset: u32
+    let size: u32
+}
+
+unsafe func constant_set_for(_ plan: *StagePlan) -> ConstantSet {
+    return ConstantSet(key: TableKey(layout: plan.pointee.constant_key, count: plan.pointee.constant_count, ids: [0; table_entries], more: nil),
+        bindings: [ConstantBinding(buffer: nil, offset: 0, size: zero_bytes); constant_registers])
+}
+
+// A stage's constant set, resolved at draw time or when a recorded list executes. Only the
+// first eight offsets travel with the bind packet. Later offsets go into the descriptors
+// and their cache key. The shader sees the same range in either case.
+struct ConstantSet {
+    var key: TableKey
+    var bindings: [ConstantBinding; constant_registers]
+
+    @inline(.always)
+    unsafe mutating func put(_ b: Int, _ binding: ConstantBinding, _ words: *mut [u32; 13], _ tables: *mut TableCache,
+        _ queue: *mut ImmediateQueue) -> Bool {
+        let buffer = binding.buffer
+        let offset = binding.offset
+        if buffer == nil || offset >= buffer.pointee.desc.bytes {
+            if tables.pointee.zeros() == nil { return false }
+            self.key.ids[b] = zeros_id
+            return true
+        }
+        if !buffer.pointee.hold(queue, false) { return false }
+        let bytes = buffer.pointee.desc.bytes
+        let size = core.min(if binding.size == 0 { bytes } else { core.min(binding.size, bytes - offset) }, zero_bytes)
+        let base = u32(truncating: buffer.pointee.base) + offset
+        let id = buffer.pointee.backing_id()
+        if b < rumi.d3d_dynamic_constants {
+            self.key.ids[b] = (id &* 0x9E37_79B9_7F4A_7C15) ^ u64(size)
+            words.pointee[1 + b] = base
+            self.bindings[b] = ConstantBinding(buffer: buffer, offset: 0, size: size)
+        } else {
+            self.key.ids[b] = fixed_constant_id(id, u64(base), u64(size))
+            self.bindings[b] = ConstantBinding(buffer: buffer, offset: base, size: size)
+        }
+        return true
+    }
+
+    @inline(.never)
+    unsafe func make(_ tables: *mut TableCache, _ plan: *StagePlan, _ serial: u64, _ retired: u64) -> u32 {
+        var writes = [image_write(0, nil); table_entries]
+        for b in 0..<Int(self.key.count) {
+            let binding = self.bindings[b]
+            let backing = if binding.buffer == nil { tables.pointee.zeros() } else { binding.buffer.pointee.backing() }
+            writes[b] = buffer_write(constant_kind(u32(b)), backing, u64(binding.offset), u64(binding.size))
+        }
+        return tables.pointee.make(self.key, plan.pointee.constant_layout, raw.as_const(&writes[0]), serial, retired)
+    }
+}
+
+// Sets are numbered across pools: slot s is set s % sets of pool s / sets.
+public struct TableCache {
+    let device: *target.Device
+    var pools: core.Buffer<*mut target.ResourceHandle>
+    var keys: core.Buffer<TableKey>        // each slot's table, while `live`
+    var live: core.Buffer<Bool>
+    var last_use: core.Buffer<u64>         // the queue serial that last bound each slot
+    var used: core.Buffer<u64>             // the cache clock when each slot was last found
+    var made: core.Buffer<u64>             // the queue serial each slot's table was written in
+    var native: core.Buffer<*mut Void>     // the native set each slot's bind_set packets name
+    var free: core.Buffer<u32>
+    var map: core.HashMap<TableKey, u32>
+    var clock: u64 = 0
+    // Where the search for a set to rewrite goes on, and the retired serial at which one found none: no set can be
+    // rewritten until a later one (searching from the start cost each new table a look at every set).
+    var hand: Int = 0
+    var barren: u64 = u64.max_value
+    // Serials after `gap_low` and before `gap_high` have retired too (a deferred context's lists between one kept and the
+    // next alive, lists.yugo): tables made and last bound within them may be rewritten. Empty for an immediate context.
+    var gap_low: u64 = 0
+    var gap_high: u64 = 0
+    // Sets in each pool, descriptors of a kind a set may hold, and tables kept: a narrow cache's
+    // table_pool_sets, table_entries and table_capacity, a wide cache's wide_pool_sets,
+    // table_limit and wide_capacity.
+    let sets: u32
+    let width: u32
+    let capacity: Int
+    // Whether tables may hold no resource at a binding (Metal's null descriptors); elsewhere a
+    // draw reading an unbound register is skipped.
+    public let nulls: Bool
+    // Whether multisampled reads take a texture of one sample (ViewPlan.single_sampled): Metal's shaders.
+    public let mixes_samples: Bool
+    // D3D11's default sampler state, made when a table first needs it.
+    var default_state: *mut target.ResourceHandle
+    // 64 KiB of zeros, which an unbound constant buffer and a window past a buffer's end read
+    // (on host Vulkan too, which has no null descriptors); made when a set first needs it.
+    var zero_state: *mut target.ResourceHandle
+    // The cache of tables wider than table_entries, made when one is first bound; and a wide
+    // cache's scratch, the ids past table_entries of a lookup's key.
+    var wide: *mut TableCache
+    var scratch: *mut u64
+
+    deinit {
+        unsafe {
+            for s in 0..<self.keys.count() { if self.live.span()[s] { free_more(self.keys.span()[s]) } }
+            for pool in self.pools.span() { target.drop_box(pool) }
+            target.drop_box(self.default_state)
+            target.drop_box(self.zero_state)
+            target.drop_box(self.wide)
+            if self.scratch != nil { raw.deallocate(self.scratch, count: table_limit - table_entries, allocator: raw.system_allocator()) }
+        }
+    }
+
+    // The cache of tables wider than table_entries; nil when it cannot be made.
+    public unsafe mutating func wide_cache() -> *mut TableCache {
+        if self.wide == nil {
+            let made = make_table_cache(self.device, wide_pool_sets, u32(table_limit), wide_capacity)
+            if made == nil { return nil }
+            guard let scratch = raw.allocate<u64>(count: table_limit - table_entries, allocator: raw.system_allocator()) else {
+                target.drop_box(made)
+                return nil
+            }
+            made.pointee.scratch = scratch
+            made.pointee.gap_low = self.gap_low
+            made.pointee.gap_high = self.gap_high
+            self.wide = made
+        }
+        return self.wide
+    }
+
+    // The serials between which every list is gone.
+    unsafe mutating func set_gap(_ low: u64, _ high: u64) {
+        self.gap_low = low
+        self.gap_high = high
+        self.barren = u64.max_value
+        if self.wide != nil { self.wide.pointee.set_gap(low, high) }
+    }
+
+    // The zeros' buffer; nil when it cannot be made.
+    public unsafe mutating func zeros() -> *mut target.ResourceHandle {
+        if self.zero_state == nil {
+            let made = self.device.pointee.general_buffer(zero_bytes)
+            if made == nil { return nil }
+            let mapping = made.pointee.mapping()
+            if mapping == nil { target.drop_box(made); return nil }
+            raw.fill_bytes(raw.cast<Void, u8>(mapping), with: 0, count: Int(zero_bytes))
+            self.zero_state = made
+        }
+        return self.zero_state
+    }
+
+    // The sampler an unbound sampler register reads; nil when it cannot be made.
+    public unsafe mutating func default_sampler() -> *mut target.ResourceHandle {
+        if self.default_state == nil {
+            var desc = default_sampler_desc()
+            self.default_state = self.device.pointee.sampler_state(raw.as_const(&desc))
+        }
+        return self.default_state
+    }
+
+    public unsafe func pool(_ slot: u32) -> *mut target.ResourceHandle { return self.pools.span()[Int(slot / self.sets)] }
+    // The native set a bind_set packet names for `slot` (ResourceHandle.pool_set, as last written).
+    public func native_set(_ slot: u32) -> *mut Void { return self.native.span()[Int(slot)] }
+    public func set(_ slot: u32) -> u32 { return slot % self.sets }
+
+    // The slot holding `key`, stamped as bound in queue serial `serial`; `hint` is checked first.
+    // no_table when the cache has none.
+    public mutating func find(_ key: borrowing TableKey, _ hint: u32, _ serial: u64, _ second: u32 = no_table) -> u32 {
+        self.clock += 1
+        var slot = no_table
+        if hint < u32(self.keys.count()) && self.live.span()[Int(hint)] && self.keys.span()[Int(hint)].equals(key) {
+            slot = hint
+        } else if second < u32(self.keys.count()) && self.live.span()[Int(second)] && self.keys.span()[Int(second)].equals(key) {
+            slot = second
+        } else if let found = self.map.get(key) {
+            slot = found.pointee
+        } else {
+            return no_table
+        }
+        self.last_use.mutable_span()[Int(slot)] = serial
+        self.used.mutable_span()[Int(slot)] = self.clock
+        return slot
+    }
+
+    // Writes the table `key` names into a set, from `writes` (one a binding, in order) with
+    // `layout`, stamped as bound in `serial`. Sets bound in serials after `retired` are never
+    // rewritten. no_table when no set can be made.
+    public unsafe mutating func make(_ key: borrowing TableKey, _ layout: borrowing neutral.SetLayoutDesc, _ writes: *TableWrite,
+        _ serial: u64, _ retired: u64) -> u32 {
+        let slot = self.take_slot(retired)
+        if slot == no_table { return no_table }
+        let pool = self.pool(slot)
+        let set = self.set(slot)
+        var written = pool.pointee.allocate_set(set, layout, false)
+        for b in 0..<Int(key.count) {
+            if !written { break }
+            let w = raw.offset_const(writes, by: b).pointee
+            written = if w.buffer != nil { pool.pointee.write_buffer(set, u32(b), 0, w.buffer.pointee, w.offset, w.range, w.kind) }
+                else if w.image == nil && w.sampler == nil { pool.pointee.write_null(set, u32(b), 0, w.kind, nil) }
+                else { pool.pointee.write_image(set, u32(b), 0, w.kind, raw.as_const(w.image), raw.as_const(w.sampler)) }
+        }
+        if !written {
+            self.free.append(slot)
+            return no_table
+        }
+        // A wide key's ids past table_entries, copied for the cache to keep.
+        var stored = key
+        if Int(key.count) > table_entries {
+            guard let copy = raw.allocate<u64>(count: Int(key.count) - table_entries, allocator: raw.system_allocator()) else {
+                self.free.append(slot)
+                return no_table
+            }
+            for b in table_entries..<Int(key.count) { raw.offset(copy, by: b - table_entries).pointee = key.id(b) }
+            stored.more = copy
+        }
+        if case .err(_) = self.map.try_insert(stored, slot) {
+            free_more(stored)
+            self.free.append(slot)
+            return no_table
+        }
+        self.keys.mutable_span()[Int(slot)] = stored
+        self.live.mutable_span()[Int(slot)] = true
+        // Host Vulkan allocates a new native set for each write.
+        self.native.mutable_span()[Int(slot)] = pool.pointee.pool_set(set)
+        self.last_use.mutable_span()[Int(slot)] = serial
+        self.made.mutable_span()[Int(slot)] = serial
+        self.used.mutable_span()[Int(slot)] = self.clock
+        return slot
+    }
+
+    // A slot whose table can go: idle, and the least recently found of the next table_window; no_table when none can.
+    @inline(.never)
+    mutating func idle_slot(_ retired: u64) -> u32 {
+        let count = self.keys.count()
+        var oldest = no_table
+        var clock = u64.max_value
+        for seen in 0..<count {
+            if seen >= table_window && oldest != no_table { return oldest }
+            let s = if self.hand >= count { 0 } else { self.hand }
+            self.hand = s + 1
+            if !self.live.span()[s] || self.used.span()[s] >= clock { continue }
+            let last = self.last_use.span()[s] + table_idle
+            if last <= retired || (last < self.gap_high && self.made.span()[s] > self.gap_low) {
+                clock = self.used.span()[s]
+                oldest = u32(s)
+            }
+        }
+        if oldest == no_table { self.barren = retired }
+        return oldest
+    }
+
+    // A set to write: a free one, an idle table's once the cache is full, or one of a new pool.
+    unsafe mutating func take_slot(_ retired: u64) -> u32 {
+        if self.map.count() >= self.capacity {
+            let oldest = if self.barren == retired { no_table } else { self.idle_slot(retired) }
+            if oldest != no_table {
+                let stale = self.keys.span()[Int(oldest)]
+                let _ = self.map.remove(stale)
+                free_more(stale)
+                self.keys.mutable_span()[Int(oldest)] = empty_table_key()
+                self.live.mutable_span()[Int(oldest)] = false
+                return oldest
+            }
+        }
+        if let slot = self.free.pop() { return slot }
+        // Room for any table of up to `width` descriptors of a kind in every set.
+        let per_kind = self.sets * self.width
+        let pool = self.device.pointee.set_pool(self.sets, [per_kind, per_kind, per_kind, per_kind, per_kind, per_kind, per_kind,
+            per_kind, per_kind, per_kind, 0])
+        if pool == nil { return no_table }
+        let first = u32(self.keys.count())
+        if case .err(_) = self.pools.try_append(pool) { target.drop_box(pool); return no_table }
+        for _ in 0..<self.sets {
+            self.keys.append(empty_table_key())
+            self.live.append(false)
+            self.last_use.append(0)
+            self.used.append(0)
+            self.made.append(0)
+            self.native.append(nil)
+        }
+        for s in 1..<self.sets { self.free.append(first + self.sets - s) }
+        return first
+    }
+}
+
+public unsafe func create_table_cache(_ device: *target.Device) -> *mut TableCache {
+    return make_table_cache(device, table_pool_sets, u32(table_entries), table_capacity)
+}
+
+unsafe func make_table_cache(_ device: *target.Device, _ sets: u32, _ width: u32, _ capacity: Int) -> *mut TableCache {
+    guard let map = core.try_hash_map<TableKey, u32>(capacity: 0, allocator: core.system_allocator()) else { return nil }
+    return target.box(TableCache(device: device, pools: core.buffer<*mut target.ResourceHandle>(capacity: 4),
+        keys: core.buffer<TableKey>(capacity: Int(sets)), live: core.buffer<Bool>(capacity: Int(sets)),
+        last_use: core.buffer<u64>(capacity: Int(sets)), used: core.buffer<u64>(capacity: Int(sets)), made: core.buffer<u64>(capacity: Int(sets)),
+        native: core.buffer<*mut Void>(capacity: Int(sets)), free: core.buffer<u32>(capacity: Int(sets)),
+        map: consume map, sets: sets, width: width, capacity: capacity, nulls: device.pointee.reads_nulls(), mixes_samples: device.pointee.uses_metal(), default_state: nil,
+        zero_state: nil, wide: nil, scratch: nil))
+}

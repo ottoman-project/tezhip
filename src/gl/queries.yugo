@@ -1,0 +1,908 @@
+import conversion.target
+import core
+import raw
+import recording
+import sync
+
+// Query objects (GL ES 3.0, 2.14; GL 3.3, 2.15 and 4.1) and core's conditional rendering. A context's
+// query objects are its own.
+//
+// Occlusion queries count through the target's occlusion queries, which begin and end inside one pass, one at a time,
+// while GL's span passes and overlap (ES 3.0's two any-samples targets, core's samples passed). As D3D9's and D3D11's
+// do, a context counts in segments: while any occlusion query is active, every pass counts into a segment, and a
+// segment ends when its pass does or when a query begins or ends. Segments are numbered in order and take the slots of
+// one ring pool in turn; a query sums the segments from its begin's to its end's. The ring's chunks of slots each have
+// a Usage, which the recording keeps as it would an allocation: a chunk is used again once its last work retired (a
+// flush first when this recording still holds it), after the queries naming its old segments have summed them. A
+// query's end is stamped with the submission it goes in at the context's next flush, and its result is available
+// once that submission retired.
+//
+// Timer queries (core's GL_TIME_ELAPSED, and glQueryCounter's GL_TIMESTAMP) take GPU timestamps, which the target
+// writes outside passes once the work before them completes (write_timestamp). A context's timestamps take the slots
+// of a second ring in turn, its chunks kept as the occlusion ring's are (a ring a context rather than a pool a query:
+// Metal allows a device 32 counter sample buffers); before a chunk is used again, the queries naming its slots read
+// them. Metal's samples can land after their command buffer completes, and its pools' samples are never cleared: a
+// value older than its chunk's turn (the GPU's time when the chunk was readied for it, its floor) is a past turn's,
+// read again until the new one lands.
+
+let occlusion_slots: u32 = 8192
+let occlusion_chunk: u32 = 512
+let timer_slots: u32 = 2048
+let timer_chunk: u32 = 128
+// The GPU's primitive count segments (count_open), a slot each in its kind's ring (a stream query's two words).
+let count_slots: u32 = 512
+let count_chunk: u32 = 32
+let ring_chunks: Int = 16
+
+// Query targets a context has active at once: ES 3.0's any samples passed (and conservatively), core's samples passed
+// and time elapsed, and the primitive and transform feedback targets.
+let query_any: Int = 0
+let query_any_conservative: Int = 1
+let query_samples: Int = 2
+let query_time: Int = 3
+let query_generated: Int = 4         // Primitives generated, counted by feedback_drawn.
+let query_written: Int = 5           // Primitives actually written by transform feedback.
+// GL 4.0's vertex streams 1 to 3 (glBeginQueryIndexed) have these two targets of their own, a pair a stream from 8 on.
+let query_streams: Int = 8
+let query_primitives_end: Int = 14
+// ... then GL 4.6's statistics and overflow queries (statistics.yugo).
+let query_targets: Int = 30
+public let vertex_streams: u32 = 4        // GL_MAX_VERTEX_STREAMS, the least GL 4.0 allows
+
+public struct GlQuery {
+    var name: GLuint
+    var kind: GLenum             // its target (GL_TIMESTAMP for glQueryCounter's), 0 until first begun
+    var active: Bool
+    var first: u64               // occlusion: its segments from `first` (summed into `value` up to it) to `last`;
+    var last: u64                // timers: its begin's (or counter's) slot and its end's
+    var value: u64
+    var stream: u32              // primitive queries': the vertex stream they count
+    var tracked: Int             // its index among its ring's tracked queries, -1 for none
+    var stamped: Bool            // its end's submission known (`serial`)
+    var serial: u64
+    var resolved: Bool           // `value` is its result
+    var ending: Bool             // waiting for the context's next flush to stamp it
+    var begin_read: Bool         // time elapsed: its begin's slot read (`begin_ticks`) before its chunk's next turn
+    var begin_ticks: u64
+    // GL 4.6's (statistics.yugo): the hidden primitive queries it sums, and, of one of those, that it counts what was not written.
+    var parts: [*mut GlQuery; 4]
+    var excess: Bool
+}
+
+func blank_query(_ name: GLuint) -> GlQuery {
+    return GlQuery(name: name, kind: 0, active: false, first: 0, last: 0, value: 0, stream: 0, tracked: -1, stamped: false, serial: 0, resolved: false,
+        ending: false, begin_read: false, begin_ticks: 0, parts: [nil; 4], excess: false)
+}
+
+// The GPU counts what geometry programs' draws emit for active primitive queries (feedback.yugo's feedback_drawn
+// tells a geometry program's draws from the others, which the frontend counts). As occlusion queries count, a query sums
+// segments: a segment (a target primitives-generated query, or a stream query for primitives written, which counts only
+// while transform feedback captures) opens at a geometry program's draw and closes at another program's draw, at a flush
+// (the target's queries live within a submission), at an internal draw (a masked clear's), and at the query's end. Each
+// kind's segments take the slots of a ring of its own in turn (Context.generated_counts, written_counts), so a query's
+// segments are its ring's slots from its `first` to its `last`; chunks are kept and made ready as the occlusion ring's.
+
+// The index of the primitive query target query_generated or query_written on vertex stream `stream`, whether index
+// `index` is one of primitives written, and its stream.
+func counted_index(_ target_: Int, _ stream: u32) -> Int { return if stream == 0 { target_ } else { query_streams + 2 * (Int(stream) - 1) + target_ - query_generated } }
+func counts_written(_ index: Int) -> Bool { return index & 1 != 0 }
+func counted_stream(_ index: Int) -> u32 { return if index < query_streams { 0 } else { u32(index - query_streams) / 2 + 1 } }
+
+// The count ring of a primitive query target's index: streams 1 to 3 have rings of their own, made with their first query
+// (nil before).
+unsafe func count_ring(_ c: *mut Context, _ index: Int) -> *mut QueryRing {
+    if index >= query_streams { return c.pointee.stream_counts[index - query_streams] }
+    return if index == query_generated { &c.pointee.generated_counts } else { &c.pointee.written_counts }
+}
+
+// count_ring, made when it is not there. Nil without memory.
+unsafe func count_ring_made(_ c: *mut Context, _ index: Int) -> *mut QueryRing {
+    let ring = count_ring(c, index)
+    if ring != nil { return ring }
+    guard let made = open_ring(count_slots, count_chunk) else { return nil }
+    c.pointee.stream_counts[index - query_streams] = target.box(consume made)
+    return c.pointee.stream_counts[index - query_streams]
+}
+
+// The streams' rings let go (close_ring).
+unsafe func close_stream_counts(_ c: *mut Context) {
+    for k in 0..<(query_primitives_end - query_streams) {
+        let ring = c.pointee.stream_counts[k]
+        if ring == nil { continue }
+        close_ring(ring)
+        target.drop_box(ring)
+        c.pointee.stream_counts[k] = nil
+    }
+}
+
+// The primitive query targets' indices, stream by stream.
+let counted_indices: [Int; 8] = [4, 5, 8, 9, 10, 11, 12, 13]
+
+// Counting_open's bit for a primitive query target's index.
+func count_bit(_ index: Int) -> u32 { return u32(1) << u32(if index < query_streams { index - query_generated } else { index - query_streams + 2 }) }
+
+// Whether a primitives-generated query is active on any stream.
+unsafe func generating(_ c: *mut Context) -> Bool {
+    let q = &c.pointee.active_queries
+    return c.pointee.gathered & gathered_generated != 0 || q.pointee[4] != nil || q.pointee[8] != nil || q.pointee[10] != nil || q.pointee[12] != nil
+}
+
+// A count ring's slots from `from` to `to` summed (their work retired): a generated query's word, a stream query's
+// primitives written (the first of its two; `excess`: the second, those there would be with room for all, less the first).
+unsafe func count_sum(_ ring: *mut QueryRing, _ written: Bool, _ from: u64, _ to: u64, _ excess: Bool) -> u64 {
+    var total: u64 = 0
+    var at = from
+    while at < to {
+        let slot = u32(at % u64(ring.pointee.slots))
+        var word: u64 = 0
+        if excess && ring.pointee.pool.pointee.query_results(2 * slot + 1, 1, 8, raw.erase(&word), 8, 1) == 0 { total = total &+ word }
+        word = 0
+        if ring.pointee.pool.pointee.query_results(if written { 2 * slot } else { slot }, 1, 8, raw.erase(&word), 8, 1) == 0 { total = if excess { total &- word } else { total &+ word } }
+        at += 1
+    }
+    return total
+}
+
+// Opens a segment of the active query of target `index` before a geometry program's draw (before it records: a slot's
+// chunk made ready ends the pass, which the draw begins again). Metal alone (host Vulkan draws no geometry program).
+// False on failure (the draw's emitted primitives then not counted).
+@inline(.never)
+unsafe func count_open(_ c: *mut Context, _ index: Int) -> Bool {
+    let bit = count_bit(index)
+    if c.pointee.counting_open & bit != 0 || !c.pointee.display.pointee.metal { return true }
+    let written = counts_written(index)
+    let ring = count_ring(c, index)
+    if ring.pointee.pool == nil {
+        for k in 0..<ring_chunks {
+            if ring.pointee.chunks[k] != nil { continue }
+            ring.pointee.chunks[k] = target.box(usage(no_release))
+            if ring.pointee.chunks[k] == nil { return false }
+        }
+        ring.pointee.pool = device_of(c).pointee.query_pool(if written { 2 * ring.pointee.slots } else { ring.pointee.slots })
+        if ring.pointee.pool == nil { return false }
+    }
+    if ring_at_chunk(ring) {
+        let slot = u32(ring.pointee.next % u64(ring.pointee.slots))
+        end_pass(c)
+        if !settle_usage(c, ring.pointee.chunks[Int(slot / ring.pointee.chunk)]) { return false }
+        // The chunk's last turn's segments, summed by the queries naming them.
+        if ring.pointee.next >= u64(ring.pointee.slots) {
+            let bound = ring_bound(ring)
+            for query in ring.pointee.tracked.span() {
+                let end = core.min(bound, if query.pointee.active { ring.pointee.next } else { query.pointee.last })
+                if query.pointee.first >= end { continue }
+                query.pointee.value = query.pointee.value &+ count_sum(ring, written, query.pointee.first, end, query.pointee.excess)
+                query.pointee.first = end
+            }
+        }
+        if !ring.pointee.pool.pointee.reset_queries(if written { 2 * slot } else { slot }, if written { 2 * ring.pointee.chunk } else { ring.pointee.chunk }) {
+            return false
+        }
+    }
+    let slot = u32(ring.pointee.next % u64(ring.pointee.slots))
+    let handles: [*mut target.ResourceHandle; 1] = [ring.pointee.pool]
+    if !c.pointee.recorder.keep(ring.pointee.chunks[Int(slot / ring.pointee.chunk)], core.read_span(handles)) { return false }
+    ring.pointee.next += 1
+    let stream = c.pointee.recorder.stream
+    if c.pointee.pass != nil { stream.pointee.mark_prepares(c.pointee.pass_packet) }
+    // Its stream the packet's offset.
+    stream.pointee.transform_feedback(if written { recording.transform_feedback_query_begin } else { recording.transform_feedback_generated_begin },
+        slot, ring.pointee.pool.pointee.packet(), u64(counted_stream(index)), 0)
+    c.pointee.counting_open |= bit
+    return true
+}
+
+// Closes the open segments (where the recording is: in a pass, or between passes).
+@inline(.never)
+unsafe func count_close(_ c: *mut Context) {
+    for index in counted_indices {
+        let bit = count_bit(index)
+        if c.pointee.counting_open & bit == 0 { continue }
+        let ring = count_ring(c, index)
+        let slot = u32((ring.pointee.next - 1) % u64(ring.pointee.slots))
+        c.pointee.recorder.stream.pointee.transform_feedback(
+            if counts_written(index) { recording.transform_feedback_query_end } else { recording.transform_feedback_generated_end },
+            slot, ring.pointee.pool.pointee.packet(), u64(counted_stream(index)), 0)
+        c.pointee.counting_open &= ~bit
+    }
+}
+
+// A geometry program's draw while primitive queries are active (feedback_drawn): their segments open (a primitives-written
+// one while transform feedback captures).
+@inline(.never)
+unsafe func count_geometry_draw(_ c: *mut Context) {
+    let captures = capturing(c)
+    for index in counted_indices {
+        if (c.pointee.active_queries[index] != nil || c.pointee.gathered & count_bit(index) != 0) && (captures || !counts_written(index)) { _ = count_open(c, index) }
+    }
+}
+
+unsafe func no_release(_ owner: *mut Void) {}
+
+// A ring of query slots, `chunk` slots to each of its 16 chunks: its pool (made by the first query that needs it), each
+// chunk's Usage, the slots taken so far, and the queries tracked (active, or ended with slots not read). The occlusion
+// ring also says whether a segment is open (in the current pass) and how many occlusion queries are active; the timer
+// ring keeps each chunk's floor (Metal's GPU time when it was readied for its turn) and the rate timestamps count at.
+public struct QueryRing {
+    var pool: *mut target.ResourceHandle
+    var chunks: [*mut Usage; 16]
+    var slots: u32
+    var chunk: u32
+    var next: u64
+    var open: Bool
+    var active: u32
+    var tracked: core.Buffer<*mut GlQuery>
+    var floors: [u64; 16]
+    var frequency: u64
+}
+
+func open_ring(_ slots: u32, _ chunk: u32) -> Optional<QueryRing> {
+    guard let tracked = core.try_buffer<*mut GlQuery>(capacity: 0, allocator: core.system_allocator()) else { return .none }
+    return .some(QueryRing(pool: nil, chunks: [nil; 16], slots: slots, chunk: chunk, next: 0, open: false, active: 0, tracked: consume tracked,
+        floors: [0; 16], frequency: 0))
+}
+
+// The ring's pool and chunks let go, after the context's work finished.
+unsafe func close_ring(_ ring: *mut QueryRing) {
+    target.drop_box(ring.pointee.pool)
+    ring.pointee.pool = nil
+    for k in 0..<ring_chunks {
+        if ring.pointee.chunks[k] != nil { usage_release(ring.pointee.chunks[k]) }
+        ring.pointee.chunks[k] = nil
+    }
+}
+
+// The pool and chunks made, on the ring's first query (`timers`: a timestamp pool). False without them.
+unsafe func ring_made(_ c: *mut Context, _ ring: *mut QueryRing, _ timers: Bool) -> Bool {
+    if ring.pointee.pool != nil { return true }
+    for k in 0..<ring_chunks {
+        if ring.pointee.chunks[k] != nil { continue }
+        ring.pointee.chunks[k] = target.box(usage(no_release))
+        if ring.pointee.chunks[k] == nil { return false }
+    }
+    let device = device_of(c)
+    if timers {
+        ring.pointee.pool = device.pointee.timestamp_pool(ring.pointee.slots)
+        ring.pointee.frequency = device.pointee.timestamp_frequency()
+    } else {
+        ring.pointee.pool = device.pointee.query_pool(ring.pointee.slots)
+    }
+    return ring.pointee.pool != nil
+}
+
+// The occlusion slots from `from` to `to` summed (their work retired).
+unsafe func ring_sum(_ ring: *mut QueryRing, _ from: u64, _ to: u64) -> u64 {
+    var total: u64 = 0
+    var at = from
+    var words: [u64; 64] = [0; 64]
+    while at < to {
+        let slot = u32(at % u64(ring.pointee.slots))
+        let count = u32(core.min(to - at, u64(core.min(u32(64), ring.pointee.slots - slot))))
+        if ring.pointee.pool.pointee.query_results(slot, count, 8 * u64(count), raw.erase(&words[0]), 8, 1) == 0 {
+            for k in 0..<Int(count) { total = total &+ words[k] }
+        }
+        at += u64(count)
+    }
+    return total
+}
+
+// Every tracked occlusion query sums its segments before `bound` into its value.
+unsafe func ring_fold(_ ring: *mut QueryRing, _ bound: u64) {
+    for query in ring.pointee.tracked.span() {
+        let end = core.min(bound, if query.pointee.active { ring.pointee.next } else { query.pointee.last })
+        if query.pointee.first >= end { continue }
+        query.pointee.value = query.pointee.value &+ ring_sum(ring, query.pointee.first, end)
+        query.pointee.first = end
+    }
+}
+
+unsafe func ring_track(_ ring: *mut QueryRing, _ query: *mut GlQuery) -> Bool {
+    if query.pointee.tracked >= 0 { return true }
+    let index = ring.pointee.tracked.count()
+    if case .err(_) = ring.pointee.tracked.try_append(query) { return false }
+    query.pointee.tracked = index
+    return true
+}
+
+unsafe func ring_untrack(_ ring: *mut QueryRing, _ query: *mut GlQuery) {
+    let index = query.pointee.tracked
+    if index < 0 { return }
+    let last = ring.pointee.tracked.count() - 1
+    let moved = ring.pointee.tracked.span()[last]
+    ring.pointee.tracked.mutable_span()[index] = moved
+    moved.pointee.tracked = index
+    ring.pointee.tracked.truncate(count: last)
+    query.pointee.tracked = -1
+}
+
+// Whether the ring's next slot opens a chunk (which must be made ready outside a pass first).
+unsafe func ring_at_chunk(_ ring: *mut QueryRing) -> Bool { return u32(ring.pointee.next % u64(ring.pointee.slots)) % ring.pointee.chunk == 0 }
+
+// The slot before which a ring's slots belong to the turns before its next chunk's coming one.
+unsafe func ring_bound(_ ring: *mut QueryRing) -> u64 { return ring.pointee.next - u64(ring.pointee.slots) + u64(ring.pointee.chunk) }
+
+// Whether a Usage's object may be used again (a ring's chunk, a captured buffer's memory): its last work retired (this
+// recording's flushed first, then waited for). No pass recording. False on failure.
+// `drawing`: a draw in progress has kept buffers it has yet to record (flush_drawing).
+unsafe func settle_usage(_ c: *mut Context, _ chunk: *mut Usage, drawing: Bool = false) -> Bool {
+    if chunk.pointee.pending.load(ordering: .acquiring) & c.pointee.recorder.bit != 0 {
+        if (if drawing { flush_drawing(c) } else { flush_context(c) }) != 0 { return false }
+    }
+    let q = queue_of(c)
+    if in_use(chunk, q) {
+        lock_queue(q)
+        retire_locked(q, chunk.pointee.serial.load(ordering: .acquiring), true)
+        unlock_queue(q)
+        if chunk.pointee.serial.load(ordering: .acquiring) > q.pointee.retired.load(ordering: .acquiring) { return false }
+    }
+    return true
+}
+
+// Before a pass begins (no pass recording) while occlusion queries are active: the next segment's chunk made ready
+// to count, its last work retired and its old segments summed by the queries naming them, its slots reset. False on
+// failure.
+unsafe func occlusion_ready(_ c: *mut Context) -> Bool {
+    let ring = &c.pointee.occlusion
+    if ring.pointee.active == 0 || !ring_at_chunk(ring) { return true }
+    let slot = u32(ring.pointee.next % u64(ring.pointee.slots))
+    if !settle_usage(c, ring.pointee.chunks[Int(slot / ring.pointee.chunk)], drawing: true) { return false }
+    // Segments of the chunk's last turn, summed by the queries naming them.
+    if ring.pointee.next >= u64(ring.pointee.slots) { ring_fold(ring, ring_bound(ring)) }
+    return ring.pointee.pool.pointee.reset_queries(slot, ring.pointee.chunk)
+}
+
+// Opens a segment in the pass recording (its begin_pass naming the pool), after occlusion_ready. False without memory.
+unsafe func open_segment(_ c: *mut Context) -> Bool {
+    let ring = &c.pointee.occlusion
+    let slot = u32(ring.pointee.next % u64(ring.pointee.slots))
+    let chunk = ring.pointee.chunks[Int(slot / ring.pointee.chunk)]
+    let handles: [*mut target.ResourceHandle; 1] = [ring.pointee.pool]
+    if !c.pointee.recorder.keep(chunk, core.read_span(handles)) { return false }
+    let packet = ring.pointee.pool.pointee.packet()
+    let stream = c.pointee.recorder.stream
+    stream.pointee.set_second(c.pointee.pass_packet, packet)
+    // Precise counts (values[1] 1): core's samples passed counts them.
+    stream.pointee.push(recording.Packet(op: recording.Opcode.begin_query.raw_value(), repeats: 1, first: packet, second: nil, offset: 0, length: 0,
+        values: [slot, 1, 0, 0, 0, 0, 0, 0]))
+    ring.pointee.next += 1
+    ring.pointee.open = true
+    return true
+}
+
+// Closes the open segment (inside its pass).
+unsafe func close_segment(_ c: *mut Context) {
+    let ring = &c.pointee.occlusion
+    if !ring.pointee.open { return }
+    ring.pointee.open = false
+    let slot = u32((ring.pointee.next - 1) % u64(ring.pointee.slots))
+    c.pointee.recorder.stream.pointee.push(recording.Packet(op: recording.Opcode.end_query.raw_value(), repeats: 1,
+        first: ring.pointee.pool.pointee.packet(), second: nil, offset: 0, length: 0, values: [slot, 0, 0, 0, 0, 0, 0, 0]))
+}
+
+// A segment for the pass recording, while queries are active: opened now, or (its slot opening a chunk, which needs
+// readying outside a pass) the pass ended, so the next draw's pass opens it.
+unsafe func segment_now(_ c: *mut Context) -> Bool {
+    if c.pointee.pass == nil || c.pointee.occlusion.active == 0 { return true }
+    if ring_at_chunk(&c.pointee.occlusion) { end_pass(c); return true }
+    return open_segment(c)
+}
+
+// Timestamps of `hz` ticks a second, in nanoseconds.
+func ticks_ns(_ ticks: u64, _ hz: u64) -> u64 {
+    if hz == 0 || hz == 1_000_000_000 { return ticks }
+    return ticks / hz * 1_000_000_000 + ticks % hz * 1_000_000_000 / hz
+}
+
+// The timer ring's slot `at` (counted from its first turn) in ticks, its work retired: read again 50 µs apart while it
+// is older than its chunk's turn (a Metal sample still landing over a past turn's), for up to 10 ms.
+unsafe func timer_read(_ ring: *mut QueryRing, _ at: u64) -> u64 {
+    let slot = u32(at % u64(ring.pointee.slots))
+    let floor = ring.pointee.floors[Int(slot / ring.pointee.chunk)]
+    let rest = sync.atomic(u32(0))
+    var value: u64 = 0
+    for _ in 0..<200 {
+        // VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT.
+        let status = ring.pointee.pool.pointee.query_results(slot, 1, 8, raw.erase(&value), 8, 3)
+        if status < 0 { return 0 }
+        if status == 0 && value >= floor { return value }
+        _ = sync.wait(rest, expected: 0, timeout_nanoseconds: 50_000)
+    }
+    return value
+}
+
+// A timer query's slots before `bound` read (their work retired): true once its result is there.
+unsafe func timer_settle(_ ring: *mut QueryRing, _ query: *mut GlQuery, _ bound: u64) -> Bool {
+    if query.pointee.kind == GL_TIMESTAMP {
+        if query.pointee.first >= bound { return false }
+        query.pointee.value = ticks_ns(timer_read(ring, query.pointee.first), ring.pointee.frequency)
+        query.pointee.resolved = true
+        return true
+    }
+    if !query.pointee.begin_read && query.pointee.first < bound {
+        query.pointee.begin_ticks = timer_read(ring, query.pointee.first)
+        query.pointee.begin_read = true
+    }
+    if query.pointee.active || query.pointee.last >= bound { return false }
+    let end = timer_read(ring, query.pointee.last)
+    let begin = query.pointee.begin_ticks
+    query.pointee.value = ticks_ns(if end > begin { end - begin } else { 0 }, ring.pointee.frequency)
+    query.pointee.resolved = true
+    return true
+}
+
+// Before a timer chunk's next turn: the tracked queries read their slots before `bound`, those resolved untracked.
+unsafe func timer_fold(_ ring: *mut QueryRing, _ bound: u64) {
+    var k = 0
+    while k < ring.pointee.tracked.count() {
+        let query = ring.pointee.tracked.span()[k]
+        if timer_settle(ring, query, bound) { ring_untrack(ring, query) } else { k += 1 }
+    }
+}
+
+// Before a timestamp is written (no pass recording): its chunk made ready when it opens one, as occlusion_ready does
+// (the old slots read by the queries naming them), its floor the GPU's time now. False on failure.
+unsafe func timer_ready(_ c: *mut Context) -> Bool {
+    let ring = &c.pointee.timers
+    if !ring_at_chunk(ring) { return true }
+    let slot = u32(ring.pointee.next % u64(ring.pointee.slots))
+    let index = Int(slot / ring.pointee.chunk)
+    if !settle_usage(c, ring.pointee.chunks[index]) { return false }
+    if ring.pointee.next >= u64(ring.pointee.slots) { timer_fold(ring, ring_bound(ring)) }
+    var gpu: u64 = 0
+    var cpu: u64 = 0
+    ring.pointee.floors[index] = if device_of(c).pointee.clock_calibration(&gpu, &cpu) { gpu } else { 0 }
+    // Metal's availability words cleared (host Vulkan resets each slot as it writes it).
+    _ = ring.pointee.pool.pointee.reset_queries(slot, ring.pointee.chunk)
+    return true
+}
+
+// A timestamp the target writes once the work recorded before completes, the pass recording ended: its slot (counted
+// from the ring's first turn) in `at`. False on failure.
+unsafe func timer_write(_ c: *mut Context, _ at: *mut u64) -> Bool {
+    end_pass(c)
+    if !timer_ready(c) { return false }
+    let ring = &c.pointee.timers
+    let slot = u32(ring.pointee.next % u64(ring.pointee.slots))
+    let handles: [*mut target.ResourceHandle; 1] = [ring.pointee.pool]
+    if !c.pointee.recorder.keep(ring.pointee.chunks[Int(slot / ring.pointee.chunk)], core.read_span(handles)) { return false }
+    // values[1] 0: host Vulkan resets the slot before writing it.
+    c.pointee.recorder.stream.pointee.push(recording.Packet(op: recording.Opcode.write_timestamp.raw_value(), repeats: 1,
+        first: ring.pointee.pool.pointee.packet(), second: nil, offset: 0, length: 0, values: [slot, 0, 0, 0, 0, 0, 0, 0]))
+    at.pointee = ring.pointee.next
+    ring.pointee.next += 1
+    return true
+}
+
+// GL_TIMESTAMP's value (core): the GPU's time in nanoseconds, after the commands so far reached it. Metal samples it
+// with the CPU's clock; host Vulkan writes a timestamp after the context's work so far, and waits for it.
+unsafe func gl_timestamp(_ c: *mut Context) -> u64 {
+    let device = device_of(c)
+    let ring = &c.pointee.timers
+    if ring.pointee.frequency == 0 { ring.pointee.frequency = device.pointee.timestamp_frequency() }
+    var gpu: u64 = 0
+    var cpu: u64 = 0
+    if device.pointee.clock_calibration(&gpu, &cpu) { return ticks_ns(gpu, ring.pointee.frequency) }
+    var at: u64 = 0
+    if !ring_made(c, ring, true) || !timer_write(c, &at) || finish_context(c) != 0 { record_error(c, GL_OUT_OF_MEMORY); return 0 }
+    return ticks_ns(timer_read(ring, at), ring.pointee.frequency)
+}
+
+// The target `target_` names in context `c`: its index, -1 for none (glQueryCounter's GL_TIMESTAMP is not one
+// a query is active on).
+unsafe func query_target(_ c: *mut Context, _ target_: GLenum) -> Int {
+    let api = c.pointee.api
+    if api == api_es2 { return -1 }
+    if target_ == GL_ANY_SAMPLES_PASSED { return query_any }
+    if target_ == GL_ANY_SAMPLES_PASSED_CONSERVATIVE { return query_any_conservative }
+    if target_ == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN { return query_written }
+    if target_ == GL_PRIMITIVES_GENERATED && geometry_api(c) { return query_generated }
+    if api != api_core { return -1 }
+    if target_ == GL_SAMPLES_PASSED { return query_samples }
+    if target_ == GL_TIME_ELAPSED { return query_time }
+    if c.pointee.core >= 46 { return statistics_target(target_) }
+    return -1
+}
+
+// Whether a query of `kind` (its target) counts samples, or takes timestamps.
+func occlusion_kind(_ kind: GLenum) -> Bool {
+    return kind == GL_ANY_SAMPLES_PASSED || kind == GL_ANY_SAMPLES_PASSED_CONSERVATIVE || kind == GL_SAMPLES_PASSED
+}
+
+func timer_kind(_ kind: GLenum) -> Bool { return kind == GL_TIME_ELAPSED || kind == GL_TIMESTAMP }
+
+// Whether a query of `kind` counts primitives (the frontend's counts, no ring's).
+func counted_kind(_ kind: GLenum) -> Bool { return kind == GL_PRIMITIVES_GENERATED || kind == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN }
+
+// The index of a primitive query's target.
+unsafe func counted_index_of(_ query: *mut GlQuery) -> Int {
+    return counted_index(if query.pointee.kind == GL_PRIMITIVES_GENERATED { query_generated } else { query_written }, query.pointee.stream)
+}
+
+// The ring whose slots `query` takes, last begun on a target of `kind`.
+unsafe func ring_of(_ c: *mut Context, _ query: *mut GlQuery, _ kind: GLenum) -> *mut QueryRing {
+    if timer_kind(kind) { return &c.pointee.timers }
+    if counted_kind(kind) { return count_ring(c, counted_index(if kind == GL_PRIMITIVES_GENERATED { query_generated } else { query_written }, query.pointee.stream)) }
+    return &c.pointee.occlusion
+}
+
+// glGenQueries, glDeleteQueries, glIsQuery.
+public unsafe func gen_queries(_ c: *mut Context, _ n: GLsizei, _ names: *mut GLuint) {
+    if !newer_api(c) { return }
+    if n < 0 { record_error(c, GL_INVALID_VALUE); return }
+    if !c.pointee.queries.generate(Int(n), names) { record_error(c, GL_OUT_OF_MEMORY) }
+}
+
+public unsafe func delete_queries(_ c: *mut Context, _ n: GLsizei, _ names: *GLuint) {
+    if !newer_api(c) { return }
+    if n < 0 { record_error(c, GL_INVALID_VALUE); return }
+    for k in 0..<Int(n) {
+        let query = c.pointee.queries.free(raw.offset_const(names, by: k).pointee)
+        if query == nil { continue }
+        // An active query ends first.
+        if query.pointee.active { end_active(c, query) }
+        free_query(c, query)
+    }
+}
+
+// A query object let go: off its ring's tracked queries and the flush's stamps.
+unsafe func free_query(_ c: *mut Context, _ query: *mut GlQuery) {
+    ring_untrack(ring_of(c, query, query.pointee.kind), query)
+    untrack_parts(c, query)
+    if query.pointee.ending { free_stamp(c, query) }
+    drop_parts(query)
+    target.drop_box(query)
+}
+
+public unsafe func is_query(_ c: *mut Context, _ name: GLuint) -> GLboolean {
+    if c.pointee.api == api_es2 { return 0 }
+    let query = c.pointee.queries.object(name)
+    return if query != nil && query.pointee.kind != 0 { 1 } else { 0 }
+}
+
+// The query object `name` names, to begin on `target_` (made on its first use): nil, with GL_INVALID_OPERATION
+// recorded, for a name never generated, an active query or one of another target (GL_OUT_OF_MEMORY without memory).
+unsafe func query_for(_ c: *mut Context, _ name: GLuint, _ target_: GLenum) -> *mut GlQuery {
+    if name == 0 || !c.pointee.queries.taken(name) { record_error(c, GL_INVALID_OPERATION); return nil }
+    var query = c.pointee.queries.object(name)
+    if query == nil {
+        query = target.box(blank_query(name))
+        if query == nil || !c.pointee.queries.put(name, query) { target.drop_box(query); record_error(c, GL_OUT_OF_MEMORY); return nil }
+    }
+    if query.pointee.active || (query.pointee.kind != 0 && query.pointee.kind != target_) { record_error(c, GL_INVALID_OPERATION); return nil }
+    return query
+}
+
+// A query begun (or counted) again: its last run let go.
+unsafe func restart_query(_ c: *mut Context, _ query: *mut GlQuery, _ kind: GLenum) {
+    ring_untrack(ring_of(c, query, kind), query)
+    untrack_parts(c, query)
+    if query.pointee.ending { free_stamp(c, query) }
+    query.pointee.kind = kind
+    query.pointee.value = 0
+    query.pointee.resolved = false
+    query.pointee.stamped = false
+    query.pointee.begin_read = false
+}
+
+// glBeginQuery and glEndQuery.
+public unsafe func begin_query(_ c: *mut Context, _ target_: GLenum, _ name: GLuint) {
+    if !newer_api(c) { return }
+    begin_query_on(c, target_, 0, name)
+}
+
+public unsafe func end_query(_ c: *mut Context, _ target_: GLenum) {
+    if !newer_api(c) { return }
+    end_query_on(c, target_, 0)
+}
+
+public unsafe func get_queryiv(_ c: *mut Context, _ target_: GLenum, _ pname: GLenum, _ params: *mut GLint) {
+    if !newer_api(c) { return }
+    query_on(c, target_, 0, pname, params)
+}
+
+// glBeginQueryIndexed, glEndQueryIndexed and glGetQueryIndexediv (GL 4.0): the primitive targets on one vertex stream.
+public unsafe func begin_query_indexed(_ c: *mut Context, _ target_: GLenum, _ stream: GLuint, _ name: GLuint) {
+    if core40_api(c) { begin_query_on(c, target_, stream, name) }
+}
+public unsafe func end_query_indexed(_ c: *mut Context, _ target_: GLenum, _ stream: GLuint) {
+    if core40_api(c) { end_query_on(c, target_, stream) }
+}
+public unsafe func get_query_indexediv(_ c: *mut Context, _ target_: GLenum, _ stream: GLuint, _ pname: GLenum, _ params: *mut GLint) {
+    if core40_api(c) { query_on(c, target_, stream, pname, params) }
+}
+
+// The index of `target_` on vertex stream `stream`, which the primitive targets alone have past 0 (GL_INVALID_VALUE recorded
+// for another); -1 with GL_INVALID_ENUM for no target of the context's.
+unsafe func query_target_on(_ c: *mut Context, _ target_: GLenum, _ stream: GLuint) -> Int {
+    let index = query_target(c, target_)
+    if index < 0 { record_error(c, GL_INVALID_ENUM); return -1 }
+    if stream == 0 { return index }
+    if target_ == GL_TRANSFORM_FEEDBACK_STREAM_OVERFLOW && stream < vertex_streams { return index + Int(stream) }
+    if !counted_kind(target_) || stream >= vertex_streams { record_error(c, GL_INVALID_VALUE); return -1 }
+    return counted_index(index, stream)
+}
+
+unsafe func begin_query_on(_ c: *mut Context, _ target_: GLenum, _ stream: GLuint, _ name: GLuint) {
+    let index = query_target_on(c, target_, stream)
+    if index < 0 { return }
+    // One query a target at a time, and ES 3.0's two any-samples targets one between them.
+    let other = if index == query_any { query_any_conservative } else if index == query_any_conservative { query_any } else { -1 }
+    if c.pointee.active_queries[index] != nil || (other >= 0 && c.pointee.active_queries[other] != nil) { record_error(c, GL_INVALID_OPERATION); return }
+    let query = query_for(c, name, target_)
+    if query == nil { return }
+    if index >= query_statistics {
+        restart_query(c, query, target_)
+        begin_gathered(c, index, query, stream)
+        return
+    }
+    if counted_kind(target_) {
+        // Counted from 0 by the draws while it is active (and its segments from the ring's next).
+        restart_query(c, query, target_)
+        query.pointee.stream = stream
+        let ring = count_ring_made(c, index)
+        if ring == nil || !ring_track(ring, query) { record_error(c, GL_OUT_OF_MEMORY); return }
+        query.pointee.first = ring.pointee.next
+        query.pointee.last = ring.pointee.next
+        query.pointee.active = true
+        c.pointee.active_queries[index] = query
+        refresh_feedback_checks(c)
+        // Geometry pipelines count with their capture kernels while a primitives-generated query is (draw.yugo's pipeline_key).
+        if !counts_written(index) { mark_draw(c, dirty_pipeline) }
+        return
+    }
+    let timer = index == query_time
+    let ring = if timer { &c.pointee.timers } else { &c.pointee.occlusion }
+    if !ring_made(c, ring, timer) { record_error(c, GL_OUT_OF_MEMORY); return }
+    restart_query(c, query, target_)
+    if timer {
+        // Time elapsed: a timestamp now, and one at its end.
+        var at: u64 = 0
+        if !timer_write(c, &at) || !ring_track(ring, query) { record_error(c, GL_OUT_OF_MEMORY); return }
+        query.pointee.first = at
+        query.pointee.active = true
+        c.pointee.active_queries[index] = query
+        return
+    }
+    query.pointee.active = true
+    // A segment open in the pass ends; the query counts the segments from the next one.
+    if ring.pointee.open { close_segment(c) }
+    query.pointee.first = ring.pointee.next
+    if !ring_track(ring, query) { record_error(c, GL_OUT_OF_MEMORY); return }
+    ring.pointee.active += 1
+    c.pointee.active_queries[index] = query
+    if !segment_now(c) { record_error(c, GL_OUT_OF_MEMORY) }
+}
+
+unsafe func end_query_on(_ c: *mut Context, _ target_: GLenum, _ stream: GLuint) {
+    let index = query_target_on(c, target_, stream)
+    if index < 0 { return }
+    let query = c.pointee.active_queries[index]
+    if query == nil { record_error(c, GL_INVALID_OPERATION); return }
+    end_active(c, query)
+}
+
+// An active query ended.
+unsafe func end_active(_ c: *mut Context, _ query: *mut GlQuery) {
+    if query.pointee.kind == GL_TIME_ELAPSED { end_timer(c, query); return }
+    if gathered_kind(query.pointee.kind) { end_gathered(c, query); return }
+    if !counted_kind(query.pointee.kind) { end_occlusion(c, query); return }
+    // Its segments end with it.
+    let index = counted_index_of(query)
+    if c.pointee.counting_open & count_bit(index) != 0 { count_close(c) }
+    query.pointee.last = count_ring(c, index).pointee.next
+    if !counts_written(index) { mark_draw(c, dirty_pipeline) }
+    query.pointee.active = false
+    for k in 0..<query_targets { if c.pointee.active_queries[k] == query { c.pointee.active_queries[k] = nil } }
+    refresh_feedback_checks(c)
+    await_stamp(c, query)
+}
+
+unsafe func end_occlusion(_ c: *mut Context, _ query: *mut GlQuery) {
+    let ring = &c.pointee.occlusion
+    if ring.pointee.open { close_segment(c) }
+    query.pointee.last = ring.pointee.next
+    query.pointee.active = false
+    ring.pointee.active -= 1
+    for k in 0..<query_targets { if c.pointee.active_queries[k] == query { c.pointee.active_queries[k] = nil } }
+    await_stamp(c, query)
+    if !segment_now(c) { record_error(c, GL_OUT_OF_MEMORY) }
+}
+
+unsafe func end_timer(_ c: *mut Context, _ query: *mut GlQuery) {
+    var at: u64 = 0
+    let written = timer_write(c, &at)
+    query.pointee.last = at
+    query.pointee.active = false
+    c.pointee.active_queries[query_time] = nil
+    if !written {
+        // Without its end, its result is 0 at once.
+        ring_untrack(&c.pointee.timers, query)
+        query.pointee.resolved = true
+        record_error(c, GL_OUT_OF_MEMORY)
+        return
+    }
+    await_stamp(c, query)
+}
+
+// glQueryCounter (core): a GL_TIMESTAMP query takes the GPU's time once the commands before it complete.
+public unsafe func query_counter(_ c: *mut Context, _ name: GLuint, _ target_: GLenum) {
+    if !desktop_api(c) { return }
+    if target_ != GL_TIMESTAMP { record_error(c, GL_INVALID_ENUM); return }
+    let query = query_for(c, name, GL_TIMESTAMP)
+    if query == nil { return }
+    let ring = &c.pointee.timers
+    if !ring_made(c, ring, true) { record_error(c, GL_OUT_OF_MEMORY); return }
+    restart_query(c, query, GL_TIMESTAMP)
+    var at: u64 = 0
+    if !timer_write(c, &at) || !ring_track(ring, query) { query.pointee.resolved = true; record_error(c, GL_OUT_OF_MEMORY); return }
+    query.pointee.first = at
+    await_stamp(c, query)
+}
+
+// A query ended: stamped with the submission its work goes in at the next flush.
+unsafe func await_stamp(_ c: *mut Context, _ query: *mut GlQuery) {
+    query.pointee.ending = true
+    if case .err(_) = c.pointee.ending_queries.try_append(query) { query.pointee.ending = false; record_error(c, GL_OUT_OF_MEMORY) }
+}
+
+// A query off the flush's stamps.
+unsafe func free_stamp(_ c: *mut Context, _ query: *mut GlQuery) {
+    let list = &c.pointee.ending_queries
+    for k in 0..<list.pointee.count() {
+        if list.pointee.span()[k] != query { continue }
+        list.pointee.mutable_span()[k] = list.pointee.span()[list.pointee.count() - 1]
+        list.pointee.truncate(count: list.pointee.count() - 1)
+        break
+    }
+    query.pointee.ending = false
+}
+
+// The queries ended since the last flush stamped with its submission (flush_context).
+unsafe func stamp_queries(_ c: *mut Context) {
+    for query in c.pointee.ending_queries.span() {
+        query.pointee.serial = c.pointee.recorder.submitted
+        query.pointee.stamped = true
+        query.pointee.ending = false
+    }
+    c.pointee.ending_queries.clear()
+}
+
+// Whether a query's result is ready: its end submitted (`flush`: flushing the context first when not, as GL's result
+// availability eventually holds) and retired (`wait`: waiting for it).
+unsafe func query_ready(_ c: *mut Context, _ query: *mut GlQuery, _ wait: Bool) -> Bool {
+    if query.pointee.resolved { return true }
+    if !query.pointee.stamped {
+        if flush_context(c) != 0 { return false }
+        if !query.pointee.stamped { return false }
+    }
+    let q = queue_of(c)
+    if q.pointee.retired.load(ordering: .acquiring) < query.pointee.serial {
+        lock_queue(q)
+        retire_locked(q, query.pointee.serial, wait)
+        unlock_queue(q)
+        if q.pointee.retired.load(ordering: .acquiring) < query.pointee.serial { return false }
+    }
+    if gathered_kind(query.pointee.kind) { sum_gathered(c, query); return true }
+    // Its count, made as its draws were recorded, and the GPU's count of those after a geometry program's first.
+    if counted_kind(query.pointee.kind) {
+        let written = query.pointee.kind == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN
+        let ring = count_ring(c, counted_index_of(query))
+        if query.pointee.first < query.pointee.last { query.pointee.value = query.pointee.value &+ count_sum(ring, written, query.pointee.first, query.pointee.last, false) }
+        query.pointee.first = query.pointee.last
+        ring_untrack(ring, query)
+        query.pointee.resolved = true
+        return true
+    }
+    // Its timestamps read.
+    if timer_kind(query.pointee.kind) {
+        let timers = &c.pointee.timers
+        _ = timer_settle(timers, query, u64.max_value)
+        ring_untrack(timers, query)
+        return true
+    }
+    // Its segments summed.
+    let ring = &c.pointee.occlusion
+    if query.pointee.first < query.pointee.last { query.pointee.value = query.pointee.value &+ ring_sum(ring, query.pointee.first, query.pointee.last) }
+    query.pointee.first = query.pointee.last
+    ring_untrack(ring, query)
+    if query.pointee.kind != GL_SAMPLES_PASSED { query.pointee.value = if query.pointee.value != 0 { 1 } else { 0 } }
+    query.pointee.resolved = true
+    return true
+}
+
+// glGetQueryiv: the target's active query (GL_CURRENT_QUERY; none on core's GL_TIMESTAMP), and core's counter bits.
+unsafe func query_on(_ c: *mut Context, _ target_: GLenum, _ stream: GLuint, _ pname: GLenum, _ params: *mut GLint) {
+    let stamps = target_ == GL_TIMESTAMP && c.pointee.api == api_core
+    let index = if stamps { -1 } else { query_target_on(c, target_, stream) }
+    if index < 0 && !stamps { return }
+    if stamps && stream != 0 { record_error(c, GL_INVALID_VALUE); return }
+    var value: GLint = 0
+    if pname == GL_CURRENT_QUERY {
+        if index >= 0 { let query = c.pointee.active_queries[index]; value = if query != nil { GLint(query.pointee.name) } else { 0 } }
+    } else if pname == GL_QUERY_COUNTER_BITS && c.pointee.api == api_core {
+        // Any samples passed's results are 0 or 1; the others count in 64 bits.
+        value = if index == query_any || index == query_any_conservative { 1 } else if index >= query_statistics { gathered_bits(target_) } else { 64 }
+    } else {
+        record_error(c, GL_INVALID_ENUM)
+        return
+    }
+    if params != nil { params.pointee = value }
+}
+
+// glGetQueryObjectuiv and core's iv, i64v and ui64v: a query's result (waited for) or its availability; GL 4.4's
+// GL_QUERY_RESULT_NO_WAIT, which writes nothing before the result is there. `signed`, of `bytes` bytes, clamped to that
+// type's most, at `params` in client memory or in GL 4.4's query buffer (`params` an offset there). (Results are the
+// frontend's sums, so one asked of a buffer is waited for as another is.)
+unsafe func query_object(_ c: *mut Context, _ name: GLuint, _ pname: GLenum, _ params: *mut Void, _ bytes: Int, _ signed: Bool) {
+    if !newer_api(c) { return }
+    let query = c.pointee.queries.object(name)
+    if query == nil || query.pointee.kind == 0 || query.pointee.active { record_error(c, GL_INVALID_OPERATION); return }
+    let quick = pname == GL_QUERY_RESULT_NO_WAIT && c.pointee.core >= 44
+    let named = pname == GL_QUERY_TARGET && c.pointee.core >= 45
+    if pname != GL_QUERY_RESULT_AVAILABLE && pname != GL_QUERY_RESULT && !quick && !named { record_error(c, GL_INVALID_ENUM); return }
+    let b = c.pointee.compute.query_buffer
+    let at = u64(raw.distance(raw.as_const(raw.cast<Void, u8>(params)), from: nil))
+    if b != nil && (b.pointee.mapped || at > b.pointee.size || u64(bytes) > b.pointee.size - at) { record_error(c, GL_INVALID_OPERATION); return }
+    let ready = named || query_ready(c, query, pname == GL_QUERY_RESULT)
+    if !ready && pname == GL_QUERY_RESULT { record_error(c, GL_OUT_OF_MEMORY); return }
+    if !ready && quick { return }
+    let value = if pname == GL_QUERY_RESULT_AVAILABLE { if ready { u64(1) } else { 0 } } else if named { u64(query.pointee.kind) } else { query.pointee.value }
+    let most = (u64.max_value >> u64(64 - 8 * bytes)) >> (if signed { u64(1) } else { 0 })
+    // (Little-endian: the low bytes are the narrower type's.)
+    var word = core.min(value, most)
+    let from = raw.cast_const<u64, u8>(raw.as_const(&word))
+    if b == nil {
+        if params != nil { raw.copy_bytes(raw.cast<Void, u8>(params), from: from, count: bytes) }
+        return
+    }
+    let g = c.pointee.share
+    lock_share(g)
+    let error = buffer_write(c, b, at, u64(bytes), from)
+    unlock_share(g)
+    buffer_changed(b)
+    if error != 0 { record_error(c, error) }
+}
+
+public unsafe func get_query_objectuiv(_ c: *mut Context, _ name: GLuint, _ pname: GLenum, _ params: *mut GLuint) {
+    query_object(c, name, pname, raw.erase(params), 4, false)
+}
+
+public unsafe func get_query_objectiv(_ c: *mut Context, _ name: GLuint, _ pname: GLenum, _ params: *mut GLint) {
+    if desktop_api(c) { query_object(c, name, pname, raw.erase(params), 4, true) }
+}
+
+public unsafe func get_query_objecti_64v(_ c: *mut Context, _ name: GLuint, _ pname: GLenum, _ params: *mut GLint64) {
+    if desktop_api(c) { query_object(c, name, pname, raw.erase(params), 8, true) }
+}
+
+public unsafe func get_query_objectui_64v(_ c: *mut Context, _ name: GLuint, _ pname: GLenum, _ params: *mut GLuint64) {
+    if desktop_api(c) { query_object(c, name, pname, raw.erase(params), 8, false) }
+}
+
+// glBeginConditionalRender and glEndConditionalRender (GL 3.3 core): while the query's result is 0, draws and clears
+// are discarded. Its result is taken now: waited for (GL_QUERY_WAIT and its by-region form), or, not yet available
+// with GL_QUERY_NO_WAIT's forms, everything drawn (GL lets it). A name no query object has is GL_INVALID_VALUE; a
+// query active, or not an occlusion query, GL_INVALID_OPERATION.
+public unsafe func begin_conditional_render(_ c: *mut Context, _ name: GLuint, _ mode: GLenum) {
+    if !desktop_api(c) { return }
+    // GL 4.5's inverted modes, in the same order: discarded while the result is not 0.
+    let inverted = c.pointee.core >= 45 && mode >= GL_QUERY_WAIT_INVERTED && mode <= GL_QUERY_BY_REGION_NO_WAIT_INVERTED
+    if mode != GL_QUERY_WAIT && mode != GL_QUERY_NO_WAIT && mode != GL_QUERY_BY_REGION_WAIT && mode != GL_QUERY_BY_REGION_NO_WAIT && !inverted {
+        record_error(c, GL_INVALID_ENUM)
+        return
+    }
+    if c.pointee.conditional { record_error(c, GL_INVALID_OPERATION); return }
+    let query = c.pointee.queries.object(name)
+    if query == nil || query.pointee.kind == 0 { record_error(c, GL_INVALID_VALUE); return }
+    if query.pointee.active || !(occlusion_kind(query.pointee.kind) || overflow_kind(query.pointee.kind)) { record_error(c, GL_INVALID_OPERATION); return }
+    c.pointee.conditional = true
+    let wait = mode == GL_QUERY_WAIT || mode == GL_QUERY_BY_REGION_WAIT || (inverted && (mode - GL_QUERY_WAIT_INVERTED) & 1 == 0)
+    if query_ready(c, query, wait) && (query.pointee.value == 0) != inverted { c.pointee.draw_checks |= draw_check_skip }
+}
+
+public unsafe func end_conditional_render(_ c: *mut Context) {
+    if !desktop_api(c) { return }
+    if !c.pointee.conditional { record_error(c, GL_INVALID_OPERATION); return }
+    c.pointee.conditional = false
+    c.pointee.draw_checks &= ~draw_check_skip
+}

@@ -1,0 +1,168 @@
+import conversion.target
+import core
+import raw
+
+// Vertex arrays the targets do not fetch as they are: integers read as floats, GL_FIXED,
+// 3-component 8- and 16-bit arrays (and half floats), the packed types but normalized unsigned ones, doubles and
+// desktop's GL_BGRA packed arrays, arrays feeding another kind than the shader reads, and arrays whose offset or
+// stride is not a multiple of their components' size (each component's address must be: Vulkan asks it, and Metal's fetch reads whole components). Strides
+// that are not multiples of 4 Metal takes on Apple GPUs (its validation agrees), so they convert no array. Such an array is converted to 32-bit floats
+// (or integers, for integer inputs) on the CPU: a client array as a draw copies it, a buffer array whole, once a layout until the buffer is
+// written (each buffer keeps up to four such conversions).
+//
+// Normalized values follow ES 3.0's rule, as the targets' fetch does for the arrays they take: unsigned
+// c / (2^b - 1), signed max(c / (2^(b-1) - 1), -1). ES 2.0 asks (2c + 1) / (2^b - 1) for signed ones; the two
+// differ by at most 1 / (2^b - 1).
+
+public struct Conversion {
+    var allocation: *mut Allocation
+    var version: u64
+    var size: GLint
+    var type_: GLenum
+    var normalized: Bool
+    var stride: u32
+    var offset: UInt
+    var kind: u32                // what it holds (Rumi's kinds: 0 floats, 1 signed and 2 unsigned 32-bit integers)
+    var flags: u32               // the array's integer (1) and bgra (2)
+}
+
+func no_conversion() -> Conversion {
+    return Conversion(allocation: nil, version: 0, size: 0, type_: 0, normalized: false, stride: 0, offset: 0, kind: 0, flags: 0)
+}
+
+func float_format(_ size: GLint) -> u32 { return 100 + 3 * u32(size - 1) }
+
+// A conversion's format: 32-bit components of `kind` (Rumi's: R32G32B32A32_SFLOAT, _SINT, _UINT and the narrower).
+func converted_format(_ size: GLint, _ kind: u32) -> u32 {
+    let n = u32(size - 1) * 3
+    return if kind == 1 { 99 + n } else if kind == 2 { 98 + n } else { 100 + n }
+}
+
+func array_flags(_ array: AttribArray) -> u32 { return (if array.integer { u32(1) } else { 0 }) | (if array.bgra { u32(2) } else { 0 }) }
+
+// The kind an array's format feeds (Rumi's): integers' own signedness for glVertexAttribIPointer's, floats otherwise.
+func array_kind(_ array: AttribArray) -> u32 {
+    if !array.integer { return 0 }
+    return if array.type_ == GL_BYTE || array.type_ == GL_SHORT || array.type_ == GL_INT { 1 } else { 2 }
+}
+
+// Whether an array must be converted: a format the targets do not fetch, one feeding another kind than the shader
+// reads (`kind`: GL leaves such draws undefined, and the targets refuse them), a stride off its components' size,
+// or a buffer array bound at `offset` (its pointer and the draw's rebase) off a multiple of 4. Metal fetches byte
+// pairs starting at odd offsets wrongly, with no validation error, and MoltenVK passes them on alike (dEQP-GLES2's
+// draw.random.14; tests/gl/formats.c); the rule takes every offset off a multiple of 4, as Metal documents no
+// narrower one. A client array is copied to an aligned place.
+@inline(.always)
+func needs_conversion(_ array: AttribArray, _ format: u32, _ kind: u32, _ stride: u32, _ offset: u64) -> Bool {
+    if format == 0 || array_kind(array) != kind { return true }
+    if stride % type_bytes(array.type_) != 0 { return true }
+    if array.buffer != nil && offset % 4 != 0 { return true }
+    return false
+}
+
+// A half float's value.
+func half_value(_ bits: u32) -> f64 {
+    let sign: f64 = if bits & 0x8000 != 0 { -1 } else { 1 }
+    let exponent = Int((bits >> 10) & 31)
+    let mantissa = f64(bits & 1023)
+    if exponent == 0 { return sign * mantissa / 16777216 }               // 2^-24 a step
+    if exponent == 31 { return if mantissa != 0 { core.f64_from_bits(0x7ff8_0000_0000_0000) } else { sign * 1e300 * 1e300 } }
+    var scale: f64 = 1
+    var e = exponent - 15
+    while e > 0 { scale *= 2; e -= 1 }
+    while e < 0 { scale /= 2; e += 1 }
+    return sign * (1 + mantissa / 1024) * scale
+}
+
+// A signed or unsigned b-bit integer `c` normalized by ES 3.0's rule (above).
+func normalized_value(_ c: f64, _ bits: Int, _ signed: Bool) -> f64 {
+    var full: f64 = 1
+    for _ in 0..<(if signed { bits - 1 } else { bits }) { full *= 2 }
+    return if signed { core.max(c / (full - 1), -1) } else { c / (full - 1) }
+}
+
+// Component `j` of the element at `p` (read byte by byte: arrays may be unaligned): integers as they are, floats and
+// normalized integers as their values.
+unsafe func component_value(_ p: *u8, _ array: AttribArray, _ j: Int) -> f64 {
+    let type_ = array.type_
+    // Desktop's GL_BGRA arrays hold blue first.
+    let at = if array.bgra && j < 3 { 2 - j } else { j }
+    if packed_type(type_) {
+        var word: u32 = 0
+        for k in 0..<4 { word |= u32(raw.offset_const(p, by: k).pointee) << u32(8 * k) }
+        let bits = if at == 3 { 2 } else { 10 }
+        let field = (word >> u32(10 * at)) & ((u32(1) << u32(bits)) - 1)
+        let signed = type_ == GL_INT_2_10_10_10_REV
+        let c = if signed && field >= (u32(1) << u32(bits - 1)) { f64(field) - f64(u32(1) << u32(bits)) } else { f64(field) }
+        return if array.normalized { normalized_value(c, bits, signed) } else { c }
+    }
+    // GL 4.4's: red's and green's 11 bits, then blue's 10, floats of 6 and 5 bits of mantissa with a half's exponent.
+    if type_ == GL_UNSIGNED_INT_10F_11F_11F_REV {
+        var word: u32 = 0
+        for k in 0..<4 { word |= u32(raw.offset_const(p, by: k).pointee) << u32(8 * k) }
+        return half_value(if j == 0 { (word & 0x7ff) << 4 } else if j == 1 { ((word >> 11) & 0x7ff) << 4 } else { (word >> 22) << 5 })
+    }
+    let n = Int(type_bytes(type_))
+    var bits: u64 = 0
+    for k in 0..<n { bits |= u64(raw.offset_const(p, by: at * n + k).pointee) << u64(8 * k) }
+    let narrow = u32(truncating: bits)
+    switch type_ {
+        case GL_UNSIGNED_BYTE: return if array.normalized { normalized_value(f64(narrow), 8, false) } else { f64(narrow) }
+        case GL_BYTE: return if array.normalized { normalized_value(f64(i8(truncating: narrow)), 8, true) } else { f64(i8(truncating: narrow)) }
+        case GL_UNSIGNED_SHORT: return if array.normalized { normalized_value(f64(narrow), 16, false) } else { f64(narrow) }
+        case GL_SHORT: return if array.normalized { normalized_value(f64(i16(truncating: narrow)), 16, true) } else { f64(i16(truncating: narrow)) }
+        case GL_UNSIGNED_INT: return if array.normalized { normalized_value(f64(narrow), 32, false) } else { f64(narrow) }
+        case GL_INT: return if array.normalized { normalized_value(f64(i32(truncating: narrow)), 32, true) } else { f64(i32(truncating: narrow)) }
+        case GL_FIXED: return f64(i32(truncating: narrow)) / 65536
+        case GL_HALF_FLOAT: return half_value(narrow)
+        case GL_DOUBLE: return core.f64_from_bits(bits)
+        default: return f64(core.f32_from_bits(narrow))
+    }
+}
+
+// A value as a 32-bit component of `kind`: floats, or integers (wrapping, as integers read as another kind do).
+func component_bits(_ value: f64, _ kind: u32) -> u32 {
+    if kind == 0 { return core.bit_pattern32(f32(value)) }
+    if value != value { return 0 }
+    let clamped = if value >= 4294967295.0 { 4294967295.0 } else if value <= -2147483648.0 { -2147483648.0 } else { value }
+    return if clamped < 0 { u32(truncating: i32(clamped)) } else { u32(clamped) }
+}
+
+// `count` elements of an array from `source` (element k at k * stride) as 32-bit components of `kind` at `out`, `size` an
+// element.
+unsafe func convert_vertices(_ out: *mut u8, _ source: *u8, _ count: Int, _ array: AttribArray, _ stride: u32, _ kind: u32) {
+    let size = Int(array.size)
+    let words = raw.cast<u8, u32>(out)
+    for k in 0..<count {
+        let element = raw.offset_const(source, by: k * Int(stride))
+        for j in 0..<size { raw.offset(words, by: k * size + j).pointee = component_bits(component_value(element, array, j), kind) }
+    }
+}
+
+// A buffer array's conversion to `kind`: the buffer's elements from the array's offset. nil when the buffer holds no
+// whole element there, or without memory. Share lock held.
+unsafe func converted_buffer(_ c: *mut Context, _ array: AttribArray, _ stride: u32, _ kind: u32) -> *mut Allocation {
+    let b = array.buffer
+    // (A mapping the application may be writing: converted again for each draw, whose bindings the next one leaves.)
+    if b.pointee.live { b.pointee.version &+= 1; buffers_changed() }
+    let flags = array_flags(array)
+    for k in 0..<4 {
+        let x = b.pointee.conversions[k]
+        if x.allocation != nil && x.version == b.pointee.version && x.size == array.size && x.type_ == array.type_ && x.normalized == array.normalized &&
+            x.stride == stride && x.offset == array.pointer && x.kind == kind && x.flags == flags { return x.allocation }
+    }
+    let element = u64(element_bytes(array))
+    if b.pointee.storage == nil || u64(array.pointer) + element > b.pointee.size { return nil }
+    if !settle_captured(c, b, drawing: true) { return nil }
+    let count = Int((b.pointee.size - u64(array.pointer) - element) / u64(stride)) + 1
+    let made = buffer_memory(device_of(c), u64(count) * u64(array.size) * 4)
+    if made == nil { return nil }
+    convert_vertices(made.pointee.mapping, raw.offset_const(raw.as_const(b.pointee.storage.pointee.mapping), by: Int(array.pointer)), count, array, stride,
+        kind)
+    let k = b.pointee.next_conversion
+    b.pointee.next_conversion = (k + 1) % 4
+    storage_release(b.pointee.conversions[k].allocation)
+    b.pointee.conversions[k] = Conversion(allocation: made, version: b.pointee.version, size: array.size, type_: array.type_, normalized: array.normalized,
+        stride: stride, offset: array.pointer, kind: kind, flags: flags)
+    return made
+}

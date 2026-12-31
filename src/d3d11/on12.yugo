@@ -1,0 +1,180 @@
+import conversion.target
+import conversion.vulkan
+import core
+import d3d11_api as dx
+import raw
+import sync
+
+// Direct3D 11 on 12: D3D11On12CreateDevice makes a Tezhip D3D11 device on the D3D12 device's target
+// (TEZHIP_D3D12_TARGET), which answers ID3D11On12Device to 2 through a face holding the D3D12 device.
+// - Its own Metal queue, ordered with the D3D12 device's work through libtezhip_dxgi's share registry, per
+//   submission: wrapped resources are shared resources of both devices.
+// - CreateWrappedResource shares the D3D12 resource (`tezhip_d3d12_share_resource`, which libtezhip_d3d12 exports and
+//   this library finds at run time, linking it not) and opens the NT handle as OpenSharedResource1 does, with
+//   D3D11_RESOURCE_FLAGS' bind, misc and CPU access flags and stride; the D3D11 resource holds the D3D12 one.
+// - ReleaseWrappedResources flushes the context, so D3D12's later submissions order after its work; AcquireWrappedResources
+//   needs nothing more. Resource states are not tracked: one queue orders what Tezhip's D3D12 barriers would.
+// - UnwrapUnderlyingResource flushes and answers the D3D12 resource; ReturnUnderlyingResource waits, on the CPU, for its
+//   fences' values (unshared D3D12 fences are D3D12's own), before the context's next work.
+// Over host Vulkan the D3D12 resource must be of memory made exportable (src/d3d12/sharing.yugo's expect_wrapping): any the
+// D3D12 device made with this library loaded, or after this device. Others are refused (E_INVALIDARG), as all are on MoltenVK.
+
+const on12_iid = dx.GUID(Data1: 0x85611e73, Data2: 0x70a9, Data3: 0x490e, Data4: [0x96, 0x14, 0xa9, 0xe3, 0x02, 0x77, 0x79, 0x04])
+const on12_1_iid = dx.GUID(Data1: 0xbdb64df4, Data2: 0xea2f, Data3: 0x4c70, Data4: [0xb8, 0x61, 0xaa, 0xab, 0x12, 0x58, 0xbb, 0x5d])
+const on12_2_iid = dx.GUID(Data1: 0xdc90f331, Data2: 0x4740, Data3: 0x43fa, Data4: [0x86, 0x6e, 0x67, 0xf1, 0x2c, 0xb5, 0x82, 0x23])
+const d3d12_device_iid = dx.GUID(Data1: 0x189819f1, Data2: 0x1db6, Data3: 0x4b57, Data4: [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7])
+
+// libtezhip_dxgi's CloseHandle for its handles (abi/d3d11.yugo's CloseHandle export uses it too).
+@extern("C", name: "tezhip_dxgi_close_handle")
+public unsafe func dxgi_close_handle(_ handle: *mut Void) -> i32
+
+typealias ShareResource = unsafe (*mut Void, *mut *mut Void) -> i32
+typealias PrepareWrapping = unsafe (*mut Void) -> ()
+typealias FenceWait12 = unsafe (*mut Void, u64, *mut Void) -> i32
+
+@repr(ordered) struct On12Face {
+    let interface: dx.ID3D11On12Device2
+    var owner: *mut dx.ID3D11Device
+    // The D3D12 device (held), nil for a device D3D11On12CreateDevice did not make.
+    var device12: *mut dx.IUnknown
+}
+
+unsafe func on12_face() -> On12Face { return On12Face(interface: dx.ID3D11On12Device2(lpVtbl: &on12_methods), owner: nil, device12: nil) }
+unsafe func on12_of(_ object: *mut dx.ID3D11On12Device2) -> *mut On12Face { return raw.cast<dx.ID3D11On12Device2, On12Face>(object) }
+
+func on12_iid_of(_ guid: dx.GUID) -> Bool { return same_iid(guid, on12_iid) || same_iid(guid, on12_1_iid) || same_iid(guid, on12_2_iid) }
+
+unsafe func on12_query(_ object: *mut dx.ID3D11On12Device2, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return device_query<dx.ID3D11Device>(on12_of(object).pointee.owner, id, output)
+}
+unsafe func on12_add_ref(_ object: *mut dx.ID3D11On12Device2) -> u32 { return device_retain(on12_of(object).pointee.owner) }
+unsafe func on12_release(_ object: *mut dx.ID3D11On12Device2) -> u32 { return device_release<dx.ID3D11Device>(on12_of(object).pointee.owner) }
+
+// libtezhip_d3d12's function `name`, found in the process (nil when the library is not loaded).
+unsafe func function12(_ name: StaticString) -> *mut Void {
+    var anchor: u8 = 0
+    let every = raw.erase(raw.with_address(&anchor, vulkan.every_library))
+    return vulkan.dl_symbol(every, raw.c_string(name))
+}
+
+unsafe func on12_wrap(_ object: *mut dx.ID3D11On12Device2, _ resource12: *mut dx.IUnknown, _ flags11: *dx.D3D11_RESOURCE_FLAGS, _ in_state: u32,
+    _ out_state: u32, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if output == nil || resource12 == nil || flags11 == nil { return invalid }
+    output.pointee = nil
+    var symbol = function12("tezhip_d3d12_share_resource")
+    if symbol == nil { return invalid }
+    let share = raw.read_copy<ShareResource>(raw.cast_const<*mut Void, ShareResource>(raw.as_const(&symbol)))
+    var handle: *mut Void = nil
+    let shared = share(raw.erase(resource12), &handle)
+    if shared != 0 { return shared }
+    let owner = on12_of(object).pointee.owner
+    let status = open_shared_on(owner, handle, 1, nil, id, output, flags11)
+    let _ = dxgi_close_handle(handle)
+    if status != 0 { return status }
+    // The D3D11 resource holds the D3D12 one (UnwrapUnderlyingResource answers it).
+    let opened = raw.cast<Void, dx.ID3D11Resource>(output.pointee)
+    let buffer = resolve_buffer(opened, owner)
+    let texture = if buffer == nil { resolve_texture(opened, owner) } else { nil }
+    let _ = resource12.pointee.lpVtbl.pointee.AddRef(resource12)
+    if buffer != nil { buffer.pointee.wrapped = resource12 }
+    else if texture != nil { texture.pointee.wrapped = resource12 }
+    else { let _ = resource12.pointee.lpVtbl.pointee.Release(resource12) }
+    return 0
+}
+
+// The D3D12 resource a wrapped one holds; nil for another.
+unsafe func wrapped_of(_ resource: *mut dx.ID3D11Resource, _ owner: *mut dx.ID3D11Device) -> *mut dx.IUnknown {
+    let buffer = resolve_buffer(resource, owner)
+    if buffer != nil { return buffer.pointee.wrapped }
+    let texture = resolve_texture(resource, owner)
+    return if texture != nil { texture.pointee.wrapped } else { nil }
+}
+
+unsafe func flush_on12(_ owner: *mut dx.ID3D11Device) {
+    with_immediate(device_object(owner), { [] consuming (state: inout *mut ImmediateContext) -> () in
+        unsafe { state.pointee.flush() }
+        return ()
+    })
+}
+
+unsafe func on12_release_wrapped(_ object: *mut dx.ID3D11On12Device2, _ resources: **mut dx.ID3D11Resource, _ count: u32) {
+    flush_on12(on12_of(object).pointee.owner)
+}
+unsafe func on12_acquire_wrapped(_ object: *mut dx.ID3D11On12Device2, _ resources: **mut dx.ID3D11Resource, _ count: u32) {}
+
+unsafe func on12_device12(_ object: *mut dx.ID3D11On12Device2, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if output == nil { return invalid }
+    output.pointee = nil
+    let device12 = on12_of(object).pointee.device12
+    if device12 == nil { return dx.E_NOINTERFACE }
+    return device12.pointee.lpVtbl.pointee.QueryInterface(device12, id, output)
+}
+
+unsafe func on12_unwrap(_ object: *mut dx.ID3D11On12Device2, _ resource: *mut dx.ID3D11Resource, _ queue: *mut dx.ID3D12CommandQueue, _ id: *dx.GUID,
+    _ output: *mut *mut Void) -> i32 {
+    if output == nil { return invalid }
+    output.pointee = nil
+    let owner = on12_of(object).pointee.owner
+    let wrapped = wrapped_of(resource, owner)
+    if wrapped == nil { return invalid }
+    flush_on12(owner)
+    return wrapped.pointee.lpVtbl.pointee.QueryInterface(wrapped, id, output)
+}
+
+// ReturnUnderlyingResource: each fence's value waited for on the CPU (ID3D12Fence::SetEventOnCompletion with no event,
+// its tenth slot) before the context's next work.
+unsafe func on12_return(_ object: *mut dx.ID3D11On12Device2, _ resource: *mut dx.ID3D11Resource, _ count: u32, _ values: *mut u64,
+    _ fences: *mut *mut dx.ID3D12Fence) -> i32 {
+    let owner = on12_of(object).pointee.owner
+    if wrapped_of(resource, owner) == nil || (count != 0 && (values == nil || fences == nil)) { return invalid }
+    for k in 0..<Int(count) {
+        let fence = raw.erase(raw.offset(fences, by: k).pointee)
+        if fence == nil { return invalid }
+        let table = raw.cast<Void, *mut *mut Void>(fence).pointee
+        var slot = raw.offset(table, by: 9).pointee
+        let wait = raw.read_copy<FenceWait12>(raw.cast_const<*mut Void, FenceWait12>(raw.as_const(&slot)))
+        let status = wait(fence, raw.offset(values, by: k).pointee, nil)
+        if status != 0 { return status }
+    }
+    return 0
+}
+
+static let on12_methods: dx.ID3D11On12Device2Vtbl = dx.ID3D11On12Device2Vtbl(QueryInterface: on12_query, AddRef: on12_add_ref,
+    Release: on12_release, CreateWrappedResource: on12_wrap, ReleaseWrappedResources: on12_release_wrapped,
+    AcquireWrappedResources: on12_acquire_wrapped, GetD3D12Device: on12_device12, UnwrapUnderlyingResource: on12_unwrap,
+    ReturnUnderlyingResource: on12_return)
+
+// D3D11On12CreateDevice: a device as D3D11CreateDevice makes one (no adapter, hardware), on the D3D12 device's target,
+// answering ID3D11On12Device to 2. The D3D12 device must be Tezhip's (it answers ID3D12Device), with one queue or more;
+// the queues are not kept (the registry orders the two devices' work).
+public unsafe func create_device_on12(_ device12: *mut dx.IUnknown, _ flags: u32, _ levels: *u32, _ count: u32, _ queues: **mut dx.IUnknown,
+    _ queue_count: u32, _ node: u32, _ output: *mut *mut dx.ID3D11Device, _ immediate: *mut *mut dx.ID3D11DeviceContext,
+    _ chosen: *mut u32) -> i32 {
+    if output != nil { output.pointee = nil }
+    if immediate != nil { immediate.pointee = nil }
+    if chosen != nil { chosen.pointee = 0 }
+    if device12 == nil || queues == nil || queue_count == 0 || node > 1 { return invalid }
+    var held: *mut Void = nil
+    var iid = d3d12_device_iid
+    if device12.pointee.lpVtbl.pointee.QueryInterface(device12, raw.as_const(&iid), &held) != 0 || held == nil { return invalid }
+    var made: *mut dx.ID3D11Device = nil
+    var context: *mut dx.ID3D11DeviceContext = nil
+    let status = create_device(nil, dx.D3D_DRIVER_TYPE_HARDWARE, nil, flags, levels, count, u32(dx.D3D11_SDK_VERSION), &made, chosen, &context,
+        on12: true)
+    if status != 0 || made == nil {
+        let unknown = raw.cast<Void, dx.IUnknown>(held)
+        let _ = unknown.pointee.lpVtbl.pointee.Release(unknown)
+        return if status != 0 { status } else { dx.E_FAIL }
+    }
+    let object = device_object(made)
+    var symbol = function12("tezhip_d3d12_prepare_wrapping")
+    if symbol != nil {
+        let prepare = raw.read_copy<PrepareWrapping>(raw.cast_const<*mut Void, PrepareWrapping>(raw.as_const(&symbol)))
+        prepare(held)
+    }
+    object.pointee.on12.owner = made
+    object.pointee.on12.device12 = raw.cast<Void, dx.IUnknown>(held)
+    if immediate != nil { immediate.pointee = context } else { let _ = context.pointee.lpVtbl.pointee.Release(context) }
+    if output != nil { output.pointee = made } else { let _ = device_release<dx.ID3D11Device>(made) }
+    return 0
+}

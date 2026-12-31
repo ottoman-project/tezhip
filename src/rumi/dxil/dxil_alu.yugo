@@ -1,0 +1,393 @@
+import core
+import dxil
+import rumi.d3d
+import rumi.kir
+
+// LLVM's instructions on DXIL's values: 32-bit integers (KIR's unsigned, made signed where an
+// operation reads them so), floats, i1 (KIR's bool), and i16 and half on 32-bit values
+// (dxil_narrow.yugo). Float operations without fast-math flags (precise) are exact.
+func dx_signed_op(_ d: inout Dx, _ op: kir.KirOp, _ x: kir.KirRef, _ y: kir.KirRef, _ result: Int, wide: Bool = false) -> Result<kir.KirRef, kir.ShaderError> {
+    let signed = if wide { d.int64_ } else { d.int_ }
+    let unsigned = if wide { d.uint64_ } else { d.uint_ }
+    let a = dx_make(&d, .alu(.bitcast), signed, core.read_span([x]))?
+    let b = dx_make(&d, .alu(.bitcast), signed, core.read_span([y]))?
+    if result == d.bool_ { return dx_make(&d, op, d.bool_, core.read_span([a, b])) }
+    let r = dx_make(&d, op, signed, core.read_span([a, b]))?
+    return dx_make(&d, .alu(.bitcast), unsigned, core.read_span([r]))
+}
+
+func dx_binop(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst) -> Result<(), kir.ShaderError> {
+    let o = m.operand_span(i)
+    let r = dx_binop_values(&d, m, i.type_, u32(i.code), u64(i.flags), o[0], o[1])?
+    dx_set(&d, m, i.value, .ref(r))
+    return .ok(())
+}
+
+// LLVM binop `code` (with fast-math `flags`) of values `x_id` and `y_id`, of IR type `type_id`:
+// an instruction's, or a constant expression's (dx_constant).
+func dx_binop_values(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ type_id: Int, _ code: u32, _ flags: u64, _ x_id: Int, _ y_id: Int)
+    -> Result<kir.KirRef, kir.ShaderError> {
+    let type_ = dx_scalar_type(d, m, type_id)?
+    var x = dx_ref(&d, m, x_id)?
+    var y = dx_ref(&d, m, y_id)?
+    var r = kir.kir_none()
+    let short = dx_is_short(m, type_id)
+    if type_ == d.float_ || (d.double_ >= 0 && type_ == d.double_) {
+        let op: kir.KirAlu = switch code { case 0: .fadd; case 1: .fsub; case 2: .fmul; case 4: .fdiv; default: .frem }
+        let exact = (flags & 0x1f) == 0
+        r = if exact { dx_exact(&d, .alu(op), type_, core.read_span([x, y]))? } else { dx_make(&d, .alu(op), type_, core.read_span([x, y]))? }
+        if type_ == d.float_ && dx_is_half(m, type_id) { r = dx_round_half(&d, r)? }
+        else if type_ == d.float_ && d.fuse && flags & 1 != 0 && code <= 2 { kir.kir_mark_fuse(&d.s, r) }   // unsafe algebra: fast
+    } else if type_ == d.bool_ {
+        let op: kir.KirAlu = switch code {
+            case 10: .land
+            case 11: .lor
+            case 12: .lne
+            default: return .err(dx_unsupported(d))
+        }
+        r = dx_make(&d, .alu(op), type_, core.read_span([x, y]))?
+    } else {
+        // An i16's signed operations read it sign-extended (the shift amount is a plain count).
+        if short && (code == 4 || code == 6 || code == 9) {
+            x = dx_sext16(&d, x)?
+            if code != 9 { y = dx_sext16(&d, y)? }
+        }
+        switch code {
+            case 4: r = dx_signed_op(&d, .alu(.sdiv), x, y, type_, wide: type_ == d.uint64_)?
+            case 6: r = dx_signed_op(&d, .alu(.srem), x, y, type_, wide: type_ == d.uint64_)?
+            case 9: r = dx_signed_op(&d, .alu(.sar), x, y, type_, wide: type_ == d.uint64_)?
+            default:
+                let op: kir.KirAlu = switch code {
+                    case 0: .iadd; case 1: .isub; case 2: .imul; case 3: .udiv; case 5: .umod; case 7: .shl; case 8: .shr
+                    case 10: .iand; case 11: .ior; default: .ixor
+                }
+                r = dx_make(&d, .alu(op), type_, core.read_span([x, y]))?
+        }
+        // Back to 16 bits where the result can carry past them.
+        if short && code != 3 && code != 5 && code != 8 && code != 10 && code != 11 && code != 12 { r = dx_mask16(&d, r)? }
+    }
+    return .ok(r)
+}
+
+func dx_cast(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst) -> Result<(), kir.ShaderError> {
+    let o = m.operand_span(i)
+    let from_ir = m.value(d.function, o[0]).type_
+    let from_t = m.types.span()[from_ir]
+    let to_t = m.types.span()[i.type_]
+    // Pointer bitcasts: to another 32-bit scalar's pointer, the same pointer (loads and stores
+    // through it take the bits, dx_instruction); an array's to its first element's, a chain to it.
+    if from_t.kind == .pointer || to_t.kind == .pointer {
+        if i.code != 11 || from_t.kind != .pointer || to_t.kind != .pointer { return .err(dx_unsupported(d)) }
+        guard case .pointer(let p) = dx_value(&d, m, o[0])? else { return .err(dx_unsupported(d)) }
+        let from_pointee = m.types.span()[from_t.element]
+        let to_pointee = m.types.span()[to_t.element]
+        let from_scalar = from_pointee.kind == .float_ || (from_pointee.kind == .integer && from_pointee.width == 32)
+        let to_scalar = to_pointee.kind == .float_ || (to_pointee.kind == .integer && to_pointee.width == 32)
+        if from_scalar && to_scalar {
+            dx_set(&d, m, i.value, .pointer(p))
+            return .ok(())
+        }
+        if from_pointee.kind == .array && from_pointee.element == to_t.element {
+            let zero = dx_uint(&d, 0)?
+            let first = kir.kir_make_chain(&d.s, d.block, p, core.read_span([zero]))?
+            dx_set(&d, m, i.value, .pointer(first))
+            return .ok(())
+        }
+        return .err(dx_unsupported(d))
+    }
+    let from = dx_scalar_type(d, m, from_ir)?
+    let to = dx_scalar_type(d, m, i.type_)?
+    let x = dx_ref(&d, m, o[0])?
+    if (d.uint64_ >= 0 && (from == d.uint64_ || to == d.uint64_)) || (d.double_ >= 0 && (from == d.double_ || to == d.double_)) {
+        return dx_cast_wide(&d, m, i, from_ir, from, to, x)
+    }
+    let short_from = dx_is_short(m, from_ir)
+    let short_to = dx_is_short(m, i.type_)
+    var r = kir.kir_none()
+    switch i.code {
+        case 0:   // trunc: to i1, the low bit; to i16, the low 16
+            if from != d.uint_ { return .err(dx_unsupported(d)) }
+            if to == d.bool_ {
+                let one = dx_uint(&d, 1)?
+                let zero = dx_uint(&d, 0)?
+                let bit = dx_make(&d, .alu(.iand), d.uint_, core.read_span([x, one]))?
+                r = dx_make(&d, .alu(.ine), d.bool_, core.read_span([bit, zero]))?
+            } else if short_to { r = dx_mask16(&d, x)? } else { return .err(dx_unsupported(d)) }
+        case 1, 2:   // zext, sext: from i1, or an i16 to 32 bits
+            if to != d.uint_ { return .err(dx_unsupported(d)) }
+            if from == d.bool_ {
+                let set = dx_uint(&d, if i.code == 1 { 1 } else if short_to { 0xffff } else { 0xffff_ffff })?
+                let zero = dx_uint(&d, 0)?
+                r = dx_make(&d, .alu(.select), d.uint_, core.read_span([x, set, zero]))?
+            } else if short_from && !short_to {
+                r = if i.code == 1 { x } else { dx_sext16(&d, x)? }
+            } else { return .err(dx_unsupported(d)) }
+        case 3:   // fptoui
+            if from != d.float_ || to != d.uint_ { return .err(dx_unsupported(d)) }
+            r = dx_make(&d, .alu(.f2u), d.uint_, core.read_span([x]))?
+            if short_to { r = dx_mask16(&d, r)? }
+        case 4:   // fptosi
+            if from != d.float_ || to != d.uint_ { return .err(dx_unsupported(d)) }
+            let s = dx_make(&d, .alu(.f2s), d.int_, core.read_span([x]))?
+            r = dx_make(&d, .alu(.bitcast), d.uint_, core.read_span([s]))?
+            if short_to { r = dx_mask16(&d, r)? }
+        case 5:   // uitofp, from i1 too
+            if to != d.float_ { return .err(dx_unsupported(d)) }
+            if from == d.bool_ {
+                let one = dx_float(&d, 0x3f80_0000)?
+                let zero = dx_float(&d, 0)?
+                r = dx_make(&d, .alu(.select), d.float_, core.read_span([x, one, zero]))?
+            } else { r = dx_make(&d, .alu(.u2f), d.float_, core.read_span([x]))? }
+            r = dx_narrowed(&d, m, i.type_, r)?
+        case 6:   // sitofp
+            if to != d.float_ { return .err(dx_unsupported(d)) }
+            if from == d.bool_ {
+                let minus = dx_float(&d, 0xbf80_0000)?
+                let zero = dx_float(&d, 0)?
+                r = dx_make(&d, .alu(.select), d.float_, core.read_span([x, minus, zero]))?
+            } else {
+                let wide = dx_widened_signed(&d, m, from_ir, x)?
+                let s = dx_make(&d, .alu(.bitcast), d.int_, core.read_span([wide]))?
+                r = dx_make(&d, .alu(.s2f), d.float_, core.read_span([s]))?
+            }
+            r = dx_narrowed(&d, m, i.type_, r)?
+        case 7, 8:   // fptrunc to half (rounded where native), fpext from it
+            if from != d.float_ || to != d.float_ { return .err(dx_unsupported(d)) }
+            r = if i.code == 7 { dx_narrowed(&d, m, i.type_, x)? } else { x }
+        case 11:   // bitcast between i32 and float, or i16 and half
+            if from == to { r = x }
+            else if short_from && dx_is_half(m, i.type_) { r = d3d.d3d_f16tof32(&d.s, dx_lanes(d), x)? }
+            else if dx_is_half(m, from_ir) && short_to { r = d3d.d3d_f32tof16(&d.s, dx_lanes(d), x)? }
+            else if (from == d.uint_ && to == d.float_) || (from == d.float_ && to == d.uint_) { r = dx_make(&d, .alu(.bitcast), to, core.read_span([x]))? }
+            else { return .err(dx_unsupported(d)) }
+        default: return .err(dx_unsupported(d))   // pointer casts
+    }
+    dx_set(&d, m, i.value, .ref(r))
+    return .ok(())
+}
+
+func dx_cmp(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst) -> Result<(), kir.ShaderError> {
+    let o = m.operand_span(i)
+    let type_ = dx_scalar_type(d, m, m.value(d.function, o[0]).type_)?
+    var x = dx_ref(&d, m, o[0])?
+    var y = dx_ref(&d, m, o[1])?
+    var r = kir.kir_none()
+    let p = i.code
+    if type_ == d.float_ || (d.double_ >= 0 && type_ == d.double_) {
+        switch p {
+            case 0: r = dx_bool(&d, false)?
+            case 15: r = dx_bool(&d, true)?
+            case 7, 8:   // ord, uno
+                let a = dx_make(&d, .alu(.isnan), d.bool_, core.read_span([x]))?
+                let b = dx_make(&d, .alu(.isnan), d.bool_, core.read_span([y]))?
+                let either = dx_make(&d, .alu(.lor), d.bool_, core.read_span([a, b]))?
+                r = if p == 8 { either } else { dx_make(&d, .alu(.lnot), d.bool_, core.read_span([either]))? }
+            default:
+                let op: kir.KirAlu = switch p {
+                    case 1: .foeq; case 2: .fogt; case 3: .foge; case 4: .folt; case 5: .fole; case 6: .fone
+                    case 9: .fueq; case 10: .fugt; case 11: .fuge; case 12: .fult; case 13: .fule; default: .fune
+                }
+                r = dx_make(&d, .alu(op), d.bool_, core.read_span([x, y]))?
+        }
+    } else if type_ == d.bool_ {
+        if p != 32 && p != 33 { return .err(dx_unsupported(d)) }
+        let op: kir.KirAlu = if p == 32 { .leq } else { .lne }
+        r = dx_make(&d, .alu(op), d.bool_, core.read_span([x, y]))?
+    } else {
+        // An i16's signed order reads it sign-extended.
+        if p >= 38 && p <= 41 && dx_is_short(m, m.value(d.function, o[0]).type_) {
+            x = dx_sext16(&d, x)?
+            y = dx_sext16(&d, y)?
+        }
+        switch p {
+            case 38: r = dx_signed_op(&d, .alu(.sgt), x, y, d.bool_, wide: type_ == d.uint64_)?
+            case 39: r = dx_signed_op(&d, .alu(.sge), x, y, d.bool_, wide: type_ == d.uint64_)?
+            case 40: r = dx_signed_op(&d, .alu(.slt), x, y, d.bool_, wide: type_ == d.uint64_)?
+            case 41: r = dx_signed_op(&d, .alu(.sle), x, y, d.bool_, wide: type_ == d.uint64_)?
+            default:
+                let op: kir.KirAlu = switch p { case 32: .ieq; case 33: .ine; case 34: .ugt; case 35: .uge; case 36: .ult; default: .ule }
+                r = dx_make(&d, .alu(op), d.bool_, core.read_span([x, y]))?
+        }
+    }
+    dx_set(&d, m, i.value, .ref(r))
+    return .ok(())
+}
+
+// A GEP into memory: past its first index (0, the variable itself), array elements.
+func dx_gep(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst) -> Result<(), kir.ShaderError> {
+    let o = m.operand_span(i)
+    let named = dx_value(&d, m, o[0])?
+    if case .handle(let resource, _) = named {
+        let global = dx_resource_global(d, m, o[0])
+        if global < 0 || o.count < 2 { return .err(dx_unsupported(d)) }
+        var at = core.buffer<kir.KirRef>(capacity: o.count)
+        for k in 2..<o.count { at.append(dx_ref(&d, m, o[k])?) }
+        let made = dx_library_element(&d, m, resource, global, at.span(), dx_marked_non_uniform(d, m))?
+        dx_set(&d, m, i.value, made)
+        return .ok(())
+    }
+    guard case .pointer(let base) = named else { return .err(dx_unsupported(d)) }
+    guard let first = dx_const_u32(d, m, o[1]) else { return .err(dx_unsupported(d)) }
+    if first != 0 { return .err(dx_unsupported(d)) }
+    if o.count == 2 { dx_set(&d, m, i.value, .pointer(base)); return .ok(()) }
+    var indices = core.buffer<kir.KirRef>(capacity: o.count)
+    for k in 2..<o.count { indices.append(dx_ref(&d, m, o[k])?) }
+    let chain = kir.kir_make_chain(&d.s, d.block, base, indices.span())?
+    dx_set(&d, m, i.value, .pointer(chain))
+    return .ok(())
+}
+
+// A cast to or from a 64-bit integer or 64-bit float: trunc, zext, sext, float/int conversions,
+// float width conversions (fptrunc/fpext), and 64-bit bitcasts.
+func dx_cast_wide(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ from_ir: Int, _ from: Int, _ to: Int, _ x: kir.KirRef)
+    -> Result<(), kir.ShaderError> {
+    let from_float = from == d.float_ || (d.double_ >= 0 && from == d.double_)
+    let to_float = to == d.float_ || (d.double_ >= 0 && to == d.double_)
+    let short_to = dx_is_short(m, i.type_)
+    var r = kir.kir_none()
+    switch i.code {
+        case 0:   // trunc
+            if from != d.uint64_ { return .err(dx_unsupported(d)) }
+            let low = dx_make(&d, .alu(.uconvert), d.uint_, core.read_span([x]))?
+            if to == d.bool_ {
+                let one = dx_uint(&d, 1)?
+                let zero = dx_uint(&d, 0)?
+                let bit = dx_make(&d, .alu(.iand), d.uint_, core.read_span([low, one]))?
+                r = dx_make(&d, .alu(.ine), d.bool_, core.read_span([bit, zero]))?
+            } else if short_to { r = dx_mask16(&d, low)? } else if to == d.uint_ { r = low } else { return .err(dx_unsupported(d)) }
+        case 1, 2:   // zext, sext
+            if to != d.uint64_ { return .err(dx_unsupported(d)) }
+            if from == d.bool_ {
+                let set = dx_wide(&d, if i.code == 1 { 1 } else { 0xffff_ffff_ffff_ffff })?
+                let zero = dx_wide(&d, 0)?
+                r = dx_make(&d, .alu(.select), d.uint64_, core.read_span([x, set, zero]))?
+            } else if from == d.uint_ {
+                if i.code == 1 { r = dx_make(&d, .alu(.uconvert), d.uint64_, core.read_span([x]))? } else {
+                    let narrow = if dx_is_short(m, from_ir) { dx_sext16(&d, x)? } else { x }
+                    let s = dx_make(&d, .alu(.bitcast), d.int_, core.read_span([narrow]))?
+                    let s64 = dx_make(&d, .alu(.sconvert), d.int64_, core.read_span([s]))?
+                    r = dx_make(&d, .alu(.bitcast), d.uint64_, core.read_span([s64]))?
+                }
+            } else { return .err(dx_unsupported(d)) }
+        case 3:   // fptoui
+            if !from_float || (to != d.uint_ && to != d.uint64_) { return .err(dx_unsupported(d)) }
+            r = dx_make(&d, .alu(.f2u), to, core.read_span([x]))?
+            if short_to { r = dx_mask16(&d, r)? }
+        case 4:   // fptosi
+            if !from_float || (to != d.uint_ && to != d.uint64_) { return .err(dx_unsupported(d)) }
+            let signed = if to == d.uint64_ { d.int64_ } else { d.int_ }
+            let s = dx_make(&d, .alu(.f2s), signed, core.read_span([x]))?
+            r = dx_make(&d, .alu(.bitcast), to, core.read_span([s]))?
+            if short_to { r = dx_mask16(&d, r)? }
+        case 5:   // uitofp
+            if !to_float { return .err(dx_unsupported(d)) }
+            if from == d.bool_ {
+                let one = if to == d.double_ { dx_double(&d, 0x3ff0_0000_0000_0000)? } else { dx_float(&d, 0x3f80_0000)? }
+                let zero = if to == d.double_ { dx_double(&d, 0)? } else { dx_float(&d, 0)? }
+                r = dx_make(&d, .alu(.select), to, core.read_span([x, one, zero]))?
+            } else { r = dx_make(&d, .alu(.u2f), to, core.read_span([x]))? }
+            if to == d.float_ { r = dx_narrowed(&d, m, i.type_, r)? }
+        case 6:   // sitofp
+            if !to_float { return .err(dx_unsupported(d)) }
+            if from == d.bool_ {
+                let minus = if to == d.double_ { dx_double(&d, 0xbff0_0000_0000_0000)? } else { dx_float(&d, 0xbf80_0000)? }
+                let zero = if to == d.double_ { dx_double(&d, 0)? } else { dx_float(&d, 0)? }
+                r = dx_make(&d, .alu(.select), to, core.read_span([x, minus, zero]))?
+            } else {
+                let signed = if from == d.uint64_ { d.int64_ } else { d.int_ }
+                let wide = if from == d.uint_ { dx_widened_signed(&d, m, from_ir, x)? } else { x }
+                let s = dx_make(&d, .alu(.bitcast), signed, core.read_span([wide]))?
+                r = dx_make(&d, .alu(.s2f), to, core.read_span([s]))?
+            }
+            if to == d.float_ { r = dx_narrowed(&d, m, i.type_, r)? }
+        case 7, 8:   // fptrunc, fpext between double and float/half
+            if !from_float || !to_float { return .err(dx_unsupported(d)) }
+            r = if from == to { x } else { dx_make(&d, .alu(.fconvert), to, core.read_span([x]))? }
+            if i.code == 7 && to == d.float_ { r = dx_narrowed(&d, m, i.type_, r)? }
+        case 11:   // bitcast between i64 and double
+            if from == to { r = x }
+            else if (from == d.uint64_ && to == d.double_) || (from == d.double_ && to == d.uint64_) {
+                r = dx_make(&d, .alu(.bitcast), to, core.read_span([x]))?
+            } else { return .err(dx_unsupported(d)) }
+        default: return .err(dx_unsupported(d))
+    }
+    dx_set(&d, m, i.value, .ref(r))
+    return .ok(())
+}
+
+// One instruction that is no terminator nor phi.
+func dx_instruction(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst) -> Result<(), kir.ShaderError> {
+    let o = m.operand_span(i)
+    d.reason = 1000 + (switch i.op {
+        case .binop: 1; case .cast: 2; case .gep: 3; case .select: 4; case .extract_element: 5; case .insert_element: 6; case .shuffle: 7
+        case .cmp: 8; case .phi: 9; case .alloca: 10; case .load: 11; case .store: 12; case .extract_value: 13; case .insert_value: 14
+        case .call: 15; case .atomic_rmw: 16; case .cmpxchg: 17; case .fence: 18; default: 19
+    }) * 1 + (if i.op == .cast { Int(i.code) * 100 } else if i.op == .binop { Int(i.code) * 100 } else { 0 })
+    switch i.op {
+        case .binop: return dx_binop(&d, m, i)
+        case .cast: return dx_cast(&d, m, i)
+        case .cmp: return dx_cmp(&d, m, i)
+        case .extract_element, .insert_element, .shuffle: return dx_vector_op(&d, m, i)
+        case .select:
+            if m.types.span()[i.type_].kind == .vector { return dx_vector_op(&d, m, i) }
+            let c = dx_ref(&d, m, o[0])?
+            guard case .ref(let t) = dx_value(&d, m, o[1])? else { return .err(dx_unsupported(d)) }
+            guard case .ref(let f) = dx_value(&d, m, o[2])? else { return .err(dx_unsupported(d)) }
+            let type_ = dx_scalar_type(d, m, i.type_)?
+            let produced = dx_make(&d, .alu(.select), type_, core.read_span([c, t, f]))?
+            dx_set(&d, m, i.value, .ref(produced))
+        case .extract_value:
+            if o.count != 2 { return .err(dx_unsupported(d)) }
+            guard case .parts(let first, let count) = dx_value(&d, m, o[0])? else { return .err(dx_unsupported(d)) }
+            if o[1] < 0 || o[1] >= count { return .err(dx_malformed(d)) }
+            let part = d.parts.span()[first + o[1]]
+            if part.kind == .none { return .err(dx_unsupported(d)) }
+            dx_set(&d, m, i.value, .ref(part))
+        case .alloca:
+            let type_ = if d.library { dx_ray_memory(&d, m, Int(i.code))? } else { dx_memory_type(&d, m, Int(i.code))? }
+            let variable = dx_local(&d, type_)?
+            dx_set(&d, m, i.value, .pointer(variable))
+        case .gep: return dx_gep(&d, m, i)
+        case .load:
+            let source = dx_value(&d, m, o[0])?
+            // A library's resource: its handle (dxil_ray.yugo).
+            if case .handle(let resource, let element) = source { dx_set(&d, m, i.value, .handle(resource, element)); return .ok(()) }
+            guard case .pointer(let p) = source else { return .err(dx_unsupported(d)) }
+            if m.types.span()[i.type_].kind == .vector { return dx_vector_load(&d, m, i, p) }
+            let type_ = dx_scalar_type(d, m, i.type_)?
+            // Through a pointer to another 32-bit type (a bitcast constant): its bits.
+            let pointee = dx_pointee(d, p)
+            var produced = kir.kir_make_load(&d.s, d.block, if pointee >= 0 { pointee } else { type_ }, p)?
+            // A 16-bit member of exact memory (a mesh payload's): widened as the front end computes.
+            if pointee >= 0 && d.s.types.span()[pointee].bits == 16 {
+                let float = d.s.types.span()[pointee].kind == .float_
+                let wide = if float { d.float_ } else { d.uint_ }
+                let widen = if float { kir.KirAlu.fconvert } else { kir.KirAlu.uconvert }
+                produced = dx_make(&d, .alu(widen), wide, core.read_span([produced]))?
+                if type_ != wide { produced = dx_make(&d, .alu(.bitcast), type_, core.read_span([produced]))? }
+            } else if pointee >= 0 && pointee != type_ { produced = dx_make(&d, .alu(.bitcast), type_, core.read_span([produced]))? }
+            dx_set(&d, m, i.value, .ref(produced))
+        case .store:
+            guard case .pointer(let p) = dx_value(&d, m, o[0])? else { return .err(dx_unsupported(d)) }
+            if m.types.span()[m.value(d.function, o[1]).type_].kind == .vector { return dx_vector_store(&d, m, o[1], p) }
+            var v = dx_ref(&d, m, o[1])?
+            let pointee = dx_pointee(d, p)
+            let value_type = dx_scalar_type(d, m, m.value(d.function, o[1]).type_)
+            if pointee >= 0 && d.s.types.span()[pointee].bits == 16 {
+                // Narrowed into a 16-bit member of exact memory (its value fits: the front end
+                // keeps 16-bit integers masked and halves rounded).
+                let float = d.s.types.span()[pointee].kind == .float_
+                guard case .ok(let vt) = value_type else { return .err(dx_unsupported(d)) }
+                let wide = if float { d.float_ } else { d.uint_ }
+                if vt != wide { v = dx_make(&d, .alu(.bitcast), wide, core.read_span([v]))? }
+                let narrow = if float { kir.KirAlu.fconvert } else { kir.KirAlu.uconvert }
+                v = dx_make(&d, .alu(narrow), pointee, core.read_span([v]))?
+            } else if case .ok(let vt) = value_type { if pointee >= 0 && pointee != vt { v = dx_make(&d, .alu(.bitcast), pointee, core.read_span([v]))? } }
+            kir.kir_make_store(&d.s, d.block, p, v)?
+        case .call: return dx_call(&d, m, i)
+        case .atomic_rmw, .cmpxchg: return dx_memory_atomic(&d, m, i)
+        case .phi, .ret, .br, .switch_, .unreachable: {}
+        default: return .err(dx_unsupported(d))   // vectors, atomics on memory, fences, insertvalue
+    }
+    return .ok(())
+}

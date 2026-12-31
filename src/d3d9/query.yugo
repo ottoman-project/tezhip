@@ -1,0 +1,256 @@
+import conversion.target
+import core
+import d3d9_api as dx
+import raw
+import sync
+
+// Queries (IDirect3DQuery9). Issue(D3DISSUE_END) marks the submission that will carry
+// the work recorded before it (the queue's next serial); GetData answers once that submission retires, submitting it
+// first with D3DGETDATA_FLUSH, and S_FALSE before. Events answer TRUE. Occlusion queries count samples passing
+// between Issue(BEGIN) and Issue(END) (occlusion.yugo). Timestamps are the GPU's time once
+// the work before Issue(END) completes (target.TimestampRing), as D3D11's; TIMESTAMPFREQ is their rate and
+// TIMESTAMPDISJOINT FALSE. Where the target has none they are the CPU's monotonic nanoseconds, reported disjoint. Other query types answer D3DERR_NOTAVAILABLE, the output left as it was.
+
+const query_iid = dx.GUID(Data1: 0xd9771460, Data2: 0xa695, Data3: 0x4f26, Data4: [0xbb, 0xd3, 0x27, 0xb8, 0x40, 0xb5, 0x41, 0xcc])
+let s_false: i32 = 1
+
+@repr(ordered) struct QueryObject {
+    // The resource header (resource.yugo): queries count program references as resources do.
+    let interface: dx.IDirect3DQuery9
+    let count: sync.Atomic<u64>
+    let device: *mut DeviceObject
+    let destroy: unsafe (*mut Void) -> Void
+    let kind: u32
+    // The serial of the submission carrying the work before the last Issue(END), 0 before any.
+    var marker: u64
+    // 0 never issued, 1 building (begun), 2 issued (ended).
+    var phase: u32 = 0
+    // Occlusion: the segments not yet summed, from `first` to `last` (once ended), and the device's tracking index
+    // while building or unsummed (-1 otherwise); whether `value` holds the result.
+    var first: u64 = 0
+    var last: u64 = 0
+    var tracked: Int = -1
+    var resolved: Bool = false
+    // The result: samples passed, or a timestamp.
+    var value: u64 = 0
+}
+
+unsafe func query_of<I>(_ interface: *mut I) -> *mut QueryObject { return raw.cast<I, QueryObject>(interface) }
+unsafe func destroy_query(_ object: *mut Void) { target.drop_object(raw.from_void<QueryObject>(object)) }
+
+// Whether Issue(BEGIN) applies: occlusion and TIMESTAMPDISJOINT queries.
+func query_begins(_ kind: u32) -> Bool { return kind == dx.D3DQUERYTYPE_OCCLUSION || kind == dx.D3DQUERYTYPE_TIMESTAMPDISJOINT }
+
+// CreateQuery: an event, occlusion or timestamp query; with no `output`, whether the type is supported.
+unsafe func create_query(_ device: *mut DeviceObject, _ kind: u32, _ output: *mut *mut dx.IDirect3DQuery9) -> i32 {
+    if kind < dx.D3DQUERYTYPE_EVENT || kind > dx.D3DQUERYTYPE_TIMESTAMPFREQ { return not_available }
+    if output == nil { return ok }
+    let query = target.box_object(QueryObject(interface: dx.IDirect3DQuery9(lpVtbl: &query_methods), count: sync.atomic(u64(1)), device: device,
+        destroy: destroy_query, kind: kind, marker: 0))
+    if query == nil {
+        output.pointee = nil
+        return out_of_memory
+    }
+    let _ = device_add_ref(device)
+    output.pointee = raw.cast<QueryObject, dx.IDirect3DQuery9>(query)
+    return ok
+}
+
+unsafe func query_add_ref<I>(_ this: *mut I) -> u32 { return resource_add_ref(raw.erase(query_of(this))) }
+unsafe func query_release<I>(_ this: *mut I) -> u32 { return resource_release(raw.erase(query_of(this))) }
+
+unsafe func query_query<I>(_ this: *mut I, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if output == nil { return bad_pointer }
+    output.pointee = nil
+    if id == nil { return invalid_call }
+    if !same_iid(id.pointee, query_iid) && !same_iid(id.pointee, unknown_iid) { return no_interface }
+    let _ = query_add_ref(this)
+    output.pointee = raw.erase(this)
+    return ok
+}
+
+unsafe func query_device<I>(_ this: *mut I, _ output: *mut *mut dx.IDirect3DDevice9) -> i32 {
+    if output == nil { return invalid_call }
+    let device = query_of(this).pointee.device
+    let _ = device_add_ref(device)
+    output.pointee = raw.cast<DeviceObject, dx.IDirect3DDevice9>(device)
+    return ok
+}
+
+unsafe func query_type<I>(_ this: *mut I) -> u32 { return query_of(this).pointee.kind }
+// Events, occlusion and TIMESTAMPDISJOINT answer 32 bits (BOOL, DWORD), timestamps and TIMESTAMPFREQ 64.
+unsafe func query_data_size<I>(_ this: *mut I) -> u32 { return query_size(query_of(this).pointee.kind) }
+
+func query_size(_ kind: u32) -> u32 { return if kind == dx.D3DQUERYTYPE_TIMESTAMP || kind == dx.D3DQUERYTYPE_TIMESTAMPFREQ { 8 } else { 4 } }
+
+// Issue: D3DISSUE_END for every kind, D3DISSUE_BEGIN for occlusion and TIMESTAMPDISJOINT ones.
+unsafe func query_issue<I>(_ this: *mut I, _ flags: u32) -> i32 {
+    let query = query_of(this)
+    let kind = query.pointee.kind
+    // BEGIN on a timestamp query is taken and does nothing (Windows; device.c's test_timestamp_query).
+    if flags == dx.D3DISSUE_BEGIN && (kind == dx.D3DQUERYTYPE_TIMESTAMP || kind == dx.D3DQUERYTYPE_TIMESTAMPFREQ) { return ok }
+    if flags != dx.D3DISSUE_END && !(flags == dx.D3DISSUE_BEGIN && query_begins(kind)) { return invalid_call }
+    let device = query.pointee.device
+    let state = enter_device(device)
+    var status = ok
+    if flags == dx.D3DISSUE_BEGIN { status = state.pointee.begin_query(query) } else { status = state.pointee.end_query(query) }
+    leave_device(device)
+    return status
+}
+
+unsafe func query_data<I>(_ this: *mut I, _ data: *mut Void, _ size: u32, _ flags: u32) -> i32 {
+    let query = query_of(this)
+    if size != 0 && data == nil { return invalid_call }
+    let device = query.pointee.device
+    let state = enter_device(device)
+    let queue = state.pointee.queue
+    let trace = queue.pointee.trace
+    let serial = queue.pointee.serial
+    let start = if trace != nil { sync.monotonic_nanoseconds() } else { 0 }
+    let status = state.pointee.query_data(query, data, size, flags)
+    if trace != nil {
+        trace.pointee.counts.query_ns += sync.monotonic_nanoseconds() - start
+        trace.pointee.counts.queries += 1
+        if status == s_false { trace.pointee.counts.pending += 1 }
+        if queue.pointee.serial != serial { trace.pointee.counts.flushes += 1 }
+    }
+    leave_device(device)
+    return status
+}
+
+extension DeviceState {
+    unsafe mutating func begin_query(_ query: *mut QueryObject) -> i32 {
+        let restarting = query.pointee.phase == 1
+        query.pointee.phase = 1
+        query.pointee.resolved = false
+        query.pointee.value = 0
+        if query.pointee.kind != dx.D3DQUERYTYPE_OCCLUSION { return ok }
+        if self.occlusion.pool == nil {
+            if !self.platform.pointee.host_query_reset() { return not_available }
+            self.occlusion.pool = self.platform.pointee.query_pool(occlusion_slots)
+            if self.occlusion.pool == nil { return out_of_memory }
+        }
+        if !self.occlusion.track(query) { return out_of_memory }
+        if !restarting { self.occlusion.active += 1 }
+        if !self.split_occlusion(true) { return out_of_memory }
+        // The segment just opened, if a pass is open, else the next pass's.
+        query.pointee.first = if self.occlusion.open { self.occlusion.next - 1 } else { self.occlusion.next }
+        return ok
+    }
+
+    unsafe mutating func end_query(_ query: *mut QueryObject) -> i32 {
+        let kind = query.pointee.kind
+        if kind == dx.D3DQUERYTYPE_OCCLUSION {
+            if query.pointee.phase == 1 && query.pointee.tracked >= 0 {
+                self.occlusion.active -= 1
+                if !self.split_occlusion(self.occlusion.active != 0) { return out_of_memory }
+                query.pointee.last = if self.occlusion.open { self.occlusion.next - 1 } else { self.occlusion.next }
+            } else {
+                // Ended without a Begin: nothing counted.
+                self.occlusion.untrack(query)
+                query.pointee.value = 0
+                query.pointee.resolved = true
+            }
+        } else {
+            query.pointee.resolved = true
+            if kind == dx.D3DQUERYTYPE_TIMESTAMP { self.take_timestamp(query) }
+        }
+        query.pointee.phase = 2
+        query.pointee.marker = self.queue.pointee.serial
+        // The marked submission goes out even if nothing else is recorded before it.
+        self.queue.pointee.pending = true
+        return ok
+    }
+
+    // A timestamp's Issue(END), as D3D11's (d3d11/queries.yugo's take_timestamp).
+    @inline(.never)
+    unsafe mutating func take_timestamp(_ query: *mut QueryObject) {
+        if self.timestamps.ring.frequency() == 0 || (self.queue.pointee.sealed && self.flush() != 0) {
+            query.pointee.value = u64(core.max(0, sync.monotonic_nanoseconds()))
+            return
+        }
+        self.end_pass()
+        let busy = self.timestamps.ring.busy()
+        if busy != 0 {
+            if busy >= self.queue.pointee.serial { let _ = self.flush() }
+            let _ = self.queue.pointee.retire(busy, true)
+            self.timestamps.fold(self.timestamps.ring.reused())
+            self.timestamps.ring.reset()
+        }
+        if query.pointee.tracked < 0 {
+            let index = self.timestamps.tracked.count()
+            if case .err(_) = self.timestamps.tracked.try_append(query) { return }
+            query.pointee.tracked = index
+            hold_resource(raw.erase(query))
+        }
+        if !self.queue.pointee.keep(self.timestamps.ring.handle()) { self.queue.pointee.lost = true }
+        query.pointee.first = self.timestamps.ring.take(self.stream, self.queue.pointee.serial, 0)
+        query.pointee.resolved = false
+    }
+
+    // The segment counting splits at an occlusion query's Begin or End: the open one closes, and while queries remain
+    // building and a pass is open, the next opens in it.
+    unsafe mutating func split_occlusion(_ reopen: Bool) -> Bool {
+        self.occlusion.close_segment(self.stream)
+        if !reopen || self.pass == nil { return true }
+        switch self.occlusion.ready(self.queue) {
+            case 0: {}
+            // The chunk's last use is this batch: flushing ends the pass, and the next pass opens the segment.
+            case 1: return self.flush() == 0
+            default: return false
+        }
+        return self.occlusion.open_segment(self.queue, self.stream, self.pass_packet)
+    }
+
+    unsafe mutating func query_data(_ query: *mut QueryObject, _ data: *mut Void, _ size: u32, _ flags: u32) -> i32 {
+        let kind = query.pointee.kind
+        let data_size = query_size(kind)
+        // Never issued: S_OK, the data 0xdd bytes (Windows' runtime fill, device.c's test_timestamp_query).
+        if query.pointee.phase == 0 {
+            if data != nil { raw.fill_bytes(raw.from_void<u8>(data), with: 0xdd, count: Int(core.min(size, data_size))) }
+            return ok
+        }
+        // Still building: no data yet.
+        if query.pointee.phase == 1 { return s_false }
+        let marker = query.pointee.marker
+        if query.pointee.phase == 2 && marker != 0 {
+            let queue = self.queue
+            if marker >= queue.pointee.serial && flags & dx.D3DGETDATA_FLUSH != 0 { let _ = self.flush() }
+            if marker >= queue.pointee.serial { return s_false }
+            if queue.pointee.retired_serial() < marker {
+                let _ = queue.pointee.retire(marker, false)
+                if queue.pointee.retired_serial() < marker { return s_false }
+            }
+            if !query.pointee.resolved && kind == dx.D3DQUERYTYPE_TIMESTAMP {
+                self.timestamps.read(query)
+            } else if !query.pointee.resolved {
+                // Its segments' work has completed.
+                if query.pointee.tracked >= 0 && query.pointee.first < query.pointee.last {
+                    query.pointee.value = query.pointee.value &+ self.occlusion.sum(query.pointee.first, query.pointee.last)
+                }
+                self.occlusion.untrack(query)
+                query.pointee.resolved = true
+            }
+        }
+        if data == nil || size == 0 { return ok }
+        let clock = kind == dx.D3DQUERYTYPE_TIMESTAMPFREQ || kind == dx.D3DQUERYTYPE_TIMESTAMPDISJOINT
+        let rate = if clock { self.timestamps.ring.frequency() } else { 0 }
+        let value: u64 = if kind == dx.D3DQUERYTYPE_TIMESTAMPFREQ { if rate != 0 { rate } else { 1_000_000_000 } }
+            else if kind == dx.D3DQUERYTYPE_TIMESTAMPDISJOINT { if rate != 0 { 0 } else { 1 } } else if kind == dx.D3DQUERYTYPE_TIMESTAMP { query.pointee.value }
+            else if kind == dx.D3DQUERYTYPE_OCCLUSION { core.min(query.pointee.value, u64(u32.max_value)) } else { 1 }
+        // A smaller size takes that many bytes of the data (Windows), a larger one the data alone.
+        let bytes = raw.from_void<u8>(data)
+        for k in 0..<Int(core.min(size, data_size)) { raw.offset(bytes, by: k).pointee = u8(truncating: value >> u64(k * 8)) }
+        return ok
+    }
+}
+
+static let query_methods: dx.IDirect3DQuery9Vtbl = dx.IDirect3DQuery9Vtbl(
+    QueryInterface: query_query<dx.IDirect3DQuery9>,
+    AddRef: query_add_ref<dx.IDirect3DQuery9>,
+    Release: query_release<dx.IDirect3DQuery9>,
+    GetDevice: query_device<dx.IDirect3DQuery9>,
+    GetType: query_type<dx.IDirect3DQuery9>,
+    GetDataSize: query_data_size<dx.IDirect3DQuery9>,
+    Issue: query_issue<dx.IDirect3DQuery9>,
+    GetData: query_data<dx.IDirect3DQuery9>)

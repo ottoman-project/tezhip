@@ -1,0 +1,411 @@
+import conversion.target
+import conversion.vulkan
+import core
+import d3d8_api as d8
+import d3d9_api as dx
+import raw
+
+// Direct3D 8's shaders. CreateVertexShader takes a declaration of D3DVSD tokens and a vs_1_0 or
+// vs_1_1 function, and answers a handle; the declaration becomes a Direct3D 9 vertex declaration, each vertex register
+// r taking the usage the fixed-function pipeline reads it as (D3DVSDE_*: v0 POSITION, v3 NORMAL, v5 and v6 COLOR0 and 1,
+// v7 to v14 TEXCOORD0 to 7, ...), and the function becomes a vs_1_1 shader with a dcl of that usage for each declared
+// register (Direct3D 8's functions have none). A function reading a register the declaration does not load is refused,
+// as Windows refuses it (device.c's test_shader). Pixel shaders are Direct3D 9's ps_1_x under a handle.
+
+// Each D3DVSDE register's usage and usage index.
+let register_usages: [u8; 17] = [0, 1, 2, 3, 4, 10, 10, 5, 5, 5, 5, 5, 5, 5, 5, 0, 3]
+let register_indices: [u8; 17] = [0, 0, 0, 0, 0, 0, 1, 0, 1, 2, 3, 4, 5, 6, 7, 1, 1]
+// The bytes each D3DVSDT type takes (FLOAT1 to SHORT4; Direct3D 9's D3DDECLTYPE has the same numbers).
+let type_bytes: [u32; 8] = [4, 8, 12, 16, 4, 4, 4, 8]
+let most_declaration_tokens: Int = 4096
+
+// A declaration's tokens read: its elements (into `elements`, ended), the registers it loads (a mask of v0-v16), the
+// CONSTMEM runs (into `constants`), and its tokens, END included (into `tokens`). invalid_call for a token Direct3D 8
+// does not take, a tessellator token (patches are not drawn) or a register past v16.
+unsafe func read_declaration(_ declaration: *u32, _ elements: *mut [dx.D3DVERTEXELEMENT9; 65], _ registers: *mut u32,
+    _ constants: inout core.Buffer<u32>, _ tokens: inout core.Buffer<u32>) -> i32 {
+    var stream: u32 = 0
+    var offsets: [u32; 16] = [0; 16]
+    var count = 0
+    var k = 0
+    while k < most_declaration_tokens {
+        let token = raw.offset_const(declaration, by: k).pointee
+        tokens.append(token)
+        k += 1
+        if token == 0xffff_ffff { return ok }
+        switch token >> 29 {
+            case 0: continue
+            case 1:
+                if token & 0x1000_0000 != 0 { return invalid_call }
+                stream = token & 0xf
+            case 2:
+                if token & 0x1000_0000 != 0 {
+                    offsets[Int(stream)] += ((token >> 16) & 0xf) * 4
+                    continue
+                }
+                let register = token & 0x1f
+                let kind = (token >> 16) & 0xf
+                if register > 16 || kind > 7 || count >= 64 { return invalid_call }
+                if registers.pointee & (u32(1) << register) != 0 { return invalid_call }
+                elements.pointee[count] = dx.D3DVERTEXELEMENT9(Stream: u16(stream), Offset: u16(offsets[Int(stream)]), Type: u8(kind), Method: 0,
+                    Usage: register_usages[Int(register)], UsageIndex: register_indices[Int(register)])
+                count += 1
+                offsets[Int(stream)] += type_bytes[Int(kind)]
+                registers.pointee |= u32(1) << register
+            case 4:
+                let rows = (token >> 25) & 0xf
+                constants.append(token & 0x7f)
+                constants.append(rows)
+                for _ in 0..<Int(rows * 4) {
+                    let value = raw.offset_const(declaration, by: k).pointee
+                    k += 1
+                    constants.append(value)
+                    tokens.append(value)
+                }
+            case 5:
+                let extra = Int((token >> 24) & 0x1f)
+                for _ in 0..<extra {
+                    tokens.append(raw.offset_const(declaration, by: k).pointee)
+                    k += 1
+                }
+            default: return invalid_call
+        }
+    }
+    return invalid_call
+}
+
+// The vertex registers a vs_1_x function reads (its source parameters of type INPUT), and in `constants` one past the
+// highest constant register it names; nil when its tokens do not walk (as constants_in_range walks them: Shader Model
+// 1's parameters carry bit 31).
+unsafe func read_registers(_ function: *u32, _ count: Int, _ constants: *mut u32) -> u32? {
+    var read: u32 = 0
+    constants.pointee = 0
+    var at = 1
+    while at < count {
+        let token = raw.offset_const(function, by: at).pointee
+        let opcode = token & 0xffff
+        if token == 0x0000_ffff { return .some(read) }
+        if opcode == 0xfffe { at += 1 + Int((token >> 16) & 0x7fff); continue }
+        let first = at + 1
+        var end = first
+        if opcode == 81 { end = first + 5 }
+        else { while end < count && raw.offset_const(function, by: end).pointee & 0x8000_0000 != 0 { end += 1 } }
+        // The sources, after the destination (def's literals are not registers).
+        if opcode != 81 && opcode != 0 {
+            for k in (first + 1)..<end {
+                let p = raw.offset_const(function, by: k).pointee
+                let kind = ((p >> 28) & 7) | ((p >> 8) & 0x18)
+                if kind == dx.D3DSPR_INPUT {
+                    let register = p & 0x7ff
+                    if register >= 32 { return nil }
+                    read |= u32(1) << register
+                }
+                if kind == dx.D3DSPR_CONST { constants.pointee = core.max(constants.pointee, (p & 0x7ff) + 1) }
+            }
+        }
+        at = end
+    }
+    return nil
+}
+
+// A vs_1_x function as vs_1_1 with a dcl after its version token for each register of `registers`.
+unsafe func declared_function(_ function: *u32, _ count: Int, _ registers: u32, _ output: inout core.Buffer<u32>) -> Bool {
+    output.append(0xfffe_0101)
+    for r in 0..<17 {
+        if registers & (u32(1) << u32(r)) == 0 { continue }
+        let usage = u32(register_usages[r]) | (u32(register_indices[r]) << 16) | 0x8000_0000
+        output.append(31)
+        output.append(usage)
+        output.append(0x900f_0000 | u32(r))
+    }
+    for k in 1..<count { output.append(raw.offset_const(function, by: k).pointee) }
+    return true
+}
+
+func copied(_ data: *u32, _ count: Int) -> core.Buffer<u32> {
+    var out = core.buffer<u32>(capacity: count)
+    unsafe { for k in 0..<count { out.append(raw.offset_const(data, by: k).pointee) } }
+    return consume out
+}
+
+unsafe func d8_create_vertex_shader<I, const Locked: Int>(_ this: *mut I, _ declaration: *u32, _ function: *u32, _ output: *mut u32, _ usage: u32) -> i32 {
+    if declaration == nil || output == nil { return invalid_call }
+    let device = device_of(this)
+    var elements: [dx.D3DVERTEXELEMENT9; 65] = [end_element(); 65]
+    var registers: u32 = 0
+    var constants = core.buffer<u32>(capacity: 0)
+    var tokens = core.buffer<u32>(capacity: 0)
+    let read = read_declaration(declaration, &elements, &registers, &constants, &tokens)
+    if read != ok { return read }
+    var shader: *mut ShaderObject = nil
+    var function_tokens = core.buffer<u32>(capacity: 0)
+    if function == nil {
+        // The fixed-function pipeline takes three-component float normals alone (Windows; device.c's test_shader).
+        for e in elements {
+            if e.Stream == 0xff { break }
+            if u32(e.Usage) == dx.D3DDECLUSAGE_NORMAL && u32(e.Type) != dx.D3DDECLTYPE_FLOAT3 { return invalid_call }
+        }
+    } else {
+        let version = function.pointee
+        if version != 0xfffe_0100 && version != 0xfffe_0101 { return invalid_call }
+        let count = program_tokens(function)
+        if count == 0 { return invalid_call }
+        var named: u32 = 0
+        guard let reads = read_registers(function, count, &named) else { return invalid_call }
+        if reads & ~registers != 0 { return invalid_call }
+        var patched = core.buffer<u32>(capacity: count + 51)
+        if !declared_function(function, count, registers, &patched) { return out_of_memory }
+        var made: *mut Void = nil
+        let status = create_shader(device, raw.as_const(&patched.mutable_span()[0]), vertex_stage, &made)
+        if status != ok { return status }
+        keep_for_device(made)
+        shader = raw.from_void<ShaderObject>(made)
+        function_tokens = copied(function, count)
+    }
+    var status = ok
+    let made = new_declaration(device, raw.as_const(&elements[0]), 0, true, &status)
+    if made == nil {
+        unhold_resource(raw.erase(shader))
+        return status
+    }
+    let entry = target.box(VertexShader8(declaration: made, shader: shader, tokens: consume tokens, function: consume function_tokens,
+        constants: consume constants))
+    if entry == nil {
+        unhold_resource(raw.erase(made))
+        unhold_resource(raw.erase(shader))
+        return out_of_memory
+    }
+    let state = enter<I, Locked>(this)
+    let objects = device.pointee.d3d8
+    let slot = free_slot(objects.pointee.vertex_shaders)
+    let put = put_slot(&objects.pointee.vertex_shaders, slot, entry)
+    leave<I, Locked>(this)
+    let _ = state
+    if !put {
+        target.drop_box(entry)
+        return out_of_memory
+    }
+    output.pointee = vertex_handle(slot)
+    return ok
+}
+
+// SetVertexShader: an FVF (bit 0 clear) for the fixed-function pipeline, or a handle, whose declaration and shader are
+// set and whose declaration's constants are loaded.
+unsafe func d8_set_vertex_shader<I, const Locked: Int>(_ this: *mut I, _ handle: u32) -> i32 {
+    let device = device_of(this)
+    let state = enter<I, Locked>(this)
+    var status = ok
+    if handle & 1 == 0 {
+        status = state.pointee.set_fvf(handle)
+        if status == ok { state.pointee.set_shader(vertex_stage, nil) }
+    } else {
+        let entry = vertex_shader8(device, handle)
+        if entry == nil {
+            status = invalid_call
+        } else {
+            state.pointee.set_declaration(entry.pointee.declaration)
+            state.pointee.set_shader(vertex_stage, entry.pointee.shader)
+            let runs = entry.pointee.constants.span()
+            var k = 0
+            while k + 1 < runs.count {
+                let rows = runs[k + 1]
+                let _ = state.pointee.set_float_constants(false, runs[k], raw.cast_const<u32, f32>(&runs[k + 2]), rows)
+                k += 2 + Int(rows * 4)
+            }
+        }
+    }
+    if status == ok {
+        if state.pointee.recording != nil { state.pointee.recording.pointee.values.d8_vertex = handle } else { state.pointee.d8_vertex = handle }
+    }
+    leave<I, Locked>(this)
+    return status
+}
+unsafe func d8_vertex_shader<I, const Locked: Int>(_ this: *mut I, _ output: *mut u32) -> i32 {
+    if output == nil { return invalid_call }
+    let state = enter<I, Locked>(this)
+    output.pointee = state.pointee.d8_vertex
+    leave<I, Locked>(this)
+    return ok
+}
+
+// A handle's objects unbound from the device where bound (not recorded: the device's state, not a block's).
+unsafe func unbind_shader8(_ state: *mut DeviceState, _ stage: u32) {
+    let recording = state.pointee.recording
+    state.pointee.recording = nil
+    state.pointee.set_shader(stage, nil)
+    state.pointee.recording = recording
+}
+
+unsafe func d8_delete_vertex_shader<I, const Locked: Int>(_ this: *mut I, _ handle: u32) -> i32 {
+    let device = device_of(this)
+    let state = enter<I, Locked>(this)
+    let entry = vertex_shader8(device, handle)
+    if entry != nil {
+        if state.pointee.d8_vertex == handle {
+            unbind_shader8(state, vertex_stage)
+            state.pointee.d8_vertex = 0
+        }
+        device.pointee.d3d8.pointee.vertex_shaders.mutable_span()[vertex_slot(handle)] = nil
+    }
+    leave<I, Locked>(this)
+    if entry == nil { return invalid_call }
+    target.drop_box(entry)
+    return ok
+}
+
+unsafe func d8_set_vertex_constant<I, const Locked: Int>(_ this: *mut I, _ start: u32, _ data: *Void, _ count: u32) -> i32 {
+    return set_vertex_constant_f<I, Locked>(this, start, raw.cast_const<Void, f32>(data), count)
+}
+unsafe func d8_vertex_constant<I, const Locked: Int>(_ this: *mut I, _ start: u32, _ output: *mut Void, _ count: u32) -> i32 {
+    return get_vertex_constant_f<I, Locked>(this, start, raw.cast<Void, f32>(output), count)
+}
+
+// GetVertexShaderDeclaration, GetVertexShaderFunction and GetPixelShaderFunction: the tokens given, their size alone
+// for a nil `data`; D3DERR_INVALIDCALL, the size left as it was, when it is too small.
+unsafe func tokens_out(_ tokens: borrowing core.Buffer<u32>, _ data: *mut Void, _ size: *mut u32) -> i32 {
+    if size == nil { return invalid_call }
+    let bytes = u32(tokens.count() * 4)
+    if data == nil {
+        size.pointee = bytes
+        return ok
+    }
+    if size.pointee < bytes { return invalid_call }
+    if bytes != 0 { raw.copy_bytes(raw.from_void<u8>(data), from: raw.cast_const<u32, u8>(&tokens.span()[0]), count: Int(bytes)) }
+    size.pointee = bytes
+    return ok
+}
+unsafe func d8_vertex_declaration<I, const Locked: Int>(_ this: *mut I, _ handle: u32, _ data: *mut Void, _ size: *mut u32) -> i32 {
+    let entry = vertex_shader8(device_of(this), handle)
+    if entry == nil { return invalid_call }
+    return tokens_out(entry.pointee.tokens, data, size)
+}
+unsafe func d8_vertex_function<I, const Locked: Int>(_ this: *mut I, _ handle: u32, _ data: *mut Void, _ size: *mut u32) -> i32 {
+    let entry = vertex_shader8(device_of(this), handle)
+    if entry == nil { return invalid_call }
+    return tokens_out(entry.pointee.function, data, size)
+}
+
+// Pixel shaders: ps_1_0 to ps_1_4 (ps_1_0 translated as ps_1_1, which it is a subset of).
+unsafe func d8_create_pixel_shader<I, const Locked: Int>(_ this: *mut I, _ function: *u32, _ output: *mut u32) -> i32 {
+    if function == nil || output == nil { return invalid_call }
+    let version = function.pointee
+    if version < 0xffff_0100 || version > 0xffff_0104 { return invalid_call }
+    let count = program_tokens(function)
+    if count == 0 { return invalid_call }
+    var tokens = copied(function, count)
+    if version == 0xffff_0100 { tokens.mutable_span()[0] = 0xffff_0101 }
+    let device = device_of(this)
+    var made: *mut Void = nil
+    let status = create_shader(device, raw.as_const(&tokens.mutable_span()[0]), pixel_stage, &made)
+    if status != ok { return status }
+    keep_for_device(made)
+    let entry = target.box(PixelShader8(shader: raw.from_void<ShaderObject>(made), function: copied(function, count)))
+    if entry == nil {
+        unhold_resource(made)
+        return out_of_memory
+    }
+    let state = enter<I, Locked>(this)
+    let objects = device.pointee.d3d8
+    let slot = free_slot(objects.pointee.pixel_shaders)
+    let put = put_slot(&objects.pointee.pixel_shaders, slot, entry)
+    leave<I, Locked>(this)
+    let _ = state
+    if !put {
+        target.drop_box(entry)
+        return out_of_memory
+    }
+    output.pointee = u32(slot + 1)
+    return ok
+}
+unsafe func d8_set_pixel_shader<I, const Locked: Int>(_ this: *mut I, _ handle: u32) -> i32 {
+    let device = device_of(this)
+    let state = enter<I, Locked>(this)
+    var status = ok
+    if handle == 0 {
+        state.pointee.set_shader(pixel_stage, nil)
+    } else {
+        let entry = pixel_shader8(device, handle)
+        if entry == nil { status = invalid_call } else { state.pointee.set_shader(pixel_stage, entry.pointee.shader) }
+    }
+    if status == ok {
+        if state.pointee.recording != nil { state.pointee.recording.pointee.values.d8_pixel = handle } else { state.pointee.d8_pixel = handle }
+    }
+    leave<I, Locked>(this)
+    return status
+}
+unsafe func d8_pixel_shader<I, const Locked: Int>(_ this: *mut I, _ output: *mut u32) -> i32 {
+    if output == nil { return invalid_call }
+    let state = enter<I, Locked>(this)
+    output.pointee = state.pointee.d8_pixel
+    leave<I, Locked>(this)
+    return ok
+}
+unsafe func d8_delete_pixel_shader<I, const Locked: Int>(_ this: *mut I, _ handle: u32) -> i32 {
+    let device = device_of(this)
+    let state = enter<I, Locked>(this)
+    let entry = pixel_shader8(device, handle)
+    if entry != nil {
+        if state.pointee.d8_pixel == handle {
+            unbind_shader8(state, pixel_stage)
+            state.pointee.d8_pixel = 0
+        }
+        device.pointee.d3d8.pointee.pixel_shaders.mutable_span()[Int(handle) - 1] = nil
+    }
+    leave<I, Locked>(this)
+    if entry == nil { return invalid_call }
+    target.drop_box(entry)
+    return ok
+}
+unsafe func d8_pixel_function<I, const Locked: Int>(_ this: *mut I, _ handle: u32, _ data: *mut Void, _ size: *mut u32) -> i32 {
+    let entry = pixel_shader8(device_of(this), handle)
+    if entry == nil { return invalid_call }
+    return tokens_out(entry.pointee.function, data, size)
+}
+
+// d3d8.dll's ValidateVertexShader and ValidatePixelShader: S_OK for a function of a version Direct3D 8 takes (and the
+// caps' version, when given, reaches), E_FAIL otherwise. `errors`, when given, gets a string allocated as HeapAlloc
+// allocates (freed by HeapFree): empty, or a message where one is wanted (`return_error`). A nil function fails with
+// `errors` untouched for a pixel shader and given an empty or message string for a vertex shader, as Windows does
+// (device.c's test_validate_vs and test_validate_ps).
+unsafe func validation_message(_ errors: *mut *mut u8, _ message: Bool) {
+    if errors == nil { return }
+    let text = core.string_bytes("Tezhip: the shader is not one Direct3D 8 takes.")
+    let length = if message { text.count } else { 0 }
+    let memory = raw.from_void<u8>(vulkan.c_allocate(UInt(length + 1)))
+    if memory == nil { errors.pointee = nil; return }
+    for i in 0..<length { raw.offset(memory, by: i).pointee = text[i] }
+    raw.offset(memory, by: length).pointee = 0
+    errors.pointee = memory
+}
+public unsafe func free_message8(_ message: *mut u8) { vulkan.c_free(raw.erase(message)) }
+// A vertex shader also fails when it reads a register `declaration` does not load, or names a constant past the caps'
+// MaxVertexShaderConst.
+public unsafe func validate_vertex_shader8(_ tokens: *u32, _ declaration: *u32, _ caps: *d8.D3DCAPS8, _ return_error: i32, _ errors: *mut *mut u8) -> i32 {
+    let count = if tokens == nil { 0 } else { program_tokens(tokens) }
+    var valid = tokens != nil && (tokens.pointee == 0xfffe_0100 || tokens.pointee == 0xfffe_0101) && count != 0
+    if valid && caps != nil && caps.pointee.VertexShaderVersion < tokens.pointee { valid = false }
+    var named: u32 = 0
+    if valid {
+        if let reads = read_registers(tokens, count, &named) {
+            if caps != nil && named > caps.pointee.MaxVertexShaderConst { valid = false }
+            if declaration != nil {
+                var elements: [dx.D3DVERTEXELEMENT9; 65] = [end_element(); 65]
+                var registers: u32 = 0
+                var constants = core.buffer<u32>(capacity: 0)
+                var declared = core.buffer<u32>(capacity: 0)
+                if read_declaration(declaration, &elements, &registers, &constants, &declared) != ok || reads & ~registers != 0 { valid = false }
+            }
+        } else {
+            valid = false
+        }
+    }
+    validation_message(errors, !valid && return_error != 0)
+    return if valid { ok } else { e_fail }
+}
+public unsafe func validate_pixel_shader8(_ tokens: *u32, _ caps: *d8.D3DCAPS8, _ return_error: i32, _ errors: *mut *mut u8) -> i32 {
+    if tokens == nil { return e_fail }
+    var valid = tokens.pointee >= 0xffff_0100 && tokens.pointee <= 0xffff_0104 && program_tokens(tokens) != 0
+    if valid && caps != nil && caps.pointee.PixelShaderVersion < tokens.pointee { valid = false }
+    validation_message(errors, !valid && return_error != 0)
+    return if valid { ok } else { e_fail }
+}

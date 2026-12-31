@@ -1,0 +1,583 @@
+import conversion.target as target
+import core
+import raw
+import sync
+
+// Fences: one fence core a fence, in libtezhip_dxgi so that D3D11's and D3D12's fence
+// objects can point at the same one (shared fences). A core holds the completed value, the GPU signals queued but not
+// yet reached, and the events waiting for values.
+// - A queued signal waits for a device timeline point: the queuing device gives the function that waits for it (its
+//   target.Device.wait_timeline, through a function of its library's) and its context, and the timeline
+//   itself, retained (target.Device.timeline_retained: nil where devices share none), which other devices' submissions wait for on the GPU (submit_after).
+// - Reading the value applies the queued signals whose points are reached, in the order they are found reached.
+// - The waiter thread runs while events wait for values signals have not given yet: it waits, in bounded slices, for
+//   the first queued signal's point, or on the condition variable when only a CPU signal or a later queued one can give
+//   them; it applies what is reached and signals events through the program's function (signal_event).
+// - A device going drains its queued signals first (tezhip_dxgi_fence_drain): its timeline is idle then, and its
+//   wait function is not called again.
+// - On Metal a core may own a shared event (GPU-only waits), which holds its value instead: devices on
+//   Metal signal it in their submissions and wait for it on the GPU, never on the CPU; the core then records the
+//   highest value a submitted GPU signal gives (`submitted`), which D3D12's held queues wait for. Devices on host Vulkan
+//   use it as any core, their queued signals setting it.
+// Every core's state is guarded by one process-wide lock (fences are few, their operations rare).
+
+typealias TimelineWait = unsafe (*mut Void, u64, u64) -> u32
+
+struct QueuedSignal {
+    let wait: TimelineWait
+    let context: *mut Void
+    let timeline: *mut Void
+    let point: u64
+    let value: u64
+}
+
+struct Notify {
+    let value: u64
+    let event: *mut Void
+}
+
+struct FenceCore {
+    let refs: sync.Atomic<u32>
+    let value: sync.Atomic<u64>
+    var queued: core.Buffer<QueuedSignal>
+    var notifies: core.Buffer<Notify>
+    // The core's shared event (retained), nil for none; and the highest value a submitted GPU signal of it gives.
+    let event: *mut Void
+    let submitted: sync.Atomic<u64>
+}
+
+// The core's value: its event's, or its own.
+unsafe func load(_ fence: *mut FenceCore) -> u64 {
+    if fence.pointee.event != nil { return tezhip_mtl_host_fence_event_value(fence.pointee.event) }
+    return fence.pointee.value.load(ordering: .acquiring)
+}
+unsafe func store(_ fence: *mut FenceCore, _ value: u64) {
+    if fence.pointee.event != nil { tezhip_mtl_host_fence_event_set(fence.pointee.event, value) }
+    else { fence.pointee.value.store(value, ordering: .releasing) }
+}
+
+struct FenceState {
+    var cores: core.Buffer<*mut FenceCore>
+    var waiter: Optional<Thread<u32>>
+    var running: Bool = false
+    // The contexts threads wait on outside the lock (once each a waiting thread), which a drain of one waits out.
+    var waiting: core.Buffer<*mut Void>
+}
+
+// A thread starts and ends waiting on `context` outside the lock. Call with the lock held.
+func begin_waiting(_ state: inout FenceState, _ context: *mut Void) -> Bool {
+    return if case .ok(_) = state.waiting.try_append(context) { true } else { false }
+}
+func end_waiting(_ state: inout FenceState, _ context: *mut Void) {
+    for k in 0..<state.waiting.count() {
+        if state.waiting.span()[k] == context {
+            let last = state.waiting.count() - 1
+            if k != last { let moved = state.waiting.span()[last]; state.waiting.mutable_span()[k] = moved }
+            let _ = state.waiting.pop()
+            return
+        }
+    }
+}
+func waited_on(_ state: borrowing FenceState, _ context: *mut Void) -> Bool {
+    for c in state.waiting.span() { if c == context { return true } }
+    return false
+}
+
+struct Fences {
+    let state: Mutex<FenceState>
+    let changed: sync.Condvar
+}
+
+struct WaiterStart {}
+unsafe extension WaiterStart: Send {}
+
+let slice_nanoseconds: u64 = 2_000_000
+let slice_signed: i64 = 2_000_000
+
+static let fences_pointer: sync.Atomic<UInt> = zeroed
+
+// The process-wide state, made on first use; nil without memory.
+unsafe func fences() -> *mut Fences {
+    var bits = fences_pointer.load(ordering: .acquiring)
+    if bits != 0 { return raw.read_copy<*mut Fences>(raw.cast_const<UInt, *mut Fences>(raw.as_const(&bits))) }
+    guard let cores = core.try_buffer<*mut FenceCore>(capacity: 8, allocator: core.system_allocator()),
+        let waiting = core.try_buffer<*mut Void>(capacity: 4, allocator: core.system_allocator()),
+        case .ok(let mutex) = core.try_mutex(FenceState(cores: consume cores, waiter: .none, waiting: consume waiting),
+            allocator: core.system_allocator())
+        else { return nil }
+    guard let made = raw.allocate<Fences>(count: 1, allocator: raw.system_allocator()) else { return nil }
+    raw.initialize(made, to: Fences(state: consume mutex, changed: sync.condvar()))
+    let address = UInt(raw.distance(raw.as_const(raw.cast<Fences, u8>(made)), from: nil))
+    if case .err(let other) = fences_pointer.compare_exchange(expected: 0, desired: address, ordering: .acquiring_and_releasing,
+        failure_ordering: .acquiring) {
+        // Another thread made it first; this one is left (made once a process, rarely twice).
+        var found = other
+        return raw.read_copy<*mut Fences>(raw.cast_const<UInt, *mut Fences>(raw.as_const(&found)))
+    }
+    return made
+}
+
+unsafe func core_of(_ fence: *mut Void) -> *mut FenceCore { return raw.cast<Void, FenceCore>(fence) }
+
+// Applies `fence`'s queued signals whose points are reached (waiting up to `timeout` nanoseconds for none), and gathers
+// the events whose values the fence then has into `ready`. Call with the lock held.
+unsafe func resolve(_ fence: *mut FenceCore, _ ready: inout core.Buffer<*mut Void>) {
+    var k = 0
+    while k < fence.pointee.queued.count() {
+        let entry = fence.pointee.queued.span()[k]
+        if entry.wait(entry.context, entry.point, 0) == 0 {
+            k += 1
+            continue
+        }
+        store(fence, entry.value)
+        if entry.timeline != nil { target.release_shared(entry.timeline) }
+        remove_queued(fence, k)
+    }
+    gather_reached(fence, &ready)
+}
+
+// Removes queued signal `k`, keeping the others' order.
+unsafe func remove_queued(_ fence: *mut FenceCore, _ k: Int) {
+    let count = fence.pointee.queued.count()
+    var i = k
+    while i + 1 < count {
+        let next = fence.pointee.queued.span()[i + 1]
+        fence.pointee.queued.mutable_span()[i] = next
+        i += 1
+    }
+    let _ = fence.pointee.queued.pop()
+}
+
+// Moves the events whose values `fence` has into `ready`. Call with the lock held.
+unsafe func gather_reached(_ fence: *mut FenceCore, _ ready: inout core.Buffer<*mut Void>) {
+    let value = load(fence)
+    var k = 0
+    while k < fence.pointee.notifies.count() {
+        let n = fence.pointee.notifies.span()[k]
+        if n.value > value {
+            k += 1
+            continue
+        }
+        if case .err(_) = ready.try_append(n.event) { k += 1; continue }
+        let last = fence.pointee.notifies.count() - 1
+        if k != last { let moved = fence.pointee.notifies.span()[last]; fence.pointee.notifies.mutable_span()[k] = moved }
+        let _ = fence.pointee.notifies.pop()
+    }
+}
+
+unsafe func signal_all(_ ready: borrowing core.Buffer<*mut Void>) { for event in ready.span() { signal_event(event) } }
+
+// The first queued signal of `fence` that gives it `value` or more; -1 for none.
+unsafe func reaching(_ fence: *mut FenceCore, _ value: u64) -> Int {
+    for k in 0..<fence.pointee.queued.count() { if fence.pointee.queued.span()[k].value >= value { return k } }
+    return -1
+}
+
+// A new core of `initial`, referenced once; nil without memory.
+@export("C", name: "tezhip_dxgi_fence_create")
+unsafe func fence_create(_ initial: u64) -> *mut Void { return make_core(initial, nil) }
+
+// A new core over shared event `event` (retained, which the core takes over; tezhip_mtl_host_fence_event), its value the
+// event's; nil without memory (the event released).
+@export("C", name: "tezhip_dxgi_fence_create_event")
+unsafe func fence_create_event(_ event: *mut Void) -> *mut Void {
+    let made = make_core(tezhip_mtl_host_fence_event_value(event), event)
+    if made == nil { target.release_shared(event) }
+    return made
+}
+
+unsafe func make_core(_ initial: u64, _ event: *mut Void) -> *mut Void {
+    let all = fences()
+    if all == nil { return nil }
+    guard let queued = core.try_buffer<QueuedSignal>(capacity: 0, allocator: core.system_allocator()),
+        let notifies = core.try_buffer<Notify>(capacity: 0, allocator: core.system_allocator()),
+        let made = raw.allocate<FenceCore>(count: 1, allocator: raw.system_allocator()) else { return nil }
+    raw.initialize(made, to: FenceCore(refs: sync.atomic(u32(1)), value: sync.atomic(initial), queued: consume queued, notifies: consume notifies,
+        event: event, submitted: sync.atomic(initial)))
+    let held = core.lock_mutex(all.pointee.state)
+    if case .err(_) = held.pointee.cores.try_append(made) {
+        drop(held)
+        raw.destroy(made)
+        raw.deallocate(made, count: 1, allocator: raw.system_allocator())
+        return nil
+    }
+    return raw.erase(made)
+}
+
+@export("C", name: "tezhip_dxgi_fence_retain")
+unsafe func fence_retain(_ fence: *mut Void) { let _ = core_of(fence).pointee.refs.fetch_add(1, ordering: .relaxed) }
+
+// The last reference gone: the core leaves the list, its queued signals' timelines are released, and its events are
+// dropped unsignaled (as a fence's are once it is destroyed).
+@export("C", name: "tezhip_dxgi_fence_release")
+unsafe func fence_release(_ fence: *mut Void) {
+    let made = core_of(fence)
+    if made.pointee.refs.fetch_subtract(1, ordering: .acquiring_and_releasing) != 1 { return }
+    let all = fences()
+    let held = core.lock_mutex(all.pointee.state)
+    var k = 0
+    while k < held.pointee.cores.count() {
+        if held.pointee.cores.span()[k] == made {
+            let last = held.pointee.cores.count() - 1
+            if k != last { let moved = held.pointee.cores.span()[last]; held.pointee.cores.mutable_span()[k] = moved }
+            let _ = held.pointee.cores.pop()
+            break
+        }
+        k += 1
+    }
+    for entry in made.pointee.queued.span() { if entry.timeline != nil { target.release_shared(entry.timeline) } }
+    drop(held)
+    if made.pointee.event != nil { target.release_shared(made.pointee.event) }
+    raw.destroy(made)
+    raw.deallocate(made, count: 1, allocator: raw.system_allocator())
+}
+
+// The completed value, the queued signals reached applied first.
+@export("C", name: "tezhip_dxgi_fence_value")
+unsafe func fence_value(_ fence: *mut Void) -> u64 {
+    let made = core_of(fence)
+    let all = fences()
+    guard var ready = core.try_buffer<*mut Void>(capacity: 0, allocator: core.system_allocator()) else {
+        return load(made)
+    }
+    let held = core.lock_mutex(all.pointee.state)
+    if made.pointee.queued.count() != 0 { resolve(made, &ready) }
+    let value = load(made)
+    drop(held)
+    signal_all(ready)
+    return value
+}
+
+// A CPU signal: the value is `value` from now (ID3D12Fence::Signal; a signal queued on a timeline whose point is
+// reached).
+@export("C", name: "tezhip_dxgi_fence_set")
+unsafe func fence_set(_ fence: *mut Void, _ value: u64) {
+    let made = core_of(fence)
+    let all = fences()
+    guard var ready = core.try_buffer<*mut Void>(capacity: 0, allocator: core.system_allocator()) else {
+        store(made, value)
+        return
+    }
+    let held = core.lock_mutex(all.pointee.state)
+    store(made, value)
+    record_submitted(made, value)
+    gather_reached(made, &ready)
+    drop(held)
+    all.pointee.changed.notify_all()
+    signal_all(ready)
+}
+
+// A GPU signal: the value is `value` once `wait(context, point, …)` finds the queuing device's timeline at `point`
+// (`timeline`, retained for the core, or nil where devices share none). 0, or 1 without memory.
+@export("C", name: "tezhip_dxgi_fence_queue")
+unsafe func fence_queue(_ fence: *mut Void, _ wait: TimelineWait, _ context: *mut Void, _ timeline: *mut Void, _ point: u64, _ value: u64) -> u32 {
+    let made = core_of(fence)
+    let all = fences()
+    let held = core.lock_mutex(all.pointee.state)
+    if case .err(_) = made.pointee.queued.try_append(QueuedSignal(wait: wait, context: context, timeline: timeline, point: point, value: value)) {
+        return 1
+    }
+    // A core with an event applies queued signals to it as they are reached, which GPU waits on the event need.
+    if made.pointee.event != nil && !start_waiter(&held.pointee) {
+        let _ = made.pointee.queued.pop()
+        return 1
+    }
+    drop(held)
+    all.pointee.changed.notify_all()
+    return 0
+}
+
+// How work that `context`'s device submits next runs after the fence has `value`: 0, it has it or a signal that
+// device queued gives it (its work is ordered); 1, wait for timeline `*timeline` (retained for the caller) to reach
+// `*point` (another device's queued signal, where devices share their timelines); 2, nothing gives it yet.
+@export("C", name: "tezhip_dxgi_fence_order")
+unsafe func fence_order(_ fence: *mut Void, _ value: u64, _ context: *mut Void, _ timeline: *mut *mut Void, _ point: *mut u64) -> u32 {
+    let made = core_of(fence)
+    let all = fences()
+    guard var ready = core.try_buffer<*mut Void>(capacity: 0, allocator: core.system_allocator()) else { return 2 }
+    let held = core.lock_mutex(all.pointee.state)
+    if made.pointee.queued.count() != 0 { resolve(made, &ready) }
+    var answer: u32 = 2
+    if load(made) >= value {
+        answer = 0
+    } else {
+        let k = reaching(made, value)
+        if k >= 0 {
+            let entry = made.pointee.queued.span()[k]
+            if entry.context == context {
+                answer = 0
+            } else if entry.timeline != nil {
+                target.retain_shared(entry.timeline)
+                timeline.pointee = entry.timeline
+                point.pointee = entry.point
+                answer = 1
+            }
+        }
+    }
+    drop(held)
+    signal_all(ready)
+    return answer
+}
+
+// Waits, on the CPU, until the fence has `value` (`queued` 0) or a queued signal will give it (`queued` 1); 1 when it
+// does, 0 after `timeout` nanoseconds (u64's most for no limit).
+@export("C", name: "tezhip_dxgi_fence_wait")
+unsafe func fence_wait(_ fence: *mut Void, _ value: u64, _ queued: u32, _ timeout: u64) -> u32 {
+    let made = core_of(fence)
+    let all = fences()
+    guard var ready = core.try_buffer<*mut Void>(capacity: 0, allocator: core.system_allocator()) else { return 0 }
+    var waited: u64 = 0
+    while true {
+        let held = core.lock_mutex(all.pointee.state)
+        if made.pointee.queued.count() != 0 { resolve(made, &ready) }
+        if load(made) >= value {
+            drop(held)
+            signal_all(ready)
+            return 1
+        }
+        let k = reaching(made, value)
+        if k >= 0 && queued != 0 {
+            drop(held)
+            signal_all(ready)
+            return 1
+        }
+        if waited >= timeout {
+            drop(held)
+            signal_all(ready)
+            return 0
+        }
+        if k < 0 && made.pointee.event != nil {
+            // GPU signals reach the event directly: wait on it a slice, outside the lock.
+            drop(held)
+            signal_all(ready)
+            ready.truncate(count: 0)
+            let _ = tezhip_mtl_host_fence_event_wait(made.pointee.event, value, slice_nanoseconds)
+        } else if k >= 0 && begin_waiting(&held.pointee, made.pointee.queued.span()[k].context) {
+            let entry = made.pointee.queued.span()[k]
+            drop(held)
+            signal_all(ready)
+            ready.truncate(count: 0)
+            let _ = entry.wait(entry.context, entry.point, slice_nanoseconds)
+            let again = core.lock_mutex(all.pointee.state)
+            end_waiting(&again.pointee, entry.context)
+            drop(again)
+            all.pointee.changed.notify_all()
+        } else {
+            let (next, _) = all.pointee.changed.wait_timeout(consume held, all.pointee.state, nanoseconds: slice_signed)
+            drop(next)
+            signal_all(ready)
+            ready.truncate(count: 0)
+        }
+        waited = waited &+ slice_nanoseconds
+    }
+}
+
+// `event` signaled once the fence has `value`: at once when it has it, else by the waiter thread. 0, or 1 when the
+// waiter cannot start or without memory.
+@export("C", name: "tezhip_dxgi_fence_notify")
+unsafe func fence_notify(_ fence: *mut Void, _ value: u64, _ event: *mut Void) -> u32 {
+    let made = core_of(fence)
+    let all = fences()
+    guard var ready = core.try_buffer<*mut Void>(capacity: 0, allocator: core.system_allocator()) else { return 1 }
+    let held = core.lock_mutex(all.pointee.state)
+    if made.pointee.queued.count() != 0 { resolve(made, &ready) }
+    if load(made) >= value {
+        drop(held)
+        signal_all(ready)
+        signal_event(event)
+        return 0
+    }
+    if case .err(_) = made.pointee.notifies.try_append(Notify(value: value, event: event)) { return 1 }
+    if !start_waiter(&held.pointee) {
+        let _ = made.pointee.notifies.pop()
+        return 1
+    }
+    drop(held)
+    all.pointee.changed.notify_all()
+    signal_all(ready)
+    return 0
+}
+
+// A device going: each signal it queued applied once its timeline reaches it (the device is idle, so at once), and
+// none of its waits called after this returns.
+@export("C", name: "tezhip_dxgi_fence_drain")
+unsafe func fence_drain(_ context: *mut Void) {
+    let all = fences()
+    if all == nil { return }
+    guard var ready = core.try_buffer<*mut Void>(capacity: 0, allocator: core.system_allocator()) else { return }
+    // Threads waiting on this context outside the lock leave it first; its signals go in the same hold, so none takes
+    // them after.
+    while true {
+        let busy = core.lock_mutex(all.pointee.state)
+        if !waited_on(busy.pointee, context) {
+            drain_held(&busy.pointee, context, &ready)
+            drop(busy)
+            break
+        }
+        let (next, _) = all.pointee.changed.wait_timeout(consume busy, all.pointee.state, nanoseconds: slice_signed)
+        drop(next)
+    }
+    all.pointee.changed.notify_all()
+    signal_all(ready)
+}
+
+unsafe func drain_held(_ state: inout FenceState, _ context: *mut Void, _ ready: inout core.Buffer<*mut Void>) {
+    for c in 0..<state.cores.count() {
+        let made = state.cores.span()[c]
+        var k = 0
+        while k < made.pointee.queued.count() {
+            let entry = made.pointee.queued.span()[k]
+            if entry.context != context {
+                k += 1
+                continue
+            }
+            // Bounded: a lost device's timeline may never reach its point; its value is then given as reached.
+            var slices = 0
+            while entry.wait(entry.context, entry.point, slice_nanoseconds) == 0 && slices < 500 { slices += 1 }
+            store(made, entry.value)
+            if entry.timeline != nil { target.release_shared(entry.timeline) }
+            remove_queued(made, k)
+        }
+        gather_reached(made, &ready)
+    }
+}
+
+// The waiter: while any event waits, applies reached signals and signals the events they give.
+func fence_waiter(_ start: WaiterStart) -> u32 {
+    unsafe {
+        let all = fences()
+        guard var ready = core.try_buffer<*mut Void>(capacity: 4, allocator: core.system_allocator()) else {
+            let held = core.lock_mutex(all.pointee.state)
+            held.pointee.running = false
+            return 1
+        }
+        while true {
+            let held = core.lock_mutex(all.pointee.state)
+            var waiting = false
+            var next_wait: TimelineWait = no_wait
+            var next_context: *mut Void = nil
+            var next_point: u64 = 0
+            var next_event: *mut Void = nil
+            var next_value: u64 = 0
+            for c in 0..<held.pointee.cores.count() {
+                let made = held.pointee.cores.span()[c]
+                let applies = made.pointee.event != nil && made.pointee.queued.count() != 0
+                if made.pointee.notifies.count() == 0 && !applies { continue }
+                resolve(made, &ready)
+                if made.pointee.notifies.count() == 0 && !(made.pointee.event != nil && made.pointee.queued.count() != 0) { continue }
+                waiting = true
+                if next_context == nil && made.pointee.queued.count() != 0 {
+                    let entry = made.pointee.queued.span()[0]
+                    next_wait = entry.wait
+                    next_context = entry.context
+                    next_point = entry.point
+                } else if next_event == nil && made.pointee.event != nil {
+                    // GPU signals reach the event directly: the lowest value an event waits for.
+                    next_event = made.pointee.event
+                    next_value = made.pointee.notifies.span()[0].value
+                    for n in made.pointee.notifies.span() { next_value = core.min(next_value, n.value) }
+                }
+            }
+            if !waiting && ready.count() == 0 {
+                held.pointee.running = false
+                return 0
+            }
+            if ready.count() != 0 {
+                drop(held)
+                signal_all(ready)
+                ready.truncate(count: 0)
+                continue
+            }
+            if next_context == nil && next_event != nil {
+                target.retain_shared(next_event)
+                drop(held)
+                let _ = tezhip_mtl_host_fence_event_wait(next_event, next_value, slice_nanoseconds)
+                target.release_shared(next_event)
+            } else if next_context != nil && begin_waiting(&held.pointee, next_context) {
+                drop(held)
+                let _ = next_wait(next_context, next_point, slice_nanoseconds)
+                let again = core.lock_mutex(all.pointee.state)
+                end_waiting(&again.pointee, next_context)
+                drop(again)
+                all.pointee.changed.notify_all()
+            } else {
+                // Only a CPU signal or a later queued one can give these values.
+                let (next, _) = all.pointee.changed.wait_timeout(consume held, all.pointee.state, nanoseconds: slice_signed)
+                drop(next)
+            }
+        }
+    }
+}
+
+unsafe func no_wait(_ context: *mut Void, _ point: u64, _ timeout: u64) -> u32 { return 0 }
+
+// Starts the waiter unless it runs; false when it cannot be started. Call with the lock held.
+unsafe func start_waiter(_ state: inout FenceState) -> Bool {
+    if state.running { return true }
+    switch core.replace(&state.waiter, .none) { case .some(let finished): let _ = core.join(consume finished); case .none: {} }
+    switch core.try_spawn(fence_waiter, WaiterStart()) {
+        case .ok(let thread):
+            state.waiter = .some(consume thread)
+            state.running = true
+            return true
+        case .err(_): return false
+    }
+}
+
+// A submitted GPU signal of `value` (or a CPU one) raises what the core records as submitted. Call with the lock held.
+unsafe func record_submitted(_ fence: *mut FenceCore, _ value: u64) {
+    if fence.pointee.submitted.load(ordering: .relaxed) < value { fence.pointee.submitted.store(value, ordering: .relaxed) }
+}
+
+// The core's shared event, retained for the caller; nil for a core without one.
+@export("C", name: "tezhip_dxgi_fence_event")
+unsafe func fence_event(_ fence: *mut Void) -> *mut Void {
+    let event = core_of(fence).pointee.event
+    if event != nil { target.retain_shared(event) }
+    return event
+}
+
+// A device on Metal submitted a signal of `value` to the core's event: waits on the GPU may now name it.
+@export("C", name: "tezhip_dxgi_fence_submitted")
+unsafe func fence_submitted(_ fence: *mut Void, _ value: u64) {
+    let all = fences()
+    let held = core.lock_mutex(all.pointee.state)
+    record_submitted(core_of(fence), value)
+    drop(held)
+    all.pointee.changed.notify_all()
+}
+
+// Whether the core has `value`, or a signal giving it was submitted (to its event, or queued); waits up to `timeout`
+// nanoseconds for either. 1 when so, 0 after the timeout.
+@export("C", name: "tezhip_dxgi_fence_wait_submitted")
+unsafe func fence_wait_submitted(_ fence: *mut Void, _ value: u64, _ timeout: u64) -> u32 {
+    let made = core_of(fence)
+    let all = fences()
+    guard var ready = core.try_buffer<*mut Void>(capacity: 0, allocator: core.system_allocator()) else { return 0 }
+    var waited: u64 = 0
+    while true {
+        let held = core.lock_mutex(all.pointee.state)
+        if made.pointee.queued.count() != 0 { resolve(made, &ready) }
+        // A signal a device on host Vulkan queued counts once applied (its event set then), as GPU waits name the event.
+        let given = made.pointee.submitted.load(ordering: .relaxed) >= value || load(made) >= value ||
+            (made.pointee.event == nil && reaching(made, value) >= 0)
+        if given || waited >= timeout {
+            drop(held)
+            signal_all(ready)
+            return if given { 1 } else { 0 }
+        }
+        let (next, _) = all.pointee.changed.wait_timeout(consume held, all.pointee.state, nanoseconds: slice_signed)
+        drop(next)
+        signal_all(ready)
+        ready.truncate(count: 0)
+        waited = waited &+ slice_nanoseconds
+    }
+}
+
+@extern("C", name: "tezhip_mtl_host_fence_event_value")
+unsafe func tezhip_mtl_host_fence_event_value(_ event: *mut Void) -> u64
+@extern("C", name: "tezhip_mtl_host_fence_event_set")
+unsafe func tezhip_mtl_host_fence_event_set(_ event: *mut Void, _ value: u64)
+@extern("C", name: "tezhip_mtl_host_fence_event_wait")
+unsafe func tezhip_mtl_host_fence_event_wait(_ event: *mut Void, _ value: u64, _ timeout: u64) -> u32
+

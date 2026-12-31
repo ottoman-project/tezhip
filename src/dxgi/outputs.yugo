@@ -1,0 +1,454 @@
+import conversion.target
+import core
+import dxgi_api as dx
+import raw
+import sync
+
+// Outputs: the monitors the embedder
+// shows, which Tezhip cannot see itself, described through tezhip_dxgi_set_outputs (or libtezhip_d3d11's tezhip_d3d11_set_outputs) and enumerated
+// as each adapter's IDXGIOutputs, in order. The calls DXGI serves only in fullscreen (gamma, display
+// surfaces, frame statistics) answer DXGI_ERROR_INVALID_CALL as DXGI does for a windowed output, under
+// a fullscreen swap chain too (swapchain.yugo), TakeOwnership DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, and WaitForVBlank
+// DXGI_ERROR_UNSUPPORTED (Tezhip has no display timing). An output describes its monitor as it was
+// when enumerated.
+
+const most_outputs: u32 = 16
+const most_modes: u32 = 1024
+const scanline_progressive: u32 = 1
+const scaling_unspecified: u32 = 0
+
+// The formats a swap chain shows, which modes take.
+func mode_format(_ format: u32) -> Bool {
+    return format == dx.DXGI_FORMAT_R8G8B8A8_UNORM || format == dx.DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+        format == dx.DXGI_FORMAT_B8G8R8A8_UNORM || format == dx.DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+        format == dx.DXGI_FORMAT_R10G10B10A2_UNORM || format == dx.DXGI_FORMAT_R16G16B16A16_FLOAT
+}
+
+struct OutputSet {
+    var descs: core.Buffer<dx.DXGI_OUTPUT_DESC>
+    // Every output's modes, sorted by width, height and refresh rate, and where each output's start.
+    var modes: core.Buffer<dx.DXGI_MODE_DESC>
+    var starts: core.Buffer<u32>
+}
+
+let output_lock: sync.Atomic<u32> = sync.atomic(u32(0))
+// The set, replaced whole; nil for none.
+var output_set: *mut OutputSet = nil
+
+func lock_outputs() {
+    while true {
+        switch output_lock.compare_exchange_weak(expected: 0, desired: 1, ordering: .acquiring_and_releasing, failure_ordering: .relaxed) {
+            case .ok(_): return
+            case .err(_): sync.spin_loop_hint()
+        }
+    }
+}
+func unlock_outputs() { output_lock.store(0, ordering: .releasing) }
+
+// Whether mode `a` sorts before `b`: by width, height, then refresh rate.
+func mode_before(_ a: dx.DXGI_MODE_DESC, _ b: dx.DXGI_MODE_DESC) -> Bool {
+    if a.Width != b.Width { return a.Width < b.Width }
+    if a.Height != b.Height { return a.Height < b.Height }
+    return u64(a.RefreshRate.Numerator) * u64(b.RefreshRate.Denominator) < u64(b.RefreshRate.Numerator) * u64(a.RefreshRate.Denominator)
+}
+
+func valid_mode(_ m: dx.DXGI_MODE_DESC) -> Bool {
+    return m.Width != 0 && m.Height != 0 && m.RefreshRate.Numerator != 0 && m.RefreshRate.Denominator != 0 && mode_format(m.Format) &&
+        m.ScanlineOrdering <= 3 && m.Scaling <= 2
+}
+
+func valid_desc(_ d: dx.DXGI_OUTPUT_DESC) -> Bool {
+    var terminated = false
+    for k in 0..<32 { if d.DeviceName[k] == 0 { terminated = true } }
+    let r = d.DesktopCoordinates
+    return terminated && r.right > r.left && r.bottom > r.top && d.Rotation >= 1 && d.Rotation <= 4
+}
+
+// tezhip_dxgi_set_outputs: the whole set replaced by a copy of `count` outputs (at most 16, each
+// with at most 1,024 modes); E_INVALIDARG for anything else, with nothing changed.
+@export("C", name: "tezhip_dxgi_set_outputs")
+unsafe func set_outputs(_ outputs: *dx.TEZHIP_D3D11_OUTPUT, _ count: u32) -> i32 {
+    if count > most_outputs || (count != 0 && outputs == nil) { return dx.E_INVALIDARG }
+    for i in 0..<Int(count) {
+        let o = raw.offset_const(outputs, by: i).pointee
+        if !valid_desc(o.Desc) || o.ModeCount > most_modes || (o.ModeCount != 0 && o.pModes == nil) { return dx.E_INVALIDARG }
+        for m in 0..<Int(o.ModeCount) { if !valid_mode(raw.offset_const(o.pModes, by: m).pointee) { return dx.E_INVALIDARG } }
+    }
+    var next: *mut OutputSet = nil
+    if count != 0 {
+        next = target.box(OutputSet(descs: core.buffer<dx.DXGI_OUTPUT_DESC>(capacity: 0), modes: core.buffer<dx.DXGI_MODE_DESC>(capacity: 0),
+            starts: core.buffer<u32>(capacity: 0)))
+        if next == nil { return dx.E_OUTOFMEMORY }
+        for i in 0..<Int(count) {
+            let o = raw.offset_const(outputs, by: i).pointee
+            let start = next.pointee.modes.count()
+            if case .err(_) = next.pointee.descs.try_append(o.Desc) { target.drop_box(next); return dx.E_OUTOFMEMORY }
+            if case .err(_) = next.pointee.starts.try_append(u32(start)) { target.drop_box(next); return dx.E_OUTOFMEMORY }
+            for m in 0..<Int(o.ModeCount) {
+                // Inserted in order.
+                let mode = raw.offset_const(o.pModes, by: m).pointee
+                if case .err(_) = next.pointee.modes.try_append(mode) { target.drop_box(next); return dx.E_OUTOFMEMORY }
+                var at = next.pointee.modes.count() - 1
+                while at > start && mode_before(mode, next.pointee.modes.span()[at - 1]) {
+                    next.pointee.modes.mutable_span()[at] = next.pointee.modes.span()[at - 1]
+                    at -= 1
+                }
+                next.pointee.modes.mutable_span()[at] = mode
+            }
+        }
+    }
+    lock_outputs()
+    let previous = output_set
+    output_set = next
+    unlock_outputs()
+    target.drop_box(previous)
+    return 0
+}
+
+// Outputs for Tezhip's other Direct3D libraries (libtezhip_d3d9), whose adapters show the
+// embedder's monitors without IDXGIOutput: output `index`'s desktop rectangle and monitor handle, or
+// DXGI_ERROR_NOT_FOUND past the last output (none when the embedder described none).
+@export("C", name: "tezhip_dxgi_output_info")
+unsafe func output_info(_ index: u32, _ desktop: *mut dx.RECT, _ monitor: *mut *mut dx.HMONITOR__) -> i32 {
+    lock_outputs()
+    let set = output_set
+    if set == nil || Int(index) >= set.pointee.descs.count() {
+        unlock_outputs()
+        return dx.DXGI_ERROR_NOT_FOUND
+    }
+    let desc = set.pointee.descs.span()[Int(index)]
+    unlock_outputs()
+    if desktop != nil { desktop.pointee = desc.DesktopCoordinates }
+    if monitor != nil { monitor.pointee = desc.Monitor }
+    return 0
+}
+
+// Output `index`'s modes in DXGI format `format` with unspecified scaling (scaled modes repeat a size),
+// sorted by width, height and refresh rate: `count` of them into `modes`, or with no `modes`, how many
+// there are. DXGI_ERROR_NOT_FOUND past the last output.
+@export("C", name: "tezhip_dxgi_output_modes")
+unsafe func output_modes_of(_ index: u32, _ format: u32, _ count: *mut u32, _ modes: *mut dx.DXGI_MODE_DESC) -> i32 {
+    if count == nil { return dx.E_INVALIDARG }
+    lock_outputs()
+    let set = output_set
+    if set == nil || Int(index) >= set.pointee.descs.count() {
+        unlock_outputs()
+        return dx.DXGI_ERROR_NOT_FOUND
+    }
+    let start = Int(set.pointee.starts.span()[Int(index)])
+    let end = if Int(index) + 1 < set.pointee.starts.count() { Int(set.pointee.starts.span()[Int(index) + 1]) } else { set.pointee.modes.count() }
+    var found: u32 = 0
+    for k in start..<end {
+        let mode = set.pointee.modes.span()[k]
+        if mode.Format != format || mode.Scaling != scaling_unspecified { continue }
+        if modes != nil {
+            if found == count.pointee { break }
+            raw.offset(modes, by: Int(found)).pointee = mode
+        }
+        found += 1
+    }
+    unlock_outputs()
+    count.pointee = found
+    return 0
+}
+
+@repr(ordered) struct OutputObject {
+    let interface: dx.IDXGIOutput
+    let refs: sync.Atomic<u32>
+    // Its adapter, which it holds.
+    let adapter: *mut dx.IDXGIAdapter4
+    let desc: dx.DXGI_OUTPUT_DESC
+    var modes: core.Buffer<dx.DXGI_MODE_DESC>
+    var private_data: *mut PrivateData
+
+    deinit {
+        unsafe {
+            drop_private(self.private_data)
+            let _ = adapter_release(self.adapter)
+        }
+    }
+}
+
+unsafe func output_object(_ interface: *mut dx.IDXGIOutput) -> *mut OutputObject { return raw.cast<dx.IDXGIOutput, OutputObject>(interface) }
+
+// The output on `monitor`; the first when none is, or none is named.
+unsafe func output_of(_ monitor: *mut dx.HMONITOR__) -> u32 {
+    if monitor == nil { return 0 }
+    native_outputs()
+    var index: u32 = 0
+    lock_outputs()
+    let set = output_set
+    if set != nil {
+        for k in 0..<set.pointee.descs.count() { if set.pointee.descs.span()[k].Monitor == monitor { index = u32(k) } }
+    }
+    unlock_outputs()
+    return index
+}
+
+// Output `index` of the set for `adapter`, made now; DXGI_ERROR_NOT_FOUND past the last.
+unsafe func enumerate_output(_ adapter: *mut dx.IDXGIAdapter4, _ index: u32, _ output: *mut *mut dx.IDXGIOutput) -> i32 {
+    if index == 0 { native_outputs() }
+    lock_outputs()
+    let set = output_set
+    if set == nil || Int(index) >= set.pointee.descs.count() {
+        unlock_outputs()
+        return dx.DXGI_ERROR_NOT_FOUND
+    }
+    let desc = set.pointee.descs.span()[Int(index)]
+    let start = Int(set.pointee.starts.span()[Int(index)])
+    let end = if Int(index) + 1 < set.pointee.starts.count() { Int(set.pointee.starts.span()[Int(index) + 1]) } else { set.pointee.modes.count() }
+    var modes = core.buffer<dx.DXGI_MODE_DESC>(capacity: 0)
+    var failed = false
+    for k in start..<end {
+        if case .err(_) = modes.try_append(set.pointee.modes.span()[k]) { failed = true }
+    }
+    unlock_outputs()
+    if failed { return dx.E_OUTOFMEMORY }
+    let _ = adapter_retain(adapter)
+    let object = target.box_object(OutputObject(interface: dx.IDXGIOutput(lpVtbl: raw.cast_const<dx.IDXGIOutput6Vtbl, dx.IDXGIOutputVtbl>(&output_methods)), refs: sync.atomic(u32(1)), adapter: adapter,
+        desc: desc, modes: consume modes, private_data: nil))
+    if object == nil {
+        let _ = adapter_release(adapter)
+        return dx.E_OUTOFMEMORY
+    }
+    output.pointee = raw.cast<OutputObject, dx.IDXGIOutput>(object)
+    return 0
+}
+
+const output_iid = dx.GUID(Data1: 0xae02eedb, Data2: 0xc735, Data3: 0x4690, Data4: [0x8d, 0x52, 0x5a, 0x8d, 0xc2, 0x02, 0x13, 0xaa])
+// IDXGIOutput1 to IDXGIOutput6, which every output answers.
+const output_iids: [dx.GUID; 6] = [
+    dx.GUID(Data1: 0x00cddea8, Data2: 0x939b, Data3: 0x4b83, Data4: [0xa3, 0x40, 0xa6, 0x85, 0x22, 0x66, 0x66, 0xcc]),
+    dx.GUID(Data1: 0x595e39d1, Data2: 0x2724, Data3: 0x4663, Data4: [0x99, 0xb1, 0xda, 0x96, 0x9d, 0xe2, 0x83, 0x64]),
+    dx.GUID(Data1: 0x8a6bb301, Data2: 0x7e7e, Data3: 0x41f4, Data4: [0xa8, 0xe0, 0x5b, 0x32, 0xf7, 0xf9, 0x9b, 0x18]),
+    dx.GUID(Data1: 0xdc7dca35, Data2: 0x2196, Data3: 0x414d, Data4: [0x9f, 0x53, 0x61, 0x78, 0x84, 0x03, 0x2a, 0x60]),
+    dx.GUID(Data1: 0x80a07424, Data2: 0xab52, Data3: 0x42eb, Data4: [0x83, 0x3c, 0x0c, 0x42, 0xfd, 0x28, 0x2d, 0x98]),
+    dx.GUID(Data1: 0x068346e8, Data2: 0xaaec, Data3: 0x4b84, Data4: [0xad, 0xd7, 0x13, 0x7f, 0x51, 0x3f, 0x77, 0xa1])]
+
+unsafe func output_query<I>(_ object: *mut I, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    let interface = raw.cast<I, dx.IDXGIOutput>(object)
+    if output == nil { return dx.E_POINTER }
+    output.pointee = nil
+    if id == nil { return dx.E_INVALIDARG }
+    let guid = id.pointee
+    var known = same_iid(guid, output_iid) || same_iid(guid, dxgi_object_iid) || same_iid(guid, unknown_iid)
+    for k in 0..<6 { if same_iid(guid, output_iids[k]) { known = true } }
+    if !known { return dx.E_NOINTERFACE }
+    let _ = output_add_ref(interface)
+    output.pointee = raw.erase(interface)
+    return 0
+}
+unsafe func output_add_ref<I>(_ this: *mut I) -> u32 { return output_object(raw.cast<I, dx.IDXGIOutput>(this)).pointee.refs.fetch_add(1, ordering: .relaxed) + 1 }
+unsafe func output_release<I>(_ this: *mut I) -> u32 {
+    let interface = raw.cast<I, dx.IDXGIOutput>(this)
+    let object = output_object(interface)
+    let count = object.pointee.refs.fetch_subtract(1, ordering: .acquiring_and_releasing) - 1
+    if count == 0 { target.drop_object(object) }
+    return count
+}
+unsafe func output_get_private<I>(_ this: *mut I, _ id: *dx.GUID, _ size: *mut u32, _ data: *mut Void) -> i32 {
+    return get_private_data(&output_object(raw.cast<I, dx.IDXGIOutput>(this)).pointee.private_data, id, size, data)
+}
+unsafe func output_set_private<I>(_ this: *mut I, _ id: *dx.GUID, _ size: u32, _ data: *Void) -> i32 {
+    return set_private_data(&output_object(raw.cast<I, dx.IDXGIOutput>(this)).pointee.private_data, id, size, data)
+}
+unsafe func output_set_private_interface<I>(_ this: *mut I, _ id: *dx.GUID, _ value: *dx.IUnknown) -> i32 {
+    return set_private_interface_data(&output_object(raw.cast<I, dx.IDXGIOutput>(this)).pointee.private_data, id, value)
+}
+unsafe func output_parent<I>(_ object: *mut I, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    let interface = raw.cast<I, dx.IDXGIOutput>(object)
+    let adapter = output_object(interface).pointee.adapter
+    return adapter.pointee.lpVtbl.pointee.QueryInterface(adapter, id, output)
+}
+unsafe func output_desc<I>(_ object: *mut I, _ output: *mut dx.DXGI_OUTPUT_DESC) -> i32 {
+    let interface = raw.cast<I, dx.IDXGIOutput>(object)
+    if output == nil { return dx.E_INVALIDARG }
+    output.pointee = output_object(interface).pointee.desc
+    return 0
+}
+
+// Whether `flags` (DXGI_ENUM_MODES_*) list mode `m`: interlaced and scaled modes only when asked for.
+func listed(_ m: dx.DXGI_MODE_DESC, _ flags: u32) -> Bool {
+    let interlaced = m.ScanlineOrdering != 0 && m.ScanlineOrdering != scanline_progressive
+    if interlaced && flags & dx.DXGI_ENUM_MODES_INTERLACED == 0 { return false }
+    if m.Scaling != scaling_unspecified && flags & dx.DXGI_ENUM_MODES_SCALING == 0 { return false }
+    return true
+}
+
+// GetDisplayModeList: the output's modes of `format` that `flags` list, in order; their count
+// without `output`, or DXGI_ERROR_MORE_DATA when more than `count` holds.
+unsafe func output_modes<I>(_ object: *mut I, _ format: u32, _ flags: u32, _ count: *mut u32, _ output: *mut dx.DXGI_MODE_DESC) -> i32 {
+    let interface = raw.cast<I, dx.IDXGIOutput>(object)
+    if count == nil { return dx.DXGI_ERROR_INVALID_CALL }
+    let modes = output_object(interface).pointee.modes.span()
+    let total = output_object(interface).pointee.modes.count()
+    var found: u32 = 0
+    for k in 0..<total {
+        let m = modes[k]
+        if m.Format != format || !listed(m, flags) { continue }
+        if output != nil {
+            if found >= count.pointee { return more_data }
+            raw.offset(output, by: Int(found)).pointee = m
+        }
+        found += 1
+    }
+    count.pointee = found
+    return 0
+}
+
+func distance(_ a: u32, _ b: u32) -> u64 { return if a > b { u64(a - b) } else { u64(b - a) } }
+
+// FindClosestMatchingMode: the output's mode nearest `wanted`: of its format (any with a device
+// when unknown), its size when given, then its refresh rate when given, then its scanline
+// ordering and scaling.
+unsafe func output_closest<I>(_ object: *mut I, _ wanted: *dx.DXGI_MODE_DESC, _ output: *mut dx.DXGI_MODE_DESC,
+    _ device: *mut dx.IUnknown) -> i32 {
+    let interface = raw.cast<I, dx.IDXGIOutput>(object)
+    if wanted == nil || output == nil { return dx.DXGI_ERROR_INVALID_CALL }
+    let w = wanted.pointee
+    if (w.Width == 0) != (w.Height == 0) { return dx.DXGI_ERROR_INVALID_CALL }
+    if (w.RefreshRate.Numerator == 0) != (w.RefreshRate.Denominator == 0) { return dx.DXGI_ERROR_INVALID_CALL }
+    if w.Format == dx.DXGI_FORMAT_UNKNOWN && device == nil { return dx.DXGI_ERROR_INVALID_CALL }
+    let modes = output_object(interface).pointee.modes.span()
+    let total = output_object(interface).pointee.modes.count()
+    var best = -1
+    var best_score: [u64; 4] = [u64.max_value; 4]
+    for k in 0..<total {
+        let m = modes[k]
+        if w.Format != dx.DXGI_FORMAT_UNKNOWN && m.Format != w.Format { continue }
+        let size = if w.Width == 0 { u64(0) } else { distance(m.Width, w.Width) + distance(m.Height, w.Height) }
+        // Refresh rates compared in millihertz.
+        let rate = if w.RefreshRate.Numerator == 0 { u64(0) } else {
+            distance(u32(truncating: u64(m.RefreshRate.Numerator) * 1000 / u64(m.RefreshRate.Denominator)),
+                u32(truncating: u64(w.RefreshRate.Numerator) * 1000 / u64(w.RefreshRate.Denominator)))
+        }
+        let scanline: u64 = if w.ScanlineOrdering == 0 || m.ScanlineOrdering == w.ScanlineOrdering { 0 } else { 1 }
+        let scaling: u64 = if w.Scaling == 0 || m.Scaling == w.Scaling { 0 } else { 1 }
+        let score: [u64; 4] = [size, rate, scanline, scaling]
+        var better = best < 0
+        if !better {
+            for i in 0..<4 {
+                if score[i] != best_score[i] { better = score[i] < best_score[i]; break }
+            }
+        }
+        if better { best = k; best_score = score }
+    }
+    if best < 0 { return dx.DXGI_ERROR_NOT_FOUND }
+    output.pointee = modes[best]
+    return 0
+}
+
+unsafe func output_vblank<I>(_ object: *mut I) -> i32 { return dx.DXGI_ERROR_UNSUPPORTED }
+unsafe func output_take<I>(_ object: *mut I, _ device: *mut dx.IUnknown, _ exclusive: i32) -> i32 {
+    return if device == nil { dx.DXGI_ERROR_INVALID_CALL } else { dx.DXGI_ERROR_NOT_CURRENTLY_AVAILABLE }
+}
+unsafe func output_release_ownership<I>(_ object: *mut I) {}
+unsafe func output_gamma_caps<I>(_ object: *mut I, _ output: *mut dx.DXGI_GAMMA_CONTROL_CAPABILITIES) -> i32 {
+    return dx.DXGI_ERROR_INVALID_CALL
+}
+unsafe func output_set_gamma<I>(_ object: *mut I, _ value: *dx.DXGI_GAMMA_CONTROL) -> i32 { return dx.DXGI_ERROR_INVALID_CALL }
+unsafe func output_gamma<I>(_ object: *mut I, _ output: *mut dx.DXGI_GAMMA_CONTROL) -> i32 { return dx.DXGI_ERROR_INVALID_CALL }
+unsafe func output_set_surface<I>(_ object: *mut I, _ surface: *mut dx.IDXGISurface) -> i32 { return dx.DXGI_ERROR_INVALID_CALL }
+unsafe func output_surface_data<I>(_ object: *mut I, _ surface: *mut dx.IDXGISurface) -> i32 { return dx.DXGI_ERROR_INVALID_CALL }
+unsafe func output_statistics<I>(_ object: *mut I, _ output: *mut dx.DXGI_FRAME_STATISTICS) -> i32 {
+    return dx.DXGI_ERROR_INVALID_CALL
+}
+
+// DXGI 1.2 to 1.6 (header, "DXGI 1.2 to 1.6"). Modes are never stereo. Output duplication and
+// overlays are not offered.
+
+func mode1(_ m: dx.DXGI_MODE_DESC) -> dx.DXGI_MODE_DESC1 {
+    return dx.DXGI_MODE_DESC1(Width: m.Width, Height: m.Height, RefreshRate: m.RefreshRate, Format: m.Format,
+        ScanlineOrdering: m.ScanlineOrdering, Scaling: m.Scaling, Stereo: 0)
+}
+
+// GetDisplayModeList1: as GetDisplayModeList; DXGI_ENUM_MODES_STEREO adds nothing.
+unsafe func output_modes1<I>(_ object: *mut I, _ format: u32, _ flags: u32, _ count: *mut u32, _ output: *mut dx.DXGI_MODE_DESC1) -> i32 {
+    let interface = raw.cast<I, dx.IDXGIOutput>(object)
+    if count == nil { return dx.DXGI_ERROR_INVALID_CALL }
+    let modes = output_object(interface).pointee.modes.span()
+    let total = output_object(interface).pointee.modes.count()
+    var found: u32 = 0
+    for k in 0..<total {
+        let m = modes[k]
+        if m.Format != format || !listed(m, flags) { continue }
+        if output != nil {
+            if found >= count.pointee { return more_data }
+            raw.offset(output, by: Int(found)).pointee = mode1(m)
+        }
+        found += 1
+    }
+    count.pointee = found
+    return 0
+}
+
+// FindClosestMatchingMode1: as FindClosestMatchingMode; no stereo mode is found.
+unsafe func output_closest1<I>(_ object: *mut I, _ wanted: *dx.DXGI_MODE_DESC1, _ output: *mut dx.DXGI_MODE_DESC1,
+    _ device: *mut dx.IUnknown) -> i32 {
+    if wanted == nil || output == nil { return dx.DXGI_ERROR_INVALID_CALL }
+    let w = wanted.pointee
+    if w.Stereo != 0 { return dx.DXGI_ERROR_NOT_FOUND }
+    var plain = dx.DXGI_MODE_DESC(Width: w.Width, Height: w.Height, RefreshRate: w.RefreshRate, Format: w.Format,
+        ScanlineOrdering: w.ScanlineOrdering, Scaling: w.Scaling)
+    var found = dx.DXGI_MODE_DESC(Width: 0, Height: 0, RefreshRate: dx.DXGI_RATIONAL(Numerator: 0, Denominator: 0), Format: 0,
+        ScanlineOrdering: 0, Scaling: 0)
+    let status = output_closest(object, raw.as_const(&plain), &found, device)
+    if status == 0 { output.pointee = mode1(found) }
+    return status
+}
+
+unsafe func output_surface_data1<I>(_ object: *mut I, _ destination: *mut dx.IDXGIResource) -> i32 { return dx.DXGI_ERROR_INVALID_CALL }
+
+unsafe func output_duplicate<I>(_ object: *mut I, _ device: *mut dx.IUnknown, _ output: *mut *mut dx.IDXGIOutputDuplication) -> i32 {
+    if output != nil { output.pointee = nil }
+    return dx.DXGI_ERROR_UNSUPPORTED
+}
+unsafe func output_duplicate1<I>(_ object: *mut I, _ device: *mut dx.IUnknown, _ flags: u32, _ count: u32, _ formats: *u32,
+    _ output: *mut *mut dx.IDXGIOutputDuplication) -> i32 {
+    if output != nil { output.pointee = nil }
+    return dx.DXGI_ERROR_UNSUPPORTED
+}
+
+unsafe func output_overlays<I>(_ object: *mut I) -> i32 { return 0 }
+unsafe func output_overlay_support<I>(_ object: *mut I, _ format: u32, _ device: *mut dx.IUnknown, _ flags: *mut u32) -> i32 {
+    if flags == nil { return dx.E_INVALIDARG }
+    flags.pointee = 0
+    return 0
+}
+unsafe func output_overlay_color_space<I>(_ object: *mut I, _ format: u32, _ space: u32, _ device: *mut dx.IUnknown, _ flags: *mut u32) -> i32 {
+    if flags == nil { return dx.E_INVALIDARG }
+    flags.pointee = 0
+    return 0
+}
+
+// GetDesc1: the description, of an SDR display in sRGB (Rec. 709 primaries, D65 white, 8 bits a
+// color, 80 nits), until the embedder can describe more.
+unsafe func output_desc1<I>(_ object: *mut I, _ output: *mut dx.DXGI_OUTPUT_DESC1) -> i32 {
+    let interface = raw.cast<I, dx.IDXGIOutput>(object)
+    if output == nil { return dx.E_INVALIDARG }
+    let d = output_object(interface).pointee.desc
+    output.pointee = dx.DXGI_OUTPUT_DESC1(DeviceName: d.DeviceName, DesktopCoordinates: d.DesktopCoordinates, AttachedToDesktop: d.AttachedToDesktop,
+        Rotation: d.Rotation, Monitor: d.Monitor, BitsPerColor: 8, ColorSpace: dx.DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+        RedPrimary: [0.64, 0.33], GreenPrimary: [0.30, 0.60], BluePrimary: [0.15, 0.06], WhitePoint: [0.3127, 0.3290],
+        MinLuminance: 0, MaxLuminance: 80, MaxFullFrameLuminance: 80)
+    return 0
+}
+
+unsafe func output_composition<I>(_ object: *mut I, _ flags: *mut u32) -> i32 {
+    if flags == nil { return dx.E_INVALIDARG }
+    flags.pointee = 0
+    return 0
+}
+
+static let output_methods: dx.IDXGIOutput6Vtbl = dx.IDXGIOutput6Vtbl(QueryInterface: output_query<dx.IDXGIOutput6>, AddRef: output_add_ref<dx.IDXGIOutput6>,
+    Release: output_release<dx.IDXGIOutput6>, SetPrivateData: output_set_private<dx.IDXGIOutput6>, SetPrivateDataInterface: output_set_private_interface<dx.IDXGIOutput6>,
+    GetPrivateData: output_get_private<dx.IDXGIOutput6>, GetParent: output_parent<dx.IDXGIOutput6>, GetDesc: output_desc<dx.IDXGIOutput6>, GetDisplayModeList: output_modes<dx.IDXGIOutput6>,
+    FindClosestMatchingMode: output_closest<dx.IDXGIOutput6>, WaitForVBlank: output_vblank<dx.IDXGIOutput6>, TakeOwnership: output_take<dx.IDXGIOutput6>,
+    ReleaseOwnership: output_release_ownership<dx.IDXGIOutput6>, GetGammaControlCapabilities: output_gamma_caps<dx.IDXGIOutput6>, SetGammaControl: output_set_gamma<dx.IDXGIOutput6>,
+    GetGammaControl: output_gamma<dx.IDXGIOutput6>, SetDisplaySurface: output_set_surface<dx.IDXGIOutput6>, GetDisplaySurfaceData: output_surface_data<dx.IDXGIOutput6>,
+    GetFrameStatistics: output_statistics<dx.IDXGIOutput6>, GetDisplayModeList1: output_modes1<dx.IDXGIOutput6>,
+    FindClosestMatchingMode1: output_closest1<dx.IDXGIOutput6>, GetDisplaySurfaceData1: output_surface_data1<dx.IDXGIOutput6>,
+    DuplicateOutput: output_duplicate<dx.IDXGIOutput6>, SupportsOverlays: output_overlays<dx.IDXGIOutput6>,
+    CheckOverlaySupport: output_overlay_support<dx.IDXGIOutput6>, CheckOverlayColorSpaceSupport: output_overlay_color_space<dx.IDXGIOutput6>,
+    DuplicateOutput1: output_duplicate1<dx.IDXGIOutput6>, GetDesc1: output_desc1<dx.IDXGIOutput6>,
+    CheckHardwareCompositionSupport: output_composition<dx.IDXGIOutput6>)

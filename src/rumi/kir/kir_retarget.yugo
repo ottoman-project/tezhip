@@ -1,0 +1,147 @@
+import core
+
+// Direct3D's colour outputs as their targets take them, for
+// both emitters. A pixel program's colour output at a location below 8:
+// - whose target is of another scalar kind (`kinds` bits 8-23, 2 bits a location: 1 float, 2 int, 3 uint) is
+//   written as that kind, each 32-bit lane's bits kept (Direct3D's rule; Metal refuses the mismatched pipeline
+//   and Vulkan leaves its values undefined: Wine's test_layered_rtv_mismatch);
+// - whose target keeps alpha alone, in its red channel (`alpha`, a bit a location: A8_UNORM made as R8, as
+//   Apple GPUs render no A8), writes its alpha to lane 0 (Wine's test_render_a8).
+// Such an output becomes a Private variable the program writes as before; the location's Output, four lanes
+// of the target's kind, takes it, converted, before each return of the entry function. Outputs of other
+// shapes (arrays, structures, 16- or 64-bit lanes), which Direct3D's programs do not declare, are left.
+package func kir_retarget_outputs(_ s: inout KirShader, _ kinds: u32, _ alpha: u32) -> Result<(), ShaderError> {
+    if s.entry.stage != .fragment || (kinds == 0 && alpha == 0) { return .ok(()) }
+    let count = s.variables.count()
+    for v in 0..<count {
+        let variable = s.variables.span()[v]
+        if variable.function >= 0 || variable.storage != kir_output || variable.location < 0 || variable.location >= 8 || variable.builtin >= 0 {
+            continue
+        }
+        let location = variable.location
+        let kind = (kinds >> u32(8 + 2 * location)) & 3
+        let to_alpha = alpha & (u32(1) << u32(location)) != 0
+        if kind == 0 && !to_alpha { continue }
+        let pointee = s.types.span()[variable.type_].element
+        let shape = s.types.span()[pointee]
+        let scalar = kir_scalar_of(s, pointee)
+        let lane = s.types.span()[scalar]
+        if (shape.kind != .vector && shape.kind != .float_ && shape.kind != .int_) || lane.bits != 32 { continue }
+        let lanes = if shape.kind == .vector { shape.count } else { 1 }
+        // The target's scalar type: the kind asked, or the output's own.
+        let target_scalar = if kind == 1 { kir_scalar_type(&s, .float_, false)? } else if kind == 2 { kir_scalar_type(&s, .int_, true)? }
+            else if kind == 3 { kir_scalar_type(&s, .int_, false)? } else { scalar }
+        let target_vector = kir_vector_type(&s, target_scalar, 4)?
+        // The program's writes go to a Private copy.
+        let private_pointer = kir_pointer_type(&s, 6, pointee)?
+        let copy = kir_add_variable(&s, KirVar(type_: private_pointer, storage: 6, initializer: -1, function: -1, set: -1, binding: -1,
+            location: -1, builtin: -1, interpolation: rumi_smooth))?
+        kir_redirect_variable(&s, v, copy, kir_output)?
+        // The location's output, four lanes of the target's kind.
+        let output_pointer = kir_pointer_type(&s, kir_output, target_vector)?
+        s.variables.mutable_span()[v] = KirVar(type_: output_pointer, storage: kir_output, initializer: -1, function: -1, set: variable.set,
+            binding: variable.binding, location: location, builtin: -1, interpolation: variable.interpolation)
+        kir_declare_last(&s, v)
+        let retarget = KirRetarget(copy: copy, output: v, pointee: pointee, lanes: lanes, scalar: scalar, target_scalar: target_scalar,
+            target_vector: target_vector, alpha: to_alpha)
+        let n = s.instructions.count()
+        for at in 0..<n {
+            let j = s.instructions.span()[at]
+            if j.block < 0 { continue }
+            guard case .jump(let jump) = j.op else { continue }
+            if jump != .return_ || s.nodes.span()[j.block].function != s.entry.function { continue }
+            kir_retarget_store(&s, j.block, at, retarget)?
+        }
+    }
+    return .ok(())
+}
+
+struct KirRetarget {
+    let copy: Int; let output: Int; let pointee: Int; let lanes: Int; let scalar: Int; let target_scalar: Int; let target_vector: Int
+    let alpha: Bool
+}
+
+// The output from its copy, before instruction `before` (a return) of `block`: each lane (lane 3 first when the
+// target keeps alpha in red; zeros past the copy's lanes), its bits as the target's kind.
+func kir_retarget_store(_ s: inout KirShader, _ block: Int, _ before: Int, _ r: KirRetarget) -> Result<(), ShaderError> {
+    let value = kir_emit(&s, block, before, .intrinsic(.load), r.pointee, core.read_span([KirRef(kind: .variable, index: r.copy)]), 0)?
+    let zero = kir_constant_ref(kir_scalar_constant(&s, r.target_scalar, 0)?)
+    var parts: [KirRef; 4] = [zero; 4]
+    for k in 0..<4 {
+        let lane = if r.alpha && k == 0 { 3 } else { k }
+        if lane >= r.lanes { continue }
+        var part = value
+        if r.lanes > 1 { part = kir_emit(&s, block, before, .alu(.extract), r.scalar, core.read_span([value, kir_literal(u32(lane))]), 0)? }
+        if r.target_scalar != r.scalar { part = kir_emit(&s, block, before, .alu(.bitcast), r.target_scalar, core.read_span([part]), 0)? }
+        parts[k] = part
+    }
+    let vector = kir_emit(&s, block, before, .alu(.construct), r.target_vector, core.read_span([parts[0], parts[1], parts[2], parts[3]]), 0)?
+    _ = kir_emit(&s, block, before, .intrinsic(.store), -1, core.read_span([KirRef(kind: .variable, index: r.output), vector]), 0)?
+    return .ok(())
+}
+
+// Every operand naming variable `from` (of storage class `storage`) names `to` instead, a Private variable of the
+// same pointee; the access chains into it, `storage` pointers before, become Private ones.
+func kir_redirect_variable(_ s: inout KirShader, _ from: Int, _ to: Int, _ storage: Int) -> Result<(), ShaderError> {
+    for k in 0..<s.operands.count() {
+        let r = s.operands.span()[k]
+        if r.kind == .variable && r.index == from { s.operands.mutable_span()[k] = KirRef(kind: .variable, index: to) }
+    }
+    // A `storage` chain whose base is the copy, or a chain already made Private (such a chain's base is a `storage`
+    // pointer, so a Private one is the copy's), is rooted at the copy.
+    var changed = true
+    while changed {
+        changed = false
+        for i in 0..<s.instructions.count() {
+            let j = s.instructions.span()[i]
+            if j.block < 0 || j.type_ < 0 { continue }
+            guard case .deref(_) = j.op else { continue }
+            let t = s.types.span()[j.type_]
+            if t.kind != .pointer || t.storage != storage { continue }
+            let base = s.operands.span()[j.first]
+            var rooted = base.kind == .variable && base.index == to
+            if base.kind == .instruction {
+                let base_type = s.instructions.span()[base.index].type_
+                rooted = base_type >= 0 && s.types.span()[base_type].storage == 6
+            }
+            if !rooted { continue }
+            let element = t.element
+            let private_pointer = kir_pointer_type(&s, 6, element)?
+            s.instructions.mutable_span()[i].type_ = private_pointer
+            changed = true
+        }
+    }
+    return .ok(())
+}
+
+// Direct3D's viewport index past the viewports set:
+// D3D11 draws a primitive whose index is at or past the number of viewports set in viewport 0, and its pixel program
+// reads 0, where Metal rasterizes it there and hands the program the index as written. A pixel program reading
+// ViewportIndex reads instead a Private copy, set at the start of its entry function to the index where it is below
+// `limit` (the viewports set), else 0. With `limit` 0 it does nothing.
+package func kir_limit_viewport_index(_ s: inout KirShader, _ limit: u32) -> Result<(), ShaderError> {
+    if s.entry.stage != .fragment || limit == 0 { return .ok(()) }
+    let count = s.variables.count()
+    for v in 0..<count {
+        let variable = s.variables.span()[v]
+        if variable.function >= 0 || variable.storage != kir_input || variable.builtin != 10 { continue }
+        let pointee = s.types.span()[variable.type_].element
+        let scalar = s.types.span()[pointee]
+        if scalar.kind != .int_ || scalar.bits != 32 { continue }
+        let private_pointer = kir_pointer_type(&s, 6, pointee)?
+        let copy = kir_add_variable(&s, KirVar(type_: private_pointer, storage: 6, initializer: -1, function: -1, set: -1, binding: -1,
+            location: -1, builtin: -1, interpolation: rumi_smooth))?
+        kir_redirect_variable(&s, v, copy, kir_input)?
+        let root = s.functions.span()[s.entry.function].root
+        let block = s.nodes.span()[root].first[0]
+        let before = s.nodes.span()[block].head
+        let b = kir_scalar_type(&s, .bool_, false)?
+        let value = kir_emit(&s, block, before, .intrinsic(.load), pointee, core.read_span([KirRef(kind: .variable, index: v)]), 0)?
+        let bound = kir_constant_ref(kir_scalar_constant(&s, pointee, limit)?)
+        let zero = kir_constant_ref(kir_scalar_constant(&s, pointee, 0)?)
+        let inside = kir_emit(&s, block, before, .alu(.ult), b, core.read_span([value, bound]), 0)?
+        let kept = kir_emit(&s, block, before, .alu(.select), pointee, core.read_span([inside, value, zero]), 0)?
+        _ = kir_emit(&s, block, before, .intrinsic(.store), -1, core.read_span([KirRef(kind: .variable, index: copy), kept]), 0)?
+    }
+    return .ok(())
+}

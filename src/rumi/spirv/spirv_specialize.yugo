@@ -1,0 +1,502 @@
+import core
+import rumi.kir
+
+// Ported from Kente v1: Vulkan's specialization, as a pass over a module's SPIR-V
+// before it is imported (KIR keeps no specialization). Every specialization constant becomes a
+// constant of the same id and type, its value the specialization data's where a map entry names
+// its SpecId and its default otherwise:
+// - OpSpecConstantTrue and OpSpecConstantFalse become OpConstantTrue or OpConstantFalse;
+// - OpSpecConstant becomes OpConstant, and OpSpecConstantComposite OpConstantComposite;
+// - OpSpecConstantOp becomes the constant its operation gives (spirv_fold).
+// The SpecId decorations go, as they may decorate only specialization constants. Other ids stay;
+// a vector result's components are new constants of fresh ids past the old bound, which
+// grows by them. The input is framed by shader_words and the output is validated whole by the
+// worker when it is imported.
+//
+// OpSpecConstantOp is folded over the opcodes the Shader capability allows on integers and
+// booleans, CompositeExtract and Select of any scalar, and QuantizeToF16. vector
+// results too, component by component, and VectorShuffle and CompositeInsert of vectors. FConvert
+// between 32- and 16-bit floats (to nearest even, as Metal converts); 64-bit floats, which Tezhip
+// refuses, stay unsupported. Where
+// SPIR-V leaves a result undefined, the pass gives 0: integer division and remainder by zero, shifts
+// by the width or more, OpUndef operands and a shuffle's undefined (0xFFFFFFFF) component.
+
+// A map entry (VkSpecializationMapEntry): data bytes `offset` to `offset + size` give the
+// constant whose SpecId is `id`. Entries naming no constant of the module change nothing.
+public struct SpirvSpecialization { public let id: u32; public let offset: Int; public let size: Int }
+
+// Whether the module declares any specialization constant (OpSpecConstant* , opcodes 48 to 52).
+// Unframed or malformed input declares none here; its import refuses it.
+public func spirv_has_specialization(_ bytes: ReadSpan<u8>) -> Bool {
+    if bytes.count < 20 || bytes.count % 4 != 0 { return false }
+    var at = 20
+    while at + 4 <= bytes.count {
+        let word = spirv_byte_word(bytes, at)
+        let words = Int(word >> 16); let op = word & 0xffff
+        if words < 1 || at + 4 * words > bytes.count { return false }
+        if op >= 48 && op <= 52 { return true }
+        at += 4 * words
+    }
+    return false
+}
+func spirv_byte_word(_ bytes: ReadSpan<u8>, _ at: Int) -> u32 {
+    return u32(bytes[at]) | (u32(bytes[at + 1]) << 8) | (u32(bytes[at + 2]) << 16) | (u32(bytes[at + 3]) << 24)
+}
+
+// What the pass knows of an id: the opcode defining it, its SpecId (or -1), and, for a type, its
+// kind (spirv_type_*), width and signedness; for a constant, its type and value: a scalar's bits
+// (masked to its width; booleans 0 or 1), a composite's parts (`first`, `count` in `parts`), or
+// zero (OpConstantNull and OpUndef).
+let spirv_type_other: Int = 0
+let spirv_type_bool: Int = 1
+let spirv_type_int: Int = 2
+let spirv_type_float: Int = 3
+let spirv_type_vector: Int = 4   // `type_` its component type, `count` its components
+let spirv_value_none: Int = 0
+let spirv_value_scalar: Int = 1
+let spirv_value_composite: Int = 2
+let spirv_value_zero: Int = 3
+struct SpirvId {
+    var op: u32; var spec_id: i64
+    var type_kind: Int; var width: Int; var signed: Bool
+    var value: Int; var type_: Int; var bits: u64; var first: Int; var count: Int
+}
+func spirv_empty_id() -> SpirvId {
+    return SpirvId(op: 0, spec_id: -1, type_kind: spirv_type_other, width: 0, signed: false, value: spirv_value_none, type_: 0, bits: 0, first: 0, count: 0)
+}
+struct SpirvPass { var ids: core.Buffer<SpirvId>; var parts: core.Buffer<Int> }
+
+func spirv_mask(_ width: Int) -> u64 { return if width >= 64 { u64.max_value } else { (u64(1) << u64(width)) &- 1 } }
+// A value of `width` bits sign-extended to 64.
+func spirv_sext(_ v: u64, _ width: Int) -> u64 {
+    if width >= 64 || ((v >> u64(width - 1)) & 1) == 0 { return v & spirv_mask(width) }
+    return v | ~spirv_mask(width)
+}
+func spirv_negative(_ v: u64, _ width: Int) -> Bool { return ((spirv_sext(v, width) >> 63) & 1) != 0 }
+func spirv_magnitude(_ v: u64, _ width: Int) -> u64 {
+    let s = spirv_sext(v, width)
+    return if spirv_negative(v, width) { u64(0) &- s } else { s }
+}
+
+public func spirv_specialize(_ bytes: ReadSpan<u8>, entries: ReadSpan<SpirvSpecialization>, data: ReadSpan<u8>,
+    allocator: Allocator) -> Result<core.Array<u8>, kir.ShaderError> {
+    let words = kir.shader_words(bytes, allocator: allocator)?
+    let view = words.span()
+    // The map: entries within the data, each constant named once
+    // (VUID-VkSpecializationInfo-offset-00773, -pMapEntries-00774, -constantID-04911).
+    for k in 0..<entries.count {
+        let e = entries[k]
+        if e.offset < 0 || e.size < 0 || e.offset > data.count || e.size > data.count - e.offset { return .err(kir.spv_error(.malformed, .definition)) }
+        for j in 0..<k { if entries[j].id == e.id { return .err(kir.spv_error(.malformed, .definition)) } }
+    }
+    let bound = Int(view[3])
+    guard var ids = core.try_buffer<SpirvId>(capacity: bound, allocator: allocator) else { return .err(kir.spv_error(.out_of_memory, .allocation)) }
+    for _ in 0..<bound { ids.append(spirv_empty_id()) }
+    guard let parts = core.try_buffer<Int>(capacity: view.count, allocator: allocator) else { return .err(kir.spv_error(.out_of_memory, .allocation)) }
+    var pass = SpirvPass(ids: consume ids, parts: consume parts)
+    spirv_scan(view, &pass)?
+    guard var out = core.try_buffer<u8>(capacity: 4 * view.count, allocator: allocator) else { return .err(kir.spv_error(.out_of_memory, .allocation)) }
+    for k in 0..<5 { spirv_out(&out, view[k]) }
+    var at = 5
+    while at < view.count {
+        let count = Int(view[at] >> 16); let op = view[at] & 0xffff
+        if op == 71 && count >= 3 && view[at + 2] == 1 { at += count; continue }   // OpDecorate SpecId: dropped
+        if op >= 48 && op <= 52 {
+            spirv_freeze(view, at, count, op, entries, data, &pass, &out)?
+        } else {
+            spirv_define(view, at, count, op, &pass)?
+            for k in 0..<count { spirv_out(&out, view[at + k]) }
+        }
+        at += count
+    }
+    // The bound past any fresh ids.
+    let bound_now = u32(pass.ids.count())
+    for k in 0..<4 { out.mutable_span()[12 + k] = u8(truncating: bound_now >> u32(8 * k)) }
+    return kir.spv_freeze(consume out)
+}
+func spirv_out(_ out: inout core.Buffer<u8>, _ w: u32) {
+    out.append(u8(w & 255)); out.append(u8((w >> 8) & 255)); out.append(u8((w >> 16) & 255)); out.append(u8(w >> 24))
+}
+func spirv_id(_ view: ReadSpan<u32>, _ at: Int, _ pass: borrowing SpirvPass) -> Result<Int, kir.ShaderError> {
+    if at >= view.count { return .err(kir.spv_error(.malformed, .instruction, at)) }
+    let id = Int(view[at])
+    if id == 0 || id >= pass.ids.count() { return .err(kir.spv_error(.malformed, .instruction, at)) }
+    return .ok(id)
+}
+// The first pass: each id's defining opcode, which the decorations precede; then the SpecId
+// decorations, each once on a scalar specialization constant (opcodes 48 to 50), and none
+// through a decoration group. Constants may share a SpecId, which SPIR-V allows: a map entry
+// then sets each of them.
+func spirv_scan(_ view: ReadSpan<u32>, _ pass: inout SpirvPass) -> Result<(), kir.ShaderError> {
+    var at = 5
+    while at < view.count {
+        let count = Int(view[at] >> 16); let op = view[at] & 0xffff
+        if (op == 73 && count == 2) || (((op >= 41 && op <= 52) || op == 1) && count >= 3) {
+            let id = spirv_id(view, at + (if op == 73 { 1 } else { 2 }), pass)?
+            pass.ids.mutable_span()[id].op = op
+        }
+        at += count
+    }
+    at = 5
+    while at < view.count {
+        let count = Int(view[at] >> 16); let op = view[at] & 0xffff
+        if op == 71 && count >= 3 && view[at + 2] == 1 {
+            if count != 4 { return .err(kir.spv_error(.malformed, .decoration, at)) }
+            let target = spirv_id(view, at + 1, pass)?
+            let defined = pass.ids.span()[target].op
+            if defined == 73 { return .err(kir.spv_error(.unsupported, .decoration, at, target)) }
+            if defined < 48 || defined > 50 || pass.ids.span()[target].spec_id >= 0 { return .err(kir.spv_error(.malformed, .decoration, at, target)) }
+            pass.ids.mutable_span()[target].spec_id = i64(view[at + 3])
+        }
+        at += count
+    }
+    return .ok(())
+}
+// Types and constants the folding reads.
+func spirv_define(_ view: ReadSpan<u32>, _ at: Int, _ count: Int, _ op: u32, _ pass: inout SpirvPass) -> Result<(), kir.ShaderError> {
+    switch op {
+        case 20: let id = spirv_id(view, at + 1, pass)?; pass.ids.mutable_span()[id].type_kind = spirv_type_bool; pass.ids.mutable_span()[id].width = 1
+        case 21, 22:
+            if count < 3 { return .err(kir.spv_error(.malformed, .type_info, at)) }
+            let id = spirv_id(view, at + 1, pass)?
+            let width = Int(view[at + 2])
+            if width != 8 && width != 16 && width != 32 && width != 64 { return .err(kir.spv_error(.malformed, .type_info, at, id)) }
+            pass.ids.mutable_span()[id].type_kind = if op == 21 { spirv_type_int } else { spirv_type_float }
+            pass.ids.mutable_span()[id].width = width
+            pass.ids.mutable_span()[id].signed = op == 21 && count >= 4 && view[at + 3] == 1
+        case 23:   // OpTypeVector
+            if count != 4 { return .err(kir.spv_error(.malformed, .type_info, at)) }
+            let id = spirv_id(view, at + 1, pass)?; let element = spirv_id(view, at + 2, pass)?
+            pass.ids.mutable_span()[id].type_kind = spirv_type_vector; pass.ids.mutable_span()[id].type_ = element
+            pass.ids.mutable_span()[id].count = Int(view[at + 3])
+        case 41, 42:
+            let id = spirv_id(view, at + 2, pass)?
+            spirv_set_scalar(&pass, id, Int(view[at + 1]), if op == 41 { 1 } else { 0 })
+        case 43:
+            let type_ = spirv_id(view, at + 1, pass)?; let id = spirv_id(view, at + 2, pass)?
+            let width = pass.ids.span()[type_].width
+            if count < 4 || (width == 64 && count < 5) { return .err(kir.spv_error(.malformed, .definition, at, id)) }
+            let bits = if width == 64 { u64(view[at + 3]) | (u64(view[at + 4]) << 32) } else { u64(view[at + 3]) & spirv_mask(width) }
+            spirv_set_scalar(&pass, id, type_, bits)
+        case 44:
+            if count < 3 { return .err(kir.spv_error(.malformed, .definition, at)) }
+            let id = spirv_id(view, at + 2, pass)?
+            spirv_set_composite(view, at, count, id, &pass)?
+        case 46, 1:
+            if count >= 3 {
+                let type_ = spirv_id(view, at + 1, pass)?; let id = spirv_id(view, at + 2, pass)?
+                pass.ids.mutable_span()[id].value = spirv_value_zero; pass.ids.mutable_span()[id].type_ = type_
+            }
+        default: {}
+    }
+    return .ok(())
+}
+func spirv_set_scalar(_ pass: inout SpirvPass, _ id: Int, _ type_: Int, _ bits: u64) {
+    pass.ids.mutable_span()[id].value = spirv_value_scalar; pass.ids.mutable_span()[id].type_ = type_; pass.ids.mutable_span()[id].bits = bits
+}
+func spirv_set_composite(_ view: ReadSpan<u32>, _ at: Int, _ count: Int, _ id: Int, _ pass: inout SpirvPass) -> Result<(), kir.ShaderError> {
+    let first = pass.parts.count()
+    for k in 3..<count { let part = spirv_id(view, at + k, pass)?; pass.parts.append(part) }
+    pass.ids.mutable_span()[id].value = spirv_value_composite; pass.ids.mutable_span()[id].type_ = Int(view[at + 1])
+    pass.ids.mutable_span()[id].first = first; pass.ids.mutable_span()[id].count = count - 3
+    return .ok(())
+}
+// A specialization constant, frozen and written as a constant.
+func spirv_freeze(_ view: ReadSpan<u32>, _ at: Int, _ count: Int, _ op: u32, _ entries: ReadSpan<SpirvSpecialization>, _ data: ReadSpan<u8>,
+    _ pass: inout SpirvPass, _ out: inout core.Buffer<u8>) -> Result<(), kir.ShaderError> {
+    if count < 3 { return .err(kir.spv_error(.malformed, .definition, at)) }
+    let type_ = spirv_id(view, at + 1, pass)?; let id = spirv_id(view, at + 2, pass)?
+    let t = pass.ids.span()[type_]
+    if op == 51 {
+        spirv_set_composite(view, at, count, id, &pass)?
+        spirv_out(&out, (view[at] & 0xffff0000) | 44)
+        for k in 1..<count { spirv_out(&out, view[at + k]) }
+        return .ok(())
+    }
+    var bits = u64(0)
+    if op == 52 {
+        if count < 4 { return .err(kir.spv_error(.malformed, .definition, at, id)) }
+        if t.type_kind == spirv_type_vector { return spirv_fold_vector(view, at, count, type_, id, &pass, &out) }
+        bits = spirv_fold(view, at, count, type_, &pass)?
+    } else {
+        if op == 48 || op == 49 {
+            if count != 3 || t.type_kind != spirv_type_bool { return .err(kir.spv_error(.malformed, .definition, at, id)) }
+            bits = if op == 48 { 1 } else { 0 }
+        } else {
+            if (t.type_kind != spirv_type_int && t.type_kind != spirv_type_float) || count != (if t.width == 64 { 5 } else { 4 }) {
+                return .err(kir.spv_error(.malformed, .definition, at, id))
+            }
+            bits = if t.width == 64 { u64(view[at + 3]) | (u64(view[at + 4]) << 32) } else { u64(view[at + 3]) & spirv_mask(t.width) }
+        }
+        // The specialization data's value, where a map entry names this constant's SpecId; its
+        // size is the type's (VUID-VkSpecializationMapEntry-constantID-00776), a VkBool32's for a
+        // boolean.
+        let spec = pass.ids.span()[id].spec_id
+        if spec >= 0 {
+            for e in entries {
+                if i64(e.id) != spec { continue }
+                let size = if t.type_kind == spirv_type_bool { 4 } else { t.width / 8 }
+                if e.size != size { return .err(kir.spv_error(.malformed, .definition, at, id)) }
+                var value = u64(0)
+                for k in 0..<size { value |= u64(data[e.offset + k]) << u64(8 * k) }
+                bits = if t.type_kind == spirv_type_bool { if value != 0 { 1 } else { 0 } } else { value }
+            }
+        }
+    }
+    spirv_set_scalar(&pass, id, type_, bits)
+    spirv_emit_scalar(&out, pass.ids.span()[type_], type_, id, bits)
+    return .ok(())
+}
+func spirv_emit_scalar(_ out: inout core.Buffer<u8>, _ t: SpirvId, _ type_: Int, _ id: Int, _ bits: u64) {
+    if t.type_kind == spirv_type_bool {
+        spirv_out(&out, (u32(3) << 16) | (if bits != 0 { u32(41) } else { u32(42) })); spirv_out(&out, u32(type_)); spirv_out(&out, u32(id))
+        return
+    }
+    if t.width == 64 {
+        spirv_out(&out, (u32(5) << 16) | 43); spirv_out(&out, u32(type_)); spirv_out(&out, u32(id))
+        spirv_out(&out, u32(bits & 0xffffffff)); spirv_out(&out, u32(bits >> 32))
+        return
+    }
+    // A literal narrower than 32 bits is sign-extended for a signed integer, zero-extended otherwise.
+    let literal = if t.type_kind == spirv_type_int && t.signed { spirv_sext(bits, t.width) & 0xffffffff } else { bits & 0xffffffff }
+    spirv_out(&out, (u32(4) << 16) | 43); spirv_out(&out, u32(type_)); spirv_out(&out, u32(id)); spirv_out(&out, u32(literal))
+}
+// A scalar operand: its bits and its type (an OpConstantNull or OpUndef reads 0).
+func spirv_operand(_ view: ReadSpan<u32>, _ at: Int, _ pass: borrowing SpirvPass) -> Result<(u64, SpirvId), kir.ShaderError> {
+    let id = spirv_id(view, at, pass)?
+    let v = pass.ids.span()[id]
+    if v.value != spirv_value_scalar && v.value != spirv_value_zero { return .err(kir.spv_error(.malformed, .definition, at, id)) }
+    let t = pass.ids.span()[v.type_]
+    if t.type_kind == spirv_type_other { return .err(kir.spv_error(.unsupported, .definition, at, id)) }
+    return .ok((if v.value == spirv_value_scalar { v.bits } else { u64(0) }, t))
+}
+// OpSpecConstantOp's operation on its constant operands, for a scalar result of type `type_`.
+// Integer operations take the result's width (their operands', which SPIR-V makes equal);
+// comparisons and conversions their first operand's.
+func spirv_fold(_ view: ReadSpan<u32>, _ at: Int, _ count: Int, _ type_: Int, _ pass: inout SpirvPass) -> Result<u64, kir.ShaderError> {
+    let r = pass.ids.span()[type_]
+    let operation = view[at + 3]
+    if r.type_kind == spirv_type_other { return .err(kir.spv_error(.unsupported, .definition, at)) }
+    if operation == 81 {   // CompositeExtract: a composite, then literal indices
+        if count < 6 { return .err(kir.spv_error(.malformed, .definition, at)) }
+        var id = spirv_id(view, at + 4, pass)?
+        for k in 5..<count {
+            let v = pass.ids.span()[id]
+            if v.value == spirv_value_zero { return .ok(0) }
+            let index = Int(view[at + k])
+            if v.value != spirv_value_composite || index >= v.count { return .err(kir.spv_error(.malformed, .definition, at)) }
+            id = pass.parts.span()[v.first + index]
+        }
+        let v = pass.ids.span()[id]
+        if v.value == spirv_value_zero { return .ok(0) }
+        if v.value != spirv_value_scalar { return .err(kir.spv_error(.malformed, .definition, at)) }
+        return .ok(v.bits)
+    }
+    if operation == 79 || operation == 82 { return .err(kir.spv_error(.malformed, .definition, at)) }   // vector results only
+    let operands = count - 4
+    if operands < 1 || operands > 3 { return .err(kir.spv_error(.malformed, .definition, at)) }
+    let (a, ta) = spirv_operand(view, at + 4, pass)?
+    var b = u64(0); var c = u64(0)
+    if operands >= 2 { b = spirv_operand(view, at + 5, pass)?.0 }
+    if operands == 3 { c = spirv_operand(view, at + 6, pass)?.0 }
+    return spirv_fold_values(operation, r, operands, a, ta, b, c, at)
+}
+// One scalar operation on its operands' values: `r` the result's scalar type, `ta` the first
+// operand's (split from spirv_fold, for vector results' components too).
+func spirv_fold_values(_ operation: u32, _ r: SpirvId, _ operands: Int, _ a: u64, _ ta: SpirvId, _ b: u64, _ c: u64, _ at: Int) -> Result<u64, kir.ShaderError> {
+    let w = ta.width; let mask = spirv_mask(w)
+    if operands == 1 {
+        switch operation {
+            case 113: return .ok(a & spirv_mask(r.width))                       // UConvert
+            case 114: return .ok(spirv_sext(a, w) & spirv_mask(r.width))        // SConvert
+            case 126: return .ok((u64(0) &- a) & mask)                          // SNegate
+            case 200: return .ok(~a & mask)                                     // Not
+            case 168: return .ok(if a == 0 { 1 } else { 0 })                    // LogicalNot
+            case 115:                                                           // FConvert, 32 and 16 bits
+                if ta.type_kind != spirv_type_float || (w != 32 && w != 16) || (r.width != 32 && r.width != 16) {
+                    return .err(kir.spv_error(.unsupported, .definition, at))
+                }
+                if w == r.width { return .ok(a) }
+                return .ok(if w == 32 { spirv_f32_to_f16(a) } else { spirv_f16_to_f32(a) })
+            case 116:                                                           // QuantizeToF16
+                if ta.type_kind != spirv_type_float || w != 32 { return .err(kir.spv_error(.malformed, .definition, at)) }
+                return .ok(spirv_quantize_f16(a))
+            default: return .err(kir.spv_error(.malformed, .definition, at))
+        }
+    }
+    if operands == 3 {
+        if operation != 169 { return .err(kir.spv_error(.malformed, .definition, at)) }   // Select
+        return .ok(if a != 0 { b } else { c })
+    }
+    let sa = spirv_sext(a, w) ^ (u64(1) << 63); let sb = spirv_sext(b, w) ^ (u64(1) << 63)   // signed order as unsigned
+    switch operation {
+        case 128: return .ok((a &+ b) & mask)   // IAdd
+        case 130: return .ok((a &- b) & mask)   // ISub
+        case 132: return .ok((a &* b) & mask)   // IMul
+        case 134: return .ok(if b == 0 { 0 } else { a / b })   // UDiv
+        case 137: return .ok(if b == 0 { 0 } else { a % b })   // UMod
+        case 135, 138, 139:
+            if b == 0 { return .ok(0) }
+            let ma = spirv_magnitude(a, w); let mb = spirv_magnitude(b, w)
+            let na = spirv_negative(a, w); let nb = spirv_negative(b, w)
+            if operation == 135 { let q = ma / mb; return .ok((if na != nb { u64(0) &- q } else { q }) & mask) }   // SDiv
+            let m = ma % mb
+            let rem = if na { u64(0) &- m } else { m }   // SRem: the dividend's sign
+            if operation == 138 || m == 0 || na == nb { return .ok(rem & mask) }
+            return .ok((rem &+ spirv_sext(b, w)) & mask)   // SMod: the divisor's sign
+        case 194, 195, 196:
+            if b >= u64(w) { return .ok(0) }
+            if operation == 194 { return .ok(a >> b) }   // ShiftRightLogical
+            if operation == 196 { return .ok(((a & (u64.max_value >> b)) << b) & mask) }   // ShiftLeftLogical
+            let shifted = spirv_sext(a, w) >> b   // ShiftRightArithmetic: the sign bits shifted in
+            return .ok((if spirv_negative(a, w) { shifted | ~(u64.max_value >> b) } else { shifted }) & mask)
+        case 197: return .ok(a | b)
+        case 198: return .ok(a ^ b)
+        case 199: return .ok(a & b)
+        case 164, 170: return .ok(if a == b { 1 } else { 0 })   // LogicalEqual, IEqual
+        case 165, 171: return .ok(if a != b { 1 } else { 0 })  // LogicalNotEqual, INotEqual
+        case 166: return .ok(if a != 0 || b != 0 { 1 } else { 0 })   // LogicalOr
+        case 167: return .ok(if a != 0 && b != 0 { 1 } else { 0 })   // LogicalAnd
+        case 172: return .ok(if a > b { 1 } else { 0 })
+        case 173: return .ok(if sa > sb { 1 } else { 0 })
+        case 174: return .ok(if a >= b { 1 } else { 0 })
+        case 175: return .ok(if sa >= sb { 1 } else { 0 })
+        case 176: return .ok(if a < b { 1 } else { 0 })
+        case 177: return .ok(if sa < sb { 1 } else { 0 })
+        case 178: return .ok(if a <= b { 1 } else { 0 })
+        case 179: return .ok(if sa <= sb { 1 } else { 0 })
+        default: return .err(kir.spv_error(.malformed, .definition, at))
+    }
+}
+// A 32-bit float rounded to half precision and back (QuantizeToF16): to nearest, ties to even;
+// past the largest half (65,504, so from 65,520) an infinity of the sign; below the smallest normal
+// half (2^-14) a zero of the sign, which SPIR-V allows; infinities kept and NaNs a quiet NaN.
+// A 32-bit float's bits as a 16-bit float's, rounded to nearest even: overflow to infinity,
+// values below the smallest normal half to subnormals (or zero), NaNs quiet.
+func spirv_f32_to_f16(_ bits: u64) -> u64 {
+    let x = u32(truncating: bits)
+    let sign = (x >> 16) & 0x8000; let exponent = Int((x >> 23) & 0xff); let mantissa = x & 0x7fffff
+    if exponent == 255 { return u64(sign | (if mantissa != 0 { 0x7e00 } else { 0x7c00 })) }
+    let e = exponent - 127
+    if e > 15 { return u64(sign | 0x7c00) }
+    // The significand with its implicit bit, shifted right by the bits a half drops: 13 for a
+    // normal half, more for a subnormal one (exponent below -14).
+    let significand = if exponent == 0 { mantissa } else { mantissa | 0x800000 }
+    let drop = if e >= -14 { 13 } else { 13 + (-14 - e) }
+    if drop > 24 { return u64(sign) }
+    var kept = significand >> u32(drop)
+    let rest = significand & ((u32(1) << u32(drop)) - 1); let half = u32(1) << u32(drop - 1)
+    if rest > half || (rest == half && (kept & 1) == 1) { kept += 1 }
+    // A normal half's exponent field; a rounding carry past the significand raises it (to
+    // infinity at the top), and a subnormal's carry into bit 10 makes the smallest normal.
+    if e >= -14 {
+        let field = u32(e + 15) + (kept >> 11)
+        if field >= 31 { return u64(sign | 0x7c00) }
+        return u64(sign | (field << 10) | (kept & 0x3ff))
+    }
+    return u64(sign | kept)
+}
+
+// A 16-bit float's bits as a 32-bit float's (exact).
+func spirv_f16_to_f32(_ bits: u64) -> u64 {
+    let x = u32(truncating: bits) & 0xffff
+    let sign = (x & 0x8000) << 16; let exponent = (x >> 10) & 0x1f; var mantissa = x & 0x3ff
+    if exponent == 31 { return u64(sign | 0x7f800000 | (mantissa << 13)) }
+    if exponent == 0 {
+        if mantissa == 0 { return u64(sign) }
+        // A subnormal half: normalize it.
+        var e: u32 = 127 - 15 + 1
+        while mantissa & 0x400 == 0 { mantissa <<= 1; e -= 1 }
+        return u64(sign | (e << 23) | ((mantissa & 0x3ff) << 13))
+    }
+    return u64(sign | ((exponent + 127 - 15) << 23) | (mantissa << 13))
+}
+
+func spirv_quantize_f16(_ bits: u64) -> u64 {
+    let x = u32(truncating: bits)
+    let sign = x & 0x80000000; let exponent = Int((x >> 23) & 0xff); let mantissa = x & 0x7fffff
+    if exponent == 255 { return u64(if mantissa != 0 { sign | 0x7fc00000 } else { x }) }
+    let e = exponent - 127
+    if e < -14 { return u64(sign) }
+    var m = mantissa >> 13; let rest = mantissa & 0x1fff   // the 10 kept bits, and the 13 dropped
+    if rest > 0x1000 || (rest == 0x1000 && (m & 1) == 1) { m += 1 }
+    var rounded = e
+    if m == 0x400 { m = 0; rounded += 1 }
+    if rounded > 15 { return u64(sign | 0x7f800000) }
+    return u64(sign | (u32(rounded + 127) << 23) | (m << 13))
+}
+// A vector constant's component `i`'s bits (an OpConstantNull or OpUndef vector's are 0).
+func spirv_component(_ pass: borrowing SpirvPass, _ vector: Int, _ i: Int, _ at: Int) -> Result<u64, kir.ShaderError> {
+    let v = pass.ids.span()[vector]
+    if v.value == spirv_value_zero { return .ok(0) }
+    if v.value != spirv_value_composite || i < 0 || i >= v.count { return .err(kir.spv_error(.malformed, .definition, at)) }
+    let part = pass.ids.span()[pass.parts.span()[v.first + i]]
+    if part.value == spirv_value_zero { return .ok(0) }
+    if part.value != spirv_value_scalar { return .err(kir.spv_error(.malformed, .definition, at)) }
+    return .ok(part.bits)
+}
+// An operand's lane `i`: a vector's component with its component type, or a scalar (a
+// Select's condition) whole.
+func spirv_lane(_ view: ReadSpan<u32>, _ at: Int, _ i: Int, _ pass: borrowing SpirvPass) -> Result<(u64, SpirvId), kir.ShaderError> {
+    let id = spirv_id(view, at, pass)?
+    let t = pass.ids.span()[pass.ids.span()[id].type_]
+    if t.type_kind != spirv_type_vector { return spirv_operand(view, at, pass) }
+    let element = pass.ids.span()[t.type_]
+    if element.type_kind == spirv_type_other || element.type_kind == spirv_type_vector { return .err(kir.spv_error(.unsupported, .definition, at, id)) }
+    return .ok((spirv_component(pass, id, i, at)?, element))
+}
+// An OpSpecConstantOp of a vector result: each component folded (VectorShuffle and
+// CompositeInsert take theirs), written as a constant of a fresh id past the bound, then the
+// composite of them under the result's id.
+func spirv_fold_vector(_ view: ReadSpan<u32>, _ at: Int, _ count: Int, _ type_: Int, _ id: Int, _ pass: inout SpirvPass,
+    _ out: inout core.Buffer<u8>) -> Result<(), kir.ShaderError> {
+    let rt = pass.ids.span()[type_]; let n = rt.count; let element = rt.type_
+    let et = pass.ids.span()[element]
+    if n < 2 || n > 4 || et.type_kind == spirv_type_other || et.type_kind == spirv_type_vector { return .err(kir.spv_error(.unsupported, .definition, at, id)) }
+    let operation = view[at + 3]
+    var bits: [u64; 4] = [0; 4]
+    if operation == 79 {   // VectorShuffle: two vectors, then a literal component each
+        if count != 6 + n { return .err(kir.spv_error(.malformed, .definition, at, id)) }
+        let first = spirv_id(view, at + 4, pass)?; let second = spirv_id(view, at + 5, pass)?
+        let first_type = pass.ids.span()[pass.ids.span()[first].type_]
+        if first_type.type_kind != spirv_type_vector { return .err(kir.spv_error(.malformed, .definition, at, id)) }
+        for i in 0..<n {
+            let c = view[at + 6 + i]
+            if c == 0xffffffff { continue }
+            bits[i] = if Int(c) < first_type.count { spirv_component(pass, first, Int(c), at)? } else { spirv_component(pass, second, Int(c) - first_type.count, at)? }
+        }
+    } else if operation == 82 {   // CompositeInsert: an object, a vector, one index (deeper ones unsupported)
+        if count != 7 { return .err(kir.spv_error(.unsupported, .definition, at, id)) }
+        let object = spirv_operand(view, at + 4, pass)?.0
+        let vector = spirv_id(view, at + 5, pass)?
+        let index = Int(view[at + 6])
+        if index >= n { return .err(kir.spv_error(.malformed, .definition, at, id)) }
+        for i in 0..<n { bits[i] = if i == index { object } else { spirv_component(pass, vector, i, at)? } }
+    } else {
+        if operation == 81 { return .err(kir.spv_error(.unsupported, .definition, at, id)) }
+        let operands = count - 4
+        if operands < 1 || operands > 3 { return .err(kir.spv_error(.malformed, .definition, at, id)) }
+        for i in 0..<n {
+            let (a, ta) = spirv_lane(view, at + 4, i, pass)?
+            var b = u64(0); var c = u64(0)
+            if operands >= 2 { b = spirv_lane(view, at + 5, i, pass)?.0 }
+            if operands == 3 { c = spirv_lane(view, at + 6, i, pass)?.0 }
+            bits[i] = spirv_fold_values(operation, et, operands, a, ta, b, c, at)?
+        }
+    }
+    var parts: [Int; 4] = [0; 4]
+    for i in 0..<n {
+        let fresh = pass.ids.count()
+        pass.ids.append(spirv_empty_id())
+        spirv_set_scalar(&pass, fresh, element, bits[i])
+        spirv_emit_scalar(&out, et, element, fresh, bits[i])
+        parts[i] = fresh
+    }
+    let first_part = pass.parts.count()
+    for i in 0..<n { pass.parts.append(parts[i]) }
+    pass.ids.mutable_span()[id].value = spirv_value_composite; pass.ids.mutable_span()[id].type_ = type_
+    pass.ids.mutable_span()[id].first = first_part; pass.ids.mutable_span()[id].count = n
+    spirv_out(&out, (u32(3 + n) << 16) | 44); spirv_out(&out, u32(type_)); spirv_out(&out, u32(id))
+    for i in 0..<n { spirv_out(&out, u32(parts[i])) }
+    return .ok(())
+}

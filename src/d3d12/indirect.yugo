@@ -1,0 +1,424 @@
+import conversion.neutral
+import conversion.target
+import core
+import d3d12_api as dx
+import raw
+import recording
+import sync
+import rumi
+
+// Command signatures and ExecuteIndirect: signatures of any arguments are
+// made, checked as Direct3D checks them. ExecuteIndirect runs those of one argument, a draw, an
+// indexed draw or a dispatch, as indirect packets (their argument layouts are Vulkan's and
+// Metal's). With a count buffer or under predication, the arguments are first prepared on the GPU
+// (predication.yugo).
+//
+// Signatures whose draws change root constants or root descriptors on Metal: each command's root
+// block, the list's with the command's arguments over it, is prepared in scratch (256 bytes a
+// command) and its draw reads it there (recording's push_buffer); its
+// dispatches changing them are E_NOTIMPL. Host Vulkan runs both as commands generated on the GPU, where it has
+// VK_EXT_device_generated_commands (conversion/vulkan/generated.yugo). Signatures changing vertex or index buffers are E_NOTIMPL.
+
+// D3D12_INDIRECT_ARGUMENT_TYPE.
+let argument_draw: u32 = 0
+let argument_draw_indexed: u32 = 1
+let argument_dispatch: u32 = 2
+let argument_vertex_buffer: u32 = 3
+let argument_index_buffer: u32 = 4
+let argument_constant: u32 = 5
+let argument_cbv: u32 = 6
+let argument_srv: u32 = 7
+let argument_uav: u32 = 8
+let argument_dispatch_rays: u32 = 9
+let argument_dispatch_mesh: u32 = 10
+
+struct SignatureData {
+    let stride: u32
+    // The last argument's type (the command: a draw, indexed draw, dispatch or mesh dispatch), and
+    // whether it is the only one.
+    let command: u32
+    let alone: Bool
+    // The command's byte offset in each command, the root arguments before it, whether any
+    // changes vertex or index buffers, and the root signature they are of.
+    let command_offset: u32
+    var roots: core.Buffer<IndirectRoot>
+    let buffers: Bool
+    let root: sync.Shared<RootLayout>?
+    // The layout of its commands generated on the GPU: host Vulkan's, of a signature with root arguments (nil otherwise).
+    let generated: *mut target.ResourceHandle
+
+    deinit { unsafe { target.drop_box(self.generated) } }
+}
+
+// The layout host Vulkan generates a signature's commands by: its root arguments, then its draw or dispatch; nil where it cannot.
+unsafe func generated_layout(_ device: *target.Device, _ roots: ReadSpan<IndirectRoot>, _ command: u32, _ offset: u32, _ stride: u32)
+    -> *mut target.ResourceHandle {
+    if !device.pointee.generates_commands() || roots.count == 0 || roots.count >= neutral.generated_tokens { return nil }
+    let kind = if command == argument_draw { neutral.generated_draw } else if command == argument_draw_indexed { neutral.generated_draw_indexed }
+        else if command == argument_dispatch { neutral.generated_dispatch }
+        else if command == argument_dispatch_mesh { neutral.generated_mesh_tasks } else { return nil }
+    var tokens = [neutral.GeneratedToken(kind: kind, offset: offset, word: 0, words: 0); neutral.generated_tokens]
+    for k in 0..<roots.count {
+        let r = roots[k]
+        tokens[k] = neutral.GeneratedToken(kind: neutral.generated_words, offset: r.offset, word: r.word, words: r.words)
+    }
+    return device.pointee.generated_layout(raw.anchored_read_span(raw.as_const(&tokens[0]), anchor: raw.as_const(&tokens[0]), count: roots.count + 1), stride)
+}
+
+// A root argument an indirect command sets: its byte offset in the command, and the root block
+// words it writes (constants' values, or a root descriptor's address).
+struct IndirectRoot {
+    let offset: u32
+    let word: u32
+    let words: u32
+}
+
+public struct PublishedSignature {
+    let signature: sync.Shared<SignatureData>
+}
+
+typealias SignatureObject = ChildObject<dx.ID3D12CommandSignature, PublishedSignature>
+
+unsafe func signature_query(_ interface: *mut dx.ID3D12CommandSignature, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return child_query<dx.ID3D12CommandSignature, PublishedSignature>(interface, id, output, dx.IID_ID3D12CommandSignature,
+        dx.IID_ID3D12Pageable)
+}
+
+static var signature_methods: dx.ID3D12CommandSignatureVtbl = dx.ID3D12CommandSignatureVtbl(QueryInterface: signature_query,
+    AddRef: child_add_ref<dx.ID3D12CommandSignature, PublishedSignature>,
+    Release: child_release<dx.ID3D12CommandSignature, PublishedSignature>,
+    GetPrivateData: get_private<dx.ID3D12CommandSignature>, SetPrivateData: set_private<dx.ID3D12CommandSignature>,
+    SetPrivateDataInterface: set_private_interface<dx.ID3D12CommandSignature>, SetName: set_name<dx.ID3D12CommandSignature>,
+    GetDevice: child_device<dx.ID3D12CommandSignature, PublishedSignature>)
+
+// An argument's bytes; 0 for a type Direct3D does not have (or none).
+unsafe func argument_bytes(_ a: borrowing dx.D3D12_INDIRECT_ARGUMENT_DESC) -> u32 {
+    switch a.Type {
+        case 0: return 16                     // D3D12_DRAW_ARGUMENTS
+        case 1: return 20                     // D3D12_DRAW_INDEXED_ARGUMENTS
+        case 2, 10: return 12                 // D3D12_DISPATCH_ARGUMENTS, D3D12_DISPATCH_MESH_ARGUMENTS
+        case 3, 4: return 16                  // vertex and index buffer views
+        case 9: return 104                    // D3D12_DISPATCH_RAYS_DESC
+        case 5: return 4 * a.anonymous_1.Constant.Num32BitValuesToSet
+        case 6, 7, 8: return 8                // root descriptors' GPU addresses
+        default: return 0
+    }
+}
+
+// CreateCommandSignature: arguments then their command, last and alone of its kind; root
+// arguments need the root signature; a stride holding them, a multiple of 4.
+unsafe func create_signature(_ owner: *mut dx.ID3D12Device, _ desc: *dx.D3D12_COMMAND_SIGNATURE_DESC, _ root: *mut dx.ID3D12RootSignature,
+    _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if output != nil { output.pointee = nil }
+    if desc == nil || desc.pointee.NumArgumentDescs == 0 || desc.pointee.pArgumentDescs == nil || desc.pointee.NodeMask > 1 {
+        return invalid_argument
+    }
+    let d = desc.pointee
+    var bytes: u32 = 0
+    var root_arguments = false
+    for i in 0..<Int(d.NumArgumentDescs) {
+        let a = raw.offset_const(d.pArgumentDescs, by: i).pointee
+        let size = argument_bytes(a)
+        if size == 0 { return invalid_argument }
+        let command = a.Type == argument_draw || a.Type == argument_draw_indexed || a.Type == argument_dispatch ||
+            a.Type == argument_dispatch_mesh || a.Type == argument_dispatch_rays
+        // The command comes last, once.
+        if command != (i == Int(d.NumArgumentDescs) - 1) { return invalid_argument }
+        if a.Type == argument_constant || a.Type == argument_cbv || a.Type == argument_srv || a.Type == argument_uav { root_arguments = true }
+        bytes += size
+    }
+    if root_arguments && root == nil { return invalid_argument }
+    if d.ByteStride % 4 != 0 || d.ByteStride < bytes { return invalid_argument }
+    let object: *mut RootObject = if root == nil { nil } else {
+        child_local<dx.ID3D12RootSignature, RootHandle, dx.ID3D12RootSignatureVtbl>(root, raw.as_const(owner), &root_methods)
+    }
+    if root != nil && object == nil { return invalid_argument }
+    // Root arguments' words: of a parameter of their kind, inside its constants.
+    guard var roots = core.try_buffer<IndirectRoot>(capacity: 0, allocator: core.system_allocator()) else { return out_of_memory }
+    var buffers = false
+    var at: u32 = 0
+    for i in 0..<Int(d.NumArgumentDescs) {
+        let a = raw.offset_const(d.pArgumentDescs, by: i).pointee
+        if a.Type == argument_vertex_buffer || a.Type == argument_index_buffer { buffers = true }
+        if a.Type == argument_constant || a.Type == argument_cbv || a.Type == argument_srv || a.Type == argument_uav {
+            let layout = object.pointee.data.layout
+            let index = if a.Type == argument_constant { a.anonymous_1.Constant.RootParameterIndex } else { a.anonymous_1.ConstantBufferView.RootParameterIndex }
+            let kind = if a.Type == argument_constant { rumi.d3d12_parameter_constants } else if a.Type == argument_cbv { rumi.d3d12_parameter_cbv }
+                else if a.Type == argument_srv { rumi.d3d12_parameter_srv } else { rumi.d3d12_parameter_uav }
+            guard let p = root_parameter(layout.pointee, index, kind) else { return invalid_argument }
+            var word = p.word
+            var words: u32 = 2
+            if a.Type == argument_constant {
+                let c = a.anonymous_1.Constant
+                if c.DestOffsetIn32BitValues > p.values || c.Num32BitValuesToSet > p.values - c.DestOffsetIn32BitValues { return invalid_argument }
+                word += c.DestOffsetIn32BitValues
+                words = c.Num32BitValuesToSet
+            }
+            if words != 0 {
+                if case .err(_) = roots.try_append(IndirectRoot(offset: at, word: word, words: words)) { return out_of_memory }
+            }
+        }
+        at += argument_bytes(a)
+    }
+    if !create_iid(id, dx.IID_ID3D12CommandSignature) { return dx.E_NOINTERFACE }
+    if output == nil { return 1 }
+    let last = raw.offset_const(d.pArgumentDescs, by: Int(d.NumArgumentDescs) - 1).pointee
+    let held: sync.Shared<RootLayout>? = if object == nil { .none } else { .some(object.pointee.data.layout) }
+    let generated: *mut target.ResourceHandle = if buffers { nil } else { generated_layout(device_object(owner).pointee.backend.device(), roots.span(), last.Type, at - argument_bytes(last), d.ByteStride) }
+    guard case .ok(let signature) = sync.try_shared(SignatureData(stride: d.ByteStride, command: last.Type, alone: d.NumArgumentDescs == 1,
+        command_offset: at - argument_bytes(last), roots: consume roots, buffers: buffers, root: held, generated: generated),
+        allocator: core.system_allocator()) else { return out_of_memory }
+    return publish_child(new_child(dx.ID3D12CommandSignature(lpVtbl: &signature_methods), owner, PublishedSignature(signature: signature)),
+        output)
+}
+
+unsafe func signature_of(_ input: *mut dx.ID3D12CommandSignature, _ owner: *dx.ID3D12Device) -> *SignatureData {
+    let object = child_local<dx.ID3D12CommandSignature, PublishedSignature, dx.ID3D12CommandSignatureVtbl>(input, owner, &signature_methods)
+    return if object == nil { nil } else { &object.pointee.data.signature.pointee }
+}
+
+extension RecordedList {
+    // ExecuteIndirect of `count` commands from `buffer` at `offset`, a signature's stride apart.
+    public unsafe mutating func execute_indirect(_ device: *target.Device, _ signature: *SignatureData, _ count: u32, _ buffer: *AllocationHandle,
+        _ offset: u64, _ counts: *AllocationHandle, _ counts_offset: u64) -> i32 {
+        if signature == nil || buffer == nil { return invalid_argument }
+        // DispatchMesh's signatures (OPTIONS7).
+        let meshing = signature.pointee.command == argument_dispatch_mesh
+        if meshing && !device.pointee.draws_meshes() { return not_implemented }
+        let tracing = signature.pointee.command == argument_dispatch_rays
+        if tracing && (device.pointee.ray_tier() < 11 || !signature.pointee.alone) { return not_implemented }
+        if !signature.pointee.alone { return self.execute_rooted(device, signature, count, buffer, offset, counts, counts_offset) }
+        let owner = buffer.pointee.allocation
+        if !owner.pointee.buffer() { return invalid_argument }
+        let size: u64 = if signature.pointee.command == argument_draw { 16 } else if signature.pointee.command == argument_draw_indexed { 20 } else if tracing { 104 } else { 12 }
+        if !recording.indirect_within(offset, count, signature.pointee.stride, size, u64(owner.pointee.desc.Width)) { return invalid_argument }
+        if count == 0 { return 0 }
+        let used = self.work.use_resource(owner, dx.D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
+        if used != 0 { return used }
+        var storage = owner.pointee.storage
+        var from = offset
+        var stride = signature.pointee.stride
+        // A count buffer, or predication: the arguments prepared on the GPU, `size` bytes apart.
+        var predicated = false
+        if case .some(_) = self.predicate { predicated = true }
+        if counts != nil || predicated {
+            if !device.pointee.prepares_arguments() { return not_implemented }
+            var count_packet: *mut Void = nil
+            if counts != nil {
+                let c = counts.pointee.allocation
+                if !c.pointee.buffer() || counts_offset % 4 != 0 || counts_offset + 4 > u64(c.pointee.desc.Width) { return invalid_argument }
+                let counted = self.work.use_resource(c, dx.D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
+                if counted != 0 { return counted }
+                count_packet = c.pointee.storage.pointee.packet()
+            }
+            let source = ArgumentSource(packet: storage.pointee.packet(), offset: offset, stride: signature.pointee.stride, words: [0; 8])
+            guard let prepared = self.prepare_args(device, u32(size / 4), count, source, count_packet, counts_offset) else { return out_of_memory }
+            storage = prepared.allocation.pointee.storage
+            from = prepared.offset
+            stride = u32(size)
+        }
+        if tracing {
+            // Only DispatchRays reads a native address. Other commands use
+            // the buffer and byte offset, including after GPU preparation.
+            let address = device.pointee.buffer_address(storage.pointee)
+            for k in 0..<u64(count) {
+                let status = self.launch_at(address + from + k * u64(stride))
+                if status != 0 { return status }
+            }
+            return 0
+        }
+        let packet = storage.pointee.packet()
+        if signature.pointee.command == argument_dispatch {
+            return self.dispatch_indirect(packet, from, count, stride)
+        }
+        if self.graphics_state == nil || self.root_layout == nil { return 0 }
+        if self.draw.target_pass == nil {
+            let status = self.bare_pass(device)
+            if status != 0 { return status }
+        }
+        if meshing {
+            return self.draw.dispatch_mesh_indirect(self.stream, device, self.graphics_state.pointee, self.root_layout, packet, from, count,
+                stride, &self.work)
+        }
+        return self.draw.draw_indirect(self.stream, device, self.graphics_state.pointee, self.root_layout, packet, from, count, stride,
+            signature.pointee.command == argument_draw_indexed, &self.work)
+    }
+}
+
+extension RecordedList {
+    // ExecuteIndirect of a signature whose draws change root constants or root descriptors
+    // (Metal): the commands copied into scratch, their draw arguments prepared (count and
+    // predicate), one root block a command (the list's words, then the command's arguments over
+    // them, 256 bytes apart), and each command drawn reading its block.
+    @inline(.never)
+    unsafe mutating func execute_rooted(_ device: *target.Device, _ signature: *SignatureData, _ count: u32, _ buffer: *AllocationHandle,
+        _ offset: u64, _ counts: *AllocationHandle, _ counts_offset: u64) -> i32 {
+        let generates = signature.pointee.generated != nil
+        let dispatching = signature.pointee.command == argument_dispatch
+        if signature.pointee.buffers || (!generates && (dispatching || !device.pointee.uses_metal())) { return not_implemented }
+        let owner = buffer.pointee.allocation
+        if !owner.pointee.buffer() { return invalid_argument }
+        let indexed = signature.pointee.command == argument_draw_indexed
+        let meshing = signature.pointee.command == argument_dispatch_mesh
+        let words: u32 = if indexed { 5 } else if meshing || dispatching { 3 } else { 4 }
+        let bytes = u64(signature.pointee.command_offset) + u64(words) * 4
+        if !recording.indirect_within(offset, count, signature.pointee.stride, bytes, u64(owner.pointee.desc.Width)) { return invalid_argument }
+        let list_root = if dispatching { self.compute.root_layout } else { self.root_layout }
+        if count == 0 || list_root == nil || (dispatching && self.compute.state == nil) || (!dispatching && self.graphics_state == nil) { return 0 }
+        if indexed && self.draw.index.stride == 0 { return 0 }
+        // The signature's root signature is the list's.
+        guard case .some(let root) = signature.pointee.root else { return invalid_argument }
+        if !compatible_roots(root.pointee, list_root.pointee) { return invalid_argument }
+        let used = self.work.use_resource(owner, dx.D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
+        if used != 0 { return used }
+        var count_packet: *mut Void = nil
+        if counts != nil {
+            let c = counts.pointee.allocation
+            if !c.pointee.buffer() || counts_offset % 4 != 0 || counts_offset + 4 > u64(c.pointee.desc.Width) { return invalid_argument }
+            let counted = self.work.use_resource(c, dx.D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
+            if counted != 0 { return counted }
+            count_packet = c.pointee.storage.pointee.packet()
+        }
+        if generates {
+            return self.execute_generated(device, signature, count, owner.pointee.storage.pointee.packet(), offset, bytes, count_packet, counts_offset)
+        }
+        self.draw.end_pass(self.stream)
+        // Header, the commands, the draw arguments, then (256-aligned) the list's block and the
+        // commands' blocks.
+        let input_bytes = u64(count - 1) * u64(signature.pointee.stride) + bytes
+        let input_padded = (input_bytes + 15) / 16 * 16
+        let draw_bytes = u64(count) * u64(words) * 4
+        guard let span = self.scratch(device, 16 + input_padded + draw_bytes + 256 + 256 + u64(count) * 256) else { return out_of_memory }
+        let base = span.offset
+        let draws = base + 16 + input_padded
+        let block = (draws + draw_bytes + 255) / 256 * 256
+        let blocks = block + 256
+        if self.stream.pointee.copy_buffer(span.packet, owner.pointee.storage.pointee.packet(), base + 16, offset, input_bytes) != 0 {
+            return out_of_memory
+        }
+        var count_word = no_word
+        if count_packet != nil {
+            if self.stream.pointee.copy_buffer(span.packet, count_packet, base, counts_offset, 4) != 0 { return out_of_memory }
+            count_word = u32(base / 4)
+        }
+        var predicate_word = no_word
+        var op: u32 = 0
+        if case .some(let latch) = self.predicate {
+            if self.stream.pointee.copy_buffer(span.packet, latch.packet, base + 8, latch.offset, 8) != 0 { return out_of_memory }
+            predicate_word = u32((base + 8) / 4)
+            op = latch.op
+        }
+        // The list's root block, which every command's starts as.
+        let list_block = raw.cast<u8, u32>(raw.offset(span.cpu, by: Int(block - base)))
+        for w in 0..<root_parameters { raw.offset(list_block, by: w).pointee = self.draw.args.words[w] }
+        let input = u32((base + 16) / 4)
+        let stride = signature.pointee.stride / 4
+        self.stream.pointee.push(recording.Packet(op: recording.Opcode.indirect_args.raw_value(), repeats: 1, first: span.packet, second: nil,
+            offset: 0, length: 0, values: [input + signature.pointee.command_offset / 4, u32(draws / 4), stride, words, count, count_word, predicate_word, op]))
+        self.stream.pointee.push(recording.Packet(op: recording.Opcode.indirect_args.raw_value(), repeats: 1, first: span.packet, second: nil,
+            offset: 0, length: 0, values: [u32(block / 4), u32(blocks / 4), 0, u32(root_parameters), count, no_word, no_word, 0]))
+        for r in signature.pointee.roots.span() {
+            self.stream.pointee.push(recording.Packet(op: recording.Opcode.indirect_args.raw_value(), repeats: 1, first: span.packet,
+                second: nil, offset: 0, length: 0,
+                values: [input + r.offset / 4, u32(blocks / 4) + r.word, stride, r.words | (u32(root_parameters) << 16), count, no_word, no_word, 0]))
+        }
+        if self.draw.target_pass == nil {
+            let status = self.bare_pass(device)
+            if status != 0 { return status }
+        }
+        // The words the commands set count as set while the draw's state is checked (an unset root
+        // descriptor would drop it), and only then: the list's own stay as they were.
+        let commanded = commanded_words(signature)
+        let had = self.draw.args.words_set
+        self.draw.args.words_set |= commanded
+        let status = self.draw.prepare(self.stream, device, self.graphics_state.pointee, self.root_layout, meshing, &self.work)
+        self.draw.args.words_set = had
+        if status != 1 { return status }
+        for k in 0..<u64(count) {
+            self.stream.pointee.push(recording.Packet(op: recording.Opcode.push_buffer.raw_value(), repeats: 1, first: span.packet, second: nil,
+                offset: blocks + k * 256, length: 0, values: [0; 8]))
+            self.stream.pointee.indirect(if indexed { .draw_indexed_indirect } else if meshing { .draw_mesh_tasks_indirect } else { .draw_indirect },
+                span.packet, draws + k * u64(words) * 4, 1, words * 4)
+        }
+        // Later draws read the list's own words again.
+        self.draw.args.words_dirty |= self.draw.args.words_set
+        return 0
+    }
+}
+
+// The root block's words a signature's commands set, bit n for word n.
+unsafe func commanded_words(_ signature: *SignatureData) -> u64 {
+    var words: u64 = 0
+    for r in signature.pointee.roots.span() {
+        for w in r.word..<(r.word + r.words) { if w < 64 { words |= u64(1) << u64(w) } }
+    }
+    return words
+}
+
+extension RecordedList {
+    // The same as commands the host generates on the GPU (host Vulkan): read where the program left them, `bytes` the last one's,
+    // each setting its words of the root block before its draw or dispatch.
+    @inline(.never)
+    unsafe mutating func execute_generated(_ device: *target.Device, _ signature: *SignatureData, _ count: u32, _ commands: *mut Void,
+        _ offset: u64, _ bytes: u64, _ counts: *mut Void, _ counts_offset: u64) -> i32 {
+        let layout = signature.pointee.generated
+        // How many run: the count buffer's, or none of them where the latched predicate skips the command.
+        var count_address: u64 = if counts != nil { device.pointee.packet_address(counts) + counts_offset } else { 0 }
+        if case .some(_) = self.predicate {
+            let source = ArgumentSource(packet: counts, offset: counts_offset, stride: 4, words: [count, 0, 0, 0, 0, 0, 0, 0])
+            guard let prepared = self.prepare_args(device, 1, 1, source, nil, 0) else { return out_of_memory }
+            count_address = device.pointee.packet_address(prepared.packet) + prepared.offset
+        }
+        if case .err(_) = self.work.references.try_append(.pipeline(layout.pointee)) { return out_of_memory }
+        // The words the commands set count as set while the state is checked, as execute_rooted's.
+        let commanded = commanded_words(signature)
+        var pipeline: *mut target.ResourceHandle = nil
+        if signature.pointee.command == argument_dispatch {
+            pipeline = self.compute.state.pointee.generated_pipeline(device)
+            if pipeline == nil { return target_failure }
+            let had = self.compute.args.words_set
+            self.compute.args.words_set |= commanded
+            let status = self.prepare_dispatch()
+            self.compute.args.words_set = had
+            if status != 1 { return status }
+            let retained = self.work.use_pipeline(pipeline.pointee)
+            if retained != 0 { return retained }
+            self.stream.pointee.compute(.bind_compute, pipeline.pointee.packet(), 0, 0)
+            self.compute.bind_pipeline = true
+        } else {
+            if self.draw.target_pass == nil {
+                let status = self.bare_pass(device)
+                if status != 0 { return status }
+            }
+            let had = self.draw.args.words_set
+            self.draw.args.words_set |= commanded
+            self.draw.generating = true
+            self.draw.dirty |= pipeline_dirty
+            let status = self.draw.prepare(self.stream, device, self.graphics_state.pointee, self.root_layout,
+                signature.pointee.command == argument_dispatch_mesh, &self.work)
+            self.draw.generating = false
+            self.draw.dirty |= pipeline_dirty
+            self.draw.args.words_set = had
+            if status != 1 { return status }
+            // Vulkan captures no generated commands.
+            if self.draw.so_session { return not_implemented }
+            pipeline = self.draw.generated_pipeline
+            // Later draws push the list's own words again: the commands leave them undefined.
+            self.draw.args.words_dirty |= had
+        }
+        var alignment: u64 = 1
+        let size = device.pointee.generated_memory(layout.pointee, pipeline.pointee, count, &alignment)
+        var memory: u64 = 0
+        if size != 0 {
+            if self.allocator_state == nil || size > u64(u32.max_value) { return out_of_memory }
+            guard let span = self.allocator_state.pointee.take_generated(device, size, alignment) else { return out_of_memory }
+            if self.work.use_scratch(span.allocation) != 0 { return out_of_memory }
+            memory = device.pointee.packet_address(span.packet) + span.offset
+        }
+        let length = u64(count - 1) * u64(signature.pointee.stride) + bytes
+        self.stream.pointee.push(recording.Packet(op: recording.Opcode.execute_generated.raw_value(), repeats: 1, first: layout.pointee.packet(),
+            second: nil, offset: device.pointee.packet_address(commands) + offset, length: memory,
+            values: [count, u32(truncating: length), u32(length >> 32), u32(size), u32(truncating: count_address), u32(count_address >> 32), 0, 0]))
+        return 0
+    }
+}

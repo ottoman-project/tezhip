@@ -1,0 +1,505 @@
+import conversion.neutral
+import conversion.target
+import core
+import d3d12_api as dx
+import raw
+import recording
+import sync
+
+// Ray tracing commands. Direct3D 12 names acceleration structures by GPU address alone, and its
+// memory may be built over at any time; both targets' structures are objects. The device's StructureTable has the object at each
+// address: a build or copy finds or makes its destination's as it is recorded, and when it executes, the objects of structures whose
+// memory it writes over go once it completes.
+
+// What a list's packets point to, which lasts until its allocator is reset: chunks of words, handed out in order.
+struct RecordArena {
+    var chunks: core.Buffer<*mut u64>
+    var sizes: core.Buffer<Int>
+    var current: Int = 0
+    var used: Int = 0
+
+    deinit { unsafe { for k in 0..<self.chunks.count() { raw.deallocate(self.chunks.span()[k], count: self.sizes.span()[k], allocator: raw.system_allocator()) } } }
+
+    mutating func rewind() {
+        self.current = 0
+        self.used = 0
+    }
+
+    // `words` 8-byte words; nil without memory.
+    unsafe mutating func take(_ words: Int) -> *mut u64 {
+        while self.current < self.chunks.count() {
+            if self.used + words <= self.sizes.span()[self.current] {
+                let at = raw.offset(self.chunks.span()[self.current], by: self.used)
+                self.used += words
+                return at
+            }
+            self.current += 1
+            self.used = 0
+        }
+        let size = core.max(words, 2048)
+        guard let made = raw.allocate<u64>(count: size, allocator: raw.system_allocator()) else { return nil }
+        self.chunks.append(made)
+        self.sizes.append(size)
+        self.used = words
+        return made
+    }
+}
+
+func record_arena() -> Mutex<RecordArena>? {
+    guard case .ok(let arena) = core.try_mutex(RecordArena(chunks: core.buffer<*mut u64>(capacity: 0), sizes: core.buffer<Int>(capacity: 0)),
+        allocator: core.system_allocator()) else { return .none }
+    return .some(consume arena)
+}
+
+// A structure some list builds or copies to. Several may be at one address while lists that write them wait to execute, or as sizes
+// grow; the one used last is the one there.
+struct StructureEntry {
+    let address: u64
+    // Bytes a subsequent update or clone inherits from the latest recorded write.
+    var extent: u64
+    // Its object's size and level (0 top, 1 bottom, 2 either).
+    let size: u64
+    let level: u32
+    let id: u64
+    var used: u64
+    // Bytes the latest executed write owns, zero until the first execution.
+    // Recording another build must not change overlap tests for earlier lists.
+    var occupied: u64
+    // Its buffer's allocation.
+    let owner: u64
+    let handle: target.ResourceHandle
+}
+
+struct StructureTable {
+    // In address order.
+    var entries: core.Buffer<StructureEntry>
+    var next: u64 = 1
+    // No entry's occupied range is longer.
+    var longest: u64 = 0
+
+    // The first entry at or past `address`.
+    func first(_ address: u64) -> Int {
+        let entries = self.entries.span()
+        var low = 0
+        var high = entries.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if entries[mid].address < address { low = mid + 1 } else { high = mid }
+        }
+        return low
+    }
+
+    // The structure at `address` (used last), or -1.
+    func find(_ address: u64) -> Int {
+        let entries = self.entries.span()
+        var k = self.first(address)
+        var best = -1
+        while k < entries.count && entries[k].address == address {
+            if best < 0 || entries[k].used > entries[best].used { best = k }
+            k += 1
+        }
+        return best
+    }
+
+    mutating func insert(_ entry: StructureEntry) -> Int {
+        self.longest = core.max(self.longest, entry.occupied)
+        let at = self.first(entry.address)
+        self.entries.append(consume entry)
+        let entries = self.entries.mutable_span()
+        var k = entries.count - 1
+        while k > at {
+            let earlier = entries[k - 1]
+            entries[k - 1] = entries[k]
+            entries[k] = earlier
+            k -= 1
+        }
+        return at
+    }
+
+    // Drops the entries from `low` to `high` that `gone` marks.
+    mutating func drop_entries(_ gone: borrowing core.Buffer<Int>) {
+        if gone.count() == 0 { return }
+        let entries = self.entries.mutable_span()
+        var next = gone.span()[0]
+        var g = 0
+        for k in gone.span()[0]..<entries.count {
+            if g < gone.count() && gone.span()[g] == k {
+                g += 1
+                continue
+            }
+            let kept = entries[k]
+            entries[next] = kept
+            next += 1
+        }
+        self.entries.truncate(count: next)
+    }
+
+    // A released buffer's.
+    mutating func forget(_ base: u64, _ width: u64, _ owner: u64) {
+        if self.entries.count() == 0 { return }
+        var gone = core.buffer<Int>(capacity: 0)
+        var k = self.first(base)
+        let entries = self.entries.span()
+        while k < entries.count && entries[k].address - base < width {
+            if entries[k].owner == owner { gone.append(k) }
+            k += 1
+        }
+        self.drop_entries(gone)
+    }
+
+    // The write `use` executes: structures written before it that share its memory end, kept in `references` until it retires.
+    unsafe mutating func execute(_ use: borrowing StructureEntry, _ references: inout core.Buffer<RecordedReference>) {
+        var gone = core.buffer<Int>(capacity: 0)
+        var found = false
+        let end = use.address + use.extent
+        var k = self.first(if use.address > self.longest { use.address - self.longest } else { 0 })
+        let entries = self.entries.mutable_span()
+        while k < entries.count && entries[k].address < end {
+            if entries[k].id == use.id {
+                found = true
+                // The object can outlive several builds. Only its latest write owns
+                // bytes here; a smaller rebuild frees the tail for its neighbors.
+                entries[k].occupied = use.extent
+                self.longest = core.max(self.longest, use.extent)
+            } else if entries[k].occupied != 0 && entries[k].address + entries[k].occupied > use.address {
+                references.append(.pipeline(entries[k].handle))
+                gone.append(k)
+            }
+            k += 1
+        }
+        self.drop_entries(gone)
+        // A list executing again, after another's structure replaced the one it writes.
+        if !found {
+            let again = StructureEntry(address: use.address, extent: use.extent, size: use.size, level: use.level, id: use.id, used: self.next, occupied: use.extent,
+                owner: use.owner, handle: use.handle)
+            self.next += 1
+            let _ = self.insert(consume again)
+        }
+    }
+}
+
+func structure_table() -> StructureTable { return StructureTable(entries: core.buffer<StructureEntry>(capacity: 0)) }
+
+// A structure's object is made for up to an eighth more than asked, so one rebuilt a little larger each frame keeps its object.
+func structure_size(_ size: u64) -> u64 {
+    var unit: u64 = 256
+    while size / unit >= 16 { unit *= 2 }
+    return (size + unit - 1) / unit * unit
+}
+
+let structure_alignment: u64 = 256    // D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT
+let build_update: u32 = 0x20          // D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE
+let build_flags_taken: u32 = 0x3f
+
+// VkFormat of a triangle geometry's vertices: tier 1.0's formats and tier 1.1's; none for others.
+func vertex_format(_ format: u32) -> u32? {
+    return switch format {
+        case 2: .some(106)      // R32G32B32A32_FLOAT, w unread (read as R32G32B32_FLOAT with caller's stride)
+        case 6: .some(106)      // R32G32B32_FLOAT
+        case 10: .some(97)      // R16G16B16A16_FLOAT
+        case 11: .some(91)      // R16G16B16A16_UNORM
+        case 13: .some(92)      // R16G16B16A16_SNORM
+        case 16: .some(103)     // R32G32_FLOAT
+        case 24: .some(64)      // R10G10B10A2_UNORM
+        case 28: .some(37)      // R8G8B8A8_UNORM
+        case 31: .some(38)      // R8G8B8A8_SNORM
+        case 34: .some(83)      // R16G16_FLOAT
+        case 35: .some(77)      // R16G16_UNORM
+        case 37: .some(78)      // R16G16_SNORM
+        case 49: .some(16)      // R8G8_UNORM
+        case 51: .some(17)      // R8G8_SNORM
+        default: .none
+    }
+}
+
+// The words a build's description takes: its header and its geometries.
+unsafe func build_words(_ inputs: *dx.D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS) -> Int {
+    let count = if inputs.pointee.Type == 0 { 1 } else { Int(inputs.pointee.NumDescs) }
+    return (raw.size_of<neutral.BuildHeader>() + count * raw.size_of<neutral.BuildGeometry>()) / 8
+}
+
+// A build's description (neutral.BuildHeader and its geometries) at `out`, its structures and scratch unset; false for one Direct3D
+// or Tezhip refuses.
+unsafe func describe_build(_ inputs: *dx.D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS, _ out: *mut u64) -> Bool {
+    let i = inputs.pointee
+    let flags = u32(truncating: i64(i.Flags))
+    if i.Type > 1 || flags & ~build_flags_taken != 0 || i.DescsLayout > 1 { return false }
+    let header = raw.cast<u64, neutral.BuildHeader>(out)
+    let geometries = raw.cast<neutral.BuildHeader, neutral.BuildGeometry>(raw.offset(header, by: 1))
+    header.pointee = neutral.BuildHeader(destination: nil, source: nil, scratch: 0, level: u32(i.Type), flags: flags & ~build_update,
+        update: if flags & build_update != 0 { 1 } else { 0 }, count: if i.Type == 0 { 1 } else { i.NumDescs })
+    if i.Type == 0 {
+        geometries.pointee = neutral.BuildGeometry(kind: neutral.build_instances, flags: 0, count: i.NumDescs, format: u32(i.DescsLayout),
+            data: u64(i.anonymous_4.InstanceDescs), index: 0, transform: 0, stride: 0, index_type: 2, max_vertex: 0)
+        return true
+    }
+    if i.NumDescs != 0 && i.anonymous_4.pGeometryDescs == nil { return false }
+    for g in 0..<Int(i.NumDescs) {
+        let desc = if i.DescsLayout == 0 { raw.offset_const(i.anonymous_4.pGeometryDescs, by: g) } else { raw.offset_const(i.anonymous_4.ppGeometryDescs, by: g).pointee }
+        if desc == nil { return false }
+        let d = desc.pointee
+        let shared = u32(truncating: i64(d.Flags)) & 3
+        if d.Type == 0 {
+            let t = d.anonymous_2.Triangles
+            let indexed = t.IndexFormat != 0
+            if indexed && t.IndexFormat != 42 && t.IndexFormat != 57 { return false }
+            let corners = if indexed { t.IndexCount } else { t.VertexCount }
+            // A geometry of no vertices may name no format.
+            guard let format = vertex_format(if corners == 0 && t.VertexFormat == 0 { 6 } else { u32(t.VertexFormat) }) else { return false }
+            raw.offset(geometries, by: g).pointee = neutral.BuildGeometry(kind: neutral.build_triangles, flags: shared, count: corners / 3, format: format,
+                data: u64(t.VertexBuffer.StartAddress), index: if indexed { u64(t.IndexBuffer) } else { 0 }, transform: u64(t.Transform3x4),
+                stride: u64(t.VertexBuffer.StrideInBytes), index_type: if !indexed { 2 } else if t.IndexFormat == 57 { 0 } else { 1 },
+                max_vertex: if t.VertexCount == 0 { 0 } else { t.VertexCount - 1 })
+        } else if d.Type == 1 {
+            let b = d.anonymous_2.AABBs
+            if b.AABBCount > 0x1fff_ffff { return false }
+            raw.offset(geometries, by: g).pointee = neutral.BuildGeometry(kind: neutral.build_boxes, flags: shared, count: u32(b.AABBCount), format: 0,
+                data: u64(b.AABBs.StartAddress), index: 0, transform: 0, stride: u64(b.AABBs.StrideInBytes), index_type: 2, max_vertex: 0)
+        } else { return false }
+    }
+    return true
+}
+
+// GetRaytracingAccelerationStructurePrebuildInfo; zeros for a build that cannot be made.
+unsafe func prebuild_sizes(_ device: *target.Device, _ inputs: *dx.D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    _ info: *mut dx.D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO) {
+    if device.pointee.ray_tier() == 0 { return }
+    guard var words = core.try_buffer<u64>(capacity: build_words(inputs), allocator: core.system_allocator()) else { return }
+    for _ in 0..<build_words(inputs) { words.append(0) }
+    var sizes: [u64; 3] = [0; 3]
+    let build = &words.mutable_span()[0]
+    if !describe_build(inputs, build) || !device.pointee.acceleration_sizes(raw.as_const(raw.erase(build)), &sizes[0]) { return }
+    // Room for the object a build makes (structure_size), and an address some scratch may be aligned to.
+    let aligned = structure_size(sizes[0])
+    let allows_update = u32(truncating: i64(inputs.pointee.Flags)) & 1 != 0
+    info.pointee.ResultDataMaxSizeInBytes = UInt(aligned)
+    info.pointee.ScratchDataSizeInBytes = UInt(core.max(sizes[1], 1))
+    info.pointee.UpdateScratchDataSizeInBytes = UInt(if allows_update { core.max(sizes[2], 1) } else { 0 })
+}
+
+// The structure of `size` bytes at `address`, made where none there will do: as large (at least `least`), of `level`.
+unsafe func structure_at(_ device: *target.Device, _ registry: *mut ResourceRegistry, _ address: u64, _ size: u64, _ least: u64, _ level: u32) -> Result<Int, i32> {
+    if address % structure_alignment != 0 { return .err(invalid_argument) }
+    var offset: u64 = 0
+    guard let owner = registry.pointee.buffer(address, &offset) else { return .err(invalid_argument) }
+    let room = u64(owner.pointee.desc.Width) - offset
+    if least > room { return .err(invalid_argument) }
+    let table = &registry.pointee.structures
+    let found = table.pointee.find(address)
+    if found >= 0 {
+        let entry = table.pointee.entries.at_mut(found)
+        if entry.pointee.size >= least && (entry.pointee.level == level || entry.pointee.level == 2) && entry.pointee.owner == owner.pointee.id {
+            entry.pointee.extent = least
+            entry.pointee.used = table.pointee.next
+            table.pointee.next += 1
+            return .ok(found)
+        }
+    }
+    let made = device.pointee.acceleration_in(owner.pointee.storage.pointee, offset, core.min(size, room), level, address)
+    if made == nil { return .err(target_failure) }
+    let handle = made.pointee
+    target.drop_box(made)
+    let id = table.pointee.next
+    table.pointee.next += 1
+    return .ok(table.pointee.insert(StructureEntry(address: address, extent: least, size: core.min(size, room), level: level, id: id, used: id, occupied: 0,
+        owner: owner.pointee.id, handle: handle)))
+}
+
+// The size of the largest structure serialized.
+static let largest_serialized: sync.Atomic<u64> = zeroed
+
+// A state object's stack size, which SetPipelineStackSize changes for the launches recorded after it.
+// `flags`: the ray flags every trace of its pipeline adds (its configuration's: skipping triangles or procedural primitives).
+struct RayStack { let bytes: sync.Atomic<u64>; let flags: u32 }
+
+extension RecordedList {
+    unsafe mutating func record_words(_ words: Int) -> *mut u64 {
+        if self.allocator_state == nil { return nil }
+        return core.lock_mutex(self.allocator_state.pointee.records).pointee.take(words)
+    }
+
+    // The packet of the structure at `index`, which the list keeps, and with `extent` writes that many bytes of at least.
+    unsafe mutating func use_structure(_ table: *mut StructureTable, _ index: Int, _ extent: u64) -> *mut Void {
+        let entry = table.pointee.entries.at(index)
+        self.work.references.append(.pipeline(entry.pointee.handle))
+        if extent != 0 {
+            self.work.built.append(StructureEntry(address: entry.pointee.address, extent: extent, size: entry.pointee.size, level: entry.pointee.level,
+                id: entry.pointee.id, used: 0, occupied: 0, owner: entry.pointee.owner, handle: entry.pointee.handle))
+        }
+        return entry.pointee.handle.packet()
+    }
+
+    unsafe mutating func build_structure(_ device: *target.Device, _ registry: *mut ResourceRegistry,
+        _ desc: *dx.D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC) -> i32 {
+        let inputs = &desc.pointee.Inputs
+        let build = self.record_words(build_words(inputs))
+        if build == nil { return out_of_memory }
+        if !describe_build(inputs, build) { return invalid_argument }
+        let header = raw.cast<u64, neutral.BuildHeader>(build)
+        header.pointee.scratch = u64(desc.pointee.ScratchAccelerationStructureData)
+        let table = &registry.pointee.structures
+        var size: u64 = 0
+        var least: u64 = 0
+        if header.pointee.update != 0 {
+            let address = u64(desc.pointee.SourceAccelerationStructureData)
+            let source = table.pointee.find(if address != 0 { address } else { u64(desc.pointee.DestAccelerationStructureData) })
+            if source < 0 { return invalid_argument }
+            size = table.pointee.entries.at(source).pointee.size
+            least = table.pointee.entries.at(source).pointee.extent
+            header.pointee.source = self.use_structure(table, source, 0)
+        } else {
+            var sizes: [u64; 3] = [0; 3]
+            if !device.pointee.acceleration_sizes(raw.as_const(raw.erase(build)), &sizes[0]) { return invalid_argument }
+            least = sizes[0]
+            size = structure_size(least)
+        }
+        switch structure_at(device, registry, u64(desc.pointee.DestAccelerationStructureData), size, least, header.pointee.level) {
+            case .err(let status): return status
+            case .ok(let index): header.pointee.destination = self.use_structure(table, index, least)
+        }
+        self.draw.end_pass(self.stream)
+        self.stream.pointee.push(recording.Packet(op: recording.Opcode.build_acceleration.raw_value(), repeats: 1, first: raw.erase(build), second: nil,
+            offset: 0, length: 0, values: [if self.builds_ordered { 0 } else { 1 }, 0, 0, 0, 0, 0, 0, 0]))
+        self.builds_ordered = false
+        return 0
+    }
+
+    // CopyRaytracingAccelerationStructure: 0 clone, 1 compact, 3 serialize, 4 deserialize (2, the tools' visualization, is refused).
+    unsafe mutating func copy_structure(_ device: *target.Device, _ registry: *mut ResourceRegistry, _ to: u64, _ from: u64, _ mode: u32) -> i32 {
+        if mode > 4 || mode == 2 { return invalid_argument }
+        let table = &registry.pointee.structures
+        self.draw.end_pass(self.stream)
+        self.builds_ordered = true
+        if mode == 4 {
+            // The structure's size is in the blob, which the GPU alone has: the object takes what room there is.
+            var offset: u64 = 0
+            guard let owner = registry.pointee.buffer(to, &offset) else { return invalid_argument }
+            // Or no more than the largest this process serialized, where no other's will do.
+            let room = u64(owner.pointee.desc.Width) - offset
+            let most = if device.pointee.structures_in_process() { core.min(room, core.max(largest_serialized.load(ordering: .relaxed), structure_alignment)) } else { room }
+            switch structure_at(device, registry, to, most, structure_alignment, 2) {
+                case .err(let status): return status
+                case .ok(let index): self.stream.pointee.copy_acceleration(self.use_structure(table, index, structure_alignment), nil, 3, from)
+            }
+            return 0
+        }
+        let source = table.pointee.find(from)
+        if source < 0 { return invalid_argument }
+        let level = table.pointee.entries.at(source).pointee.level
+        let size = table.pointee.entries.at(source).pointee.size
+        let extent = table.pointee.entries.at(source).pointee.extent
+        let packet = self.use_structure(table, source, 0)
+        if mode == 3 {
+            let _ = largest_serialized.fetch_max(size, ordering: .relaxed)
+            self.stream.pointee.copy_acceleration(nil, packet, 2, to)
+            return 0
+        }
+        // A compacted structure's size is known to the application alone; its first bytes are surely its own.
+        let least = if mode == 0 { extent } else { structure_alignment }
+        switch structure_at(device, registry, to, size, least, level) {
+            case .err(let status): return status
+            case .ok(let index): self.stream.pointee.copy_acceleration(self.use_structure(table, index, least), packet, mode)
+        }
+        return 0
+    }
+
+    // One structure's postbuild information (EmitRaytracingAccelerationStructurePostbuildInfo), the `index`th of the call's.
+    unsafe mutating func structure_info(_ device: *target.Device, _ registry: *mut ResourceRegistry,
+        _ desc: *dx.D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC, _ address: u64, _ index: u32) -> i32 {
+        // Compacted size, (tools' visualization, refused), serialization's size and bottom-level pointers, current size.
+        let kind = desc.pointee.InfoType
+        if kind > 3 || kind == 1 { return invalid_argument }
+        let words: u64 = if kind == 2 { 2 } else { 1 }
+        var offset: u64 = 0
+        let at = u64(desc.pointee.DestBuffer) + u64(index) * words * 8
+        guard let owner = registry.pointee.buffer(at, &offset) else { return invalid_argument }
+        if at % 8 != 0 || u64(owner.pointee.desc.Width) - offset < 8 * words { return invalid_argument }
+        let source = registry.pointee.structures.find(address)
+        if source < 0 { return invalid_argument }
+        self.draw.end_pass(self.stream)
+        self.builds_ordered = true
+        let packet = self.use_structure(&registry.pointee.structures, source, 0)
+        for k in 0..<words {
+            // acceleration_size's kinds: 0 compacted, 1 size, 2 bottom-level pointers, 3 serialized size.
+            let query: u32 = if kind == 0 { 0 } else if kind == 3 { 1 } else if k == 0 { 3 } else { 2 }
+            let pool = device.pointee.acceleration_queries(1, query)
+            var queries: *mut Void = nil
+            if pool != nil {
+                queries = pool.pointee.packet()
+                self.work.references.append(.pipeline(pool.pointee))
+                target.drop_box(pool)
+            }
+            self.stream.pointee.acceleration_size_to(packet, queries, 0, query, owner.pointee.storage.pointee.packet(), offset + 8 * k)
+        }
+        return 0
+    }
+
+    // DispatchRays, with the state object's pipeline and the compute root arguments.
+    unsafe mutating func dispatch_rays(_ device: *target.Device, _ desc: *dx.D3D12_DISPATCH_RAYS_DESC) -> i32 {
+        let d = desc.pointee
+        if d.Width == 0 || d.Height == 0 || d.Depth == 0 { return 0 }
+        if u64(d.Width) * u64(d.Height) > (u64(1) << 30) || u64(d.Width) * u64(d.Height) * u64(d.Depth) > (u64(1) << 30) { return invalid_argument }
+        if case .some(_) = self.predicate {
+            // Its description prepared as an indirect launch's.
+            if device.pointee.ray_tier() < 11 { return not_implemented }
+            guard let given = self.scratch(device, 104) else { return out_of_memory }
+            let into = raw.cast<u8, u32>(given.cpu)
+            let from = raw.cast_const<dx.D3D12_DISPATCH_RAYS_DESC, u32>(desc)
+            for k in 0..<26 { raw.offset(into, by: k).pointee = raw.offset_const(from, by: k).pointee }
+            guard let prepared = self.prepare_args(device, 26, 1, ArgumentSource(packet: given.packet, offset: given.offset, stride: 104, words: [0; 8]), nil, 0) else { return out_of_memory }
+            return self.launch_at(device.pointee.buffer_address(prepared.allocation.pointee.storage.pointee) + prepared.offset)
+        }
+        guard case .some(let stack) = self.rays else { return 0 }
+        let status = self.prepare_dispatch(rays: true)
+        if status != 1 { return status }
+        let launch = self.record_words(16)
+        if launch == nil { return out_of_memory }
+        // The regions: address, stride, size each (a raygen record's stride is its size), sizes and strides whole identifiers' worth.
+        let raygen = (u64(d.RayGenerationShaderRecord.SizeInBytes) + 31) & ~u64(31)
+        let words: [u64; 12] = [u64(d.RayGenerationShaderRecord.StartAddress), raygen, raygen,
+            u64(d.MissShaderTable.StartAddress), u64(d.MissShaderTable.StrideInBytes), u64(d.MissShaderTable.SizeInBytes),
+            u64(d.HitGroupTable.StartAddress), u64(d.HitGroupTable.StrideInBytes), u64(d.HitGroupTable.SizeInBytes),
+            u64(d.CallableShaderTable.StartAddress), u64(d.CallableShaderTable.StrideInBytes), u64(d.CallableShaderTable.SizeInBytes)]
+        for k in 0..<12 { raw.offset(launch, by: k).pointee = words[k] }
+        raw.offset(launch, by: 12).pointee = u64(d.Width) | (u64(d.Height) << 32)
+        raw.offset(launch, by: 13).pointee = u64(d.Depth) | (u64(stack.pointee.flags) << 32)
+        raw.offset(launch, by: 14).pointee = 0
+        raw.offset(launch, by: 15).pointee = u64(neutral.launch_direct)
+        let bytes = core.min(stack.pointee.bytes.load(ordering: .relaxed), u64(u32.max_value))
+        self.stream.pointee.push(recording.Packet(op: recording.Opcode.trace_rays.raw_value(), repeats: 1, first: raw.erase(launch), second: nil,
+            offset: 0, length: 0, values: [u32(bytes), 0, 0, 0, 0, 0, 0, 0]))
+        self.builds_ordered = true
+        return 0
+    }
+}
+
+extension RecordedList {
+    // A launch whose description (D3D12_DISPATCH_RAYS_DESC, VkTraceRaysIndirectCommand2KHR's layout) is at GPU address `address`.
+    unsafe mutating func launch_at(_ address: u64) -> i32 {
+        guard case .some(let stack) = self.rays else { return 0 }
+        let status = self.prepare_dispatch(rays: true)
+        if status != 1 { return status }
+        let launch = self.record_words(16)
+        if launch == nil { return out_of_memory }
+        for k in 0..<13 { raw.offset(launch, by: k).pointee = 0 }
+        raw.offset(launch, by: 13).pointee = u64(stack.pointee.flags) << 32
+        raw.offset(launch, by: 14).pointee = address
+        raw.offset(launch, by: 15).pointee = u64(neutral.launch_indirect2)
+        let bytes = core.min(stack.pointee.bytes.load(ordering: .relaxed), u64(u32.max_value))
+        self.stream.pointee.push(recording.Packet(op: recording.Opcode.trace_rays.raw_value(), repeats: 1, first: raw.erase(launch), second: nil,
+            offset: 0, length: 0, values: [u32(bytes), 0, 0, 0, 0, 0, 0, 0]))
+        self.builds_ordered = true
+        return 0
+    }
+}
+
+// Before lists execute: the structures they write, in order (StructureTable.execute).
+unsafe func execute_structures(_ table: *mut StructureTable, _ owner: *dx.ID3D12Device, _ kind: i32, _ count: u32, _ input: **mut dx.ID3D12CommandList) {
+    if table.pointee.entries.count() == 0 || input == nil { return }
+    for i in 0..<Int(count) {
+        let list = local_list(raw.offset_const(input, by: i).pointee, owner, kind)
+        if list == nil || list.pointee.data.stamp.recording || list.pointee.data.stamp.error < 0 { continue }
+        let work = &list.pointee.data.recorded.work
+        for k in 0..<work.pointee.built.count() { table.pointee.execute(work.pointee.built.at(k).pointee, &work.pointee.references) }
+    }
+}

@@ -1,0 +1,819 @@
+import conversion.target
+import core
+import raw
+
+// The attribute stacks (GL 4.6's compatibility profile, 21.6): glPushAttrib and glPopAttrib save and restore the
+// server's state by groups, glPushClientAttrib and glPopClientAttrib the client's.
+//
+// Programs push around every object they draw, often all groups at once. So a level is a block of memory kept for the next push, a push
+// copies, and a pop changes only what differs from what it saved: state nobody touched costs a comparison, and no pipeline, program or
+// uniform is looked at again for it.
+//
+// Groups are those of the specification's state tables (23.2 on). State that has none there (GL_SAMPLE_MASK, GL_RASTERIZER_DISCARD,
+// glClipControl's) stays as it is.
+
+let attribute_depth: Int = 16                 // GL_MAX_ATTRIB_STACK_DEPTH and GL_MAX_CLIENT_ATTRIB_STACK_DEPTH: GL's least
+
+// What of a texture's own state is saved with GL_TEXTURE_BIT (tables 23.19 and 23.20).
+struct TextureState {
+    var params: SamplerParams
+    var base_level: u32
+    var max_level: u32
+    var swizzle: [GLenum; 4]
+    var depth_mode: GLenum
+    var reads_stencil: Bool
+    var generates: Bool
+    var priority: f32
+}
+
+struct SavedTexture {
+    var texture: *mut GlTexture               // a reference held; a default texture without one
+    var kind: i32                             // less one
+    var unit: i32                             // the unit it is bound to, -1 for the context's default texture of its kind
+    var state: TextureState
+}
+
+struct SavedAttribs {
+    var mask: GLbitfield
+    var state: GlState
+    var core_state: CoreState
+    var views: ViewArray
+    var caps: u32                             // CompatState's, as those below
+    var framebuffer: *mut GlFramebuffer       // whose draw buffers are saved, and whose read buffer: compared, never followed
+    var read_framebuffer: *mut GlFramebuffer
+    var draw_buffers: [GLenum; 8]
+    var draw_buffer: GLenum
+    var read_buffer: GLenum
+    var current: [f32; 64]
+    var current_attribs: [u32; 64]
+    var long_attribs: [f64; 64]
+    var matrix_mode: GLenum
+    var planes: [[f32; 4]; 8]
+    var materials: [OldMaterial; 2]
+    var lights: [OldLight; 8]
+    var model_ambient: [f32; 4]
+    var model: [Bool; 3]                      // the local viewer, two sides, the separate specular color
+    var material_face: GLenum
+    var material_mode: GLenum
+    var shade_flat: Bool
+    var fog_modes: [GLenum; 2]                // GL_FOG_MODE, GL_FOG_COORD_SRC
+    var fog: [f32; 3]                         // the density, start and end
+    var fog_color: [f32; 4]
+    var raster: RasterState
+    var transfer: TransferValues              // with the pixel zoom
+    var alpha_func: GLenum
+    var alpha_ref: f32
+    var clear_index: f32
+    var index_mask: u32
+    var units: [OldUnit; 8]
+    var active_unit: u32
+    var points: [f32; 7]                      // the size, fade threshold, least and largest size, and the attenuation
+    var stipple: [i32; 2]                     // glLineStipple's
+    var polygon_stipple: [f32; 32]
+    var polygon_modes: [GLenum; 2]
+    var hints: [GLenum; 3]
+    var list_base: GLuint
+    var evaluators: u32                       // EvalState's enables, grids and their ends
+    var parts: [i32; 3]
+    var ends: [f32; 6]
+    var accumulation: [f32; 4]                // glClearAccum's
+    var textures: core.Buffer<SavedTexture>
+}
+
+struct SavedClient {
+    var mask: GLbitfield
+    var pixels: [i32; 12]
+    var orders: [Bool; 4]
+    var blocks: [i32; 8]
+    var pack_buffer: *mut GlBuffer            // references held, as those below
+    var unpack_buffer: *mut GlBuffer
+    var object: *mut GlVertexArray            // compared with what its name names, never followed
+    var object_name: u32
+    var attribs: [AttribArray; 16]
+    var old: [AttribArray; 16]
+    var element_buffer: *mut GlBuffer
+    var array_buffer: *mut GlBuffer
+    var client_unit: Int
+    var restart_index: u32
+    var restarts: u32                         // cap_primitive_restart and its fixed one
+}
+
+public struct AttributeStacks {
+    var levels: [*mut SavedAttribs; 16]       // nil until a push reached that deep
+    var clients: [*mut SavedClient; 16]
+    var depth: Int
+    var client_depth: Int
+}
+
+func no_stacks() -> AttributeStacks { return AttributeStacks(levels: [nil; 16], clients: [nil; 16], depth: 0, client_depth: 0) }
+
+// Whether two values are the same, byte for byte: of types of 32-bit alignment at least. (Floats that are equal as numbers alone, 0 and
+// -0, count as different, which costs a change that changes nothing.)
+unsafe func same<T>(_ a: *mut T, _ b: *mut T) -> Bool {
+    let x = raw.cast<T, u32>(a)
+    let y = raw.cast<T, u32>(b)
+    let words = (Int(raw.address(raw.as_const(raw.offset(a, by: 1)))) - Int(raw.address(raw.as_const(a)))) / 4
+    var different: u32 = 0
+    for k in 0..<words { different |= raw.offset(x, by: k).pointee ^ raw.offset(y, by: k).pointee }
+    return different == 0
+}
+
+// The capabilities (GlState.caps) that the groups of `mask` save.
+func saved_caps(_ mask: GLbitfield) -> u32 {
+    let all = mask & GL_ENABLE_BIT != 0
+    var caps: u32 = 0
+    if all || mask & GL_COLOR_BUFFER_BIT != 0 { caps |= cap_blend | cap_dither | cap_color_logic_op | cap_framebuffer_srgb }
+    if all || mask & GL_DEPTH_BUFFER_BIT != 0 { caps |= cap_depth_test }
+    if all || mask & GL_STENCIL_BUFFER_BIT != 0 { caps |= cap_stencil_test }
+    if all || mask & GL_SCISSOR_BIT != 0 { caps |= cap_scissor_test }
+    if all || mask & GL_LINE_BIT != 0 { caps |= cap_line_smooth }
+    if all || mask & GL_POLYGON_BIT != 0 {
+        caps |= cap_cull_face | cap_polygon_smooth | cap_polygon_offset_fill | cap_polygon_offset_line | cap_polygon_offset_point
+    }
+    if all || mask & GL_MULTISAMPLE_BIT != 0 { caps |= cap_multisample | cap_sample_alpha_to_coverage | cap_sample_alpha_to_one | cap_sample_coverage }
+    if all || mask & GL_TRANSFORM_BIT != 0 { caps |= cap_clip_distances | cap_depth_clamp }
+    if all || mask & GL_TEXTURE_BIT != 0 { caps |= cap_cube_map_seamless }
+    if all { caps |= cap_program_point_size }
+    return caps
+}
+
+// ... and of the old state's (CompatState.caps).
+func saved_old_caps(_ mask: GLbitfield) -> u32 {
+    let all = mask & GL_ENABLE_BIT != 0
+    var caps: u32 = 0
+    if all || mask & GL_COLOR_BUFFER_BIT != 0 { caps |= old_alpha_test | old_index_logic }
+    if all || mask & GL_LINE_BIT != 0 { caps |= old_line_stipple }
+    if all || mask & GL_POLYGON_BIT != 0 { caps |= old_polygon_stipple }
+    if all || mask & GL_POINT_BIT != 0 { caps |= old_point_smooth | old_point_sprite }
+    if all || mask & GL_TRANSFORM_BIT != 0 { caps |= old_normalize | old_rescale }
+    if all || mask & GL_FOG_BIT != 0 { caps |= old_fog_on | old_color_sum }
+    if all || mask & GL_LIGHTING_BIT != 0 { caps |= old_lighting | old_color_material | (u32(0xff) << old_first_light) }
+    if all { caps |= old_two_side | old_vertex_program | old_fragment_program }
+    return caps
+}
+
+unsafe func texture_state(_ t: *mut GlTexture) -> TextureState {
+    return TextureState(params: t.pointee.params, base_level: t.pointee.base_level, max_level: t.pointee.max_level, swizzle: t.pointee.swizzle,
+        depth_mode: t.pointee.depth_mode, reads_stencil: t.pointee.reads_stencil, generates: t.pointee.generates, priority: t.pointee.priority)
+}
+
+public unsafe func push_attrib(_ c: *mut Context, _ mask: GLbitfield) {
+    let m = old_state(c)
+    if m == nil { return }
+    let stacks = &m.pointee.stacks
+    let depth = stacks.pointee.depth
+    if depth >= attribute_depth { record_error(c, GL_STACK_OVERFLOW); return }
+    var e = stacks.pointee.levels[depth]
+    if e == nil {
+        e = target.box(SavedAttribs(mask: 0, state: c.pointee.state, core_state: c.pointee.core_state, views: c.pointee.views, caps: 0, framebuffer: nil,
+            read_framebuffer: nil, draw_buffers: [GL_NONE; 8], draw_buffer: GL_NONE, read_buffer: GL_NONE, current: [0; 64], current_attribs: [0; 64],
+            long_attribs: [0; 64], matrix_mode: 0, planes: [[0; 4]; 8], materials: m.pointee.materials, lights: m.pointee.lights, model_ambient: [0; 4],
+            model: [false; 3], material_face: 0, material_mode: 0, shade_flat: false, fog_modes: [0; 2], fog: [0; 3], fog_color: [0; 4], raster: m.pointee.raster, transfer: m.pointee.transfer.values, alpha_func: 0,
+            alpha_ref: 0, clear_index: 0, index_mask: 0, units: m.pointee.units, active_unit: 0, points: [0; 7], stipple: [0; 2], polygon_stipple: [0; 32], polygon_modes: [0; 2], hints: [0; 3], list_base: 0, evaluators: 0, parts: [0; 3], ends: [0; 6], accumulation: [0; 4],
+            textures: core.buffer<SavedTexture>(capacity: texture_kinds)))
+        if e == nil { record_error(c, GL_OUT_OF_MEMORY); return }
+        stacks.pointee.levels[depth] = e
+    }
+    if mask & GL_TEXTURE_BIT != 0 && !save_textures(c, e) { record_error(c, GL_OUT_OF_MEMORY); return }
+    let s = e
+    s.pointee.mask = mask
+    // (Most groups have some of these, which are small.)
+    s.pointee.state = c.pointee.state
+    s.pointee.core_state = c.pointee.core_state
+    s.pointee.caps = m.pointee.caps
+    if mask & (GL_VIEWPORT_BIT | GL_SCISSOR_BIT | GL_ENABLE_BIT) != 0 {
+        if c.pointee.views.apart & ~views_sent != 0 { s.pointee.views = c.pointee.views } else { s.pointee.views.apart = 0 }
+    }
+    if mask & GL_COLOR_BUFFER_BIT != 0 {
+        s.pointee.framebuffer = c.pointee.framebuffer
+        s.pointee.draw_buffer = c.pointee.default_draw_buffer
+        if c.pointee.framebuffer != nil { s.pointee.draw_buffers = c.pointee.framebuffer.pointee.draw_buffers }
+        s.pointee.alpha_func = m.pointee.alpha_func
+        s.pointee.alpha_ref = m.pointee.alpha_ref
+        s.pointee.clear_index = m.pointee.clear_index
+        s.pointee.index_mask = m.pointee.index_mask
+    }
+    if mask & GL_PIXEL_MODE_BIT != 0 {
+        s.pointee.transfer = m.pointee.transfer.values
+        s.pointee.read_framebuffer = c.pointee.read_framebuffer
+        s.pointee.read_buffer = if c.pointee.read_framebuffer != nil { c.pointee.read_framebuffer.pointee.read_buffer } else { c.pointee.default_read_buffer }
+    }
+    if mask & GL_CURRENT_BIT != 0 {
+        s.pointee.current = m.pointee.current
+        s.pointee.raster = m.pointee.raster
+        s.pointee.current_attribs = c.pointee.current_attribs
+        s.pointee.long_attribs = c.pointee.long_attribs
+    }
+    if mask & GL_TRANSFORM_BIT != 0 {
+        s.pointee.matrix_mode = m.pointee.matrices.mode
+        s.pointee.planes = m.pointee.planes
+    }
+    if mask & GL_LIGHTING_BIT != 0 {
+        s.pointee.materials = m.pointee.materials
+        s.pointee.lights = m.pointee.lights
+        s.pointee.model_ambient = m.pointee.model_ambient
+        s.pointee.model = [m.pointee.local_viewer, m.pointee.two_sides, m.pointee.separate_specular]
+        s.pointee.material_face = m.pointee.material_face
+        s.pointee.material_mode = m.pointee.material_mode
+        s.pointee.shade_flat = m.pointee.shade_flat
+    }
+    if mask & GL_FOG_BIT != 0 {
+        s.pointee.fog_modes = [m.pointee.fog_mode, m.pointee.fog_coordinate]
+        s.pointee.fog = [m.pointee.fog_density, m.pointee.fog_start, m.pointee.fog_end]
+        s.pointee.fog_color = m.pointee.fog_color
+    }
+    if mask & GL_POINT_BIT != 0 { s.pointee.points = point_values(m) }
+    if mask & (GL_TEXTURE_BIT | GL_ENABLE_BIT | GL_POINT_BIT) != 0 { s.pointee.units = m.pointee.units }
+    s.pointee.active_unit = c.pointee.active_unit
+    s.pointee.hints = m.pointee.hints
+    s.pointee.stipple = [m.pointee.lines.factor, i32(m.pointee.lines.pattern)]
+    s.pointee.polygon_modes = m.pointee.lines.modes
+    if mask & GL_POLYGON_STIPPLE_BIT != 0 { s.pointee.polygon_stipple = m.pointee.lines.stipple }
+    s.pointee.list_base = m.pointee.list.base
+    s.pointee.evaluators = m.pointee.evaluators.enabled
+    if mask & GL_EVAL_BIT != 0 { s.pointee.parts = m.pointee.evaluators.parts; s.pointee.ends = m.pointee.evaluators.ends }
+    s.pointee.accumulation = m.pointee.accumulation.clear
+    stacks.pointee.depth = depth + 1
+}
+
+// wglCopyContext's: the groups of `mask` as they are in `from`, in `to`. The level saved in one stack is the other's while it is popped.
+unsafe func copy_attributes(_ from: *mut Context, _ to: *mut Context, _ mask: GLbitfield) -> Bool {
+    let a = from.pointee.compat
+    let b = to.pointee.compat
+    if a == nil || b == nil || a.pointee.stacks.depth >= attribute_depth || b.pointee.stacks.depth >= attribute_depth { return false }
+    // Textures are bound by name in the group both are in alone.
+    let groups = if from.pointee.share == to.pointee.share { mask } else { mask & ~GL_TEXTURE_BIT }
+    let depth = a.pointee.stacks.depth
+    push_attrib(from, groups)
+    if a.pointee.stacks.depth == depth { return false }
+    a.pointee.stacks.depth = depth
+    let at = b.pointee.stacks.depth
+    let level = a.pointee.stacks.levels[depth]
+    a.pointee.stacks.levels[depth] = b.pointee.stacks.levels[at]
+    b.pointee.stacks.levels[at] = level
+    b.pointee.stacks.depth = at + 1
+    pop_attrib(to)
+    return true
+}
+
+unsafe func point_values(_ m: *mut CompatState) -> [f32; 7] {
+    let a = m.pointee.point_attenuation
+    return [m.pointee.point_size, m.pointee.point_fade, m.pointee.point_min, m.pointee.point_max, a[0], a[1], a[2]]
+}
+
+// The textures bound to the units GL_MAX_TEXTURE_UNITS counts, the default ones once a kind, with their state. False without memory.
+unsafe func save_textures(_ c: *mut Context, _ e: *mut SavedAttribs) -> Bool {
+    let list = &e.pointee.textures
+    if !list.pointee.try_reserve(capacity: texture_kinds * (old_units + 1)) { return false }
+    list.pointee.clear()
+    for kind in 0..<texture_kinds {
+        let t = c.pointee.default_textures[kind]
+        list.pointee.append(SavedTexture(texture: t, kind: i32(kind), unit: -1, state: texture_state(t)))
+    }
+    let g = c.pointee.share
+    lock_share(g)
+    for kind in 0..<texture_kinds {
+        for unit in 0..<old_units {
+            let t = c.pointee.units[kind][unit]
+            if t == c.pointee.default_textures[kind] { continue }
+            t.pointee.refs += 1
+            list.pointee.append(SavedTexture(texture: t, kind: i32(kind), unit: i32(unit), state: texture_state(t)))
+        }
+    }
+    unlock_share(g)
+    return true
+}
+
+// Lets a level's textures go. Share lock held.
+unsafe func release_saved_textures(_ e: *mut SavedAttribs) {
+    for k in 0..<e.pointee.textures.count() {
+        let s = e.pointee.textures.span()[k]
+        if s.unit >= 0 { release_texture(s.texture) }
+    }
+    e.pointee.textures.clear()
+}
+
+// The bindings first, then the textures' own state (21.6). A texture deleted since is not bound again: its unit gets the default one, as
+// deleting it left it.
+@inline(.never)
+unsafe func restore_textures(_ c: *mut Context, _ m: *mut CompatState, _ e: *mut SavedAttribs) {
+    var bound = false
+    var changed = false
+    let g = c.pointee.share
+    lock_share(g)
+    var wanted: [[*mut GlTexture; 8]; 11] = [[nil; 8]; 11]
+    for k in 0..<e.pointee.textures.count() {
+        let s = e.pointee.textures.span()[k]
+        if s.unit >= 0 && s.texture.pointee.named.load(ordering: .relaxed) != 0 { wanted[Int(s.kind)][Int(s.unit)] = s.texture }
+    }
+    for kind in 0..<texture_kinds {
+        for unit in 0..<old_units {
+            let t = if wanted[kind][unit] != nil { wanted[kind][unit] } else { c.pointee.default_textures[kind] }
+            if c.pointee.units[kind][unit] == t { continue }
+            take_unit(c, kind, unit, t)
+            bound = true
+        }
+    }
+    for k in 0..<e.pointee.textures.count() {
+        var s = e.pointee.textures.span()[k]
+        let t = s.texture
+        var now = texture_state(t)
+        if same(&now, &s.state) { continue }
+        t.pointee.params = s.state.params
+        t.pointee.base_level = s.state.base_level
+        t.pointee.max_level = s.state.max_level
+        t.pointee.swizzle = s.state.swizzle
+        t.pointee.depth_mode = s.state.depth_mode
+        t.pointee.reads_stencil = s.state.reads_stencil
+        t.pointee.generates = s.state.generates
+        t.pointee.priority = s.state.priority
+        changed = true
+    }
+    release_saved_textures(e)
+    unlock_share(g)
+    if changed { images_changed() }
+    if bound || changed { fixed_changed(m) }
+}
+
+public unsafe func pop_attrib(_ c: *mut Context) {
+    let m = old_state(c)
+    if m == nil { return }
+    let stacks = &m.pointee.stacks
+    if stacks.pointee.depth == 0 { record_error(c, GL_STACK_UNDERFLOW); return }
+    stacks.pointee.depth -= 1
+    let e = stacks.pointee.levels[stacks.pointee.depth]
+    let mask = e.pointee.mask
+    // The current color before the material, which may follow it.
+    if mask & GL_CURRENT_BIT != 0 { restore_current(c, m, e); set_raster(m, e.pointee.raster) }
+    if mask & GL_PIXEL_MODE_BIT != 0 { restore_transfer(m, e.pointee.transfer) }
+    restore_caps(c, m, e)
+    if mask & (GL_ENABLE_BIT | GL_EVAL_BIT) != 0 { m.pointee.evaluators.enabled = e.pointee.evaluators }
+    if mask & GL_EVAL_BIT != 0 { m.pointee.evaluators.parts = e.pointee.parts; m.pointee.evaluators.ends = e.pointee.ends }
+    if mask & GL_ACCUM_BUFFER_BIT != 0 { m.pointee.accumulation.clear = e.pointee.accumulation }
+    if mask & GL_COLOR_BUFFER_BIT != 0 { restore_color(c, m, e) }
+    let s = &c.pointee.state
+    let x = &c.pointee.core_state
+    let from = &e.pointee.state
+    let from_core = &e.pointee.core_state
+    if mask & GL_DEPTH_BUFFER_BIT != 0 {
+        s.pointee.clear_depth = from.pointee.clear_depth
+        if s.pointee.depth_func != from.pointee.depth_func || s.pointee.depth_mask != from.pointee.depth_mask {
+            s.pointee.depth_func = from.pointee.depth_func
+            s.pointee.depth_mask = from.pointee.depth_mask
+            mark_draw(c, dirty_pipeline)
+        }
+    }
+    if mask & GL_STENCIL_BUFFER_BIT != 0 {
+        s.pointee.clear_stencil = from.pointee.clear_stencil
+        if !same(&s.pointee.stencil_func, &from.pointee.stencil_func) || !same(&s.pointee.stencil_ref, &from.pointee.stencil_ref) ||
+            !same(&s.pointee.stencil_value_mask, &from.pointee.stencil_value_mask) || !same(&s.pointee.stencil_ops, &from.pointee.stencil_ops) ||
+            !same(&s.pointee.stencil_mask, &from.pointee.stencil_mask) {
+            s.pointee.stencil_func = from.pointee.stencil_func
+            s.pointee.stencil_ref = from.pointee.stencil_ref
+            s.pointee.stencil_value_mask = from.pointee.stencil_value_mask
+            s.pointee.stencil_ops = from.pointee.stencil_ops
+            s.pointee.stencil_mask = from.pointee.stencil_mask
+            mark_draw(c, dirty_pipeline | dirty_stencil)
+        }
+    }
+    if mask & GL_POLYGON_BIT != 0 {
+        if s.pointee.cull_mode != from.pointee.cull_mode || s.pointee.front_face != from.pointee.front_face {
+            s.pointee.cull_mode = from.pointee.cull_mode
+            s.pointee.front_face = from.pointee.front_face
+            mark_draw(c, dirty_pipeline)
+        }
+        if !same(&s.pointee.polygon_offset, &from.pointee.polygon_offset) || x.pointee.offset_clamp != from_core.pointee.offset_clamp {
+            s.pointee.polygon_offset = from.pointee.polygon_offset
+            x.pointee.offset_clamp = from_core.pointee.offset_clamp
+            mark_draw(c, dirty_bias)
+        }
+        if !same(&m.pointee.lines.modes, &e.pointee.polygon_modes) { set_polygon_modes(c, m, e.pointee.polygon_modes[0], e.pointee.polygon_modes[1]) }
+    }
+    if mask & GL_LINE_BIT != 0 {
+        s.pointee.line_width = from.pointee.line_width
+        m.pointee.lines.factor = e.pointee.stipple[0]
+        m.pointee.lines.pattern = u32(e.pointee.stipple[1])
+    }
+    if mask & GL_POLYGON_STIPPLE_BIT != 0 && !same(&m.pointee.lines.stipple, &e.pointee.polygon_stipple) { set_stipple(m, e.pointee.polygon_stipple) }
+    if mask & GL_MULTISAMPLE_BIT != 0 && (s.pointee.sample_coverage != from.pointee.sample_coverage || s.pointee.sample_invert != from.pointee.sample_invert ||
+        x.pointee.min_sample_shading != from_core.pointee.min_sample_shading) {
+        s.pointee.sample_coverage = from.pointee.sample_coverage
+        s.pointee.sample_invert = from.pointee.sample_invert
+        x.pointee.min_sample_shading = from_core.pointee.min_sample_shading
+        mark_draw(c, dirty_pipeline)
+    }
+    if mask & (GL_VIEWPORT_BIT | GL_SCISSOR_BIT) != 0 { restore_views(c, e) }
+    if mask & GL_HINT_BIT != 0 {
+        m.pointee.hints = e.pointee.hints
+        x.pointee.hints = from_core.pointee.hints
+        s.pointee.mipmap_hint = from.pointee.mipmap_hint
+    }
+    if mask & GL_LIST_BIT != 0 { m.pointee.list.base = e.pointee.list_base }
+    if mask & GL_PIXEL_MODE_BIT != 0 && c.pointee.read_framebuffer == e.pointee.read_framebuffer {
+        if c.pointee.read_framebuffer != nil { c.pointee.read_framebuffer.pointee.read_buffer = e.pointee.read_buffer }
+        else { c.pointee.default_read_buffer = e.pointee.read_buffer }
+    }
+    if mask & GL_TRANSFORM_BIT != 0 {
+        m.pointee.matrices.mode = e.pointee.matrix_mode
+        if !same(&m.pointee.planes, &e.pointee.planes) { m.pointee.planes = e.pointee.planes; old_changed(m, group_planes) }
+    }
+    if mask & GL_LIGHTING_BIT != 0 { restore_lighting(c, m, e) }
+    if mask & GL_FOG_BIT != 0 {
+        var modes: [GLenum; 2] = [m.pointee.fog_mode, m.pointee.fog_coordinate]
+        var values: [f32; 3] = [m.pointee.fog_density, m.pointee.fog_start, m.pointee.fog_end]
+        if !same(&modes, &e.pointee.fog_modes) { fixed_changed(m) }
+        if !same(&modes, &e.pointee.fog_modes) || !same(&values, &e.pointee.fog) || !same(&m.pointee.fog_color, &e.pointee.fog_color) {
+            m.pointee.fog_mode = e.pointee.fog_modes[0]
+            m.pointee.fog_coordinate = e.pointee.fog_modes[1]
+            m.pointee.fog_density = e.pointee.fog[0]
+            m.pointee.fog_start = e.pointee.fog[1]
+            m.pointee.fog_end = e.pointee.fog[2]
+            m.pointee.fog_color = e.pointee.fog_color
+            old_changed(m, group_fog)
+        }
+    }
+    if mask & GL_POINT_BIT != 0 {
+        var values = point_values(m)
+        if !same(&values, &e.pointee.points) {
+            let p = e.pointee.points
+            m.pointee.point_size = p[0]
+            m.pointee.point_fade = p[1]
+            m.pointee.point_min = p[2]
+            m.pointee.point_max = p[3]
+            m.pointee.point_attenuation = [p[4], p[5], p[6]]
+            x.pointee.point_size = p[0]
+            x.pointee.point_fade = p[1]
+            fixed_changed(m)
+            old_changed(m, group_point)
+        }
+        if x.pointee.point_origin != from_core.pointee.point_origin {
+            x.pointee.point_origin = from_core.pointee.point_origin
+            refresh_stage_extras(c)
+            mark_draw(c, dirty_pipeline)
+        }
+    }
+    if mask & (GL_TEXTURE_BIT | GL_ENABLE_BIT | GL_POINT_BIT) != 0 { restore_units(m, e) }
+    if mask & GL_TEXTURE_BIT != 0 {
+        c.pointee.active_unit = e.pointee.active_unit
+        restore_textures(c, m, e)
+    }
+}
+
+@inline(.never)
+unsafe func restore_current(_ c: *mut Context, _ m: *mut CompatState, _ e: *mut SavedAttribs) {
+    if !same(&m.pointee.current, &e.pointee.current) {
+        for slot in 0..<old_generic {
+            var v: [f32; 4] = [0; 4]
+            var differs = false
+            for k in 0..<4 { v[k] = e.pointee.current[4 * slot + k]; if core.bit_pattern32(v[k]) != core.bit_pattern32(m.pointee.current[4 * slot + k]) { differs = true } }
+            if differs { set_current_value(c, m, slot, v) }
+        }
+        mark_draw(c, dirty_vertex)
+    }
+    if !same(&c.pointee.current_attribs, &e.pointee.current_attribs) || !same(&c.pointee.long_attribs, &e.pointee.long_attribs) {
+        c.pointee.current_attribs = e.pointee.current_attribs
+        c.pointee.long_attribs = e.pointee.long_attribs
+        mark_draw(c, dirty_vertex)
+    }
+    c.pointee.core_state.patch_vertices = e.pointee.core_state.patch_vertices
+}
+
+unsafe func restore_caps(_ c: *mut Context, _ m: *mut CompatState, _ e: *mut SavedAttribs) {
+    let mask = e.pointee.mask
+    let which = saved_caps(mask)
+    let s = &c.pointee.state
+    let x = &c.pointee.core_state
+    let changed = (s.pointee.caps ^ e.pointee.state.caps) & which
+    if changed != 0 {
+        s.pointee.caps ^= changed
+        mark_draw(c, dirty_pipeline)
+        // (As enable and disable: framebuffers' bindings render sRGB slots otherwise.)
+        if changed & cap_framebuffer_srgb != 0 { images_changed() }
+        refresh_draw_checks(c)
+    }
+    if which & cap_blend != 0 && (x.pointee.blend_enables != e.pointee.core_state.blend_enables || x.pointee.advanced_coherent != e.pointee.core_state.advanced_coherent) {
+        x.pointee.blend_enables = e.pointee.core_state.blend_enables
+        x.pointee.advanced_coherent = e.pointee.core_state.advanced_coherent
+        refresh_masks(c)
+    }
+    if which & cap_multisample != 0 && x.pointee.sample_shading != e.pointee.core_state.sample_shading {
+        x.pointee.sample_shading = e.pointee.core_state.sample_shading
+        refresh_stage_extras(c)
+        mark_draw(c, dirty_pipeline)
+    }
+    if which & cap_scissor_test != 0 {
+        let v = &c.pointee.views
+        let apart = e.pointee.views.apart & views_scissor_tests
+        if changed & cap_scissor_test != 0 || v.pointee.apart & views_scissor_tests != apart || (apart != 0 && v.pointee.scissor_tests != e.pointee.views.scissor_tests) {
+            v.pointee.apart = (v.pointee.apart & ~views_scissor_tests) | apart
+            v.pointee.scissor_tests = e.pointee.views.scissor_tests
+            mark_draw(c, dirty_scissor)
+        }
+    }
+    // The clamps of colors have a group's bit and GL_ENABLE_BIT's too.
+    let all = mask & GL_ENABLE_BIT != 0
+    if all || mask & GL_COLOR_BUFFER_BIT != 0 {
+        x.pointee.clamp_fragment = e.pointee.core_state.clamp_fragment
+        x.pointee.clamp_read = e.pointee.core_state.clamp_read
+    }
+    if (all || mask & GL_LIGHTING_BIT != 0) && x.pointee.clamp_vertex != e.pointee.core_state.clamp_vertex {
+        x.pointee.clamp_vertex = e.pointee.core_state.clamp_vertex
+        refresh_stage_extras(c)
+        mark_draw(c, dirty_pipeline)
+    }
+    let old = (m.pointee.caps ^ e.pointee.caps) & saved_old_caps(mask)
+    if old != 0 {
+        m.pointee.caps ^= old
+        if old & old_color_material != 0 && m.pointee.caps & old_color_material != 0 { follow_color(m) }
+        fixed_changed(m)
+        mark_draw(c, dirty_pipeline)
+    }
+}
+
+unsafe func restore_color(_ c: *mut Context, _ m: *mut CompatState, _ e: *mut SavedAttribs) {
+    let s = &c.pointee.state
+    let x = &c.pointee.core_state
+    let from = &e.pointee.state
+    let from_core = &e.pointee.core_state
+    s.pointee.clear_color = from.pointee.clear_color
+    x.pointee.logic_op = from_core.pointee.logic_op
+    if !same(&s.pointee.blend_color, &from.pointee.blend_color) { s.pointee.blend_color = from.pointee.blend_color; mark_draw(c, dirty_blend_color) }
+    let split = x.pointee.blends_split || from_core.pointee.blends_split
+    if !same(&s.pointee.blend_factors, &from.pointee.blend_factors) || !same(&s.pointee.blend_equations, &from.pointee.blend_equations) ||
+        (split && (x.pointee.blends_split != from_core.pointee.blends_split || !same(&x.pointee.buffer_factors, &from_core.pointee.buffer_factors) ||
+            !same(&x.pointee.buffer_equations, &from_core.pointee.buffer_equations))) || x.pointee.color_masks != from_core.pointee.color_masks {
+        s.pointee.blend_factors = from.pointee.blend_factors
+        s.pointee.blend_equations = from.pointee.blend_equations
+        s.pointee.color_mask = from.pointee.color_mask
+        x.pointee.blends_split = from_core.pointee.blends_split
+        x.pointee.buffer_factors = from_core.pointee.buffer_factors
+        x.pointee.buffer_equations = from_core.pointee.buffer_equations
+        x.pointee.color_masks = from_core.pointee.color_masks
+        mark_draw(c, dirty_blend_color)
+        refresh_masks(c)
+    }
+    m.pointee.clear_index = e.pointee.clear_index
+    m.pointee.index_mask = e.pointee.index_mask
+    if m.pointee.alpha_func != e.pointee.alpha_func || m.pointee.alpha_ref != e.pointee.alpha_ref {
+        m.pointee.alpha_func = e.pointee.alpha_func
+        m.pointee.alpha_ref = e.pointee.alpha_ref
+        fixed_changed(m)
+        old_changed(m, group_alpha)
+    }
+    // The draw buffers are a framebuffer's own: another one bound since keeps its.
+    if c.pointee.framebuffer != e.pointee.framebuffer { return }
+    if c.pointee.framebuffer != nil { set_draw_buffers(c, draw_buffer_masks, e.pointee.draw_buffers, false) } else { draw_buffer(c, e.pointee.draw_buffer) }
+}
+
+unsafe func restore_views(_ c: *mut Context, _ e: *mut SavedAttribs) {
+    let s = &c.pointee.state
+    let v = &c.pointee.views
+    let from = &e.pointee.views
+    if e.pointee.mask & GL_VIEWPORT_BIT != 0 {
+        let kinds = views_viewports | views_depths
+        let apart = from.pointee.apart & kinds
+        if apart != 0 || v.pointee.apart & kinds != 0 || !same(&s.pointee.viewport, &e.pointee.state.viewport) ||
+            !same(&s.pointee.depth_range, &e.pointee.state.depth_range) {
+            s.pointee.viewport = e.pointee.state.viewport
+            s.pointee.depth_range = e.pointee.state.depth_range
+            if apart != 0 { v.pointee.viewports = from.pointee.viewports; v.pointee.depths = from.pointee.depths }
+            v.pointee.apart = (v.pointee.apart & ~kinds) | apart
+            mark_draw(c, dirty_viewport)
+        }
+    }
+    if e.pointee.mask & GL_SCISSOR_BIT != 0 {
+        let apart = from.pointee.apart & views_scissors
+        if apart != 0 || v.pointee.apart & views_scissors != 0 || !same(&s.pointee.scissor, &e.pointee.state.scissor) {
+            s.pointee.scissor = e.pointee.state.scissor
+            if apart != 0 { v.pointee.scissors = from.pointee.scissors }
+            v.pointee.apart = (v.pointee.apart & ~views_scissors) | apart
+            mark_draw(c, dirty_scissor)
+        }
+    }
+}
+
+unsafe func restore_lighting(_ c: *mut Context, _ m: *mut CompatState, _ e: *mut SavedAttribs) {
+    if m.pointee.shade_flat != e.pointee.shade_flat || m.pointee.material_face != e.pointee.material_face || m.pointee.material_mode != e.pointee.material_mode {
+        m.pointee.shade_flat = e.pointee.shade_flat
+        m.pointee.material_face = e.pointee.material_face
+        m.pointee.material_mode = e.pointee.material_mode
+        fixed_changed(m)
+    }
+    if c.pointee.state.provoking != e.pointee.state.provoking { provoking_vertex(c, e.pointee.state.provoking) }
+    let model = e.pointee.model
+    if m.pointee.local_viewer != model[0] || m.pointee.two_sides != model[1] || m.pointee.separate_specular != model[2] {
+        m.pointee.local_viewer = model[0]
+        m.pointee.two_sides = model[1]
+        m.pointee.separate_specular = model[2]
+        fixed_changed(m)
+        old_changed(m, group_light)
+    }
+    if !same(&m.pointee.model_ambient, &e.pointee.model_ambient) || !same(&m.pointee.lights, &e.pointee.lights) {
+        // (A light's kind, by its position and cutoff, chooses fixed function's program.)
+        m.pointee.model_ambient = e.pointee.model_ambient
+        m.pointee.lights = e.pointee.lights
+        fixed_changed(m)
+        old_changed(m, group_light)
+    }
+    if !same(&m.pointee.materials, &e.pointee.materials) { m.pointee.materials = e.pointee.materials; old_changed(m, group_material) }
+    // What follows the current color still does.
+    if m.pointee.caps & old_color_material != 0 { follow_color(m) }
+}
+
+unsafe func restore_units(_ m: *mut CompatState, _ e: *mut SavedAttribs) {
+    let mask = e.pointee.mask
+    for k in 0..<old_units {
+        let now = &m.pointee.units[k]
+        let from = &e.pointee.units[k]
+        if same(now, from) { continue }
+        let replaces = if mask & GL_POINT_BIT != 0 { from.pointee.replaces } else { now.pointee.replaces }
+        if mask & GL_TEXTURE_BIT != 0 {
+            now.pointee = from.pointee
+            old_changed(m, group_environment)
+            old_changed(m, group_generation)
+        } else if mask & GL_ENABLE_BIT != 0 {
+            now.pointee.enabled = from.pointee.enabled
+            now.pointee.generated = from.pointee.generated
+        }
+        now.pointee.replaces = replaces
+        fixed_changed(m)
+    }
+}
+
+// The client's stack
+
+unsafe func pixel_values(_ c: *mut Context) -> [i32; 12] {
+    let s = &c.pointee.state
+    return [s.pointee.pack_alignment, s.pointee.unpack_alignment, s.pointee.unpack_row_length, s.pointee.unpack_image_height, s.pointee.unpack_skip_rows,
+        s.pointee.unpack_skip_pixels, s.pointee.unpack_skip_images, c.pointee.pack_row_length, c.pointee.pack_skip_rows, c.pointee.pack_skip_pixels,
+        c.pointee.pack_image_height, c.pointee.pack_skip_images]
+}
+
+unsafe func hold_buffer(_ b: *mut GlBuffer) -> *mut GlBuffer { if b != nil { b.pointee.refs += 1 }; return b }
+
+// A binding made the saved buffer again, whose reference it takes: none where that was deleted since. Share lock held.
+unsafe func rebind_buffer(_ binding: *mut *mut GlBuffer, _ saved: *mut *mut GlBuffer) {
+    var b = saved.pointee
+    saved.pointee = nil
+    if b != nil && b.pointee.named.load(ordering: .relaxed) == 0 { release_buffer(b); b = nil }
+    let old = binding.pointee
+    binding.pointee = b
+    if old != nil { release_buffer(old) }
+}
+
+public unsafe func push_client_attrib(_ c: *mut Context, _ mask: GLbitfield) {
+    let m = old_state(c)
+    if m == nil { return }
+    let stacks = &m.pointee.stacks
+    let depth = stacks.pointee.client_depth
+    if depth >= attribute_depth { record_error(c, GL_STACK_OVERFLOW); return }
+    if stacks.pointee.clients[depth] == nil {
+        let made = target.box(SavedClient(mask: 0, pixels: [0; 12], orders: [false; 4], blocks: [0; 8], pack_buffer: nil, unpack_buffer: nil, object: nil,
+            object_name: 0, attribs: [default_array(); 16], old: [default_array(); 16], element_buffer: nil, array_buffer: nil, client_unit: 0,
+            restart_index: 0, restarts: 0))
+        if made == nil { record_error(c, GL_OUT_OF_MEMORY); return }
+        stacks.pointee.clients[depth] = made
+    }
+    let e = stacks.pointee.clients[depth]
+    e.pointee.mask = mask
+    let x = &c.pointee.core_state
+    let g = c.pointee.share
+    lock_share(g)
+    if mask & GL_CLIENT_PIXEL_STORE_BIT != 0 {
+        e.pointee.pixels = pixel_values(c)
+        e.pointee.orders = [x.pointee.pack_swap, x.pointee.unpack_swap, x.pointee.pack_lsb, x.pointee.unpack_lsb]
+        e.pointee.blocks = x.pointee.blocks
+        e.pointee.pack_buffer = hold_buffer(c.pointee.pixel_pack_buffer)
+        e.pointee.unpack_buffer = hold_buffer(c.pointee.pixel_unpack_buffer)
+    }
+    if mask & GL_CLIENT_VERTEX_ARRAY_BIT != 0 {
+        let v = c.pointee.vertex_array
+        e.pointee.object = v
+        e.pointee.object_name = v.pointee.name
+        e.pointee.attribs = v.pointee.attribs
+        for k in 0..<16 {
+            e.pointee.old[k] = old_array(c, k)
+            _ = hold_buffer(e.pointee.attribs[k].buffer)
+            _ = hold_buffer(e.pointee.old[k].buffer)
+        }
+        e.pointee.element_buffer = hold_buffer(c.pointee.element_buffer)
+        e.pointee.array_buffer = hold_buffer(c.pointee.array_buffer)
+        e.pointee.client_unit = m.pointee.client_unit
+        e.pointee.restart_index = c.pointee.state.restart_index
+        e.pointee.restarts = c.pointee.state.caps & (cap_primitive_restart | cap_primitive_restart_fixed)
+    }
+    unlock_share(g)
+    stacks.pointee.client_depth = depth + 1
+}
+
+public unsafe func pop_client_attrib(_ c: *mut Context) {
+    let m = old_state(c)
+    if m == nil { return }
+    let stacks = &m.pointee.stacks
+    if stacks.pointee.client_depth == 0 { record_error(c, GL_STACK_UNDERFLOW); return }
+    stacks.pointee.client_depth -= 1
+    let e = stacks.pointee.clients[stacks.pointee.client_depth]
+    let s = &c.pointee.state
+    let g = c.pointee.share
+    if e.pointee.mask & GL_CLIENT_PIXEL_STORE_BIT != 0 {
+        let p = e.pointee.pixels
+        s.pointee.pack_alignment = p[0]
+        s.pointee.unpack_alignment = p[1]
+        s.pointee.unpack_row_length = p[2]
+        s.pointee.unpack_image_height = p[3]
+        s.pointee.unpack_skip_rows = p[4]
+        s.pointee.unpack_skip_pixels = p[5]
+        s.pointee.unpack_skip_images = p[6]
+        c.pointee.pack_row_length = p[7]
+        c.pointee.pack_skip_rows = p[8]
+        c.pointee.pack_skip_pixels = p[9]
+        c.pointee.pack_image_height = p[10]
+        c.pointee.pack_skip_images = p[11]
+        let x = &c.pointee.core_state
+        x.pointee.pack_swap = e.pointee.orders[0]
+        x.pointee.unpack_swap = e.pointee.orders[1]
+        x.pointee.pack_lsb = e.pointee.orders[2]
+        x.pointee.unpack_lsb = e.pointee.orders[3]
+        x.pointee.blocks = e.pointee.blocks
+        lock_share(g)
+        rebind_buffer(&c.pointee.pixel_pack_buffer, &e.pointee.pack_buffer)
+        rebind_buffer(&c.pointee.pixel_unpack_buffer, &e.pointee.unpack_buffer)
+        unlock_share(g)
+    }
+    if e.pointee.mask & GL_CLIENT_VERTEX_ARRAY_BIT != 0 {
+        m.pointee.client_unit = e.pointee.client_unit
+        s.pointee.restart_index = e.pointee.restart_index
+        let both = cap_primitive_restart | cap_primitive_restart_fixed
+        if s.pointee.caps & both != e.pointee.restarts { s.pointee.caps = (s.pointee.caps & ~both) | e.pointee.restarts; refresh_draw_checks(c) }
+        // The object, where it still is one: a deleted one's arrays are not made again, and none is bound, as its deletion left it.
+        let name = e.pointee.object_name
+        let v = if name == 0 { &c.pointee.default_vertex_array } else { c.pointee.vertex_arrays.entry(name) }
+        let kept = v == e.pointee.object
+        let bound = if kept { v } else { &c.pointee.default_vertex_array }
+        if bound != c.pointee.vertex_array { switch_vertex_array(c, bound) }
+        if kept { restore_arrays(c, m, e) }
+        lock_share(g)
+        if kept { rebind_buffer(&c.pointee.element_buffer, &e.pointee.element_buffer) }
+        rebind_buffer(&c.pointee.array_buffer, &e.pointee.array_buffer)
+        release_saved_arrays(e)
+        unlock_share(g)
+        mark_draw(c, dirty_vertex)
+    }
+}
+
+// The current object's arrays made the saved ones. (An object whose arrays name binding points, GL 4.3's, keeps its generic ones.)
+unsafe func restore_arrays(_ c: *mut Context, _ m: *mut CompatState, _ e: *mut SavedClient) {
+    let v = c.pointee.vertex_array
+    let set = if v.pointee.old != nil { v.pointee.old } else { nil }
+    let g = c.pointee.share
+    lock_share(g)
+    for k in 0..<16 {
+        if v.pointee.split == nil { restore_array(&v.pointee.attribs[k], &e.pointee.attribs[k]) }
+        if set == nil { continue }          // (None was ever set: nothing to restore.)
+        let a = &set.pointee.arrays[k]
+        if k >= old_coordinate && (a.pointee.enabled != e.pointee.old[k].enabled || a.pointee.size != e.pointee.old[k].size) { fixed_changed(m) }
+        restore_array(a, &e.pointee.old[k])
+    }
+    unlock_share(g)
+    for k in 0..<16 { update_client_bit(c, k) }
+}
+
+unsafe func restore_array(_ a: *mut AttribArray, _ from: *mut AttribArray) {
+    var buffer = a.pointee.buffer
+    let had = from.pointee.buffer != nil
+    rebind_buffer(&buffer, &from.pointee.buffer)
+    a.pointee = from.pointee
+    a.pointee.buffer = buffer
+    // (A buffer deleted since leaves its array as deleting a bound one does: no buffer, no pointer.)
+    if had && buffer == nil { a.pointee.pointer = 0 }
+}
+
+// Share lock held.
+unsafe func release_saved_arrays(_ e: *mut SavedClient) {
+    for k in 0..<16 {
+        if e.pointee.attribs[k].buffer != nil { release_buffer(e.pointee.attribs[k].buffer); e.pointee.attribs[k].buffer = nil }
+        if e.pointee.old[k].buffer != nil { release_buffer(e.pointee.old[k].buffer); e.pointee.old[k].buffer = nil }
+    }
+    if e.pointee.element_buffer != nil { release_buffer(e.pointee.element_buffer); e.pointee.element_buffer = nil }
+    if e.pointee.array_buffer != nil { release_buffer(e.pointee.array_buffer); e.pointee.array_buffer = nil }
+}
+
+// Both stacks let go with their context. Share lock held.
+unsafe func free_stacks(_ m: *mut CompatState) {
+    let stacks = &m.pointee.stacks
+    for k in 0..<attribute_depth {
+        let e = stacks.pointee.levels[k]
+        if e != nil {
+            release_saved_textures(e)
+            target.drop_box(e)
+            stacks.pointee.levels[k] = nil
+        }
+        let client = stacks.pointee.clients[k]
+        if client == nil { continue }
+        release_saved_arrays(client)
+        if client.pointee.pack_buffer != nil { release_buffer(client.pointee.pack_buffer) }
+        if client.pointee.unpack_buffer != nil { release_buffer(client.pointee.unpack_buffer) }
+        target.drop_box(client)
+        stacks.pointee.clients[k] = nil
+    }
+}

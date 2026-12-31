@@ -1,0 +1,495 @@
+import conversion.target
+import core
+import d3d12_api as dx
+import raw
+import recording
+import sync
+
+// Query heaps: occlusion queries, through the target's occlusion query pools,
+// and timestamps, through its timestamp pools (Metal's GPU timestamp counter sampled at encoder
+// boundaries: EndQuery's timestamp is the GPU's time once the work before it completes).
+// Where the target counts them so (Metal; host Vulkan with GPU addresses) a query counts within passes, in segments: BeginQuery starts one in the open pass, a pass ending ends its own and
+// the next pass starts another, and EndQuery ends the last. The first takes the query's result over (query_restarts), so
+// nothing is reset and no pass ends around a query (1,000 queries of a draw each took 14 ms ending passes). A pass
+// counts each query once and one heap's, ending for others. A query no pass counted is zeroed by EndQuery.
+// On other host Vulkans BeginQuery ends any pass, resets the query and begins it outside passes; every pass until
+// EndQuery counts into it (its begin_pass names the pool), and EndQuery marks it issued.
+// ResolveQueryData copies issued queries' 64-bit results to a buffer and writes zeros for queries
+// never issued, as Direct3D does. Binary occlusion queries count as occlusion queries do, so their
+// results are nonzero rather than 1 when samples pass (a recorded deviation).
+//
+// Pipeline statistics are counted on the CPU, as D3D11's are: what the list's draws and dispatches
+// between BeginQuery and EndQuery say (input-assembler vertices and primitives, vertex shader and
+// clipper invocations, clipper primitives as invocations, compute invocations; indirect ones add
+// nothing). EndQuery writes them into the heap's records buffer, 88 bytes a query, with GPU-ordered
+// fills. Pixel shader invocations are the samples passing, from an occlusion query each statistics
+// query runs over its passes (a lower bound where early depth tests reject pixels). Geometry and
+// tessellation counts stay 0.
+//
+// Stream output statistics (Metal): D3D12_QUERY_HEAP_TYPE_SO_STATISTICS heaps are main's stream query pools, two
+// words a query (primitives written, and generated while capturing: D3D12_QUERY_DATA_SO_STATISTICS's order), and
+// SO_STATISTICS_STREAM0-3 queries its stream queries, begun and ended outside passes, one at a time a stream (Direct3D's
+// rule too), within one list (as Direct3D's are).
+
+// D3D12_QUERY_HEAP_TYPE_OCCLUSION; D3D12_QUERY_TYPE_OCCLUSION and _BINARY_OCCLUSION.
+let query_heap_occlusion: u32 = 0
+let query_heap_timestamp: u32 = 1
+let query_occlusion: u32 = 0
+let query_binary_occlusion: u32 = 1
+let query_timestamp: u32 = 2
+let query_heap_statistics: u32 = 2
+let query_statistics: u32 = 3
+let query_heap_so: u32 = 3
+let query_so_first: u32 = 4
+let query_so_last: u32 = 7
+// D3D12_QUERY_DATA_SO_STATISTICS: two 64-bit words.
+let so_statistics_bytes: u64 = 16
+
+// D3D12_QUERY_DATA_PIPELINE_STATISTICS: 11 64-bit words, pixel shader invocations the eighth.
+let statistics_bytes: u64 = 88
+let statistics_pixels: u64 = 56
+
+// Whether a query of `kind` lives in heaps of `heap_type`.
+func query_fits(_ kind: u32, _ heap_type: u32) -> Bool {
+    if heap_type == query_heap_occlusion { return kind == query_occlusion || kind == query_binary_occlusion }
+    if heap_type == query_heap_timestamp { return kind == query_timestamp }
+    if heap_type == query_heap_so { return kind >= query_so_first && kind <= query_so_last }
+    return heap_type == query_heap_statistics && kind == query_statistics
+}
+
+// The primitives `count` vertices of D3D topology `topology` assemble.
+func primitive_count(_ topology: u32, _ count: u32) -> u64 {
+    let n = u64(count)
+    switch topology {
+        case 1: return n
+        case 2: return n / 2
+        case 3: return if n > 1 { n - 1 } else { 0 }
+        case 4: return n / 3
+        case 5: return if n > 2 { n - 2 } else { 0 }
+        case 10: return n / 4
+        case 11: return if n > 3 { n - 3 } else { 0 }
+        case 12: return n / 6
+        case 13: return if n > 5 { (n - 4) / 2 } else { 0 }
+        default:
+            // Patch lists of 1 to 32 control points.
+            if topology >= 33 && topology <= 64 { return n / u64(topology - 32) }
+            return 0
+    }
+}
+
+// An open query that counts within passes: its heap's pool, its index, begin_query's values[1] for its next segment, which restarts it until
+// one has; and for a statistics query (`statistics`) the totals as it began.
+struct OpenQuery {
+    let pool: *mut Void
+    let index: u32
+    var mode: u32
+    let statistics: Bool
+    let before: [u64; 11]
+}
+
+// The queries of `pool` the open pass has begun, a bit each.
+struct PoolQueries {
+    var pool: *mut Void
+    var seen: core.Buffer<u64>
+}
+
+// The queries the open pass has begun, `count` of them in the first `used` pools.
+public struct PassQueries {
+    var pools: core.Buffer<PoolQueries>
+    var used: Int = 0
+    var count: u32 = 0
+
+    mutating func clear() {
+        self.used = 0
+        self.count = 0
+    }
+
+    // Whether the pass can begin query `index` of `pool`.
+    unsafe func fits(_ pool: *mut Void, _ index: u32) -> Bool {
+        if self.count >= most_pass_queries { return false }
+        for k in 0..<self.used {
+            let queries = &self.pools.span()[k]
+            if queries.pointee.pool != pool { continue }
+            let word = Int(index / 64)
+            return word >= queries.pointee.seen.count() || queries.pointee.seen.span()[word] & (u64(1) << u64(index % 64)) == 0
+        }
+        return true
+    }
+
+    // Takes query `index` of `pool`; false when the pass cannot begin it (begun already, the pass's most reached, or no
+    // memory).
+    unsafe mutating func take(_ pool: *mut Void, _ index: u32) -> Bool {
+        if self.count >= most_pass_queries { return false }
+        var at = 0
+        while at < self.used && self.pools.span()[at].pool != pool { at += 1 }
+        if at == self.used {
+            if at == self.pools.count() {
+                if case .err(_) = self.pools.try_append(PoolQueries(pool: pool, seen: core.buffer<u64>(capacity: 0))) { return false }
+            }
+            self.pools.mutable_span()[at].pool = pool
+            self.pools.mutable_span()[at].seen.truncate(count: 0)
+            self.used += 1
+        }
+        let queries = &self.pools.mutable_span()[at]
+        let word = Int(index / 64)
+        let bit = u64(1) << u64(index % 64)
+        while queries.pointee.seen.count() <= word { if case .err(_) = queries.pointee.seen.try_append(0) { return false } }
+        if queries.pointee.seen.span()[word] & bit != 0 { return false }
+        queries.pointee.seen.mutable_span()[word] |= bit
+        self.count += 1
+        return true
+    }
+}
+
+// The queries a pass begins at most, and a list has open: Metal's counts lie in the first 256 KiB of a pass's visibility
+// buffer, 8 bytes each, one from each begin and each end on, and some after clears.
+const most_pass_queries: u32 = 8192
+
+extension DrawState {
+    // Open query `k`'s segment in the open pass; false when the pass cannot count it.
+    @inline(.never)
+    unsafe mutating func open_segment(_ stream: *mut recording.Stream, _ k: Int) -> Bool {
+        let query = &self.open_queries.mutable_span()[k]
+        if !self.pass_queries.take(query.pointee.pool, query.pointee.index) { return false }
+        stream.pointee.set_second(self.pass_packet, self.queries)
+        stream.pointee.push(recording.Packet(op: recording.Opcode.begin_query.raw_value(), repeats: 1, first: query.pointee.pool, second: nil,
+            offset: 0, length: 0, values: [query.pointee.index, query.pointee.mode, 0, 0, 0, 0, 0, 0]))
+        query.pointee.mode &= ~recording.query_restarts
+        return true
+    }
+
+    // A pass begins: every open query's segment, which a new pass has room for.
+    @inline(.never)
+    unsafe mutating func open_segments(_ stream: *mut recording.Stream) {
+        for k in 0..<self.open_queries.count() { let _ = self.open_segment(stream, k) }
+    }
+
+    @inline(.never)
+    unsafe mutating func close_segments(_ stream: *mut recording.Stream) {
+        var k = self.open_queries.count()
+        while k > 0 {
+            k -= 1
+            let query = self.open_queries.span()[k]
+            self.close_segment(stream, query.pool, query.index)
+        }
+    }
+
+    @inline(.never)
+    unsafe mutating func close_segment(_ stream: *mut recording.Stream, _ pool: *mut Void, _ index: u32) {
+        stream.pointee.push(recording.Packet(op: recording.Opcode.end_query.raw_value(), repeats: 1, first: pool, second: nil,
+            offset: 0, length: 0, values: [index, 0, 0, 0, 0, 0, 0, 0]))
+    }
+
+    // Which open query is `index` of `pool`; -1 for none.
+    unsafe func find_query(_ pool: *mut Void, _ index: u32) -> Int {
+        var k = self.open_queries.count() - 1
+        while k >= 0 && (self.open_queries.span()[k].pool != pool || self.open_queries.span()[k].index != index) { k -= 1 }
+        return k
+    }
+
+    // The passes' pool, any open query's.
+    mutating func name_pool() {
+        self.queries = if self.open_queries.count() == 0 { nil } else { self.open_queries.span()[0].pool }
+    }
+}
+
+struct QueryHeapData {
+    let desc: dx.D3D12_QUERY_HEAP_DESC
+    let pool: *mut target.ResourceHandle
+    // Whether its queries count within passes (target.counts_queries).
+    let nested: Bool
+    // A byte for each query: 1 once an EndQuery is recorded, which ResolveQueryData copies.
+    let issued: Mutex<core.Buffer<u8>>
+    // A statistics heap's records (statistics_bytes a query).
+    let records: AllocationHandle?
+
+    deinit { unsafe { target.drop_box(self.pool) } }
+
+    unsafe func records_packet() -> *mut Void {
+        if case .some(let records) = self.records { return records.allocation.pointee.storage.pointee.packet() }
+        return nil
+    }
+}
+
+public struct PublishedQueryHeap {
+    let heap: sync.Shared<QueryHeapData>
+}
+
+typealias QueryHeapObject = ChildObject<dx.ID3D12QueryHeap, PublishedQueryHeap>
+
+unsafe func query_heap_query(_ interface: *mut dx.ID3D12QueryHeap, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return child_query<dx.ID3D12QueryHeap, PublishedQueryHeap>(interface, id, output, dx.IID_ID3D12QueryHeap, dx.IID_ID3D12Pageable)
+}
+
+static var query_heap_methods: dx.ID3D12QueryHeapVtbl = dx.ID3D12QueryHeapVtbl(QueryInterface: query_heap_query,
+    AddRef: child_add_ref<dx.ID3D12QueryHeap, PublishedQueryHeap>, Release: child_release<dx.ID3D12QueryHeap, PublishedQueryHeap>,
+    GetPrivateData: get_private<dx.ID3D12QueryHeap>, SetPrivateData: set_private<dx.ID3D12QueryHeap>,
+    SetPrivateDataInterface: set_private_interface<dx.ID3D12QueryHeap>, SetName: set_name<dx.ID3D12QueryHeap>,
+    GetDevice: child_device<dx.ID3D12QueryHeap, PublishedQueryHeap>)
+
+// CreateQueryHeap: occlusion, timestamp and pipeline statistics heaps; other types E_NOTIMPL, as are
+// timestamps where the target has none.
+unsafe func create_query_heap(_ owner: *mut dx.ID3D12Device, _ device: *target.Device, _ desc: *dx.D3D12_QUERY_HEAP_DESC, _ id: *dx.GUID,
+    _ output: *mut *mut Void) -> i32 {
+    if output != nil { output.pointee = nil }
+    if desc == nil || desc.pointee.Count == 0 || desc.pointee.NodeMask > 1 { return invalid_argument }
+    if desc.pointee.Type > 7 { return invalid_argument }
+    let timestamps = desc.pointee.Type == query_heap_timestamp
+    let statistics = desc.pointee.Type == query_heap_statistics
+    // Stream output statistics where stream output is.
+    let so = desc.pointee.Type == query_heap_so && device.pointee.draws_streams()
+    if desc.pointee.Type != query_heap_occlusion && !timestamps && !statistics && !so { return not_implemented }
+    if !create_iid(id, dx.IID_ID3D12QueryHeap) { return dx.E_NOINTERFACE }
+    if output == nil { return 1 }
+    let nested = device.pointee.counts_queries()
+    let words = if so { 2 * desc.pointee.Count } else { desc.pointee.Count }
+    let pool = if timestamps { device.pointee.landing_pool(desc.pointee.Count) } else if so { device.pointee.stream_query_pool(desc.pointee.Count, generated: false) }
+        else if nested { device.pointee.counted_query_pool(words) } else { device.pointee.query_pool(words) }
+    if pool == nil { return if timestamps { not_implemented } else { dx.E_OUTOFMEMORY } }
+    // Occlusion queries start reset: unavailable, with zero results.
+    if !timestamps && !so && (!nested || device.pointee.uses_metal()) { let _ = pool.pointee.reset_queries(0, words) }
+    var records: AllocationHandle? = .none
+    if statistics {
+        guard let made = statistics_records(device, desc.pointee.Count) else {
+            target.drop_box(pool)
+            return out_of_memory
+        }
+        records = .some(made)
+    }
+    guard var issued = core.try_buffer<u8>(capacity: Int(desc.pointee.Count), allocator: core.system_allocator()) else {
+        target.drop_box(pool)
+        return out_of_memory
+    }
+    for _ in 0..<Int(desc.pointee.Count) { issued.append(0) }
+    guard case .ok(let marks) = core.try_mutex(consume issued, allocator: core.system_allocator()) else {
+        target.drop_box(pool)
+        return out_of_memory
+    }
+    guard case .ok(let heap) = sync.try_shared(QueryHeapData(desc: desc.pointee, pool: pool, nested: nested, issued: consume marks, records: consume records),
+        allocator: core.system_allocator()) else { return out_of_memory }
+    return publish_child(new_child(dx.ID3D12QueryHeap(lpVtbl: &query_heap_methods), owner, PublishedQueryHeap(heap: heap)), output)
+}
+
+// A statistics heap's records: a buffer of `count` records the GPU writes and copies.
+unsafe func statistics_records(_ device: *target.Device, _ count: u32) -> AllocationHandle? {
+    let heap = dx.D3D12_HEAP_PROPERTIES(Type: dx.D3D12_HEAP_TYPE_DEFAULT, CPUPageProperty: 0, MemoryPoolPreference: 0,
+        CreationNodeMask: 0, VisibleNodeMask: 0)
+    var desc = raw.assume_init(raw.zeroed<dx.D3D12_RESOURCE_DESC>())
+    desc.Dimension = dx.D3D12_RESOURCE_DIMENSION_BUFFER
+    desc.Width = UInt(u64(count) * statistics_bytes)
+    desc.Height = 1
+    desc.DepthOrArraySize = 1
+    desc.MipLevels = 1
+    desc.SampleDesc.Count = 1
+    desc.Layout = dx.D3D12_TEXTURE_LAYOUT_ROW_MAJOR
+    return allocate_resource(device, &heap, raw.as_const(&desc), 0, nil)
+}
+
+unsafe func query_heap_of(_ input: *mut dx.ID3D12QueryHeap, _ owner: *dx.ID3D12Device) -> *PublishedQueryHeap {
+    let object = child_local<dx.ID3D12QueryHeap, PublishedQueryHeap, dx.ID3D12QueryHeapVtbl>(input, owner, &query_heap_methods)
+    return if object == nil { nil } else { raw.as_const(&object.pointee.data) }
+}
+
+extension RecordedList {
+    // BeginQuery of an occlusion, binary occlusion or statistics query: begun in the open pass, or by the next, beside the
+    // others open; or, not nested, reset, then begun outside passes, one at a time. A statistics query starts counting.
+    public unsafe mutating func begin_query(_ heap: *PublishedQueryHeap, _ kind: u32, _ index: u32) -> i32 {
+        if heap == nil { return invalid_argument }
+        let data = heap.pointee.heap
+        if kind == query_timestamp || !query_fits(kind, data.pointee.desc.Type) || index >= data.pointee.desc.Count { return invalid_argument }
+        if kind >= query_so_first && kind <= query_so_last { return self.so_query(data, kind - query_so_first, index, true) }
+        let nested = data.pointee.nested
+        // Not nested, one occlusion query at a time counts the passes.
+        if !nested && self.draw.queries != nil { return not_implemented }
+        let status = self.work.use_queries(data)
+        if status != 0 { return status }
+        let pool = data.pointee.pool.pointee.packet()
+        let precise: u32 = if kind == query_binary_occlusion { 0 } else { 1 }
+        let statistics = kind == query_statistics
+        if nested {
+            if self.draw.find_query(pool, index) >= 0 { return invalid_argument }
+            let k = self.draw.open_queries.count()
+            if k >= Int(most_pass_queries) { return not_implemented }
+            // A pass that cannot begin it ends; the next begins every open one.
+            if self.draw.open_pass != nil && !self.draw.pass_queries.fits(pool, index) { self.draw.end_pass(self.stream) }
+            if case .err(_) = self.draw.open_queries.try_append(OpenQuery(pool: pool, index: index, mode: precise | recording.query_restarts,
+                statistics: statistics, before: self.draw.statistics)) { return out_of_memory }
+            self.draw.name_pool()
+            if self.draw.open_pass != nil && !self.draw.open_segment(self.stream, k) { return out_of_memory }
+        } else {
+            self.draw.query_index = index
+            self.draw.end_pass(self.stream)
+            self.reset_query(pool, index)
+            self.stream.pointee.push(recording.Packet(op: recording.Opcode.begin_query.raw_value(), repeats: 1, first: pool, second: nil,
+                offset: 0, length: 0, values: [index, precise, 0, 0, 0, 0, 0, 0]))
+            self.draw.queries = pool
+            if statistics { self.draw.statistics = [0; 11] }
+        }
+        if statistics { self.draw.counting += 1 }
+        return 0
+    }
+
+    // Outside passes: query `index` of `pool` zero.
+    unsafe mutating func reset_query(_ pool: *mut Void, _ index: u32) {
+        self.stream.pointee.push(recording.Packet(op: recording.Opcode.reset_queries.raw_value(), repeats: 1, first: pool, second: nil,
+            offset: 0, length: 0, values: [index, 1, 0, 0, 0, 0, 0, 0]))
+    }
+
+    // EndQuery: the query ends, outside passes where not nested, and is issued; a timestamp is written outside them.
+    public unsafe mutating func end_query(_ heap: *PublishedQueryHeap, _ kind: u32, _ index: u32) -> i32 {
+        if heap == nil { return invalid_argument }
+        let data = heap.pointee.heap
+        if !query_fits(kind, data.pointee.desc.Type) || index >= data.pointee.desc.Count { return invalid_argument }
+        let pool = data.pointee.pool.pointee.packet()
+        if kind == query_timestamp {
+            let status = self.work.use_queries(data)
+            if status != 0 { return status }
+            self.draw.end_pass(self.stream)
+            self.stream.pointee.push(recording.Packet(op: recording.Opcode.write_timestamp.raw_value(), repeats: 1, first: pool,
+                second: nil, offset: 0, length: 0, values: [index, 0, 0, 0, 0, 0, 0, 0]))
+            let marks = core.lock_mutex(data.pointee.issued)
+            marks.pointee.mutable_span()[Int(index)] = 1
+            return 0
+        }
+        if kind >= query_so_first && kind <= query_so_last { return self.so_query(data, kind - query_so_first, index, false) }
+        var before: [u64; 11] = [0; 11]
+        if !data.pointee.nested {
+            if self.draw.queries != pool || self.draw.query_index != index { return invalid_argument }
+            self.draw.end_pass(self.stream)
+            self.draw.close_segment(self.stream, pool, index)
+            self.draw.queries = nil
+        } else {
+            let k = self.draw.find_query(pool, index)
+            if k < 0 || self.draw.open_queries.span()[k].statistics != (kind == query_statistics) { return invalid_argument }
+            before = self.draw.open_queries.span()[k].before
+            if self.draw.open_pass != nil {
+                self.draw.close_segment(self.stream, pool, index)
+            } else if self.draw.open_queries.span()[k].mode & recording.query_restarts != 0 {
+                // Zero, and begun and ended there, which makes it available: copies skip queries that are not.
+                self.reset_query(pool, index)
+                self.stream.pointee.push(recording.Packet(op: recording.Opcode.begin_query.raw_value(), repeats: 1, first: pool, second: nil,
+                    offset: 0, length: 0, values: [index, 1, 0, 0, 0, 0, 0, 0]))
+                self.draw.close_segment(self.stream, pool, index)
+            }
+            let last = self.draw.open_queries.count() - 1
+            if k != last { let moved = self.draw.open_queries.span()[last]; self.draw.open_queries.mutable_span()[k] = moved }
+            self.draw.open_queries.truncate(count: last)
+            self.draw.name_pool()
+        }
+        if kind == query_statistics {
+            self.draw.end_pass(self.stream)
+            self.draw.counting -= 1
+            self.write_statistics(data.pointee.records_packet(), index, before)
+        }
+        let marks = core.lock_mutex(data.pointee.issued)
+        marks.pointee.mutable_span()[Int(index)] = 1
+        return 0
+    }
+
+    // A stream output statistics query of stream `stream` begun or ended (`begin`): outside passes, one at a time a stream;
+    // ended, it is issued.
+    @inline(.never)
+    unsafe mutating func so_query(_ data: borrowing sync.Shared<QueryHeapData>, _ stream: u32, _ index: u32, _ begin: Bool) -> i32 {
+        let bit = u32(1) << stream
+        if (self.draw.so_queries & bit != 0) == begin { return invalid_argument }
+        let status = self.work.use_queries(data)
+        if status != 0 { return status }
+        self.draw.end_pass(self.stream)
+        self.stream.pointee.transform_feedback(if begin { recording.transform_feedback_query_begin } else { recording.transform_feedback_query_end },
+            index, data.pointee.pool.pointee.packet(), u64(stream), 0)
+        self.draw.so_queries ^= bit
+        if !begin {
+            let marks = core.lock_mutex(data.pointee.issued)
+            marks.pointee.mutable_span()[Int(index)] = 1
+        }
+        return 0
+    }
+
+    // Writes the statistics counted since `before` as query `index`'s record: its 22 words, each run of equal
+    // words one fill (the runs are disjoint, so one encoder may hold them all).
+    unsafe mutating func write_statistics(_ records: *mut Void, _ index: u32, _ before: [u64; 11]) {
+        var words: [u32; 22] = [0; 22]
+        for k in 0..<11 {
+            let counted = self.draw.statistics[k] &- before[k]
+            words[2 * k] = u32(truncating: counted)
+            words[2 * k + 1] = u32(truncating: counted >> 32)
+        }
+        let base = u64(index) * statistics_bytes
+        var at = 0
+        while at < 22 {
+            var end = at + 1
+            while end < 22 && words[end] == words[at] { end += 1 }
+            self.stream.pointee.push(recording.Packet(op: recording.Opcode.fill_buffer.raw_value(), repeats: 1, first: records,
+                second: nil, offset: base + u64(4 * at), length: u64(4 * (end - at)), values: [words[at], 0, 0, 0, 0, 0, 0, 0]))
+            at = end
+        }
+    }
+
+    // ResolveQueryData: `count` queries from `start` as 64-bit results (statistics records) into
+    // `buffer` at `offset` (a multiple of 8): issued ones copied, others zeros.
+    public unsafe mutating func resolve_queries(_ heap: *PublishedQueryHeap, _ kind: u32, _ start: u32, _ count: u32,
+        _ buffer: *AllocationHandle, _ offset: u64) -> i32 {
+        if heap == nil || buffer == nil { return invalid_argument }
+        let data = heap.pointee.heap
+        if !query_fits(kind, data.pointee.desc.Type) { return invalid_argument }
+        let total = data.pointee.desc.Count
+        if start > total || count > total - start || offset % 8 != 0 { return invalid_argument }
+        let owner = buffer.pointee.allocation
+        let so = kind >= query_so_first && kind <= query_so_last
+        let width: u64 = if kind == query_statistics { statistics_bytes } else if so { so_statistics_bytes } else { 8 }
+        if !owner.pointee.buffer() || offset > u64(owner.pointee.desc.Width) || u64(count) * width > u64(owner.pointee.desc.Width) - offset {
+            return invalid_argument
+        }
+        if count == 0 { return 0 }
+        let status = self.work.use_queries(data)
+        if status != 0 { return status }
+        let used = self.work.use_resource(owner, dx.D3D12_RESOURCE_STATE_COPY_DEST)
+        if used != 0 { return used }
+        self.draw.end_pass(self.stream)
+        let pool = data.pointee.pool.pointee.packet()
+        let storage = owner.pointee.storage.pointee.packet()
+        let marks = core.lock_mutex(data.pointee.issued)
+        // Runs of issued queries and of others.
+        var at = start
+        while at < start + count {
+            let issued = marks.pointee.span()[Int(at)] != 0
+            var end = at + 1
+            while end < start + count && (marks.pointee.span()[Int(end)] != 0) == issued { end += 1 }
+            let target_offset = offset + u64(at - start) * width
+            if issued && kind == query_statistics {
+                // The counted words around the eighth, then the samples passing as the eighth: disjoint
+                // writes.
+                let records = data.pointee.records_packet()
+                for q in at..<end {
+                    let from = u64(q) * statistics_bytes
+                    let to = target_offset + u64(q - at) * statistics_bytes
+                    if self.stream.pointee.copy_buffer(storage, records, to, from, statistics_pixels) != 0 ||
+                        self.stream.pointee.copy_buffer(storage, records, to + statistics_pixels + 8, from + statistics_pixels + 8,
+                            statistics_bytes - statistics_pixels - 8) != 0 { return out_of_memory }
+                }
+                self.stream.pointee.push(recording.Packet(op: recording.Opcode.copy_queries.raw_value(), repeats: 1, first: pool,
+                    second: storage, offset: target_offset + statistics_pixels, length: 0,
+                    values: [at, end - at, u32(statistics_bytes), 3, 0, 0, 0, 0]))
+            } else if issued && so {
+                // Both words a query (recording.query_pairs), 64-bit, waited for.
+                self.stream.pointee.push(recording.Packet(op: recording.Opcode.copy_queries.raw_value(), repeats: 1, first: pool,
+                    second: storage, offset: target_offset, length: 0,
+                    values: [at, end - at, u32(so_statistics_bytes), 3 | recording.query_pairs, 0, 0, 0, 0]))
+            } else if issued && kind == query_timestamp {
+                // Only the CPU reads a readback heap's buffers.
+                let host = if owner.pointee.heap.Type == dx.D3D12_HEAP_TYPE_READBACK { recording.timestamps_host } else { 0 }
+                self.stream.pointee.push(recording.Packet(op: recording.Opcode.copy_timestamps.raw_value(), repeats: 1, first: pool,
+                    second: storage, offset: target_offset, length: 0, values: [at, end - at, host, 0, 0, 0, 0, 0]))
+            } else if issued {
+                // VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT.
+                self.stream.pointee.push(recording.Packet(op: recording.Opcode.copy_queries.raw_value(), repeats: 1, first: pool,
+                    second: storage, offset: target_offset, length: 0, values: [at, end - at, 8, 3, 0, 0, 0, 0]))
+            } else {
+                self.stream.pointee.push(recording.Packet(op: recording.Opcode.fill_buffer.raw_value(), repeats: 1, first: storage,
+                    second: nil, offset: target_offset, length: u64(end - at) * width, values: [0; 8]))
+            }
+            at = end
+        }
+        return 0
+    }
+}

@@ -1,0 +1,178 @@
+// ProcessVertices: the bound vertex processing (the vertex shader, or the
+// fixed-function program for the state) runs on the GPU over `count` vertices of the bound streams from `first`, as a
+// point list that rasterizes nothing, its variant (Rumi's d9_stores) writing each vertex's record (its position,
+// canonical outputs and point size) into a buffer the device then reads; the records become the destination
+// declaration's elements (or its FVF's) in the destination buffer from `destination_index`: positions as screen
+// coordinates through the viewport (x, y, z and 1/w), colours as D3DCOLOR, the rest as floats. Windows runs it in
+// software, synchronously: so does Tezhip, waiting for the GPU.
+import conversion.neutral
+import conversion.target
+import core
+import d3d9_api as dx
+import raw
+import rumi
+
+// D3DPV_DONOTCOPYDATA: only positions are written.
+let process_positions_only: u32 = 1
+
+// The bytes an element of declaration type `kind` takes (0 for an unknown type).
+func element_bytes(_ kind: u32) -> u32 {
+    if kind == dx.D3DDECLTYPE_FLOAT1 || kind == dx.D3DDECLTYPE_D3DCOLOR || kind == dx.D3DDECLTYPE_UBYTE4 || kind == dx.D3DDECLTYPE_SHORT2 ||
+        kind == dx.D3DDECLTYPE_UBYTE4N || kind == dx.D3DDECLTYPE_SHORT2N || kind == dx.D3DDECLTYPE_USHORT2N || kind == dx.D3DDECLTYPE_UDEC3 ||
+        kind == dx.D3DDECLTYPE_DEC3N || kind == dx.D3DDECLTYPE_FLOAT16_2 { return 4 }
+    if kind == dx.D3DDECLTYPE_FLOAT2 || kind == dx.D3DDECLTYPE_SHORT4 || kind == dx.D3DDECLTYPE_SHORT4N || kind == dx.D3DDECLTYPE_USHORT4N ||
+        kind == dx.D3DDECLTYPE_FLOAT16_4 { return 8 }
+    if kind == dx.D3DDECLTYPE_FLOAT3 { return 12 }
+    if kind == dx.D3DDECLTYPE_FLOAT4 { return 16 }
+    return 0
+}
+
+// A vertex's bytes in stream 0 of `elements` (to D3DDECL_END): the end of its furthest element.
+func processed_stride(_ elements: borrowing [dx.D3DVERTEXELEMENT9; 65]) -> u32 {
+    var stride: u32 = 0
+    for e in 0..<65 {
+        let element = elements[e]
+        if element.Stream == 0xff { break }
+        if element.Stream != 0 { continue }
+        stride = core.max(stride, u32(element.Offset) + element_bytes(u32(element.Type)))
+    }
+    return stride
+}
+
+// A colour channel in [0, 1] as a byte, rounded.
+func color_byte(_ value: f32) -> u32 { return u32(core.min(core.max(value, f32(0)), f32(1)) * 255 + 0.5) }
+
+extension DeviceState {
+    @inline(.never)
+    unsafe mutating func process_vertices(_ first: u32, _ destination_index: u32, _ count: u32, _ destination: *mut BufferObject,
+        _ declaration: *mut DeclarationObject, _ flags: u32) -> i32 {
+        if destination == nil || destination.pointee.index || self.declaration == nil { return invalid_call }
+        var elements: [dx.D3DVERTEXELEMENT9; 65] = [end_element(); 65]
+        if declaration != nil { elements = declaration.pointee.elements }
+        else if destination.pointee.format == 0 || !fvf_elements(destination.pointee.format, &elements) { return invalid_call }
+        let stride = processed_stride(elements)
+        if stride == 0 { return invalid_call }
+        if (u64(destination_index) + u64(count)) * u64(stride) > u64(destination.pointee.length) { return invalid_call }
+        if self.software_refused { return invalid_call }
+        if count == 0 { return ok }
+        let bytes = u64(count) * u64(rumi.d3d9_record_slots) * 16
+        if bytes > u64(u32.max_value) { return out_of_memory }
+        let records = self.platform.pointee.general_buffer(u32(bytes))
+        if records == nil { return out_of_memory }
+        var status = self.record_vertices(first, count, records, bytes)
+        if status == ok { status = self.finish() }
+        if status == ok { self.write_processed(raw.as_const(raw.from_void<f32>(records.pointee.mapping())), count, destination, destination_index, stride, elements, flags) }
+        target.drop_box(records)
+        return status
+    }
+
+    // The draw writing the records: the stores variant's pipeline (prepare, with `stores` set), its vertex table (the
+    // stage's vertex textures and the record buffer), the first vertex pushed, then the state as draws left it.
+    unsafe mutating func record_vertices(_ first: u32, _ count: u32, _ records: *mut target.ResourceHandle, _ bytes: u64) -> i32 {
+        if self.after_up { self.leave_up() }
+        self.stores = rumi.d3d9_stores
+        self.dirty |= dirty_key | dirty_vertex_textures
+        self.ready = 0
+        let prepared = self.prepare(dx.D3DPT_POINTLIST, false)
+        var status = if prepared == prepare_draw { ok } else if prepared == prepare_skip { invalid_call } else { out_of_memory }
+        if status == ok && !self.bind_records(records, bytes) { status = out_of_memory }
+        if status == ok {
+            self.stream.pointee.push_words(52, 1, [first, 0, 0, 0, 0, 0, 0, 0])
+            self.stream.pointee.draw_vertices(count, 1, first, 0)
+        }
+        self.stores = 0
+        self.dirty |= dirty_key | dirty_vertex_textures
+        self.ready = 0
+        return status
+    }
+
+    // The stores variant's vertex table (set 2): its samplers' textures, as bind_table writes them, and the record
+    // buffer at the storage binding after them.
+    unsafe mutating func bind_records(_ records: *mut target.ResourceHandle, _ bytes: u64) -> Bool {
+        var layouts = [neutral.empty_set_layout(); 4]
+        let _ = stage_layouts(self.vertex_handle.pointee, &layouts)
+        let layout = layouts[2]
+        if self.process_pool == nil {
+            self.process_pool = self.platform.pointee.set_pool(1, [0, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0])
+            if self.process_pool == nil { return false }
+        }
+        let pool = self.process_pool
+        if !pool.pointee.allocate_set(0, layout, false) { return false }
+        // Fixed-function programs sample no vertex texture.
+        let shader: *mut ShaderObject = if self.fixed_drawing { nil } else { self.vertex_shader }
+        let textures = if shader == nil { 0 } else { Int(shader.pointee.table_count) }
+        for b in 0..<textures {
+            let slot = 16 + Int(shader.pointee.registers[b])
+            if slot >= 20 { return false }
+            var view: *mut target.ResourceHandle = nil
+            var sampler_key: u32 = 0
+            let _ = self.binding(slot, &view, &sampler_key)
+            let state = if sampler_key == self.sampler_keys[slot] { self.sampler_handle(slot) } else { self.keyed_sampler(sampler_key) }
+            if view == nil || state == nil || !self.queue.pointee.keep(view) { return false }
+            if !pool.pointee.write_image(0, u32(b), 0, neutral.kind_combined, raw.as_const(view), raw.as_const(state)) { return false }
+        }
+        var storage = layout.top
+        for b in 0..<Int(layout.top) { if u32(layout.kinds[b]) == neutral.kind_storage_buffer { storage = u32(b) } }
+        if storage == layout.top || !pool.pointee.write_buffer(0, storage, 0, records.pointee, 0, bytes, neutral.kind_storage_buffer) { return false }
+        if !self.queue.pointee.keep(pool) || !self.queue.pointee.keep(records) { return false }
+        self.stream.pointee.bind(.bind_set, pool.pointee.pool_set(0), 2, 0)
+        return true
+    }
+
+    // The records as the destination's elements (process_vertices' comment).
+    unsafe mutating func write_processed(_ records: *f32, _ count: u32, _ destination: *mut BufferObject, _ destination_index: u32, _ stride: u32,
+        _ elements: borrowing [dx.D3DVERTEXELEMENT9; 65], _ flags: u32) {
+        let v = self.viewport
+        let point_size = core.f32_from_bits(self.render(dx.D3DRS_POINTSIZE))
+        let slots = rumi.d3d9_record_slots
+        let base = raw.offset(destination.pointee.memory(), by: Int(destination_index * stride))
+        for i in 0..<Int(count) {
+            let record = raw.offset_const(records, by: i * slots * 4)
+            let vertex = raw.offset(base, by: i * Int(stride))
+            for e in 0..<65 {
+                let element = elements[e]
+                if element.Stream == 0xff { break }
+                if element.Stream != 0 { continue }
+                let usage = u32(element.Usage)
+                let index = u32(element.UsageIndex)
+                var values: [f32; 4] = [0, 0, 0, 1]
+                if (usage == dx.D3DDECLUSAGE_POSITIONT || usage == dx.D3DDECLUSAGE_POSITION) && index == 0 {
+                    let w = raw.offset_const(record, by: 3).pointee
+                    let rhw = if w != 0 { 1 / w } else { f32(1) }
+                    values[0] = (raw.offset_const(record, by: 0).pointee * rhw + 1) * 0.5 * f32(v.Width) + f32(v.X)
+                    values[1] = (1 - raw.offset_const(record, by: 1).pointee * rhw) * 0.5 * f32(v.Height) + f32(v.Y)
+                    values[2] = raw.offset_const(record, by: 2).pointee * rhw * (v.MaxZ - v.MinZ) + v.MinZ
+                    values[3] = rhw
+                } else if flags & process_positions_only != 0 {
+                    continue
+                } else if usage == dx.D3DDECLUSAGE_PSIZE && index == 0 {
+                    let size = raw.offset_const(record, by: (slots - 1) * 4)
+                    values[0] = if raw.offset_const(size, by: 1).pointee == 1 { size.pointee } else { point_size }
+                } else {
+                    let location = rumi.d3d9_location(usage, index)
+                    if location < 0 || location + 1 >= slots - 1 { continue }
+                    let slot = raw.offset_const(record, by: (location + 1) * 4)
+                    for c in 0..<4 { values[c] = raw.offset_const(slot, by: c).pointee }
+                }
+                let at = raw.offset(vertex, by: Int(element.Offset))
+                let kind = u32(element.Type)
+                if kind == dx.D3DDECLTYPE_D3DCOLOR {
+                    raw.cast<u8, u32>(at).pointee = (color_byte(values[3]) << 24) | (color_byte(values[0]) << 16) | (color_byte(values[1]) << 8) |
+                        color_byte(values[2])
+                } else if kind <= dx.D3DDECLTYPE_FLOAT4 {
+                    let floats = raw.cast<u8, f32>(at)
+                    for c in 0..<Int(kind + 1) { raw.offset(floats, by: c).pointee = values[c] }
+                }
+            }
+        }
+        // A pinned buffer's memory reaches its storage at the next draw reading it (buffer.yugo's `pinned`).
+        if destination.pointee.pinned != nil {
+            let start = destination_index * stride
+            let end = start + count * stride
+            if destination.pointee.pinned_high == 0 { destination.pointee.pinned_low = start }
+            destination.pointee.pinned_low = core.min(destination.pointee.pinned_low, start)
+            destination.pointee.pinned_high = core.max(destination.pointee.pinned_high, end)
+        }
+        self.renamed(destination)
+    }
+}

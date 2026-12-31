@@ -1,0 +1,354 @@
+import conversion.neutral
+import core
+import raw
+import recording
+import vk
+
+// ETC2, EAC and ASTC images on hosts that sample none (desktop GPUs; GL ES 3.0 requires ETC2 and EAC). An image keeps its blocks in a
+// buffer, where every copy to and from it goes, and its texels decoded in a host image, which everything else reads. A kernel decodes
+// the blocks a copy wrote right after it (etc2.comp, astc.comp). ETC2 and ASTC decode to 8 bits a component, EAC to 16.
+
+// What the device needs to decode, made as it opens; the kernels are made when a submission first needs them (submissions are serialized).
+struct Decoding {
+    let set_layout: vk.VkDescriptorSetLayout
+    let layout: vk.VkPipelineLayout
+    var etc2: vk.VkPipeline
+    var astc: vk.VkPipeline
+}
+
+// The kernels' local_size, each way, their push constants' bytes, and the levels their set names.
+const decode_group: u32 = 8
+const decode_push: u32 = 44
+const decode_levels = 16
+
+// An image's blocks: level after level, each its layers' rows of blocks, tight. `views` are its texels' levels as the kernel stores them.
+struct DecodedBlocks {
+    let device: vk.VkDevice
+    let fns: *vk.TezhipHostDevice
+    var buffer: *mut Buffer
+    var pool: vk.VkDescriptorPool
+    var set: vk.VkDescriptorSet
+    var views: [vk.VkImageView; decode_levels]
+    var levels: [u64; decode_levels]
+
+    deinit {
+        unsafe {
+            if self.pool != nil { self.fns.pointee.vkDestroyDescriptorPool(self.device, self.pool, nil) }
+            for view in self.views { if view != nil { self.fns.pointee.vkDestroyImageView(self.device, view, nil) } }
+            drop_object(self.buffer)
+        }
+    }
+}
+
+// Whether images of `format` are decoded here.
+unsafe func decodes(_ target: *mut Device, _ format: u32) -> Bool {
+    if format < 147 || format > 184 { return false }
+    guard case .some(_) = target.pointee.decoding else { return false }
+    return if neutral.is_etc2(format) { target.pointee.decodes_etc2 } else { target.pointee.decodes_astc }
+}
+
+// The format the texels of `format` are stored in, an sRGB one's encoded ones as its linear twin's; and the one they are sampled in, or
+// `format` itself where nothing decodes it.
+func stored_format(_ format: u32) -> u32 {
+    switch format {
+        case 153: return vk.VK_FORMAT_R16_UNORM
+        case 154: return vk.VK_FORMAT_R16_SNORM
+        case 155: return vk.VK_FORMAT_R16G16_UNORM
+        case 156: return vk.VK_FORMAT_R16G16_SNORM
+        default: return vk.VK_FORMAT_R8G8B8A8_UNORM
+    }
+}
+unsafe func sampled_format(_ target: *mut Device, _ format: u32) -> u32 {
+    if !decodes(target, format) { return format }
+    // The sRGB forms are the even VkFormats, but EAC's have none.
+    return if format & 1 == 0 && (format < 153 || format > 156) { vk.VK_FORMAT_R8G8B8A8_SRGB } else { stored_format(format) }
+}
+
+// A decoded image's sampled views are not stored to: sRGB formats have no such use.
+func sampled_usage() -> vk.VkImageViewUsageCreateInfo {
+    return vk.VkImageViewUsageCreateInfo(sType: vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, pNext: nil, usage: vk.VK_IMAGE_USAGE_SAMPLED_BIT)
+}
+
+// image_info's, of an image that decodes `format`.
+func decoded_info(_ info: inout vk.VkImageCreateInfo, _ format: u32) {
+    info.format = stored_format(format)
+    info.flags |= vk.VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT
+    info.usage |= vk.VK_IMAGE_USAGE_STORAGE_BIT
+}
+
+// As a device opens: which formats it decodes, those the host does not sample.
+unsafe func choose_decoding(_ target: inout Device) {
+    var offered = zero<vk.VkPhysicalDeviceFeatures>()
+    var limits = zero<vk.VkPhysicalDeviceProperties>()
+    target.host.vkGetPhysicalDeviceFeatures(target.adapter, &offered)
+    target.host.vkGetPhysicalDeviceProperties(target.adapter, &limits)
+    let etc2 = offered.textureCompressionETC2 == 0
+    let astc = offered.textureCompressionASTC_LDR == 0
+    // Views of a use of their own are Vulkan 1.1's.
+    if (!etc2 && !astc) || limits.apiVersion < 0x40_1000 || offered.shaderStorageImageWriteWithoutFormat == 0 ||
+        offered.shaderStorageImageArrayDynamicIndexing == 0 { return }
+    let wanted = vk.VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | vk.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | vk.VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+        vk.VK_FORMAT_FEATURE_BLIT_SRC_BIT
+    var stored = true
+    for format in [vk.VK_FORMAT_R8G8B8A8_UNORM, vk.VK_FORMAT_R16_UNORM, vk.VK_FORMAT_R16_SNORM, vk.VK_FORMAT_R16G16_UNORM, vk.VK_FORMAT_R16G16_SNORM] {
+        var properties = zero<vk.VkFormatProperties>()
+        target.host.vkGetPhysicalDeviceFormatProperties(target.adapter, format, &properties)
+        if properties.optimalTilingFeatures & wanted != wanted {
+            if format == vk.VK_FORMAT_R8G8B8A8_UNORM { return }
+            stored = false
+        }
+    }
+    var bindings = [zero<vk.VkDescriptorSetLayoutBinding>(); 2]
+    bindings[0].descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+    bindings[0].descriptorCount = 1
+    bindings[0].stageFlags = vk.VK_SHADER_STAGE_COMPUTE_BIT
+    bindings[1].binding = 1
+    bindings[1].descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+    bindings[1].descriptorCount = u32(decode_levels)
+    bindings[1].stageFlags = vk.VK_SHADER_STAGE_COMPUTE_BIT
+    var info = zero<vk.VkDescriptorSetLayoutCreateInfo>()
+    info.sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
+    info.bindingCount = 2
+    info.pBindings = raw.as_const(&bindings[0])
+    var set_layout: vk.VkDescriptorSetLayout = nil
+    if target.fns.vkCreateDescriptorSetLayout(target.handle, raw.as_const(&info), nil, &set_layout) != vk.VK_SUCCESS { return }
+    let push = vk.VkPushConstantRange(stageFlags: vk.VK_SHADER_STAGE_COMPUTE_BIT, offset: 0, size: decode_push)
+    var layouts = zero<vk.VkPipelineLayoutCreateInfo>()
+    layouts.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
+    layouts.setLayoutCount = 1
+    layouts.pSetLayouts = raw.as_const(&set_layout)
+    layouts.pushConstantRangeCount = 1
+    layouts.pPushConstantRanges = &push
+    var layout: vk.VkPipelineLayout = nil
+    if target.fns.vkCreatePipelineLayout(target.handle, raw.as_const(&layouts), nil, &layout) != vk.VK_SUCCESS {
+        target.fns.vkDestroyDescriptorSetLayout(target.handle, set_layout, nil)
+        return
+    }
+    target.decoding = .some(Decoding(set_layout: set_layout, layout: layout, etc2: nil, astc: nil))
+    target.decodes_etc2 = etc2 && stored
+    target.decodes_astc = astc
+}
+
+unsafe func drop_decoding(_ device: vk.VkDevice, _ fns: *vk.TezhipHostDevice, _ made: Decoding) {
+    if made.etc2 != nil { fns.pointee.vkDestroyPipeline(device, made.etc2, nil) }
+    if made.astc != nil { fns.pointee.vkDestroyPipeline(device, made.astc, nil) }
+    fns.pointee.vkDestroyPipelineLayout(device, made.layout, nil)
+    fns.pointee.vkDestroyDescriptorSetLayout(device, made.set_layout, nil)
+}
+
+// The kernel for `format`; nil where the host refuses it.
+unsafe func decode_kernel(_ target: *mut Device, _ format: u32) -> vk.VkPipeline {
+    guard case .some(var made) = target.pointee.decoding else { return nil }
+    let astc = neutral.is_astc(format)
+    let held = if astc { made.astc } else { made.etc2 }
+    if held != nil { return held }
+    let state = kernel_of(target, if astc { &astc_spirv[0] } else { &etc2_spirv[0] }, if astc { astc_words } else { etc2_words }, made.layout)
+    if astc { made.astc = state } else { made.etc2 = state }
+    target.pointee.decoding = .some(made)
+    return state
+}
+
+// The blocks across and down a level of `image`, whose format's are `block`.
+unsafe func level_blocks(_ image: *Image, _ block: neutral.BlockFormat, _ level: u32) -> [u32; 2] {
+    return [(core.max(image.pointee.width >> level, 1) + block.width - 1) / block.width, (core.max(image.pointee.height >> level, 1) + block.height - 1) / block.height]
+}
+
+// The blocks and views of `image`, whose host image is made and bound; nil without memory.
+unsafe func hold_blocks(_ target: *mut Device, _ image: *Image) -> *mut DecodedBlocks {
+    guard case .some(let decoding) = target.pointee.decoding, let block = neutral.block_format(image.pointee.format) else { return nil }
+    if image.pointee.dims != 2 || image.pointee.samples != 1 || image.pointee.mips > u32(decode_levels) { return nil }
+    let device = target.pointee.handle
+    let fns = raw.as_const(&target.pointee.fns)
+    var made = DecodedBlocks(device: device, fns: fns, buffer: nil, pool: nil, set: nil, views: [nil; decode_levels], levels: [0; decode_levels])
+    var bytes: u64 = 0
+    for level in 0..<image.pointee.mips {
+        made.levels[Int(level)] = bytes
+        let count = level_blocks(image, block, level)
+        bytes += u64(count[0]) * u64(count[1]) * u64(block.bytes) * u64(image.pointee.layers)
+    }
+    if bytes > u64(u32.max_value) { return nil }
+    made.buffer = create_unseen_buffer(target, u32(bytes), zeroed: false)
+    if made.buffer == nil { made.buffer = create_video_buffer(target, u32(bytes)) }
+    if made.buffer == nil { return nil }
+    let sizes = [vk.VkDescriptorPoolSize(type_c: vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptorCount: 1),
+        vk.VkDescriptorPoolSize(type_c: vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, descriptorCount: u32(decode_levels))]
+    var pool = zero<vk.VkDescriptorPoolCreateInfo>()
+    pool.sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
+    pool.maxSets = 1
+    pool.poolSizeCount = 2
+    pool.pPoolSizes = &sizes[0]
+    if fns.pointee.vkCreateDescriptorPool(device, raw.as_const(&pool), nil, &made.pool) != vk.VK_SUCCESS { return nil }
+    let set_layout = decoding.set_layout
+    var set = zero<vk.VkDescriptorSetAllocateInfo>()
+    set.sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
+    set.descriptorPool = made.pool
+    set.descriptorSetCount = 1
+    set.pSetLayouts = &set_layout
+    if fns.pointee.vkAllocateDescriptorSets(device, raw.as_const(&set), &made.set) != vk.VK_SUCCESS { return nil }
+    let blocks = vk.VkDescriptorBufferInfo(buffer: made.buffer.pointee.handle, offset: 0, range: UInt(bytes))
+    // Places past the last level name it again.
+    var images = [zero<vk.VkDescriptorImageInfo>(); decode_levels]
+    for k in 0..<decode_levels {
+        if u32(k) < image.pointee.mips {
+            var view = zero<vk.VkImageViewCreateInfo>()
+            view.sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO
+            view.image = image.pointee.handle
+            view.viewType = vk.VK_IMAGE_VIEW_TYPE_2D_ARRAY
+            view.format = stored_format(image.pointee.format)
+            view.subresourceRange = vk.VkImageSubresourceRange(aspectMask: vk.VK_IMAGE_ASPECT_COLOR_BIT, baseMipLevel: u32(k), levelCount: 1, baseArrayLayer: 0,
+                layerCount: image.pointee.layers)
+            if fns.pointee.vkCreateImageView(device, raw.as_const(&view), nil, &made.views[k]) != vk.VK_SUCCESS { return nil }
+        }
+        images[k].imageView = made.views[core.min(k, Int(image.pointee.mips) - 1)]
+        images[k].imageLayout = vk.VK_IMAGE_LAYOUT_GENERAL
+    }
+    var writes = [zero<vk.VkWriteDescriptorSet>(); 2]
+    for k in 0..<2 {
+        writes[k].sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+        writes[k].dstSet = made.set
+        writes[k].dstBinding = u32(k)
+    }
+    writes[0].descriptorCount = 1
+    writes[0].descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+    writes[0].pBufferInfo = &blocks
+    writes[1].descriptorCount = u32(decode_levels)
+    writes[1].descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+    writes[1].pImageInfo = raw.as_const(&images[0])
+    fns.pointee.vkUpdateDescriptorSets(device, 2, raw.as_const(&writes[0]), 0, nil)
+    return host_object(consume made)
+}
+
+// Blocks in a buffer: a copy's from byte `offset`, its rows `pitch` bytes apart.
+struct BlockRows {
+    let buffer: *mut Buffer
+    let offset: u64
+    let pitch: u64
+}
+
+// Where block (x, y) of a level and layer of a decoded image lies.
+unsafe func rows_at(_ image: *mut Image, _ block: neutral.BlockFormat, _ level: u32, _ layer: u32, _ x: u32, _ y: u32) -> BlockRows {
+    let count = level_blocks(raw.as_const(image), block, level)
+    let pitch = u64(count[0]) * u64(block.bytes)
+    let start = image.pointee.blocks.pointee.levels[Int(level)] + u64(layer) * u64(count[1]) * pitch
+    return BlockRows(buffer: image.pointee.blocks.pointee.buffer, offset: start + u64(y) * pitch + u64(x) * u64(block.bytes), pitch: pitch)
+}
+
+extension Encoder {
+    // buffer_to_image and image_to_buffer of a decoded image; the caller checked the box, the level and the layer.
+    @inline(.never)
+    unsafe mutating func move_blocks(_ packet: recording.Packet) -> Bool {
+        let image = raw.from_void<Image>(packet.second)
+        let buffer = raw.from_void<Buffer>(packet.first)
+        guard let block = neutral.block_format(image.pointee.format) else { return false }
+        let v = packet.values
+        if v[0] % block.width != 0 || v[1] % block.height != 0 { return false }
+        let across = (v[2] + block.width - 1) / block.width
+        let down = (v[3] + block.height - 1) / block.height
+        let row = u64(across) * u64(block.bytes)
+        if packet.length < row || packet.offset + u64(down - 1) * packet.length + row > buffer.pointee.size { return false }
+        let held = rows_at(image, block, v[5], v[6], v[0] / block.width, v[1] / block.height)
+        let other = BlockRows(buffer: buffer, offset: packet.offset, pitch: packet.length)
+        if packet.op == recording.Opcode.image_to_buffer.raw_value() {
+            self.copy_rows(held, other, row, down)
+            return true
+        }
+        self.copy_rows(other, held, row, down)
+        return self.decode(image, block, v[5], v[6], v[0] / block.width, v[1] / block.height, across, down)
+    }
+
+    // copy_image from or to a decoded image, or both; the caller checked the boxes, and that a block or texel goes to each one of the source's.
+    @inline(.never)
+    unsafe mutating func copy_blocks(_ packet: recording.Packet) -> Bool {
+        let src = raw.from_void<Image>(packet.first)
+        let dst = raw.from_void<Image>(packet.second)
+        let v = packet.values
+        let from = neutral.copy_block_size(src.pointee.format)
+        let to = neutral.copy_block_size(dst.pointee.format)
+        if v[0] % from.width != 0 || v[1] % from.height != 0 || v[4] % to.width != 0 || v[5] % to.height != 0 { return false }
+        let across = (v[2] + from.width - 1) / from.width
+        let down = (v[3] + from.height - 1) / from.height
+        let bytes = neutral.copy_texel_bytes(src.pointee.format, neutral.copy_color)
+        let row = u64(across) * u64(bytes)
+        if src.pointee.blocks != nil {
+            guard let block = neutral.block_format(src.pointee.format) else { return false }
+            let held = rows_at(src, block, v[6] & 0xffff, v[6] >> 16, v[0] / from.width, v[1] / from.height)
+            if dst.pointee.blocks == nil {
+                // Texels, or blocks the host samples.
+                self.order_transfer(held.buffer.pointee.handle, nil)
+                if !self.transition(dst, vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_ACCESS_TRANSFER_WRITE_BIT) { return false }
+                let region = block_region(dst, held, bytes, v[7], [v[4], v[5]], [across, down])
+                self.fns.pointee.vkCmdCopyBufferToImage(self.command, held.buffer.pointee.handle, dst.pointee.handle, vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region)
+                return true
+            }
+            guard let other = neutral.block_format(dst.pointee.format) else { return false }
+            self.copy_rows(held, rows_at(dst, other, v[7] & 0xffff, v[7] >> 16, v[4] / to.width, v[5] / to.height), row, down)
+        } else {
+            guard let block = neutral.block_format(dst.pointee.format) else { return false }
+            let held = rows_at(dst, block, v[7] & 0xffff, v[7] >> 16, v[4] / to.width, v[5] / to.height)
+            self.order_transfer(nil, held.buffer.pointee.handle)
+            if !self.transition(src, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_ACCESS_TRANSFER_READ_BIT) { return false }
+            let region = block_region(src, held, bytes, v[6], [v[0], v[1]], [across, down])
+            self.fns.pointee.vkCmdCopyImageToBuffer(self.command, src.pointee.handle, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, held.buffer.pointee.handle, 1, &region)
+        }
+        guard let block = neutral.block_format(dst.pointee.format) else { return false }
+        return self.decode(dst, block, v[7] & 0xffff, v[7] >> 16, v[4] / to.width, v[5] / to.height, across, down)
+    }
+
+    unsafe mutating func copy_rows(_ from: BlockRows, _ to: BlockRows, _ row: u64, _ rows: u32) {
+        self.order_transfer(from.buffer.pointee.handle, to.buffer.pointee.handle)
+        if from.pitch == row && to.pitch == row {
+            let region = vk.VkBufferCopy(srcOffset: UInt(from.offset), dstOffset: UInt(to.offset), size: UInt(row * u64(rows)))
+            self.fns.pointee.vkCmdCopyBuffer(self.command, from.buffer.pointee.handle, to.buffer.pointee.handle, 1, &region)
+            return
+        }
+        var regions = [zero<vk.VkBufferCopy>(); 32]
+        var held = 0
+        for k in 0..<rows {
+            regions[held] = vk.VkBufferCopy(srcOffset: UInt(from.offset + u64(k) * from.pitch), dstOffset: UInt(to.offset + u64(k) * to.pitch), size: UInt(row))
+            held += 1
+            if held == 32 || k + 1 == rows {
+                self.fns.pointee.vkCmdCopyBuffer(self.command, from.buffer.pointee.handle, to.buffer.pointee.handle, u32(held), raw.as_const(&regions[0]))
+                held = 0
+            }
+        }
+    }
+
+    // The blocks from (x, y), `across` by `down`, of a level and layer decoded, once the copies before are done.
+    unsafe mutating func decode(_ image: *mut Image, _ block: neutral.BlockFormat, _ level: u32, _ layer: u32, _ x: u32, _ y: u32, _ across: u32,
+        _ down: u32) -> Bool {
+        let format = image.pointee.format
+        let kernel = decode_kernel(self.device, format)
+        guard case .some(let decoding) = self.device.pointee.decoding else { return false }
+        if kernel == nil || !self.transition(image, vk.VK_IMAGE_LAYOUT_GENERAL, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_ACCESS_SHADER_WRITE_BIT) { return false }
+        self.order_dispatch(false)
+        let start = rows_at(image, block, level, layer, 0, 0)
+        let kind = if neutral.is_astc(format) { block.width | block.height << 8 | (if format & 1 == 0 { 0x1_0000 } else { 0 }) } else { format }
+        var words: [u32; 11] = [u32(start.offset / 4), u32(start.pitch / 4), core.max(image.pointee.width >> level, 1), core.max(image.pointee.height >> level, 1),
+            x, y, across, down, level, layer, kind]
+        let set = image.pointee.blocks.pointee.set
+        let fns = self.fns
+        self.forget_heaps()
+        fns.pointee.vkCmdBindPipeline(self.command, vk.VK_PIPELINE_BIND_POINT_COMPUTE, kernel)
+        fns.pointee.vkCmdBindDescriptorSets(self.command, vk.VK_PIPELINE_BIND_POINT_COMPUTE, decoding.layout, 0, 1, &set, 0, nil)
+        fns.pointee.vkCmdPushConstants(self.command, decoding.layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, decode_push, raw.as_const(raw.erase(&words[0])))
+        // Tezhip's own: no conditional rendering block holds for it.
+        let lifted = self.lift_condition()
+        fns.pointee.vkCmdDispatch(self.command, (across - 1) / decode_group + 1, (down - 1) / decode_group + 1, 1)
+        self.restore_condition(lifted)
+        self.dispatched()
+        return true
+    }
+}
+
+// The region of `image`, a host image of texels or blocks, that `count` blocks at `held` are copied to or from: at `at` in level | layer << 16
+// `place`, to the level's edge at most.
+unsafe func block_region(_ image: *mut Image, _ held: BlockRows, _ bytes: u32, _ place: u32, _ at: [u32; 2], _ count: [u32; 2]) -> vk.VkBufferImageCopy {
+    let block = neutral.copy_block_size(image.pointee.format)
+    let level = place & 0xffff
+    let width = core.min(count[0] * block.width, core.max(image.pointee.width >> level, 1) - at[0])
+    let height = core.min(count[1] * block.height, core.max(image.pointee.height >> level, 1) - at[1])
+    let three = image.pointee.dims == 3
+    return vk.VkBufferImageCopy(bufferOffset: UInt(held.offset), bufferRowLength: u32(held.pitch / u64(bytes)) * block.width, bufferImageHeight: 0,
+        imageSubresource: layers_at(vk.VK_IMAGE_ASPECT_COLOR_BIT, if three { level } else { place }),
+        imageOffset: vk.VkOffset3D(x: i32(at[0]), y: i32(at[1]), z: if three { i32(place >> 16) } else { 0 }), imageExtent: vk.VkExtent3D(width: width, height: height, depth: 1))
+}

@@ -1,0 +1,300 @@
+import conversion.d3d
+import conversion.target
+import core
+import sync
+
+// Native pipelines the immediate context reuses when shaders, input layout,
+// strides or raster state return to an earlier combination. Each entry keeps a
+// compiled Metal or Vulkan pipeline alive, so the bound trades memory for
+// compile time. A frame that draws with more combinations than this makes them all again, every frame, so it
+// is well past what a game's frame uses.
+const pipeline_capacity = 4096
+
+// Everything the target pipeline is built from, as small ids: the shaders', the input layout's
+// (each layout object has its own), the vertex strides the layout reads (interned by the cache,
+// `strides_id`), the rasterizer state's (StateTable's, shifted past the topology), the bound
+// targets' formats (`targets_id`), and the blend and depth-stencil states'; 0 for a state's
+// default. Ids are never reused, so an entry for a released shader or layout can only age out; it
+// never matches a later one.
+struct PipelineKey: core.Hashable {
+    let vertex: u64
+    let pixel: u64
+    let layout: u64
+    let strides: u32
+    let raster: u32
+    let targets: u32
+    let blend: u32
+    let depth: u32
+    // A side draw's (side.yugo): its side layout's id, and its topology and patch control points
+    // (`raster` then holds the rasterizer's id alone); 0 for others.
+    let side: u32 = 0
+    // OMSetBlendState's sample mask where it leaves samples of the targets out (masked_samples), else 0.
+    let mask: u32 = 0
+    // A geometry shader with stream output: its serial, whose declaration the pipeline's capture kernel writes; 0
+    // for none.
+    let stream: u64 = 0
+
+    func hash_into(_ hasher: inout core.Hasher) {
+        hasher.combine_uint(UInt(self.vertex) ^ (UInt(self.mask) << 56) ^ (UInt(self.stream) << 20))
+        hasher.combine_uint(UInt(self.pixel) ^ (UInt(self.targets) << 48))
+        hasher.combine_uint(UInt(self.layout) ^ (UInt(self.strides) << 40) ^ (UInt(self.raster) << 32))
+        hasher.combine_uint(UInt(self.blend) ^ (UInt(self.depth) << 32) ^ (UInt(self.side) << 16))
+    }
+
+    func equals(_ other: borrowing Self) -> Bool {
+        return self.vertex == other.vertex && self.pixel == other.pixel && self.layout == other.layout &&
+            self.strides == other.strides && self.raster == other.raster && self.targets == other.targets &&
+            self.blend == other.blend && self.depth == other.depth && self.side == other.side && self.mask == other.mask &&
+            self.stream == other.stream
+    }
+}
+
+// The strides of the vertex slots an input layout reads (0 for the rest), as PipelineKey holds them.
+struct StridesKey: core.Hashable {
+    let strides: [u32; d3d.vertex_slots]
+
+    func hash_into(_ hasher: inout core.Hasher) {
+        var word: UInt = 0
+        for i in 0..<d3d.vertex_slots { word = (word ^ UInt(self.strides[i])) &* 0xD6E8_FEB8_6659_FD93 }
+        hasher.combine_uint(word)
+    }
+
+    func equals(_ other: borrowing Self) -> Bool {
+        for i in 0..<d3d.vertex_slots { if self.strides[i] != other.strides[i] { return false } }
+        return true
+    }
+}
+
+struct CachedPipeline {
+    let handle: *mut target.ResourceHandle
+    // A robust vertex stage compiled for this pipeline's attributes (pulling them), and a Metal
+    // pixel stage compiled for its vertex stage's wider outputs; nil for none.
+    let vertex: *mut target.ShaderHandle
+    let pixel: *mut target.ShaderHandle
+    var used: u64
+
+    deinit {
+        unsafe {
+            target.drop_box(self.handle)
+            target.drop_box(self.vertex)
+            target.drop_box(self.pixel)
+        }
+    }
+}
+
+// The immediate context's lock serializes every use. The context borrows the
+// pipeline it binds from the cache; only `insert` evicts, and the context calls
+// it only when it holds no pipeline. Submissions retain their own references.
+public struct PipelineCache {
+    var entries: core.HashMap<PipelineKey, CachedPipeline>
+    var clock: u64 = 0
+    // The last two pipelines found, with their keys and when they were last found.
+    // They are checked before the map, so a context alternating between two pipelines
+    // finds them without hashing. `insert` forgets them, since it may evict either.
+    var recent_keys: [PipelineKey; 2]
+    var recent: [*mut target.ResourceHandle; 2]
+    var recent_used: [u64; 2] = [0, 0]
+    var recent_next: Int = 0
+    // Each set of strides a key has named, by its id. Contexts meet few, so the table only grows.
+    var strides: core.HashMap<StridesKey, u32>
+    // Likewise each set of target formats.
+    var formats: core.HashMap<TargetFormats, u32>
+    // The pixel stage of draws with color targets and no pixel shader, made when first needed.
+    var stub: *mut target.ShaderHandle
+    // A deferred context's cache (lists.yugo) is a front over the immediate context's, whose lock
+    // `parent` is: its misses look there, its ids are that cache's, and it holds references of its
+    // own to the pipelines it finds. Nil for the immediate context's.
+    let parent: *sync.Lock<*mut ImmediateContext>
+    // Whether `insert` leaves eviction to `trim` (a deferred context's while a list records).
+    var holding: Bool = false
+    // Side layouts (side.yugo) by their shaders, the immediate context's alone.
+    var sides: core.HashMap<SideKey, *mut SideLayout>
+
+    deinit {
+        unsafe {
+            if self.parent == nil { target.drop_box(self.stub) }
+            for entry in borrow self.sides { target.drop_box(entry.pointee.1) }
+        }
+    }
+
+    unsafe mutating func stub_pixel(_ device: *target.Device) -> *mut target.ShaderHandle {
+        if self.stub == nil {
+            // The immediate context's, which lives as long as the device.
+            if self.parent != nil {
+                self.stub = self.parent.pointee.with({ [device] consuming (state: inout *mut ImmediateContext) -> *mut target.ShaderHandle in
+                    unsafe { return state.pointee.pipelines.pointee.stub_pixel(device) }
+                })
+            } else {
+                self.stub = stub_pixel_shader(device)
+            }
+        }
+        return self.stub
+    }
+
+    // The id of `formats`, interned on first sight; 0 when the table cannot grow.
+    unsafe mutating func targets_id(_ formats: borrowing TargetFormats) -> u32 {
+        if let id = self.formats.get(formats) { return id.pointee }
+        var id = u32(self.formats.count()) + 1
+        if self.parent != nil {
+            let copy = formats
+            id = self.parent.pointee.with({ [copy] consuming (state: inout *mut ImmediateContext) -> u32 in
+                unsafe { return state.pointee.pipelines.pointee.targets_id(copy) }
+            })
+            if id == 0 { return 0 }
+        }
+        return if case .ok(_) = self.formats.try_insert(formats, id) { id } else { 0 }
+    }
+
+    // The id of `strides`, interned on first sight; 0 when the table cannot grow.
+    unsafe mutating func strides_id(_ strides: borrowing [u32; d3d.vertex_slots]) -> u32 {
+        let key = StridesKey(strides: strides)
+        if let id = self.strides.get(key) { return id.pointee }
+        var id = u32(self.strides.count()) + 1
+        if self.parent != nil {
+            let copy = strides
+            id = self.parent.pointee.with({ [copy] consuming (state: inout *mut ImmediateContext) -> u32 in
+                unsafe { return state.pointee.pipelines.pointee.strides_id(copy) }
+            })
+            if id == 0 { return 0 }
+        }
+        return if case .ok(_) = self.strides.try_insert(key, id) { id } else { 0 }
+    }
+
+    @inline(.always)
+    unsafe mutating func find(_ key: borrowing PipelineKey) -> *mut target.ResourceHandle {
+        let found = self.find_own(key)
+        if found != nil || self.parent == nil { return found }
+        return self.find_shared(key)
+    }
+
+    // A deferred context's miss: the immediate context's pipeline for `key`, with a reference of the
+    // front's own.
+    @inline(.never)
+    unsafe mutating func find_shared(_ key: borrowing PipelineKey) -> *mut target.ResourceHandle {
+        let copy = key
+        let shared = self.parent.pointee.with({ [copy] consuming (state: inout *mut ImmediateContext) -> *mut target.ResourceHandle in
+            unsafe {
+                let handle = state.pointee.pipelines.pointee.find(copy)
+                return if handle == nil { nil } else { target.box(handle.pointee) }
+            }
+        })
+        if shared == nil { return nil }
+        return self.insert_own(key, shared, nil, nil)
+    }
+
+    @inline(.always)
+    unsafe mutating func find_own(_ key: borrowing PipelineKey) -> *mut target.ResourceHandle {
+        self.clock += 1
+        for i in 0..<2 {
+            if self.recent[i] != nil && self.recent_keys[i].equals(key) {
+                self.recent_used[i] = self.clock
+                return self.recent[i]
+            }
+        }
+        guard let entry = self.entries.get_mut(key) else { return nil }
+        entry.pointee.used = self.clock
+        let handle = entry.pointee.handle
+        let slot = self.recent_next
+        self.recent_keys[slot] = key
+        self.recent[slot] = handle
+        self.recent_used[slot] = self.clock
+        self.recent_next = 1 - slot
+        return handle
+    }
+
+    // Takes ownership of `handle` and `vertex`, and returns the pipeline to bind for `key`: `handle`,
+    // or (a deferred context's) one the immediate context's cache found first. On failure, nil, and
+    // both have been released.
+    unsafe mutating func insert(_ key: PipelineKey, _ handle: *mut target.ResourceHandle, _ vertex: *mut target.ShaderHandle,
+        _ pixel: *mut target.ShaderHandle) -> *mut target.ResourceHandle {
+        if self.parent == nil { return self.insert_own(key, handle, vertex, pixel) }
+        let copy = key
+        let shared = self.parent.pointee.with({ [copy, handle, vertex, pixel] consuming (state: inout *mut ImmediateContext) -> *mut target.ResourceHandle in
+            unsafe { return state.pointee.pipelines.pointee.share(copy, handle, vertex, pixel) }
+        })
+        if shared == nil { return nil }
+        return self.insert_own(key, shared, nil, nil)
+    }
+
+    // For a deferred context's front, under the immediate context's lock: a reference of the
+    // front's own to `key`'s pipeline, which the cache keeps if it has room. Takes ownership of
+    // `handle`, `vertex` and `pixel`, which a pipeline found first replaces. It never evicts: the
+    // immediate context may be borrowing any entry. Nil without memory.
+    unsafe mutating func share(_ key: PipelineKey, _ handle: *mut target.ResourceHandle, _ vertex: *mut target.ShaderHandle,
+        _ pixel: *mut target.ShaderHandle) -> *mut target.ResourceHandle {
+        if let entry = self.entries.get_mut(key) {
+            target.drop_box(handle)
+            target.drop_box(vertex)
+            target.drop_box(pixel)
+            return target.box(entry.pointee.handle.pointee)
+        }
+        let copy = target.box(handle.pointee)
+        if copy == nil || self.entries.count() >= pipeline_capacity {
+            target.drop_box(handle)
+            target.drop_box(vertex)
+            target.drop_box(pixel)
+            return copy
+        }
+        let entry = CachedPipeline(handle: handle, vertex: vertex, pixel: pixel, used: self.clock)
+        let _ = self.entries.try_insert(key, consume entry)
+        return copy
+    }
+
+    // Evicts down to the capacity (a deferred context's, between lists).
+    mutating func trim(_ keep: *mut target.ResourceHandle) {
+        while self.entries.count() > pipeline_capacity { if !self.evict_but(keep) { break } }
+    }
+
+    unsafe mutating func insert_own(_ key: PipelineKey, _ handle: *mut target.ResourceHandle, _ vertex: *mut target.ShaderHandle,
+        _ pixel: *mut target.ShaderHandle) -> *mut target.ResourceHandle {
+        // Bring the remembered pipelines' ages up to date before an eviction compares them.
+        for i in 0..<2 {
+            if self.recent[i] == nil { continue }
+            if let entry = self.entries.get_mut(self.recent_keys[i]) { entry.pointee.used = core.max(entry.pointee.used, self.recent_used[i]) }
+            self.recent[i] = nil
+        }
+        if self.entries.count() >= pipeline_capacity && !self.holding { self.evict() }
+        let entry = CachedPipeline(handle: handle, vertex: vertex, pixel: pixel, used: self.clock)
+        return if case .ok(_) = self.entries.try_insert(key, consume entry) { handle } else { nil }
+    }
+
+    // Evicts the least recently found entry. This runs only on a miss with a
+    // full cache, so a linear scan stays off the steady-state path.
+    mutating func evict() {
+        var oldest: PipelineKey? = .none
+        var used = u64.max_value
+        for entry in borrow self.entries {
+            if entry.pointee.1.used < used {
+                used = entry.pointee.1.used
+                oldest = .some(entry.pointee.0)
+            }
+        }
+        if let key = oldest { let _ = self.entries.remove(key) }
+    }
+
+    // Evicts the least recently found entry but `keep`'s; false when there is none.
+    mutating func evict_but(_ keep: *mut target.ResourceHandle) -> Bool {
+        var oldest: PipelineKey? = .none
+        var used = u64.max_value
+        for entry in borrow self.entries {
+            if entry.pointee.1.used < used && entry.pointee.1.handle != keep {
+                used = entry.pointee.1.used
+                oldest = .some(entry.pointee.0)
+            }
+        }
+        guard let key = oldest else { return false }
+        let _ = self.entries.remove(key)
+        return true
+    }
+}
+
+public unsafe func create_pipeline_cache(_ parent: *sync.Lock<*mut ImmediateContext>) -> *mut PipelineCache {
+    guard let entries = core.try_hash_map<PipelineKey, CachedPipeline>(capacity: 0, allocator: core.system_allocator()),
+        let strides = core.try_hash_map<StridesKey, u32>(capacity: 0, allocator: core.system_allocator()),
+        let formats = core.try_hash_map<TargetFormats, u32>(capacity: 0, allocator: core.system_allocator()),
+        let sides = core.try_hash_map<SideKey, *mut SideLayout>(capacity: 0, allocator: core.system_allocator())
+        else { return nil }
+    let none = PipelineKey(vertex: 0, pixel: 0, layout: 0, strides: 0, raster: 0, targets: 0, blend: 0, depth: 0)
+    return target.box(PipelineCache(entries: consume entries, recent_keys: [none, none], recent: [nil, nil], strides: consume strides,
+        formats: consume formats, stub: nil, parent: parent, sides: consume sides))
+}

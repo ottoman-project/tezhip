@@ -1,0 +1,547 @@
+import conversion.target
+import core
+import d3d12_api as dx
+import raw
+import sync
+import rumi
+import rumi.dxbc
+
+// Root signature serialization: d3d12.dll's D3D12SerializeRootSignature,
+// D3D12SerializeVersionedRootSignature, D3D12CreateRootSignatureDeserializer and
+// D3D12CreateVersionedRootSignatureDeserializer.
+// - A serialized root signature is a DXBC container (its checksum computed) of one RTS0 part, laid
+//   out as Direct3D lays it: the header, the parameters, each parameter's payload in order (a
+//   table's ranges right after its count and offset), then the static samplers. vkd3d's tests
+//   hold Microsoft's serializations byte for byte.
+// - Serializing checks what creating the root signature checks (Rumi's d3d12_root): Direct3D
+//   refuses an invalid root signature when it is serialized, with an error blob.
+// - Deserializers hold the description at every version: 1.0 to 1.1 gives ranges
+//   DESCRIPTORS_VOLATILE | DATA_VOLATILE (sampler ranges DESCRIPTORS_VOLATILE) and root
+//   descriptors DATA_VOLATILE, as Direct3D reads 1.0; a later version to an earlier one drops the
+//   flags the earlier lacks, except static samplers' 1.2 flags, which have no earlier form.
+// - Blobs and deserializers answer QueryInterface for their own interface alone (Windows'
+//   deserializers do not even answer IUnknown, vkd3d's test shows; blobs answer IUnknown too).
+
+// D3D_ROOT_SIGNATURE_VERSION_1_0 to 1_2, the RTS0 header's version.
+let root_version_last: u32 = 3
+// What a root signature can hold (Rumi's d3d12_root checks the rest).
+let root_parameters_most: u32 = 64
+let root_ranges_most: u32 = 0x10000
+let root_samplers_most: u32 = 2048
+// D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE and DATA_VOLATILE; D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE.
+let range_descriptors_volatile: u32 = 1
+let range_data_volatile: u32 = 2
+let descriptor_data_volatile: u32 = 2
+let dxbc_magic: u32 = 0x4342_5844
+let rts0_magic: u32 = 0x3053_5452
+// The container's header (magic, checksum, version, size, part count), the part's offset, and
+// the part's header.
+let container_head: Int = 44
+
+// Blobs: ID3D10Blob over bytes Tezhip owns.
+
+@repr(ordered) struct BlobObject {
+    let interface: dx.ID3D10Blob
+    let refs: sync.Atomic<u32>
+    let data: *mut u8
+    let size: Int
+
+    deinit { unsafe { if self.data != nil { raw.deallocate(self.data, count: self.size, allocator: raw.system_allocator()) } } }
+}
+
+unsafe func blob_object(_ interface: *mut dx.ID3D10Blob) -> *mut BlobObject { return raw.cast<dx.ID3D10Blob, BlobObject>(interface) }
+
+unsafe func blob_query(_ interface: *mut dx.ID3D10Blob, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if output == nil { return dx.E_POINTER }
+    output.pointee = nil
+    if id == nil || !(equal_guid(id.pointee, dx.IID_ID3D10Blob) || equal_guid(id.pointee, unknown_iid)) { return dx.E_NOINTERFACE }
+    let _ = blob_add_ref(interface)
+    output.pointee = raw.erase(interface)
+    return 0
+}
+
+unsafe func blob_add_ref(_ interface: *mut dx.ID3D10Blob) -> u32 {
+    return blob_object(interface).pointee.refs.fetch_add(1, ordering: .relaxed) + 1
+}
+
+unsafe func blob_release(_ interface: *mut dx.ID3D10Blob) -> u32 {
+    let object = blob_object(interface)
+    let count = object.pointee.refs.fetch_subtract(1, ordering: .acquiring_and_releasing) - 1
+    if count == 0 { target.drop_box(object) }
+    return count
+}
+
+unsafe func blob_pointer(_ interface: *mut dx.ID3D10Blob) -> *mut Void { return raw.erase(blob_object(interface).pointee.data) }
+
+unsafe func blob_size(_ interface: *mut dx.ID3D10Blob) -> UInt { return UInt(blob_object(interface).pointee.size) }
+
+static var blob_methods: dx.ID3D10BlobVtbl = dx.ID3D10BlobVtbl(QueryInterface: blob_query, AddRef: blob_add_ref,
+    Release: blob_release, GetBufferPointer: blob_pointer, GetBufferSize: blob_size)
+
+// A blob taking `data` (`size` bytes, from raw.system_allocator), or nil (`data` freed).
+unsafe func own_blob(_ data: *mut u8, _ size: Int) -> *mut dx.ID3D10Blob {
+    let object = target.box(BlobObject(interface: dx.ID3D10Blob(lpVtbl: &blob_methods), refs: sync.atomic(u32(1)), data: data, size: size))
+    return raw.cast<BlobObject, dx.ID3D10Blob>(object)
+}
+
+// An error blob of `text` with its NUL, as Direct3D gives its messages; nil when out of memory.
+unsafe func error_blob(_ text: *u8) -> *mut dx.ID3D10Blob {
+    var length = 0
+    while raw.offset_const(text, by: length).pointee != 0 { length += 1 }
+    guard let data = raw.allocate<u8>(count: length + 1, allocator: raw.system_allocator()) else { return nil }
+    for k in 0..<length + 1 { raw.offset(data, by: k).pointee = raw.offset_const(text, by: k).pointee }
+    return own_blob(data, length + 1)
+}
+
+// A description at any version, read through D3D12_ROOT_SIGNATURE_DESC's layout, which every
+// version shares: its parameters through D3D12_ROOT_PARAMETER1's (1.0's has the same size and
+// union, its root descriptors two words where 1.1's have three), and its ranges and static
+// samplers as words, as many as their version has.
+struct RootSource {
+    let version: u32
+    let count: u32
+    let parameters: *dx.D3D12_ROOT_PARAMETER1
+    let sampler_count: u32
+    let samplers: *u32
+    let flags: u32
+
+    func range_words() -> Int { return if self.version == 1 { 5 } else { 6 } }
+    func descriptor_words() -> Int { return if self.version == 1 { 2 } else { 3 } }
+    func sampler_words() -> Int { return if self.version == 3 { 14 } else { 13 } }
+}
+
+unsafe func root_source(_ version: u32, _ desc: *dx.D3D12_ROOT_SIGNATURE_DESC) -> RootSource {
+    let d = desc.pointee
+    return RootSource(version: version, count: d.NumParameters,
+        parameters: raw.cast_const<dx.D3D12_ROOT_PARAMETER, dx.D3D12_ROOT_PARAMETER1>(d.pParameters), sampler_count: d.NumStaticSamplers,
+        samplers: raw.cast_const<dx.D3D12_STATIC_SAMPLER_DESC, u32>(d.pStaticSamplers), flags: d.Flags)
+}
+
+// The RTS0 part's size; -1 for an array counted but null, an unknown parameter type, or more
+// parameters, ranges or samplers than a root signature holds.
+unsafe func root_part_size(_ s: borrowing RootSource) -> Int {
+    if s.count > root_parameters_most || s.sampler_count > root_samplers_most { return -1 }
+    if (s.count != 0 && s.parameters == nil) || (s.sampler_count != 0 && s.samplers == nil) { return -1 }
+    var size = 24 + 12 * Int(s.count)
+    for i in 0..<Int(s.count) {
+        let p = raw.offset_const(s.parameters, by: i).pointee
+        if p.ParameterType == rumi.d3d12_parameter_table {
+            let table = p.anonymous_1.DescriptorTable
+            if table.NumDescriptorRanges > root_ranges_most || (table.NumDescriptorRanges != 0 && table.pDescriptorRanges == nil) { return -1 }
+            size += 8 + 4 * s.range_words() * Int(table.NumDescriptorRanges)
+        } else if p.ParameterType == rumi.d3d12_parameter_constants {
+            size += 12
+        } else if p.ParameterType <= rumi.d3d12_parameter_uav {
+            size += 4 * s.descriptor_words()
+        } else {
+            return -1
+        }
+    }
+    return size + 4 * s.sampler_words() * Int(s.sampler_count)
+}
+
+unsafe func put_word(_ data: *mut u8, _ at: Int, _ word: u32) {
+    raw.offset(data, by: at).pointee = u8(word & 0xff)
+    raw.offset(data, by: at + 1).pointee = u8((word >> 8) & 0xff)
+    raw.offset(data, by: at + 2).pointee = u8((word >> 16) & 0xff)
+    raw.offset(data, by: at + 3).pointee = u8(word >> 24)
+}
+
+// `count` words from `words` into the part at `at`; the byte after them.
+unsafe func put_words(_ data: *mut u8, _ at: Int, _ words: *u32, _ count: Int) -> Int {
+    for k in 0..<count { put_word(data, at + 4 * k, raw.offset_const(words, by: k).pointee) }
+    return at + 4 * count
+}
+
+// Writes the RTS0 part of `s` at `base` (its size is root_part_size's).
+unsafe func write_root_part(_ data: *mut u8, _ base: Int, _ s: borrowing RootSource) {
+    let count = Int(s.count)
+    put_word(data, base, s.version)
+    put_word(data, base + 4, s.count)
+    put_word(data, base + 8, 24)
+    put_word(data, base + 12, s.sampler_count)
+    put_word(data, base + 20, s.flags)
+    var payload = 24 + 12 * count
+    for i in 0..<count {
+        let p = raw.offset_const(s.parameters, by: i)
+        let at = base + 24 + 12 * i
+        put_word(data, at, p.pointee.ParameterType)
+        put_word(data, at + 4, p.pointee.ShaderVisibility)
+        put_word(data, at + 8, u32(payload))
+        // The union's words, at the parameter's eighth byte.
+        let union_words = raw.cast_const<u8, u32>(raw.offset_const(raw.cast_const<dx.D3D12_ROOT_PARAMETER1, u8>(p), by: 8))
+        if p.pointee.ParameterType == rumi.d3d12_parameter_table {
+            let table = p.pointee.anonymous_1.DescriptorTable
+            put_word(data, base + payload, table.NumDescriptorRanges)
+            put_word(data, base + payload + 4, u32(payload + 8))
+            let words = raw.cast_const<dx.D3D12_DESCRIPTOR_RANGE1, u32>(table.pDescriptorRanges)
+            payload = put_words(data, base + payload + 8, words, s.range_words() * Int(table.NumDescriptorRanges)) - base
+        } else if p.pointee.ParameterType == rumi.d3d12_parameter_constants {
+            payload = put_words(data, base + payload, union_words, 3) - base
+        } else {
+            payload = put_words(data, base + payload, union_words, s.descriptor_words()) - base
+        }
+    }
+    put_word(data, base + 16, u32(payload))
+    let _ = put_words(data, base + payload, s.samplers, s.sampler_words() * Int(s.sampler_count))
+}
+
+// Serializes `s` into a container blob (`blob`), or refuses it (E_INVALIDARG, with an error blob
+// in `error` when given).
+unsafe func serialize_root(_ s: borrowing RootSource, _ blob: *mut *mut dx.ID3D10Blob, _ error: *mut *mut dx.ID3D10Blob) -> i32 {
+    if error != nil { error.pointee = nil }
+    let part = root_part_size(s)
+    if part < 0 {
+        if error != nil { error.pointee = error_blob(raw.c_string("Tezhip: the root signature description is invalid.\n")) }
+        return dx.E_INVALIDARG
+    }
+    let total = container_head + part
+    guard let data = raw.allocate<u8>(count: total, allocator: raw.system_allocator()) else { return dx.E_OUTOFMEMORY }
+    put_word(data, 0, dxbc_magic)
+    put_word(data, 20, 1)
+    put_word(data, 24, u32(total))
+    put_word(data, 28, 1)
+    put_word(data, 32, 36)
+    put_word(data, 36, rts0_magic)
+    put_word(data, 40, u32(part))
+    write_root_part(data, container_head, s)
+    let bytes = raw.anchored_read_span(raw.as_const(data), anchor: raw.as_const(data), count: total)
+    let sum = dxbc.dxbc_checksum(bytes)
+    for k in 0..<4 { put_word(data, 4 + 4 * k, sum[k]) }
+    // What creating it would refuse, refused now.
+    var storage = raw.uninit<rumi.D3D12Root>()
+    if tezhip_rumi_d3d12_root(raw.as_const(data), total, raw.uninit_pointer(&storage)) != 0 {
+        raw.deallocate(data, count: total, allocator: raw.system_allocator())
+        if error != nil { error.pointee = error_blob(raw.c_string("Tezhip: the root signature is invalid.\n")) }
+        return dx.E_INVALIDARG
+    }
+    let checked = raw.assume_init(consume storage)
+    drop(checked)
+    let made = own_blob(data, total)
+    if made == nil { return dx.E_OUTOFMEMORY }
+    blob.pointee = made
+    return 0
+}
+
+// D3D12SerializeRootSignature: a 1.0 description at version 1.0 alone.
+public unsafe func serialize_root_signature(_ desc: *dx.D3D12_ROOT_SIGNATURE_DESC, _ version: u32, _ blob: *mut *mut dx.ID3D10Blob,
+    _ error: *mut *mut dx.ID3D10Blob) -> i32 {
+    if desc == nil || blob == nil || version != 1 { return dx.E_INVALIDARG }
+    return serialize_root(root_source(1, desc), blob, error)
+}
+
+// D3D12SerializeVersionedRootSignature: a description of 1.0 to 1.2, at its version.
+public unsafe func serialize_versioned_root_signature(_ desc: *dx.D3D12_VERSIONED_ROOT_SIGNATURE_DESC, _ blob: *mut *mut dx.ID3D10Blob,
+    _ error: *mut *mut dx.ID3D10Blob) -> i32 {
+    if desc == nil || blob == nil { return dx.E_INVALIDARG }
+    let version = desc.pointee.Version
+    if version < 1 || version > root_version_last { return dx.E_INVALIDARG }
+    // Every version's description starts at the union, the versioned description's eighth byte.
+    let inner = raw.cast_const<u8, dx.D3D12_ROOT_SIGNATURE_DESC>(raw.offset_const(raw.cast_const<dx.D3D12_VERSIONED_ROOT_SIGNATURE_DESC, u8>(desc), by: 8))
+    return serialize_root(root_source(version, inner), blob, error)
+}
+
+// A deserialized root signature at every version, its arrays from raw.system_allocator.
+struct RootVersions {
+    // The serialized version (1 to 3), and the versions it converts to (bit v - 1).
+    let version: u32
+    var versions: u32
+    var desc0: dx.D3D12_VERSIONED_ROOT_SIGNATURE_DESC
+    var desc1: dx.D3D12_VERSIONED_ROOT_SIGNATURE_DESC
+    var desc2: dx.D3D12_VERSIONED_ROOT_SIGNATURE_DESC
+    let parameter_count: Int
+    let range_count: Int
+    let sampler_count: Int
+    // 1.0's parameters and ranges, and 1.1's (which 1.2 shares); static samplers of 1.0 (which
+    // 1.1 shares) and of 1.2.
+    var parameters0: *mut dx.D3D12_ROOT_PARAMETER
+    var parameters1: *mut dx.D3D12_ROOT_PARAMETER1
+    var ranges0: *mut dx.D3D12_DESCRIPTOR_RANGE
+    var ranges1: *mut dx.D3D12_DESCRIPTOR_RANGE1
+    var samplers0: *mut dx.D3D12_STATIC_SAMPLER_DESC
+    var samplers1: *mut dx.D3D12_STATIC_SAMPLER_DESC1
+
+    deinit {
+        unsafe {
+            let a = raw.system_allocator()
+            if self.parameters0 != nil { raw.deallocate(self.parameters0, count: self.parameter_count, allocator: a) }
+            if self.parameters1 != nil { raw.deallocate(self.parameters1, count: self.parameter_count, allocator: a) }
+            if self.ranges0 != nil { raw.deallocate(self.ranges0, count: self.range_count, allocator: a) }
+            if self.ranges1 != nil { raw.deallocate(self.ranges1, count: self.range_count, allocator: a) }
+            if self.samplers0 != nil { raw.deallocate(self.samplers0, count: self.sampler_count, allocator: a) }
+            if self.samplers1 != nil { raw.deallocate(self.samplers1, count: self.sampler_count, allocator: a) }
+        }
+    }
+}
+
+func part_word(_ bytes: ReadSpan<u8>, _ at: Int) -> u32 {
+    return u32(bytes[at]) | (u32(bytes[at + 1]) << 8) | (u32(bytes[at + 2]) << 16) | (u32(bytes[at + 3]) << 24)
+}
+
+// `size` bytes at `offset` in the part, 4-aligned; -1 when past it.
+func part_at(_ bytes: ReadSpan<u8>, _ offset: u32, _ size: Int) -> Int {
+    let start = Int(offset)
+    if start % 4 != 0 || start > bytes.count || size > bytes.count - start { return -1 }
+    return start
+}
+
+// The part's layout, checked: its version, counts and arrays in bounds, parameter types known.
+// The count of ranges every table holds, or -1.
+func part_ranges(_ bytes: ReadSpan<u8>) -> Int {
+    if part_at(bytes, 0, 24) < 0 { return -1 }
+    let version = part_word(bytes, 0)
+    let count = part_word(bytes, 4)
+    let sampler_count = part_word(bytes, 12)
+    if version < 1 || version > root_version_last || count > root_parameters_most || sampler_count > root_samplers_most { return -1 }
+    let params = part_at(bytes, part_word(bytes, 8), 12 * Int(count))
+    if params < 0 { return -1 }
+    let range_size = if version == 1 { 20 } else { 24 }
+    var ranges = 0
+    for i in 0..<Int(count) {
+        let kind = part_word(bytes, params + 12 * i)
+        let payload = part_word(bytes, params + 12 * i + 8)
+        if kind == rumi.d3d12_parameter_table {
+            let table = part_at(bytes, payload, 8)
+            if table < 0 { return -1 }
+            let n = part_word(bytes, table)
+            if n > root_ranges_most || part_at(bytes, part_word(bytes, table + 4), range_size * Int(n)) < 0 { return -1 }
+            ranges += Int(n)
+        } else if kind == rumi.d3d12_parameter_constants {
+            if part_at(bytes, payload, 12) < 0 { return -1 }
+        } else if kind <= rumi.d3d12_parameter_uav {
+            if part_at(bytes, payload, if version == 1 { 8 } else { 12 }) < 0 { return -1 }
+        } else {
+            return -1
+        }
+    }
+    let sampler_size = if version == 3 { 56 } else { 52 }
+    if part_at(bytes, part_word(bytes, 16), sampler_size * Int(sampler_count)) < 0 { return -1 }
+    return ranges
+}
+
+unsafe func allocated<T>(_ count: Int) -> *mut T {
+    if count == 0 { return nil }
+    guard let memory = raw.allocate<T>(count: count, allocator: raw.system_allocator()) else { return nil }
+    return memory
+}
+
+unsafe func versioned_desc(_ version: u32, _ count: u32, _ sampler_count: u32, _ flags: u32) -> dx.D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+    var desc = raw.assume_init(raw.zeroed<dx.D3D12_VERSIONED_ROOT_SIGNATURE_DESC>())
+    desc.Version = version
+    desc.anonymous_1.Desc_1_0.NumParameters = count
+    desc.anonymous_1.Desc_1_0.NumStaticSamplers = sampler_count
+    desc.anonymous_1.Desc_1_0.Flags = flags
+    return desc
+}
+
+// Reads a part (part_ranges has checked it) into its descriptions; nil arrays when out of memory.
+unsafe func read_versions(_ bytes: ReadSpan<u8>, _ ranges: Int) -> RootVersions? {
+    let version = part_word(bytes, 0)
+    let count = part_word(bytes, 4)
+    let params = Int(part_word(bytes, 8))
+    let sampler_count = part_word(bytes, 12)
+    let flags = part_word(bytes, 20)
+    var root = RootVersions(version: version, versions: 7, desc0: versioned_desc(1, count, sampler_count, flags),
+        desc1: versioned_desc(2, count, sampler_count, flags), desc2: versioned_desc(3, count, sampler_count, flags),
+        parameter_count: Int(count), range_count: ranges, sampler_count: Int(sampler_count),
+        parameters0: allocated<dx.D3D12_ROOT_PARAMETER>(Int(count)), parameters1: allocated<dx.D3D12_ROOT_PARAMETER1>(Int(count)),
+        ranges0: allocated<dx.D3D12_DESCRIPTOR_RANGE>(ranges), ranges1: allocated<dx.D3D12_DESCRIPTOR_RANGE1>(ranges),
+        samplers0: allocated<dx.D3D12_STATIC_SAMPLER_DESC>(Int(sampler_count)),
+        samplers1: allocated<dx.D3D12_STATIC_SAMPLER_DESC1>(Int(sampler_count)))
+    if (count != 0 && (root.parameters0 == nil || root.parameters1 == nil)) || (ranges != 0 && (root.ranges0 == nil || root.ranges1 == nil)) ||
+        (sampler_count != 0 && (root.samplers0 == nil || root.samplers1 == nil)) {
+        return .none
+    }
+    var next = 0
+    for i in 0..<Int(count) {
+        let at = params + 12 * i
+        var p0 = raw.assume_init(raw.zeroed<dx.D3D12_ROOT_PARAMETER>())
+        var p1 = raw.assume_init(raw.zeroed<dx.D3D12_ROOT_PARAMETER1>())
+        let kind = part_word(bytes, at)
+        let payload = Int(part_word(bytes, at + 8))
+        p0.ParameterType = kind
+        p1.ParameterType = kind
+        p0.ShaderVisibility = part_word(bytes, at + 4)
+        p1.ShaderVisibility = p0.ShaderVisibility
+        if kind == rumi.d3d12_parameter_table {
+            let n = part_word(bytes, payload)
+            let first = Int(part_word(bytes, payload + 4))
+            for j in 0..<Int(n) {
+                let r = first + (if version == 1 { 20 } else { 24 }) * j
+                let range_kind = part_word(bytes, r)
+                let given = if version == 1 { if range_kind == rumi.d3d12_range_sampler { range_descriptors_volatile }
+                    else { range_descriptors_volatile | range_data_volatile } } else { part_word(bytes, r + 16) }
+                let offset = part_word(bytes, r + (if version == 1 { 16 } else { 20 }))
+                raw.offset(root.ranges0, by: next + j).pointee = dx.D3D12_DESCRIPTOR_RANGE(RangeType: range_kind,
+                    NumDescriptors: part_word(bytes, r + 4), BaseShaderRegister: part_word(bytes, r + 8), RegisterSpace: part_word(bytes, r + 12),
+                    OffsetInDescriptorsFromTableStart: offset)
+                raw.offset(root.ranges1, by: next + j).pointee = dx.D3D12_DESCRIPTOR_RANGE1(RangeType: range_kind,
+                    NumDescriptors: part_word(bytes, r + 4), BaseShaderRegister: part_word(bytes, r + 8), RegisterSpace: part_word(bytes, r + 12),
+                    Flags: given, OffsetInDescriptorsFromTableStart: offset)
+            }
+            p0.anonymous_1.DescriptorTable = dx.D3D12_ROOT_DESCRIPTOR_TABLE(NumDescriptorRanges: n,
+                pDescriptorRanges: if n == 0 { nil } else { raw.as_const(raw.offset(root.ranges0, by: next)) })
+            p1.anonymous_1.DescriptorTable = dx.D3D12_ROOT_DESCRIPTOR_TABLE1(NumDescriptorRanges: n,
+                pDescriptorRanges: if n == 0 { nil } else { raw.as_const(raw.offset(root.ranges1, by: next)) })
+            next += Int(n)
+        } else if kind == rumi.d3d12_parameter_constants {
+            let constants = dx.D3D12_ROOT_CONSTANTS(ShaderRegister: part_word(bytes, payload), RegisterSpace: part_word(bytes, payload + 4),
+                Num32BitValues: part_word(bytes, payload + 8))
+            p0.anonymous_1.Constants = constants
+            p1.anonymous_1.Constants = constants
+        } else {
+            let given = if version == 1 { descriptor_data_volatile } else { part_word(bytes, payload + 8) }
+            p0.anonymous_1.Descriptor = dx.D3D12_ROOT_DESCRIPTOR(ShaderRegister: part_word(bytes, payload),
+                RegisterSpace: part_word(bytes, payload + 4))
+            p1.anonymous_1.Descriptor = dx.D3D12_ROOT_DESCRIPTOR1(ShaderRegister: part_word(bytes, payload),
+                RegisterSpace: part_word(bytes, payload + 4), Flags: given)
+        }
+        raw.offset(root.parameters0, by: i).pointee = p0
+        raw.offset(root.parameters1, by: i).pointee = p1
+    }
+    let samplers = Int(part_word(bytes, 16))
+    let words = if version == 3 { 14 } else { 13 }
+    for k in 0..<Int(sampler_count) {
+        let s = samplers + 4 * words * k
+        let w0 = raw.cast<dx.D3D12_STATIC_SAMPLER_DESC, u32>(raw.offset(root.samplers0, by: k))
+        let w1 = raw.cast<dx.D3D12_STATIC_SAMPLER_DESC1, u32>(raw.offset(root.samplers1, by: k))
+        for j in 0..<13 {
+            raw.offset(w0, by: j).pointee = part_word(bytes, s + 4 * j)
+            raw.offset(w1, by: j).pointee = part_word(bytes, s + 4 * j)
+        }
+        let sampler_flags = if version == 3 { part_word(bytes, s + 52) } else { u32(0) }
+        raw.offset(w1, by: 13).pointee = sampler_flags
+        // 1.2's sampler flags have no 1.0 or 1.1 form.
+        if sampler_flags != 0 { root.versions = 4 }
+    }
+    let parameters0: *dx.D3D12_ROOT_PARAMETER = if count == 0 { nil } else { raw.as_const(root.parameters0) }
+    let parameters1: *dx.D3D12_ROOT_PARAMETER1 = if count == 0 { nil } else { raw.as_const(root.parameters1) }
+    let samplers0: *dx.D3D12_STATIC_SAMPLER_DESC = if sampler_count == 0 { nil } else { raw.as_const(root.samplers0) }
+    let samplers1: *dx.D3D12_STATIC_SAMPLER_DESC1 = if sampler_count == 0 { nil } else { raw.as_const(root.samplers1) }
+    root.desc0.anonymous_1.Desc_1_0.pParameters = parameters0
+    root.desc0.anonymous_1.Desc_1_0.pStaticSamplers = samplers0
+    root.desc1.anonymous_1.Desc_1_1.pParameters = parameters1
+    root.desc1.anonymous_1.Desc_1_1.pStaticSamplers = samplers0
+    root.desc2.anonymous_1.Desc_1_2.pParameters = parameters1
+    root.desc2.anonymous_1.Desc_1_2.pStaticSamplers = samplers1
+    return .some(consume root)
+}
+
+@repr(ordered) struct DeserializerObject<I> {
+    let interface: I
+    let refs: sync.Atomic<u32>
+    var root: RootVersions
+}
+
+unsafe func deserializer<I>(_ interface: *mut I) -> *mut DeserializerObject<I> { return raw.cast<I, DeserializerObject<I>>(interface) }
+
+unsafe func deserializer_add_ref<I>(_ interface: *mut I) -> u32 {
+    return deserializer<I>(interface).pointee.refs.fetch_add(1, ordering: .relaxed) + 1
+}
+
+unsafe func deserializer_release<I>(_ interface: *mut I) -> u32 {
+    let object = deserializer<I>(interface)
+    let count = object.pointee.refs.fetch_subtract(1, ordering: .acquiring_and_releasing) - 1
+    if count == 0 { target.drop_box(object) }
+    return count
+}
+
+unsafe func deserializer_query<I>(_ interface: *mut I, _ id: *dx.GUID, _ output: *mut *mut Void, _ expected: borrowing dx.GUID) -> i32 {
+    if output == nil { return dx.E_POINTER }
+    output.pointee = nil
+    if id == nil || !equal_guid(id.pointee, expected) { return dx.E_NOINTERFACE }
+    let _ = deserializer_add_ref<I>(interface)
+    output.pointee = raw.erase(interface)
+    return 0
+}
+
+unsafe func root_deserializer_query(_ interface: *mut dx.ID3D12RootSignatureDeserializer, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return deserializer_query<dx.ID3D12RootSignatureDeserializer>(interface, id, output, dx.IID_ID3D12RootSignatureDeserializer)
+}
+
+unsafe func root_deserializer_desc(_ interface: *mut dx.ID3D12RootSignatureDeserializer) -> *dx.D3D12_ROOT_SIGNATURE_DESC {
+    return raw.as_const(&deserializer<dx.ID3D12RootSignatureDeserializer>(interface).pointee.root.desc0.anonymous_1.Desc_1_0)
+}
+
+static var root_deserializer_methods: dx.ID3D12RootSignatureDeserializerVtbl = dx.ID3D12RootSignatureDeserializerVtbl(
+    QueryInterface: root_deserializer_query, AddRef: deserializer_add_ref<dx.ID3D12RootSignatureDeserializer>,
+    Release: deserializer_release<dx.ID3D12RootSignatureDeserializer>, GetRootSignatureDesc: root_deserializer_desc)
+
+unsafe func versioned_query(_ interface: *mut dx.ID3D12VersionedRootSignatureDeserializer, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return deserializer_query<dx.ID3D12VersionedRootSignatureDeserializer>(interface, id, output,
+        dx.IID_ID3D12VersionedRootSignatureDeserializer)
+}
+
+// The description at `version` (1 to 3), or nil.
+unsafe func versioned_at(_ interface: *mut dx.ID3D12VersionedRootSignatureDeserializer, _ version: u32) -> *dx.D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+    let object = deserializer<dx.ID3D12VersionedRootSignatureDeserializer>(interface)
+    if version < 1 || version > root_version_last || (object.pointee.root.versions >> (version - 1)) & 1 == 0 { return nil }
+    if version == 1 { return raw.as_const(&object.pointee.root.desc0) }
+    if version == 2 { return raw.as_const(&object.pointee.root.desc1) }
+    return raw.as_const(&object.pointee.root.desc2)
+}
+
+unsafe func versioned_desc_at(_ interface: *mut dx.ID3D12VersionedRootSignatureDeserializer, _ version: u32,
+    _ output: *mut *dx.D3D12_VERSIONED_ROOT_SIGNATURE_DESC) -> i32 {
+    if output == nil { return dx.E_INVALIDARG }
+    let desc = versioned_at(interface, version)
+    if desc == nil { return dx.E_INVALIDARG }
+    output.pointee = desc
+    return 0
+}
+
+unsafe func versioned_unconverted(_ interface: *mut dx.ID3D12VersionedRootSignatureDeserializer) -> *dx.D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+    return versioned_at(interface, deserializer<dx.ID3D12VersionedRootSignatureDeserializer>(interface).pointee.root.version)
+}
+
+static var versioned_deserializer_methods: dx.ID3D12VersionedRootSignatureDeserializerVtbl = dx.ID3D12VersionedRootSignatureDeserializerVtbl(
+    QueryInterface: versioned_query,
+    AddRef: deserializer_add_ref<dx.ID3D12VersionedRootSignatureDeserializer>,
+    Release: deserializer_release<dx.ID3D12VersionedRootSignatureDeserializer>, GetRootSignatureDescAtVersion: versioned_desc_at,
+    GetUnconvertedRootSignatureDesc: versioned_unconverted)
+
+// The root signature in `data` (a container with an RTS0 part, or the part), checked, at every
+// version; E_INVALIDARG for none, or E_OUTOFMEMORY.
+unsafe func deserialize(_ data: *Void, _ size: UInt) -> Result<RootVersions, i32> {
+    if data == nil || size == 0 || size > 1048576 { return .err(dx.E_INVALIDARG) }
+    let first = raw.cast_const<Void, u8>(data)
+    let bytes = raw.anchored_read_span(first, anchor: first, count: Int(size))
+    guard case .ok(let part) = rumi.d3d12_root_part(bytes) else { return .err(dx.E_INVALIDARG) }
+    let ranges = part_ranges(part)
+    if ranges < 0 { return .err(dx.E_INVALIDARG) }
+    guard let root = read_versions(part, ranges) else { return .err(dx.E_OUTOFMEMORY) }
+    return .ok(consume root)
+}
+
+// D3D12CreateRootSignatureDeserializer: its description at 1.0.
+public unsafe func create_root_deserializer(_ data: *Void, _ size: UInt, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if output == nil { return dx.E_POINTER }
+    output.pointee = nil
+    switch deserialize(data, size) {
+        case .err(let status): return status
+        case .ok(let root):
+            if root.versions & 1 == 0 { return dx.E_INVALIDARG }
+            if id == nil || !equal_guid(id.pointee, dx.IID_ID3D12RootSignatureDeserializer) { return dx.E_NOINTERFACE }
+            let object = target.box(DeserializerObject(interface: dx.ID3D12RootSignatureDeserializer(lpVtbl: &root_deserializer_methods),
+                refs: sync.atomic(u32(1)), root: consume root))
+            if object == nil { return dx.E_OUTOFMEMORY }
+            output.pointee = raw.erase(object)
+            return 0
+    }
+}
+
+// D3D12CreateVersionedRootSignatureDeserializer.
+public unsafe func create_versioned_deserializer(_ data: *Void, _ size: UInt, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if output == nil { return dx.E_POINTER }
+    output.pointee = nil
+    switch deserialize(data, size) {
+        case .err(let status): return status
+        case .ok(let root):
+            if id == nil || !equal_guid(id.pointee, dx.IID_ID3D12VersionedRootSignatureDeserializer) { return dx.E_NOINTERFACE }
+            let object = target.box(DeserializerObject(interface: dx.ID3D12VersionedRootSignatureDeserializer(lpVtbl: &versioned_deserializer_methods),
+                refs: sync.atomic(u32(1)), root: consume root))
+            if object == nil { return dx.E_OUTOFMEMORY }
+            output.pointee = raw.erase(object)
+            return 0
+    }
+}

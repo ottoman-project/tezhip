@@ -1,0 +1,641 @@
+import conversion.neutral
+import core
+import io
+import raw
+import sync
+import vk
+
+// D3D12's descriptor heaps on host Vulkan, on devices opened for them
+// (Device.heaps). A heap is one descriptor set of an update-after-bind layout every heap of its
+// kind shares, so pipelines take any of them:
+// - a resource heap's binding b holds Device.heap_capacity descriptors of VkDescriptorType b + 2
+//   (sampled images, storage images, uniform texel buffers, storage texel buffers, uniform
+//   buffers, storage buffers), each partially bound; where buffers have addresses, binding 6 is one storage buffer of the
+//   descriptors' UAV counters' addresses, two words an index (heap_counter);
+// - or, where one descriptor may hold any of those types (Device.any_descriptors), a resource heap has binding 7
+//   (heap_any_binding) in place of bindings 0 to 5: one array as long as the heap itself, up to Direct3D's million;
+// - a sampler heap's binding 0 holds Device.sampler_capacity samplers;
+// - the device's static sampler set (set 2) has a sampler heap's layout with
+//   Device.static_capacity samplers. The two share the host's per-stage update-after-bind
+//   sampler budget (MoltenVK's is 1,024: 768 and 256).
+// A descriptor written at heap index i is element i of its type's binding; Rumi's D3D12 layout
+// reads each variable as an alias of its type's binding (rumi.d3d12_heap_bindings). Images are
+// read in the general layout (replay's barrier packets and batch ends move them there).
+
+// The most descriptors of each type a resource heap holds, and samplers a sampler heap, where
+// the host's limits allow; larger heaps are refused. Six arrays of each heap's capacity are allocated whatever its count, and one
+// array of any type its count alone, which leaves room for resource binding tier 3's million.
+public let d3d12_heap_descriptors: u32 = 16384
+public let d3d12_any_descriptors: u32 = 1000000
+// The binding of descriptors of any type: past the counters', as an array of a set's own length is its layout's last binding.
+public let heap_any_binding: u32 = 7
+// The types it holds, in the order of bindings 0 to 5.
+let heap_types: [u32; 6] = [vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, vk.VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+    vk.VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER]
+
+unsafe func heap_types_list(_ types: *mut [u32; 6]) -> vk.VkMutableDescriptorTypeListEXT {
+    return vk.VkMutableDescriptorTypeListEXT(descriptorTypeCount: 6, pDescriptorTypes: raw.as_const(raw.cast<[u32; 6], u32>(types)))
+}
+
+unsafe func heap_types_info(_ count: u32, _ lists: *mut vk.VkMutableDescriptorTypeListEXT) -> vk.VkMutableDescriptorTypeCreateInfoEXT {
+    var info = zero<vk.VkMutableDescriptorTypeCreateInfoEXT>()
+    info.sType = vk.VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT
+    info.mutableDescriptorTypeListCount = count
+    info.pMutableDescriptorTypeLists = raw.as_const(lists)
+    return info
+}
+public let d3d12_sampler_descriptors: u32 = 2048
+// The most distinct static samplers a device's set holds: a quarter of the sampler budget, at
+// most this.
+public let d3d12_static_samplers: u32 = 256
+
+// Heap kinds: resource heaps, sampler heaps, and the device's static sampler set.
+public let heap_resources: u32 = 0
+public let heap_samplers: u32 = 1
+public let heap_statics: u32 = 2
+
+// The most descriptors a heap of `kind` holds on the device.
+public unsafe func heap_capacity(_ target: *mut Device, _ kind: u32) -> u32 {
+    return if kind == heap_resources { target.pointee.heap_capacity } else if kind == heap_samplers { target.pointee.sampler_capacity }
+        else { target.pointee.static_capacity }
+}
+
+public unsafe func has_any_descriptors(_ target: *mut Device) -> Bool { return target.pointee.any_descriptors }
+
+// The layout of the device's heaps of `kind`.
+public unsafe func heap_layout(_ target: *mut Device, _ kind: u32) -> neutral.SetLayoutDesc {
+    var desc = neutral.empty_set_layout()
+    desc.update_after_bind = 1
+    if kind != heap_resources {
+        desc.bindings[0] = 1
+        desc.top = 1
+        desc.kinds[0] = u8(vk.VK_DESCRIPTOR_TYPE_SAMPLER)
+        desc.counts[0] = heap_capacity(target, kind)
+    } else {
+        if target.pointee.any_descriptors {
+            desc.bindings[0] = 1 << u64(heap_any_binding)
+            desc.top = heap_any_binding + 1
+            desc.variable = heap_any_binding + 1
+            desc.kinds[Int(heap_any_binding)] = u8(neutral.kind_any_resource)
+            desc.counts[Int(heap_any_binding)] = target.pointee.heap_capacity
+            if target.pointee.heap_steps.slot == 0 && has_image_atomics(target) {
+                desc.counts[Int(heap_any_binding)] += 1 + target.pointee.heap_steps.image_slots
+            }
+        } else {
+            desc.bindings[0] = 0x3f
+            desc.top = 6
+            for b in 0..<6 {
+                desc.kinds[b] = u8(b + 2)
+                desc.counts[b] = target.pointee.heap_capacity
+            }
+        }
+        if has_addresses(target) {
+            desc.bindings[0] |= 1 << 6
+            desc.top = core.max(desc.top, 7)
+            desc.kinds[6] = u8(vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+            desc.counts[6] = 1
+        }
+    }
+    return desc
+}
+
+// A heap: its pool, its set (which bind_set packets name; it holds no images for replay to
+// move), and each index's binding plus one (0 when nothing was written), which copies follow.
+public struct Heap {
+    let owner: *mut Device
+    let device: vk.VkDevice
+    let fns: *vk.TezhipHostDevice
+    var pool: vk.VkDescriptorPool
+    var set: Set
+    let samplers: Bool
+    // Its descriptors are at heap_any_binding, whatever their type.
+    let any: Bool
+    let count: u32
+    var tags: core.Buffer<u8>
+    // Binding 6 stores counter addresses or extra view offsets. GPU heaps with
+    // image atomics need it even for null views. CPU-only native heaps keep just the words.
+    var counters: *mut Buffer
+    var counter_words: core.Buffer<u64>
+    // On devices with the host's own heaps (heap_memory.yugo): the heap, where the GPU reads it; its descriptors, `slot` bytes each, there or
+    // in `kept`, the memory of one only the CPU reads; and whether it is the static samplers'.
+    var memory: *mut Buffer
+    var kept: core.Buffer<DescriptorBytes>
+    var descriptors: *mut u8
+    // Offsets into the R64ui tail, per heap. Offset zero remains the null view.
+    var free_images: core.Buffer<u32>
+    var slot: u32 = 0
+    var statics: Bool = false
+
+    deinit {
+        unsafe {
+            if self.counters != nil { drop_object(self.counters) }
+            if self.memory != nil {
+                if self.samplers { leave_statics(self.owner, raw.from_void<u8>(self.memory.pointee.mapping)) }
+                drop_object(self.memory)
+            }
+            // The pool frees the set.
+            self.set.handle = nil
+            if self.pool != nil { self.fns.pointee.vkDestroyDescriptorPool(self.device, self.pool, nil) }
+        }
+    }
+}
+
+// A heap of `kind` and `count` descriptors, which the GPU reads if `visible`; nil past the device's capacity.
+public unsafe func create_heap(_ target: *mut Device, _ kind: u32, _ count: u32, visible: Bool) -> *mut Heap {
+    if !target.pointee.heaps || kind > heap_statics || count == 0 || count > heap_capacity(target, kind) { return nil }
+    let samplers = kind != heap_resources
+    if direct_heaps(target) { return create_direct_heap(target, kind, count, visible) }
+    let desc = heap_layout(target, kind)
+    let layout = set_layout(target, desc)
+    if layout == nil { return nil }
+    let device = target.pointee.handle
+    let fns = raw.as_const(&target.pointee.fns)
+    let aliases = if !samplers && has_image_atomics(target) { core.min(count, target.pointee.heap_steps.image_slots) } else { 0 }
+    var length = if aliases == 0 { count } else { count + 1 + aliases }
+    guard var free = core.try_buffer<u32>(capacity: Int(aliases), allocator: core.system_allocator()) else { return nil }
+    for i in 0..<aliases { free.append(aliases - i) }
+    guard var tags = core.try_buffer<u8>(capacity: Int(count), allocator: core.system_allocator()) else { return nil }
+    for _ in 0..<Int(count) { tags.append(0) }
+    var heap = Heap(owner: target, device: device, fns: fns, pool: nil, set: Set(page: .none, handle: nil, sampler: nil, images: [nil; 16],
+        elements: core.buffer<ElementImage>(capacity: 0), failed_aliases: sync.atomic(u32(0))), samplers: samplers,
+        any: !samplers && target.pointee.any_descriptors, count: count, tags: consume tags,
+        counters: nil, counter_words: core.buffer<u64>(capacity: 0), memory: nil, kept: core.buffer<DescriptorBytes>(capacity: 0), descriptors: nil,
+        free_images: consume free)
+    // The layout's whole arrays, which partially bound sets still take from the pool; of an array of the heap's own length, that.
+    var sizes: [vk.VkDescriptorPoolSize; 7] = [vk.VkDescriptorPoolSize(type_c: 0, descriptorCount: 0); 7]
+    var types = heap_types
+    var lists: [vk.VkMutableDescriptorTypeListEXT; 7] = [zero<vk.VkMutableDescriptorTypeListEXT>(); 7]
+    var used: u32 = 0
+    for b in 0..<Int(desc.top) {
+        if !desc.has(u32(b)) { continue }
+        let own = u32(b) + 1 == desc.variable
+        if own { lists[Int(used)] = heap_types_list(&types) }
+        sizes[Int(used)] = vk.VkDescriptorPoolSize(type_c: host_descriptor(u32(desc.kinds[b])), descriptorCount: if own { length } else { desc.counts[b] })
+        used += 1
+    }
+    var typed = heap_types_info(used, &lists[0])
+    var counted = zero<vk.VkDescriptorSetVariableDescriptorCountAllocateInfo>()
+    counted.sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO
+    counted.descriptorSetCount = 1
+    counted.pDescriptorCounts = raw.as_const(&length)
+    let any = heap.any
+    var info = vk.VkDescriptorPoolCreateInfo(sType: vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        pNext: if any { raw.as_const(raw.erase(&typed)) } else { nil },
+        flags: vk.VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT, maxSets: 1, poolSizeCount: used, pPoolSizes: raw.as_const(&sizes[0]))
+    if fns.pointee.vkCreateDescriptorPool(device, raw.as_const(&info), nil, &heap.pool) != vk.VK_SUCCESS { return nil }
+    var allocate = vk.VkDescriptorSetAllocateInfo(sType: vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        pNext: if any { raw.as_const(raw.erase(&counted)) } else { nil }, descriptorPool: heap.pool, descriptorSetCount: 1, pSetLayouts: &layout)
+    if fns.pointee.vkAllocateDescriptorSets(device, raw.as_const(&allocate), &heap.set.handle) != vk.VK_SUCCESS { return nil }
+    if visible && aliases != 0 {
+        if !make_counters(&heap) { return nil }
+        write_alias(&heap, 0, nil)
+    }
+    return host_object(consume heap)
+}
+
+unsafe func create_direct_heap(_ target: *mut Device, _ kind: u32, _ count: u32, _ visible: Bool) -> *mut Heap {
+    let samplers = kind != heap_resources
+    guard var tags = core.try_buffer<u8>(capacity: Int(count), allocator: core.system_allocator()) else { return nil }
+    for _ in 0..<Int(count) { tags.append(0) }
+    let slot = if samplers { sampler_slot } else { target.pointee.heap_steps.slot }
+    let aliases = if !samplers && has_image_atomics(target) { core.min(count, target.pointee.heap_steps.image_slots) } else { 0 }
+    let slots = if aliases > 0 { count + 1 + aliases } else { count }
+    guard var free = core.try_buffer<u32>(capacity: Int(aliases), allocator: core.system_allocator()) else { return nil }
+    for i in 0..<aliases { free.append(aliases - i) }
+    let held = if visible { 0 } else { (Int(slots) * Int(slot) + Int(widest_slot) - 1) / Int(widest_slot) }
+    guard var kept = core.try_buffer<DescriptorBytes>(capacity: held, allocator: core.system_allocator()) else { return nil }
+    let none: DescriptorBytes = [0; 8]
+    for _ in 0..<held { kept.append(none) }
+    var heap = Heap(owner: target, device: target.pointee.handle, fns: raw.as_const(&target.pointee.fns), pool: nil, set: Set(page: .none, handle: nil,
+        sampler: nil, images: [nil; 16], elements: core.buffer<ElementImage>(capacity: 0), failed_aliases: sync.atomic(u32(0))),
+        samplers: samplers, any: !samplers, count: count, tags: consume tags,
+        counters: nil, counter_words: core.buffer<u64>(capacity: 0), memory: nil, kept: consume kept, descriptors: nil, free_images: consume free)
+    heap.slot = slot
+    heap.statics = kind == heap_statics
+    if !visible {
+        heap.descriptors = raw.cast<DescriptorBytes, u8>(&heap.kept.mutable_span()[0])
+        return host_object(consume heap)
+    }
+    // A static sampler heap is what every sampler heap starts with.
+    let first = if !samplers { slot } else if heap.statics { 0 } else { target.pointee.static_capacity * slot }
+    let reserve = if samplers { target.pointee.heap_steps.sampler_reserve } else { target.pointee.heap_steps.reserve }
+    let bytes = first + slots * slot + reserve
+    let memory = heap_memory(target, bytes)
+    if memory == nil { return nil }
+    let start = raw.from_void<u8>(memory.pointee.mapping)
+    raw.fill_bytes(start, with: 0, count: Int(bytes))
+    if samplers { follow_statics(target, start) }
+    heap.memory = memory
+    heap.descriptors = raw.offset(start, by: Int(first))
+    heap.set.heap = HeapRange(address: buffer_address(target, raw.as_const(memory)), size: u64(bytes), reserve: u64(reserve))
+    if aliases != 0 {
+        // Even a completely null heap needs a valid length and a null storage image.
+        if !make_counters(&heap) { return nil }
+        let storage = Int(vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE - vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
+        let bytes = raw.as_const(&target.pointee.null_views[storage])
+        raw.copy_bytes(image_slot(&heap, 0), from: raw.cast_const<DescriptorBytes, u8>(bytes), count: Int(slot))
+    }
+    return host_object(consume heap)
+}
+
+// An RG32_UINT image keeps its regular descriptor. A direct heap can also
+// hold a typed buffer view alongside a raw one. This tag distinguishes an offset in the
+// metadata table from a buffer counter or acceleration structure address. Descriptor
+// writes and copies are serialized by the D3D12 registry lock, like the table itself.
+let image_alias: u8 = 0x82
+let failed_alias: u8 = 0xff
+
+unsafe func image_slot(_ heap: *mut Heap, _ offset: u32) -> *mut u8 {
+    return raw.offset(heap.pointee.descriptors, by: Int(heap.pointee.count + offset) * Int(heap.pointee.slot))
+}
+
+// Called before replacing a descriptor. The caller overwrites the tag and metadata.
+unsafe func release_alias(_ heap: *mut Heap, _ index: u32) {
+    let tag = heap.pointee.tags.span()[Int(index)]
+    if tag == image_alias {
+        heap.pointee.free_images.append(u32(heap.pointee.counter_words.span()[Int(index)]))
+    } else if tag == failed_alias {
+        let _ = heap.pointee.set.failed_aliases.fetch_subtract(1, ordering: .relaxed)
+    }
+}
+
+unsafe func reserve_alias(_ heap: *mut Heap, _ index: u32, _ valid: Bool) -> u32 {
+    let n = heap.pointee.free_images.count()
+    if !valid || n == 0 || !make_counters(heap) {
+        heap.pointee.tags.mutable_span()[Int(index)] = failed_alias
+        if heap.pointee.set.failed_aliases.fetch_add(1, ordering: .relaxed) == 0 {
+            io.eprint_line("tezhip: cannot allocate or write an extra Vulkan view, refusing this descriptor heap")
+        }
+        return 0
+    }
+    let offset = heap.pointee.free_images.span()[n - 1]
+    heap.pointee.free_images.truncate(count: n - 1)
+    put_counter(heap, index, u64(offset))
+    heap.pointee.tags.mutable_span()[Int(index)] = image_alias
+    return offset
+}
+
+unsafe func put_alias(_ heap: *mut Heap, _ index: u32, _ source: *u8) -> Bool {
+    let offset = reserve_alias(heap, index, source != nil)
+    if offset == 0 { return false }
+    raw.copy_bytes(image_slot(heap, offset), from: source, count: Int(heap.pointee.slot))
+    return true
+}
+
+// Offset zero names the null image even for heaps with no populated views.
+unsafe func write_alias(_ heap: *mut Heap, _ offset: u32, _ handle: vk.VkImageView) {
+    let info = vk.VkDescriptorImageInfo(sampler: nil, imageView: handle, imageLayout: vk.VK_IMAGE_LAYOUT_GENERAL)
+    var write = zero<vk.VkWriteDescriptorSet>()
+    write.sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+    write.dstSet = heap.pointee.set.handle
+    write.dstBinding = heap_any_binding
+    write.dstArrayElement = heap.pointee.count + offset
+    write.descriptorCount = 1
+    write.descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+    write.pImageInfo = &info
+    heap.pointee.fns.pointee.vkUpdateDescriptorSets(heap.pointee.device, 1, raw.as_const(&write), 0, nil)
+}
+
+// Puts a descriptor of `bytes` at `index`, `tag` its type's binding plus one.
+unsafe func put_descriptor(_ heap: *mut Heap, _ index: u32, _ tag: u32, _ bytes: *DescriptorBytes) -> Bool {
+    if index >= heap.pointee.count || bytes == nil { return false }
+    release_alias(heap, index)
+    if heap.pointee.statics { put_static(heap.pointee.owner, index, bytes) }
+    else {
+        raw.copy_bytes(raw.offset(heap.pointee.descriptors, by: Int(index) * Int(heap.pointee.slot)), from: raw.cast_const<DescriptorBytes, u8>(bytes),
+            count: Int(heap.pointee.slot))
+    }
+    heap.pointee.tags.mutable_span()[Int(index)] = u8(tag)
+    if heap.pointee.counter_words.count() != 0 { put_counter(heap, index, 0) }
+    return true
+}
+
+// The set a bind_set packet names for the heap.
+public unsafe func heap_set(_ heap: *mut Heap) -> *mut Set { return &heap.pointee.set }
+
+unsafe func heap_write(_ heap: *mut Heap, _ index: u32, _ binding: u32, _ kind: u32, _ image: *vk.VkDescriptorImageInfo,
+    _ buffer: *vk.VkDescriptorBufferInfo, _ texels: *vk.VkBufferView) -> Bool {
+    if index >= heap.pointee.count { return false }
+    var write = zero<vk.VkWriteDescriptorSet>()
+    write.sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+    write.dstSet = heap.pointee.set.handle
+    write.dstBinding = if heap.pointee.any { heap_any_binding } else { binding }
+    write.dstArrayElement = index
+    write.descriptorCount = 1
+    write.descriptorType = kind
+    write.pImageInfo = image
+    write.pBufferInfo = buffer
+    write.pTexelBufferView = texels
+    heap.pointee.fns.pointee.vkUpdateDescriptorSets(heap.pointee.device, 1, raw.as_const(&write), 0, nil)
+    release_alias(heap, index)
+    heap.pointee.tags.mutable_span()[Int(index)] = u8(binding + 1)
+    if heap.pointee.counter_words.count() != 0 { put_counter(heap, index, 0) }
+    return true
+}
+
+unsafe func put_counter(_ heap: *mut Heap, _ index: u32, _ address: u64) {
+    if heap.pointee.counter_words.span()[Int(index)] == address { return }
+    heap.pointee.counter_words.mutable_span()[Int(index)] = address
+    if heap.pointee.counters != nil {
+        raw.offset(raw.from_void<u64>(heap.pointee.counters.pointee.mapping), by: Int(index)).pointee = address
+    }
+}
+
+// The address of the UAV counter `offset` bytes into `buffer`, for the storage buffer descriptor at `index`, which shaders read
+// through binding 6.
+public unsafe func heap_counter(_ heap: *mut Heap, _ index: u32, _ buffer: *Buffer, _ offset: u64) -> Bool {
+    if heap.pointee.samplers || index >= heap.pointee.count || !has_addresses(heap.pointee.owner) || offset > buffer.pointee.size || buffer.pointee.size - offset < 4 {
+        return false
+    }
+    if !make_counters(heap) { return false }
+    put_counter(heap, index, buffer_address(heap.pointee.owner, buffer) + offset)
+    return true
+}
+
+// An acceleration structure's address, kept as a counter's is.
+public unsafe func heap_structure(_ heap: *mut Heap, _ index: u32, _ address: u64) -> Bool {
+    if heap.pointee.samplers || index >= heap.pointee.count || (address != 0 && !make_counters(heap)) { return false }
+    if heap.pointee.counter_words.count() != 0 { put_counter(heap, index, address) }
+    return true
+}
+
+unsafe func make_counters(_ heap: *mut Heap) -> Bool {
+    if heap.pointee.counter_words.count() != 0 { return true }
+    let bytes = 8 * heap.pointee.count
+    guard var words = core.try_buffer<u64>(capacity: Int(heap.pointee.count), allocator: core.system_allocator()) else { return false }
+    for _ in 0..<Int(heap.pointee.count) { words.append(0) }
+    // CPU-only native heaps are copy sources. Their table needs no GPU allocation.
+    if heap.pointee.slot != 0 && heap.pointee.memory == nil {
+        heap.pointee.counter_words = consume words
+        return true
+    }
+    let counters = create_video_buffer(heap.pointee.owner, bytes)
+    if counters == nil { return false }
+    raw.fill_bytes(raw.from_void<u8>(counters.pointee.mapping), with: 0, count: Int(bytes))
+    if heap.pointee.slot != 0 {
+        // Its slot is before the logical descriptors. OpArrayLength needs the exact range.
+        var slot: DescriptorBytes = [0; 8]
+        if !buffer_descriptor(heap.pointee.owner, vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, buffer_address(heap.pointee.owner, raw.as_const(counters)),
+            u64(bytes), &slot) {
+            drop_object(counters)
+            return false
+        }
+        raw.copy_bytes(raw.from_void<u8>(heap.pointee.memory.pointee.mapping), from: raw.cast_const<DescriptorBytes, u8>(raw.as_const(&slot)),
+            count: Int(heap.pointee.slot))
+        heap.pointee.counters = counters
+        heap.pointee.counter_words = consume words
+        return true
+    }
+    let info = vk.VkDescriptorBufferInfo(buffer: counters.pointee.handle, offset: 0, range: UInt(bytes))
+    var write = zero<vk.VkWriteDescriptorSet>()
+    write.sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+    write.dstSet = heap.pointee.set.handle
+    write.dstBinding = 6
+    write.descriptorCount = 1
+    write.descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+    write.pBufferInfo = &info
+    heap.pointee.fns.pointee.vkUpdateDescriptorSets(heap.pointee.device, 1, raw.as_const(&write), 0, nil)
+    heap.pointee.counters = counters
+    heap.pointee.counter_words = consume words
+    return true
+}
+
+// An image's (or, given, a view's) descriptor at `index` of a resource heap, shaders writing it
+// (a storage image) when `storage`, read in the general layout.
+public unsafe func heap_image(_ heap: *mut Heap, _ index: u32, _ image: *mut Image, _ view: *mut View, _ storage: Bool) -> Bool {
+    if heap.pointee.samplers || (image == nil && view == nil) { return false }
+    if heap.pointee.slot != 0 {
+        if view == nil || !put_descriptor(heap, index, if storage { 2 } else { 1 }, image_descriptor(heap.pointee.owner, view, storage)) { return false }
+        if storage && view.pointee.info.format == vk.VK_FORMAT_R32G32_UINT && has_image_atomics(heap.pointee.owner) {
+            var bytes: DescriptorBytes = [0; 8]
+            let made = view.pointee.image.pointee.tiles == nil && atomic_image_descriptor(heap.pointee.owner, view, &bytes)
+            return put_alias(heap, index, if made { raw.cast_const<DescriptorBytes, u8>(raw.as_const(&bytes)) } else { nil })
+        }
+        return true
+    }
+    let source = if view != nil { view.pointee.image } else { image }
+    let handle = if view != nil { view.pointee.handle } else if source.pointee.sample_view != nil { source.pointee.sample_view }
+        else { source.pointee.view }
+    if handle == nil { return false }
+    let info = vk.VkDescriptorImageInfo(sampler: nil, imageView: handle, imageLayout: vk.VK_IMAGE_LAYOUT_GENERAL)
+    let kind = if storage { vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE } else { vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE }
+    if !heap_write(heap, index, kind - 2, kind, &info, nil, nil) { return false }
+    if storage && view != nil && view.pointee.info.format == vk.VK_FORMAT_R32G32_UINT && has_image_atomics(heap.pointee.owner) {
+        let made = source.pointee.tiles == nil && atomic_image_descriptor(heap.pointee.owner, view, nil)
+        let offset = reserve_alias(heap, index, made)
+        if offset == 0 { return false }
+        write_alias(heap, offset, view.pointee.atomic_view)
+    }
+    return true
+}
+
+// A buffer range's descriptor at `index` of a resource heap: a uniform buffer (a CBV) or, with
+// `storage`, a storage buffer (raw and structured views).
+public unsafe func heap_buffer(_ heap: *mut Heap, _ index: u32, _ buffer: *Buffer, _ offset: u64, _ range: u64, _ storage: Bool) -> Bool {
+    if heap.pointee.samplers || buffer == nil || offset > buffer.pointee.size || range == 0 || range > buffer.pointee.size - offset {
+        return false
+    }
+    if heap.pointee.slot != 0 {
+        var bytes: DescriptorBytes = [0; 8]
+        let kind = if storage { vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER } else { vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER }
+        return buffer_descriptor(heap.pointee.owner, kind, buffer_address(heap.pointee.owner, buffer) + offset, range, &bytes) &&
+            put_descriptor(heap, index, kind - 1, raw.as_const(&bytes))
+    }
+    let info = vk.VkDescriptorBufferInfo(buffer: buffer.pointee.handle, offset: UInt(offset), range: UInt(range))
+    let kind = if storage { vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER } else { vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER }
+    return heap_write(heap, index, kind - 2, kind, nil, &info, nil)
+}
+
+// A texel buffer view's descriptor at `index` of a resource heap (typed buffer views), shaders
+// writing it with `storage`.
+public unsafe func heap_texels(_ heap: *mut Heap, _ index: u32, _ view: *mut BufferView, _ storage: Bool) -> Bool {
+    if heap.pointee.samplers || view == nil { return false }
+    // Some D3D12 producers also use a typed R32_UINT UAV as an RWByteAddressBuffer.
+    // Keep the original byte range in both views. Typed operations go through
+    // the alias, leaving ordinary raw shader accesses unchanged.
+    // A typed view may start at any texel. If a storage buffer cannot name the
+    // exact range, keep just the typed descriptor.
+    let target = heap.pointee.owner
+    if storage && view.pointee.format == vk.VK_FORMAT_R32_UINT && raw_r32_uavs(target) &&
+        view.pointee.address % target.pointee.heap_steps.storage_alignment == 0 && view.pointee.bytes <= target.pointee.heap_steps.storage_range {
+        var bytes: DescriptorBytes = [0; 8]
+        let kind = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+        let valid = buffer_descriptor(target, kind, view.pointee.address, view.pointee.bytes, &bytes)
+        if !put_descriptor(heap, index, kind - 1, raw.as_const(&bytes)) { return false }
+        let typed = if valid { texel_descriptor(target, view, true) } else { nil }
+        return put_alias(heap, index, if typed != nil { raw.cast_const<DescriptorBytes, u8>(typed) } else { nil })
+    }
+    if heap.pointee.slot != 0 { return put_descriptor(heap, index, if storage { 4 } else { 3 }, texel_descriptor(heap.pointee.owner, view, storage)) }
+    let kind = if storage { vk.VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER } else { vk.VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER }
+    return heap_write(heap, index, kind - 2, kind, nil, nil, raw.as_const(&view.pointee.handle))
+}
+
+// A sampler's descriptor at `index` of a sampler heap.
+public unsafe func heap_sampler(_ heap: *mut Heap, _ index: u32, _ sampler: *Sampler) -> Bool {
+    if !heap.pointee.samplers || sampler == nil { return false }
+    if heap.pointee.slot != 0 { return put_descriptor(heap, index, 1, &sampler.pointee.kept.bytes) }
+    let info = vk.VkDescriptorImageInfo(sampler: sampler.pointee.handle, imageView: nil, imageLayout: vk.VK_IMAGE_LAYOUT_UNDEFINED)
+    return heap_write(heap, index, 0, vk.VK_DESCRIPTOR_TYPE_SAMPLER, &info, nil, nil)
+}
+
+// Native null descriptors are device-specific. Encode them once, before any heap can be read.
+unsafe func prepare_null_views(_ target: *mut Device) -> Bool {
+    if !target.pointee.nulls || !direct_heaps(target) { return true }
+    for i in 0..<6 {
+        var bytes: DescriptorBytes = [0; 8]
+        if !write_descriptor(target, heap_types[i], zero<vk.VkResourceDescriptorDataEXT>(), &bytes) { return false }
+        target.pointee.null_views[i] = bytes
+    }
+    return true
+}
+
+// A typed null is a real descriptor, including when copied from a CPU heap. Clearing just
+// the tag would leave the previous resource accessible through this slot or its destination.
+public unsafe func heap_forget(_ heap: *mut Heap, _ index: u32, _ kind: u32) {
+    if index >= heap.pointee.count { return }
+    if kind >= neutral.kind_sampled_image && kind <= neutral.kind_storage_buffer && heap.pointee.owner.pointee.nulls && !heap.pointee.samplers {
+        let binding = kind - neutral.kind_sampled_image
+        if heap.pointee.slot != 0 {
+            let _ = put_descriptor(heap, index, binding + 1, raw.as_const(&heap.pointee.owner.pointee.null_views[Int(binding)]))
+        } else {
+            let image = vk.VkDescriptorImageInfo(sampler: nil, imageView: nil, imageLayout: vk.VK_IMAGE_LAYOUT_UNDEFINED)
+            let buffer = vk.VkDescriptorBufferInfo(buffer: nil, offset: 0, range: UInt.max_value)
+            let texels: vk.VkBufferView = nil
+            let _ = heap_write(heap, index, binding, kind, &image, &buffer, &texels)
+        }
+        return
+    }
+    // A slot being replaced, or a descriptor the host cannot represent.
+    release_alias(heap, index)
+    heap.pointee.tags.mutable_span()[Int(index)] = 0
+    // A null structure's descriptor reads address 0.
+    if heap.pointee.counter_words.count() != 0 { put_counter(heap, index, 0) }
+}
+
+// Copies `count` descriptors from `from` at `from_index` to `to` at `index`, heaps of the same
+// kind: each from its binding to the same binding, runs of one binding in one copy (of any written ones, where one binding holds
+// every type).
+public unsafe func heap_copy(_ to: *mut Heap, _ index: u32, _ from: *mut Heap, _ from_index: u32, _ count: u32) -> Bool {
+    if to.pointee.samplers != from.pointee.samplers || index > to.pointee.count || count > to.pointee.count - index ||
+        from_index > from.pointee.count || count > from.pointee.count - from_index { return false }
+    if count == 0 || (to == from && index == from_index) { return true }
+    if to.pointee.slot != 0 {
+        if from.pointee.counter_words.count() != 0 && !make_counters(to) { return false }
+        var complete = true
+        let slot = Int(to.pointee.slot)
+        let start = raw.offset(to.pointee.descriptors, by: Int(index) * slot)
+        let source = raw.as_const(raw.offset(from.pointee.descriptors, by: Int(from_index) * slot))
+        // Overlapping ranges of one heap, one at a time from the end that keeps the rest.
+        let one_heap = to == from
+        if !one_heap { raw.copy_bytes(start, from: source, count: Int(count) * slot) }
+        let backwards = one_heap && index > from_index
+        for n in 0..<count {
+            let i = if backwards { count - 1 - n } else { n }
+            if one_heap && index != from_index {
+                raw.copy_bytes(raw.offset(start, by: Int(i) * slot), from: raw.offset_const(source, by: Int(i) * slot), count: slot)
+            }
+            let src = from_index + i
+            let dst = index + i
+            let tag = from.pointee.tags.span()[Int(src)]
+            release_alias(to, dst)
+            if tag == image_alias || tag == failed_alias {
+                // An alias is local to its heap. Give each copy its own lifetime, even
+                // for overlapping ranges, so overwriting either one cannot retarget the other.
+                let bytes = if tag == image_alias { raw.as_const(image_slot(from, u32(from.pointee.counter_words.span()[Int(src)]))) } else { nil }
+                if !put_alias(to, dst, bytes) { complete = false }
+            } else {
+                to.pointee.tags.mutable_span()[Int(dst)] = tag
+                if to.pointee.counter_words.count() != 0 {
+                    put_counter(to, dst, if from.pointee.counter_words.count() != 0 { from.pointee.counter_words.span()[Int(src)] } else { 0 })
+                }
+            }
+        }
+        return complete
+    }
+    if from.pointee.counters != nil && !make_counters(to) { return false }
+    // Each VkCopyDescriptorSet needs disjoint ranges. For overlap, take chunks
+    // from the end that keeps the unconsumed source descriptors and aliases.
+    if to == from {
+        let distance = if index > from_index { index - from_index } else { from_index - index }
+        if distance < count {
+            var done: u32 = 0
+            var complete = true
+            while done < count {
+                let n = core.min(distance, count - done)
+                let at = if index > from_index { count - done - n } else { done }
+                if !copy_sets(to, index + at, from, from_index + at, n) { complete = false }
+                done += n
+            }
+            return complete
+        }
+    }
+    return copy_sets(to, index, from, from_index, count)
+}
+
+unsafe func copy_sets(_ to: *mut Heap, _ index: u32, _ from: *mut Heap, _ from_index: u32, _ count: u32) -> Bool {
+    var complete = true
+    if to.pointee.counters != nil || from.pointee.set.failed_aliases.load(ordering: .relaxed) != 0 ||
+        to.pointee.set.failed_aliases.load(ordering: .relaxed) != 0 {
+        for i in 0..<count {
+            let dst = index + i
+            let src = from_index + i
+            let tag = from.pointee.tags.span()[Int(src)]
+            release_alias(to, dst)
+            if tag == image_alias || tag == failed_alias {
+                let offset = reserve_alias(to, dst, tag == image_alias)
+                if offset == 0 { complete = false; continue }
+                var copy = zero<vk.VkCopyDescriptorSet>()
+                copy.sType = vk.VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET
+                copy.srcSet = from.pointee.set.handle
+                copy.srcBinding = heap_any_binding
+                copy.srcArrayElement = from.pointee.count + u32(from.pointee.counter_words.span()[Int(src)])
+                copy.dstSet = to.pointee.set.handle
+                copy.dstBinding = heap_any_binding
+                copy.dstArrayElement = to.pointee.count + offset
+                copy.descriptorCount = 1
+                to.pointee.fns.pointee.vkUpdateDescriptorSets(to.pointee.device, 0, nil, 1, raw.as_const(&copy))
+            } else if to.pointee.counters != nil {
+                put_counter(to, dst, if from.pointee.counters != nil { from.pointee.counter_words.span()[Int(src)] } else { 0 })
+            }
+        }
+    }
+    var copies: [vk.VkCopyDescriptorSet; 16] = [zero<vk.VkCopyDescriptorSet>(); 16]
+    var pending = 0
+    var k: u32 = 0
+    while k < count {
+        let tag = from.pointee.tags.span()[Int(from_index + k)]
+        var run: u32 = 1
+        let any = from.pointee.any && tag != 0
+        if tag != image_alias { to.pointee.tags.mutable_span()[Int(index + k)] = tag }
+        while k + run < count {
+            let next = from.pointee.tags.span()[Int(from_index + k + run)]
+            if next != tag && !(any && next != 0) { break }
+            if next != image_alias { to.pointee.tags.mutable_span()[Int(index + k + run)] = next }
+            run += 1
+        }
+        let binding = if any { heap_any_binding } else { u32(tag) - (if tag != 0 { 1 } else { 0 }) }
+        if tag != 0 {
+            var copy = zero<vk.VkCopyDescriptorSet>()
+            copy.sType = vk.VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET
+            copy.srcSet = from.pointee.set.handle
+            copy.srcBinding = binding
+            copy.srcArrayElement = from_index + k
+            copy.dstSet = to.pointee.set.handle
+            copy.dstBinding = binding
+            copy.dstArrayElement = index + k
+            copy.descriptorCount = run
+            copies[pending] = copy
+            pending += 1
+            if pending == 16 {
+                to.pointee.fns.pointee.vkUpdateDescriptorSets(to.pointee.device, 0, nil, 16, raw.as_const(&copies[0]))
+                pending = 0
+            }
+        }
+        k += run
+    }
+    if pending != 0 { to.pointee.fns.pointee.vkUpdateDescriptorSets(to.pointee.device, 0, nil, u32(pending), raw.as_const(&copies[0])) }
+    return complete
+}
+
+// How many descriptors the heap holds.
+public unsafe func heap_count(_ heap: *mut Heap) -> u32 { return heap.pointee.count }

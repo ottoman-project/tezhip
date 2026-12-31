@@ -1,0 +1,724 @@
+import conversion.neutral
+import conversion.target
+import core
+import raw
+import recording
+import rumi
+
+// Uniform blocks (GL ES 3.0, 2.12.6 and 2.12.7; GL 3.3, 2.11.4): a program's blocks read the buffer
+// ranges bound to the binding points glUniformBlockBinding names, GL_UNIFORM_BUFFER's indexed bindings
+// (glBindBufferBase and glBindBufferRange).
+//
+// - Rumi puts a program's blocks in set 2, binding b block b (each element of an array of blocks its own); a draw binds
+//   the ranges there. Set 2's layout holds every block, read by a stage or not (Metal numbers dynamic offsets by the
+//   layout's bindings, which every stage must agree on).
+// - A program of one block binds a uniform view of its buffer (a set of one dynamic uniform buffer,
+//   made once a buffer allocation and size, Allocation.uniform_views) at the range's offset, as set 0 binds the ring's
+//   (Metal binds it directly). One reading more binds a set of dynamic uniform buffers, cached per context by content
+//   (each buffer allocation's id and range), at the ranges' offsets; past dynamic_blocks_most blocks (Vulkan's
+//   guaranteed dynamic uniform buffers, set 0's among them) the set's buffers are plain, their offsets in its key.
+// - A range reads min(its size, the buffer's bytes past its offset, 64 KiB); an unbound binding point, an empty
+//   buffer, or a range past its buffer's end reads zeros (GL leaves it undefined). A bind keeps the buffers'
+//   allocations for its submission; a buffer renamed later is a new allocation, so a set never sees writes after it.
+
+// GL_MAX_UNIFORM_BUFFER_BINDINGS (rumi's glsl limits' uniform_bindings): GL 4.3's minimum, which holds ES 3.2's 72.
+let uniform_binding_points: Int = 84
+// GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT: the largest ES 3.0 allows, which every target's dynamic offsets take.
+let uniform_offset_alignment: u64 = 256
+// GL_MAX_UNIFORM_BLOCK_SIZE (rumi's glsl limits' uniform_block_bytes), and the most a range reads.
+let uniform_block_bytes: u64 = 16384
+let uniform_range_most: u64 = 65536
+// Blocks a set binds as dynamic uniform buffers at most: with set 0's, Vulkan's guaranteed 8 (rumi.gl_dynamic_blocks, which
+// gives Metal's stages their offsets).
+let dynamic_blocks_most: Int = rumi.gl_dynamic_blocks
+// A program's blocks a stage reads at most (GL_MAX_VERTEX_UNIFORM_BLOCKS and the others, rumi's glsl limits' uniform_blocks): GL 4.2's
+// minimum, past ES 3.0's and GL 3.3's 12.
+let stage_blocks_most: Int = 14
+
+// A binding point's range: a buffer (a reference) and glBindBufferRange's offset and size, 0 for glBindBufferBase's
+// whole buffer.
+public struct BlockBinding {
+    var buffer: *mut GlBuffer
+    var offset: u64
+    var size: u64
+}
+
+func no_block_binding() -> BlockBinding { return BlockBinding(buffer: nil, offset: 0, size: 0) }
+
+// A set's content: a mix of each of `count` bindings' allocation, range and (plain ones') offset (resolve_blocks).
+struct BlockKey: core.Hashable {
+    var count: u32
+    var ids: [u64; 70]
+
+    func hash_into(_ hasher: inout core.Hasher) {
+        var word = UInt(self.count)
+        for i in 0..<Int(self.count) { word = (word ^ UInt(self.ids[i])) &* 0x9E37_79B9_7F4A_7C15 }
+        hasher.combine_uint(word)
+    }
+
+    func equals(_ other: borrowing Self) -> Bool {
+        if self.count != other.count { return false }
+        for i in 0..<Int(self.count) { if self.ids[i] != other.ids[i] { return false } }
+        return true
+    }
+}
+
+let block_pool_sets: u32 = 64
+let block_pools_most: Int = 64
+let block_set_bindings: Int = 70     // five stages' 14
+
+public struct Blocks {
+    var pools: core.Buffer<*mut target.ResourceHandle>
+    var sets: core.Buffer<*mut Void>
+    var map: core.HashMap<BlockKey, u32>
+    var zeros: *mut Allocation               // zeros for a range that reads none, made on first need
+    // The last bind in the current pass: the executable and block_epoch it was made at (a draw of the same program
+    // with no buffer, binding point or block binding changed since binds nothing; a changed binding point clears the
+    // executable).
+    var bound_executable: u64
+    var bound_epoch: u64
+    // The bind a draw resolved before its pass, which it binds in the pass (here, not on the draw's stack: a draw of a
+    // program without blocks pays nothing for it).
+    var pending: BlockDraw
+    var pending_epoch: u64       // block_epoch when it was resolved
+}
+
+func open_blocks() -> Optional<Blocks> {
+    guard let pools = core.try_buffer<*mut target.ResourceHandle>(capacity: 0, allocator: core.system_allocator()),
+        let sets = core.try_buffer<*mut Void>(capacity: 0, allocator: core.system_allocator()),
+        let map = core.try_hash_map<BlockKey, u32>(capacity: 4, allocator: core.system_allocator()) else { return .none }
+    return .some(Blocks(pools: consume pools, sets: consume sets, map: consume map, zeros: nil, bound_executable: 0, bound_epoch: 0,
+        pending: BlockDraw(count: 0, bindings: [0; 70], allocations: [nil; 70], offsets: [0; 70], ids: [0; 70], ranges: [0; 70], executable: 0, view: nil, slot: no_slot),
+        pending_epoch: 0))
+}
+
+unsafe func close_blocks(_ b: *mut Blocks) {
+    for pool in b.pointee.pools.span() { target.drop_box(pool) }
+    b.pointee.pools.clear()
+    storage_release(b.pointee.zeros)
+    b.pointee.zeros = nil
+}
+
+// What a draw binds for a program's blocks, resolved before its pass: each binding's allocation, offset and range, the
+// set (a uniform view, or a cached set's slot) and the bindings in the layout.
+struct BlockDraw {
+    var count: Int                               // the layout's set 2 bindings (`bindings`, in order)
+    var bindings: [u32; 70]
+    var allocations: [*mut Allocation; 70]
+    var offsets: [u32; 70]
+    var ids: [u64; 70]                           // each allocation's view_id (never reused) and the range read: the set's
+    var ranges: [u64; 70]
+    var executable: u64                          // the program resolved for, 0 once resolving failed
+    var view: *mut target.ResourceHandle         // a lone block's uniform view, else nil
+    var slot: u32                                // a cached set's slot, else no_slot
+}
+
+// Adds a program's blocks to set 2 of `layouts`: binding b block b, each a uniform buffer (dynamic unless `plain`).
+func block_layout(_ blocks: Int, _ layouts: *mut [neutral.SetLayoutDesc; 4], _ plain: Bool) -> u32 {
+    if blocks == 0 { return 0 }
+    unsafe {
+        for b in 0..<core.min(blocks, block_set_bindings) {
+            add_binding(&layouts.pointee[2], u32(b), if plain { neutral.kind_uniform_buffer } else { neutral.kind_uniform_buffer_dynamic })
+        }
+    }
+    return 4
+}
+
+// Whether a program's set 2 buffers are plain rather than dynamic (more blocks than dynamic_blocks_most).
+unsafe func plain_blocks(_ p: *mut GlCode) -> Bool { return p != nil && p.pointee.blocks.count() > dynamic_blocks_most }
+
+// The context's zeros: uniform_block_bytes of them. Nil without memory.
+unsafe func block_zeros(_ c: *mut Context) -> *mut Allocation {
+    let b = &c.pointee.blocks
+    if b.pointee.zeros == nil {
+        b.pointee.zeros = buffer_memory(device_of(c), uniform_block_bytes)
+        if b.pointee.zeros != nil { for k in 0..<Int(uniform_block_bytes) { raw.offset(b.pointee.zeros.pointee.mapping, by: k).pointee = 0 } }
+    }
+    return b.pointee.zeros
+}
+
+// A buffer allocation's uniform view of `size` bytes, made on first use (four sizes kept; others made each time are kept
+// in the last place). Nil without memory.
+unsafe func uniform_view(_ c: *mut Context, _ a: *mut Allocation, _ size: u32) -> *mut target.ResourceHandle {
+    for k in 0..<4 { if a.pointee.uniform_sizes[k] == size && a.pointee.uniform_views[k] != nil { return a.pointee.uniform_views[k] } }
+    let view = device_of(c).pointee.uniform(a.pointee.handle.pointee, 0, size)
+    if view == nil { return nil }
+    var k = 0
+    while k < 3 && a.pointee.uniform_views[k] != nil { k += 1 }
+    target.drop_box(a.pointee.uniform_views[k])
+    a.pointee.uniform_views[k] = view
+    a.pointee.uniform_sizes[k] = size
+    a.pointee.uniform_kept[k] = 0
+    return view
+}
+
+// Holds `view`, one of `a`'s, until this recording's submission retires, as keep_allocation does the buffer: its storage replaced,
+// the allocation may go before the GPU has read the view's set. Once a recording (Recorder.id).
+// False without memory. Share lock held.
+@inline(.always)
+unsafe func keep_view(_ c: *mut Context, _ a: *mut Allocation, _ view: *mut target.ResourceHandle) -> Bool {
+    let r = &c.pointee.recorder
+    for k in 0..<4 {
+        if a.pointee.uniform_views[k] != view { continue }
+        if a.pointee.uniform_kept[k] == r.pointee.id { return true }
+        a.pointee.uniform_kept[k] = r.pointee.id
+        return r.pointee.hold(view)
+    }
+    return r.pointee.hold(view)
+}
+
+// The range block binding `b` of `p` reads: its allocation, offset and size. Share lock held.
+unsafe func block_range(_ c: *mut Context, _ p: *mut GlCode, _ b: Int, _ allocation: *mut *mut Allocation, _ offset: *mut u64) -> u64 {
+    let point = if b < p.pointee.block_bindings.count() { Int(p.pointee.block_bindings.span()[b]) } else { 0 }
+    let binding = c.pointee.uniform_bindings[point]
+    let buffer = binding.buffer
+    if buffer != nil && buffer.pointee.mapped { return 0 }
+    if buffer != nil && buffer.pointee.storage != nil && binding.offset < buffer.pointee.size {
+        let left = buffer.pointee.size - binding.offset
+        let size = if binding.size == 0 { left } else { core.min(binding.size, left) }
+        if buffer.pointee.read_as & read_as_block == 0 { buffer.pointee.read_as |= read_as_block }
+        allocation.pointee = buffer.pointee.storage
+        offset.pointee = binding.offset
+        return core.min(size, uniform_range_most)
+    }
+    allocation.pointee = block_zeros(c)
+    offset.pointee = 0
+    return uniform_block_bytes
+}
+
+// A draw of `p` (which has blocks) to destination `t`: its set 2 resolved into Blocks.pending when it is bound again
+// (`bind` set), unless the last bind stands. 0, or the GL error. Apart from record_draw, whose draws of programs without
+// blocks pay nothing for it.
+@inline(.never)
+unsafe func prepare_blocks(_ c: *mut Context, _ p: *mut GlCode, _ t: *Destination, _ vertex: *mut target.ShaderHandle, _ fragment: *mut target.ShaderHandle,
+    _ bind: *mut Bool) -> GLenum {
+    let epoch = block_epoch.load(ordering: .relaxed)
+    if !blocks_due(c, p, t, epoch) { return 0 }
+    c.pointee.blocks.pending_epoch = epoch
+    let resolved = resolve_blocks(c, p, vertex, fragment, &c.pointee.blocks.pending)
+    if resolved == 0 { bind.pointee = true }
+    return resolved
+}
+
+// Whether a draw of `p` (which has blocks) to destination `t` binds set 2 again: unless the last bind stands, in this pass,
+// of this executable (no other program's pipeline drawn since), no buffer or binding changed since (`epoch`).
+@inline(.always)
+unsafe func blocks_due(_ c: *mut Context, _ p: *mut GlCode, _ t: *Destination, _ epoch: u64) -> Bool {
+    return c.pointee.blocks.bound_executable != p.pointee.executable_id || c.pointee.blocks.bound_epoch != epoch || c.pointee.pass == nil ||
+        c.pointee.pass_surface != t.pointee.surface || c.pointee.pass_framebuffer != t.pointee.framebuffer ||
+        c.pointee.draw_state.bound_pass != c.pointee.passes
+}
+
+// Blocks.pending again for a draw of `p` that repeats the last (draw.yugo's repeats) but for its blocks' bindings or contents: the
+// set it resolved to last, at the offsets bound now. False when the blocks need another set (other buffers or sizes), or
+// cannot be read: resolve_blocks' to do, outside a pass. Records nothing. Share lock held.
+@inline(.never)
+unsafe func repeat_blocks(_ c: *mut Context, _ p: *mut GlCode) -> Bool {
+    let out = &c.pointee.blocks.pending
+    if out.pointee.executable != p.pointee.executable_id || plain_blocks(p) { return false }
+    let epoch = block_epoch.load(ordering: .relaxed)
+    for k in 0..<out.pointee.count {
+        var allocation: *mut Allocation = nil
+        var offset: u64 = 0
+        let range = block_range(c, p, k, &allocation, &offset)
+        if range == 0 || allocation == nil || range != out.pointee.ranges[k] || allocation.pointee.view_id != out.pointee.ids[k] { return false }
+        out.pointee.allocations[k] = allocation
+        out.pointee.offsets[k] = u32(offset)
+    }
+    // (A lone block's view: its allocation may have dropped the last one for another size's.)
+    if out.pointee.count == 1 {
+        out.pointee.view = uniform_view(c, out.pointee.allocations[0], u32(out.pointee.ranges[0]))
+        if out.pointee.view == nil { return false }
+    }
+    c.pointee.blocks.pending_epoch = epoch
+    return true
+}
+
+// Resolves the program's blocks for a draw into `out`: 0, or the GL error. Outside a pass: making a set may record or
+// wait. Share lock held.
+@inline(.never)
+unsafe func resolve_blocks(_ c: *mut Context, _ p: *mut GlCode, _ vertex: *mut target.ShaderHandle, _ fragment: *mut target.ShaderHandle,
+    _ out: *mut BlockDraw) -> GLenum {
+    out.pointee.view = nil
+    out.pointee.slot = no_slot
+    out.pointee.executable = 0
+    let n = core.min(p.pointee.blocks.count(), block_set_bindings)
+    out.pointee.count = n
+    for k in 0..<n { out.pointee.bindings[k] = u32(k) }
+    if n == 0 { return 0 }
+    // A program of one block: its uniform view (Rumi binds set 2 directly on Metal for such a program alone).
+    if n == 1 {
+        var allocation: *mut Allocation = nil
+        var offset: u64 = 0
+        let range = block_range(c, p, 0, &allocation, &offset)
+        if range == 0 { return GL_INVALID_OPERATION }
+        if allocation == nil { return GL_OUT_OF_MEMORY }
+        out.pointee.allocations[0] = allocation
+        out.pointee.offsets[0] = u32(offset)
+        out.pointee.ids[0] = allocation.pointee.view_id
+        out.pointee.ranges[0] = range
+        out.pointee.view = uniform_view(c, allocation, u32(range))
+        if out.pointee.view == nil { return GL_OUT_OF_MEMORY }
+        out.pointee.executable = p.pointee.executable_id
+        return 0
+    }
+    var key = BlockKey(count: u32(n), ids: [0; 70])
+    var ranges: [u64; 70] = [0; 70]
+    let plain = plain_blocks(p)
+    for k in 0..<n {
+        var allocation: *mut Allocation = nil
+        var offset: u64 = 0
+        let range = block_range(c, p, Int(out.pointee.bindings[k]), &allocation, &offset)
+        // A mapped buffer is not read.
+        if range == 0 { return GL_INVALID_OPERATION }
+        if allocation == nil { return GL_OUT_OF_MEMORY }
+        out.pointee.allocations[k] = allocation
+        out.pointee.offsets[k] = u32(offset)
+        ranges[k] = range
+        out.pointee.ids[k] = allocation.pointee.view_id
+        out.pointee.ranges[k] = range
+        // A set names each binding's allocation and range (and a plain one's offset).
+        key.ids[k] = (allocation.pointee.view_id &* 0x9E37_79B9_7F4A_7C15) ^ (range << 40) ^ (if plain { offset } else { 0 })
+    }
+    let b = &c.pointee.blocks
+    if let found = b.pointee.map.get(key) { out.pointee.slot = found.pointee; out.pointee.executable = p.pointee.executable_id; return 0 }
+    var slot = u32(b.pointee.sets.count())
+    if slot >= block_pool_sets * u32(block_pools_most) {
+        if !c.pointee.recorder.retire_pools(&b.pointee.pools) { return GL_OUT_OF_MEMORY }
+        b.pointee.sets.clear()
+        b.pointee.map.clear()
+        b.pointee.bound_executable = 0
+        slot = 0
+    }
+    // Pools hold uniform buffers of either kind (neutral kinds 6 and 8).
+    if slot % block_pool_sets == 0 {
+        var sizes: [u32; 11] = [0; 11]
+        sizes[neutral.set_pool_slot(neutral.kind_uniform_buffer)] = block_pool_sets * u32(block_set_bindings)
+        sizes[neutral.set_pool_slot(neutral.kind_uniform_buffer_dynamic)] = block_pool_sets * u32(block_set_bindings)
+        let pool = device_of(c).pointee.set_pool(block_pool_sets, sizes)
+        if pool == nil { return GL_OUT_OF_MEMORY }
+        if case .err(_) = b.pointee.pools.try_append(pool) { target.drop_box(pool); return GL_OUT_OF_MEMORY }
+    }
+    let pool = b.pointee.pools.span()[Int(slot / block_pool_sets)]
+    let set = slot % block_pool_sets
+    var layouts = [neutral.empty_set_layout(); 4]
+    _ = block_layout(n, &layouts, plain)
+    if !pool.pointee.allocate_set(set, layouts[2], false) { return GL_OUT_OF_MEMORY }
+    let kind = if plain { neutral.kind_uniform_buffer } else { neutral.kind_uniform_buffer_dynamic }
+    for k in 0..<n {
+        let a = out.pointee.allocations[k]
+        let at = if plain { u64(out.pointee.offsets[k]) } else { 0 }
+        if !pool.pointee.write_buffer(set, out.pointee.bindings[k], 0, a.pointee.handle.pointee, at, ranges[k], kind) { return GL_OUT_OF_MEMORY }
+    }
+    if case .err(_) = b.pointee.sets.try_append(pool.pointee.pool_set(set)) { return GL_OUT_OF_MEMORY }
+    if case .err(_) = b.pointee.map.try_insert(key, slot) { return GL_OUT_OF_MEMORY }
+    out.pointee.slot = slot
+    out.pointee.executable = p.pointee.executable_id
+    return 0
+}
+
+// Binds what resolve_blocks found at set 2 in the current pass (keeping the buffers for the submission). False without
+// memory.
+@inline(.never)
+unsafe func bind_blocks(_ c: *mut Context, _ p: *mut GlCode, _ draw: *BlockDraw) -> Bool {
+    let n = draw.pointee.count
+    let r = &c.pointee.recorder
+    for k in 0..<n { if !r.pointee.keep_allocation(draw.pointee.allocations[k]) { return false } }
+    let stream = r.pointee.stream
+    if draw.pointee.view != nil {
+        if !keep_view(c, draw.pointee.allocations[0], draw.pointee.view) { return false }
+        stream.pointee.bind(.bind_set, draw.pointee.view.pointee.packet(), 2, u64(draw.pointee.offsets[0]))
+    } else {
+        let native = c.pointee.blocks.sets.span()[Int(draw.pointee.slot)]
+        if plain_blocks(p) {
+            stream.pointee.bind(.bind_set, native, 2, 0)
+        } else {
+            var words: [u32; 13] = [0; 13]
+            words[0] = 2
+            for k in 0..<n { words[1 + k] = draw.pointee.offsets[k] }
+            if u32(n) > recording.bind_packet_offsets { stream.pointee.bind_more_offsets(.bind_set, native, words, u32(n)) }
+            else { stream.pointee.bind_offsets(.bind_set, native, [words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]], u32(n)) }
+        }
+    }
+    c.pointee.blocks.bound_executable = p.pointee.executable_id
+    c.pointee.blocks.bound_epoch = c.pointee.blocks.pending_epoch
+    return true
+}
+
+// The program's block `index`, GL_INVALID_VALUE past its blocks. Share lock held.
+unsafe func block_at(_ c: *mut Context, _ p: *mut GlCode, _ index: GLuint) -> Bool {
+    if Int(index) >= p.pointee.blocks.count() { record_locked_error(c, GL_INVALID_VALUE); return false }
+    return true
+}
+
+// glGetUniformBlockIndex: the block named `name` (an array's element as `Block[i]`), GL_INVALID_INDEX for none.
+public unsafe func get_uniform_block_index(_ c: *mut Context, _ program: GLuint, _ name: *GLchar) -> GLuint {
+    if c.pointee.api == api_es2 { record_error(c, GL_INVALID_OPERATION); return GL_INVALID_INDEX }
+    if name == nil { return GL_INVALID_INDEX }
+    let g = c.pointee.share
+    lock_share(g)
+    let p = code_named(c, program, code_program)
+    if p == nil || p.pointee.nameless { unlock_share(g); return GL_INVALID_INDEX }
+    let text = raw.cast_const<i8, u8>(name)
+    let length = c_length(text)
+    var found = GL_INVALID_INDEX
+    let names = p.pointee.names.span()
+    for k in 0..<p.pointee.blocks.count() {
+        let b = p.pointee.blocks.span()[k]
+        if same_name(names, Int(b.first), Int(b.count), text, length) { found = GLuint(k); break }
+    }
+    unlock_share(g)
+    return found
+}
+
+public unsafe func get_active_uniform_block_name(_ c: *mut Context, _ program: GLuint, _ index: GLuint, _ size: GLsizei, _ length: *mut GLsizei,
+    _ name: *mut GLchar) {
+    if c.pointee.api == api_es2 { record_error(c, GL_INVALID_OPERATION); return }
+    if size < 0 { record_error(c, GL_INVALID_VALUE); return }
+    let g = c.pointee.share
+    lock_share(g)
+    let p = code_named(c, program, code_program)
+    if p != nil && block_at(c, p, index) {
+        let b = p.pointee.blocks.span()[Int(index)]
+        copy_text_range(p.pointee.names.span(), Int(b.first), shown_length(p, b.count), size, length, name)
+    }
+    unlock_share(g)
+}
+
+public unsafe func get_active_uniform_blockiv(_ c: *mut Context, _ program: GLuint, _ index: GLuint, _ pname: GLenum, _ params: *mut GLint) {
+    if c.pointee.api == api_es2 { record_error(c, GL_INVALID_OPERATION); return }
+    let g = c.pointee.share
+    lock_share(g)
+    let p = code_named(c, program, code_program)
+    if p == nil || !block_at(c, p, index) { unlock_share(g); return }
+    let b = p.pointee.blocks.span()[Int(index)]
+    var value: GLint = 0
+    switch pname {
+        case GL_UNIFORM_BLOCK_BINDING: value = GLint(p.pointee.block_bindings.span()[Int(index)])
+        case GL_UNIFORM_BLOCK_DATA_SIZE: value = b.size
+        case GL_UNIFORM_BLOCK_NAME_LENGTH: value = GLint(shown_length(p, b.count)) + 1
+        case GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS: value = b.uniform_count
+        case GL_UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES:
+            if params != nil { for k in 0..<Int(b.uniform_count) { raw.offset(params, by: k).pointee = b.uniforms + GLint(k) } }
+            unlock_share(g)
+            return
+        case GL_UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER: value = if b.stages & 1 != 0 { 1 } else { 0 }
+        case GL_UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER: value = if b.stages & 2 != 0 { 1 } else { 0 }
+        case GL_UNIFORM_BLOCK_REFERENCED_BY_GEOMETRY_SHADER: {
+            if c.pointee.api != api_core { unlock_share(g); record_error(c, GL_INVALID_ENUM); return }
+            value = if b.stages & 4 != 0 { 1 } else { 0 }
+        }
+        case GL_UNIFORM_BLOCK_REFERENCED_BY_TESS_CONTROL_SHADER, GL_UNIFORM_BLOCK_REFERENCED_BY_TESS_EVALUATION_SHADER, GL_UNIFORM_BLOCK_REFERENCED_BY_COMPUTE_SHADER: {
+            // (GlslBlock.stages: 8 compute, 16 and 32 tessellation's.)
+            let compute = pname == GL_UNIFORM_BLOCK_REFERENCED_BY_COMPUTE_SHADER
+            if c.pointee.core < (if compute { 43 } else { 40 }) { unlock_share(g); record_error(c, GL_INVALID_ENUM); return }
+            value = GLint((b.stages >> (if compute { 3 } else if pname == GL_UNIFORM_BLOCK_REFERENCED_BY_TESS_CONTROL_SHADER { 4 } else { 5 })) & 1)
+        }
+        default: { unlock_share(g); record_error(c, GL_INVALID_ENUM); return }
+    }
+    unlock_share(g)
+    if params != nil { params.pointee = value }
+}
+
+// glUniformBlockBinding: block `index` reads binding point `binding`.
+public unsafe func uniform_block_binding(_ c: *mut Context, _ program: GLuint, _ index: GLuint, _ binding: GLuint) {
+    if c.pointee.api == api_es2 { record_error(c, GL_INVALID_OPERATION); return }
+    defer { blocks_changed() }
+    let g = c.pointee.share
+    lock_share(g)
+    let p = code_named(c, program, code_program)
+    if p == nil || !block_at(c, p, index) { unlock_share(g); return }
+    if Int(binding) >= uniform_binding_points { unlock_share(g); record_error(c, GL_INVALID_VALUE); return }
+    p.pointee.block_bindings.mutable_span()[Int(index)] = binding
+    p.pointee.uniform_version &+= 1        // (its pairs copy it: pipelines.yugo)
+    unlock_share(g)
+}
+
+// glGetUniformIndices: each name's entry among the active uniforms (block members among them; an array by its name or
+// `a[0]`), GL_INVALID_INDEX for none.
+public unsafe func get_uniform_indices(_ c: *mut Context, _ program: GLuint, _ count: GLsizei, _ names: **GLchar, _ indices: *mut GLuint) {
+    if c.pointee.api == api_es2 { record_error(c, GL_INVALID_OPERATION); return }
+    if count < 0 { record_error(c, GL_INVALID_VALUE); return }
+    let g = c.pointee.share
+    lock_share(g)
+    let p = code_named(c, program, code_program)
+    if p == nil { unlock_share(g); return }
+    let table = p.pointee.names.span()
+    for k in 0..<Int(count) {
+        let name = raw.offset_const(names, by: k).pointee
+        var found = GL_INVALID_INDEX
+        if name != nil && p.pointee.linked && !p.pointee.nameless {
+            let text = raw.cast_const<i8, u8>(name)
+            let length = c_length(text)
+            for j in 0..<p.pointee.uniforms.count() {
+                let u = p.pointee.uniforms.span()[j]
+                let n = Int(u.count)
+                let bare = if n >= 3 && table[Int(u.first) + n - 1] == 93 && table[Int(u.first) + n - 2] == 48 && table[Int(u.first) + n - 3] == 91 { n - 3 } else { n }
+                if same_name(table, Int(u.first), n, text, length) || (bare != n && same_name(table, Int(u.first), bare, text, length)) {
+                    found = GLuint(j)
+                    break
+                }
+            }
+        }
+        if indices != nil { raw.offset(indices, by: k).pointee = found }
+    }
+    unlock_share(g)
+}
+
+// glGetActiveUniformsiv: a property of each of `count` active uniforms.
+public unsafe func get_active_uniformsiv(_ c: *mut Context, _ program: GLuint, _ count: GLsizei, _ indices: *GLuint, _ pname: GLenum, _ params: *mut GLint) {
+    if c.pointee.api == api_es2 { record_error(c, GL_INVALID_OPERATION); return }
+    if count < 0 { record_error(c, GL_INVALID_VALUE); return }
+    let g = c.pointee.share
+    lock_share(g)
+    let p = code_named(c, program, code_program)
+    if p == nil { unlock_share(g); return }
+    for k in 0..<Int(count) {
+        if Int(raw.offset_const(indices, by: k).pointee) >= p.pointee.uniforms.count() { unlock_share(g); record_error(c, GL_INVALID_VALUE); return }
+    }
+    for k in 0..<Int(count) {
+        let u = p.pointee.uniforms.span()[Int(raw.offset_const(indices, by: k).pointee)]
+        var value: GLint = 0
+        switch pname {
+            case GL_UNIFORM_TYPE: value = GLint(u.gl_type)
+            case GL_UNIFORM_SIZE: value = u.size
+            case GL_UNIFORM_NAME_LENGTH: value = GLint(shown_length(p, u.count)) + 1
+            case GL_UNIFORM_BLOCK_INDEX: value = u.block
+            // The default block's layout is Tezhip's own: its members report -1, as GL has them (interfaces.yugo).
+            case GL_UNIFORM_OFFSET: value = active_place(u, GL_OFFSET)
+            // An array's (one of one element too), 0 for another block member; -1 outside blocks.
+            case GL_UNIFORM_ARRAY_STRIDE: value = active_place(u, GL_ARRAY_STRIDE)
+            case GL_UNIFORM_MATRIX_STRIDE: value = active_place(u, GL_MATRIX_STRIDE)
+            case GL_UNIFORM_IS_ROW_MAJOR: value = if u.row_major { 1 } else { 0 }
+            case GL_UNIFORM_ATOMIC_COUNTER_BUFFER_INDEX:
+                if !core42_api(c) { unlock_share(g); record_error(c, GL_INVALID_ENUM); return }
+                value = u.counter
+            default: { unlock_share(g); record_error(c, GL_INVALID_ENUM); return }
+        }
+        if params != nil { raw.offset(params, by: k).pointee = value }
+    }
+    unlock_share(g)
+}
+
+// glGetFragDataLocation: a fragment output's location, -1 for none (or for gl_FragColor's programs).
+public unsafe func get_frag_data_location(_ c: *mut Context, _ program: GLuint, _ name: *GLchar) -> GLint {
+    if c.pointee.api == api_es2 { record_error(c, GL_INVALID_OPERATION); return -1 }
+    if name == nil { return -1 }
+    let g = c.pointee.share
+    lock_share(g)
+    let p = named_program(c, program)
+    if p == nil { unlock_share(g); return -1 }
+    let text = raw.cast_const<i8, u8>(name)
+    let length = c_length(text)
+    var location: GLint = -1
+    let names = p.pointee.names.span()
+    for o in p.pointee.outputs.span() { if same_name(names, Int(o.first), Int(o.count), text, length) { location = o.offset } }
+    unlock_share(g)
+    return location
+}
+
+// glGetFragDataIndex (core): a linked program's fragment output's dual-source index, -1 for none of that name.
+public unsafe func get_frag_data_index(_ c: *mut Context, _ program: GLuint, _ name: *GLchar) -> GLint {
+    if !desktop_api(c) { return -1 }
+    if name == nil { return -1 }
+    let g = c.pointee.share
+    lock_share(g)
+    let p = named_program(c, program)
+    if p == nil { unlock_share(g); return -1 }
+    let text = raw.cast_const<i8, u8>(name)
+    let length = c_length(text)
+    var index: GLint = -1
+    let names = p.pointee.names.span()
+    for o in p.pointee.outputs.span() { if same_name(names, Int(o.first), Int(o.count), text, length) { index = o.index } }
+    unlock_share(g)
+    return index
+}
+
+// glShaderStorageBlockBinding (GL 4.3).
+public unsafe func shader_storage_block_binding(_ c: *mut Context, _ program: GLuint, _ index: GLuint, _ binding: GLuint) {
+    if !core43_api(c) { return }
+    let g = c.pointee.share
+    lock_share(g)
+    defer { unlock_share(g) }
+    let p = code_named(c, program, code_program)
+    if p == nil { return }
+    if Int(index) >= (if p.pointee.linked { p.pointee.storage.count() } else { 0 }) || Int(binding) >= storage_binding_points { record_locked_error(c, GL_INVALID_VALUE); return }
+    p.pointee.storage.mutable_span()[Int(index)].bound = i32(binding)
+    p.pointee.uniform_version &+= 1        // (its pairs copy it: pipelines.yugo)
+}
+
+// glGetProgramResourceLocationIndex (GL 4.3): glGetFragDataIndex by the interface's name.
+public unsafe func get_program_resource_location_index(_ c: *mut Context, _ program: GLuint, _ interface: GLenum, _ name: *GLchar) -> GLint {
+    if !core43_api(c) { return -1 }
+    if interface != GL_PROGRAM_OUTPUT { record_error(c, GL_INVALID_ENUM); return -1 }
+    let g = c.pointee.share
+    lock_share(g)
+    defer { unlock_share(g) }
+    let p = named_program(c, program)
+    if p == nil || name == nil { return -1 }
+    let outputs = interface_actives(p, interface_output)
+    var element = 0
+    let at = named_active(p.pointee.names.span(), outputs, raw.cast_const<i8, u8>(name), &element)
+    return if at < 0 || outputs[at].stages & 2 == 0 { -1 } else { outputs[at].index }
+}
+
+// The indexed binding `target_` and `index` name: GL_UNIFORM_BUFFER's, or GL_TRANSFORM_FEEDBACK_BUFFER's (the bound
+// transform feedback object's, not while it is active); nil (and the error) otherwise.
+unsafe func indexed_binding(_ c: *mut Context, _ target_: GLenum, _ index: GLuint) -> *mut BlockBinding {
+    if c.pointee.api != api_es2 && target_ == GL_TRANSFORM_FEEDBACK_BUFFER {
+        if Int(index) >= feedback_slots { record_error(c, GL_INVALID_VALUE); return nil }
+        if c.pointee.feedback.pointee.active { record_error(c, GL_INVALID_OPERATION); return nil }
+        return &c.pointee.feedback.pointee.bindings[Int(index)]
+    }
+    if (target_ == GL_SHADER_STORAGE_BUFFER && has(c, 43)) || (target_ == GL_ATOMIC_COUNTER_BUFFER && has(c, 42)) {
+        let counters = target_ == GL_ATOMIC_COUNTER_BUFFER
+        if Int(index) >= (if counters { counter_binding_points } else { storage_binding_points }) { record_error(c, GL_INVALID_VALUE); return nil }
+        return if counters { &c.pointee.compute.counters[Int(index)] } else { &c.pointee.compute.storage[Int(index)] }
+    }
+    if c.pointee.api == api_es2 || target_ != GL_UNIFORM_BUFFER { record_error(c, GL_INVALID_ENUM); return nil }
+    if Int(index) >= uniform_binding_points { record_error(c, GL_INVALID_VALUE); return nil }
+    return &c.pointee.uniform_bindings[Int(index)]
+}
+
+// glBindBufferRange (glBindBufferBase: `size` 0, the whole buffer): the indexed binding, and the generic one.
+unsafe func bind_range(_ c: *mut Context, _ target_: GLenum, _ index: GLuint, _ name: GLuint, _ offset: u64, _ size: u64) {
+    let binding = indexed_binding(c, target_, index)
+    if binding == nil { return }
+    // The generic binding first (it makes a name's buffer as glBindBuffer does).
+    bind_buffer(c, target_, name)
+    let b = if target_ == GL_TRANSFORM_FEEDBACK_BUFFER { c.pointee.feedback_buffer } else if target_ == GL_UNIFORM_BUFFER { c.pointee.uniform_buffer }
+        else if target_ == GL_ATOMIC_COUNTER_BUFFER { c.pointee.compute.counter_buffer } else { c.pointee.compute.storage_buffer }
+    // This context's next draw binds its blocks again.
+    if target_ != GL_TRANSFORM_FEEDBACK_BUFFER { c.pointee.blocks.bound_executable = 0 }
+    // Another range of the same buffer: the binding point's reference stands.
+    if b == binding.pointee.buffer { binding.pointee = BlockBinding(buffer: b, offset: offset, size: size); return }
+    let g = c.pointee.share
+    lock_share(g)
+    if b != nil { b.pointee.refs += 1 }
+    let old = binding.pointee.buffer
+    binding.pointee = BlockBinding(buffer: b, offset: offset, size: size)
+    if old != nil { release_buffer(old) }
+    unlock_share(g)
+}
+
+public unsafe func bind_buffer_base(_ c: *mut Context, _ target_: GLenum, _ index: GLuint, _ buffer: GLuint) {
+    bind_range(c, target_, index, buffer, 0, 0)
+}
+
+// What a range's offset is a multiple of: whole words for transform feedback's (ES 3.0, 2.15.2) and atomic counters' (ES 3.1,
+// 6.1.1), the targets' alignments otherwise.
+func range_alignment(_ target_: GLenum) -> u64 {
+    return if target_ == GL_TRANSFORM_FEEDBACK_BUFFER || target_ == GL_ATOMIC_COUNTER_BUFFER { 4 } else if target_ == GL_SHADER_STORAGE_BUFFER { storage_offset_alignment } else { uniform_offset_alignment }
+}
+
+public unsafe func bind_buffer_range(_ c: *mut Context, _ target_: GLenum, _ index: GLuint, _ buffer: GLuint, _ offset: GLintptr, _ size: GLsizeiptr) {
+    let alignment = range_alignment(target_)
+    // (Core refuses a misaligned offset without a buffer too, where ES takes no notice of it.)
+    if buffer == 0 && c.pointee.api == api_core && target_ == GL_SHADER_STORAGE_BUFFER && u64(truncating: offset) % alignment != 0 { record_error(c, GL_INVALID_VALUE); return }
+    if buffer != 0 && (offset < 0 || size <= 0 || u64(offset) % alignment != 0 || (target_ == GL_TRANSFORM_FEEDBACK_BUFFER && size % 4 != 0)) {
+        record_error(c, GL_INVALID_VALUE)
+        return
+    }
+    bind_range(c, target_, index, buffer, if buffer != 0 { u64(offset) } else { 0 }, if buffer != 0 { u64(size) } else { 0 })
+}
+
+// glGetIntegeri_v's and glGetInteger64i_v's value of an indexed binding. False (with the error) for none.
+unsafe func indexed_value(_ c: *mut Context, _ pname: GLenum, _ index: GLuint, _ value: *mut i64) -> Bool {
+    if c.pointee.api == api_es2 { record_error(c, GL_INVALID_ENUM); return false }
+    // Core's and ES 3.1's sample mask.
+    if pname == GL_SAMPLE_MASK_VALUE && (c.pointee.api == api_core || c.pointee.es31) {
+        if Int(index) >= sample_mask_words { record_error(c, GL_INVALID_VALUE); return false }
+        // (Signed, as glGetIntegeri_v returns it: all ones is -1 in 64 bits too.)
+        value.pointee = i64(i32(truncating: c.pointee.core_state.sample_mask_word))
+        return true
+    }
+    if c.pointee.api == api_core || c.pointee.es31 {
+        if let own = indexed_blend_value(c, pname, core.min(Int(index), draw_buffer_masks - 1)) {
+            if index >= GLuint(draw_buffer_masks) { record_error(c, GL_INVALID_VALUE); return false }
+            value.pointee = own
+            return true
+        }
+    }
+    if pname == GL_TRANSFORM_FEEDBACK_BUFFER_BINDING || pname == GL_TRANSFORM_FEEDBACK_BUFFER_START || pname == GL_TRANSFORM_FEEDBACK_BUFFER_SIZE {
+        if Int(index) >= feedback_slots { record_error(c, GL_INVALID_VALUE); return false }
+        let b = c.pointee.feedback.pointee.bindings[Int(index)]
+        value.pointee = if pname == GL_TRANSFORM_FEEDBACK_BUFFER_BINDING { i64(buffer_name(b.buffer)) }
+            else if pname == GL_TRANSFORM_FEEDBACK_BUFFER_START { i64(b.offset) } else { i64(b.size) }
+        return true
+    }
+    if c.pointee.core >= 44 {
+        let unit = unit_binding(c, pname, index, value)
+        if unit != 0 { return unit == 1 }
+    }
+    if has(c, 42) {
+        if has(c, 43) && ((pname >= GL_VERTEX_BINDING_DIVISOR && pname <= GL_VERTEX_BINDING_STRIDE) || pname == GL_VERTEX_BINDING_BUFFER) {
+            if Int(index) >= vertex_binding_count { record_error(c, GL_INVALID_VALUE); return false }
+            value.pointee = vertex_binding_value(c, pname, Int(index))
+            return true
+        }
+        let compute = compute_indexed_value(c, pname, index, value)
+        if compute != 0 { return compute == 1 }
+    }
+    if pname != GL_UNIFORM_BUFFER_BINDING && pname != GL_UNIFORM_BUFFER_START && pname != GL_UNIFORM_BUFFER_SIZE { record_error(c, GL_INVALID_ENUM); return false }
+    if Int(index) >= uniform_binding_points { record_error(c, GL_INVALID_VALUE); return false }
+    let b = c.pointee.uniform_bindings[Int(index)]
+    value.pointee = if pname == GL_UNIFORM_BUFFER_BINDING { i64(buffer_name(b.buffer)) } else if pname == GL_UNIFORM_BUFFER_START { i64(b.offset) }
+        else { i64(b.size) }
+    return true
+}
+
+public unsafe func get_integeri_v(_ c: *mut Context, _ pname: GLenum, _ index: GLuint, _ data: *mut GLint) {
+    // A draw buffer's color mask: four values.
+    if pname == GL_COLOR_WRITEMASK && (c.pointee.api == api_core || c.pointee.es31) {
+        if index >= GLuint(draw_buffer_masks) { record_error(c, GL_INVALID_VALUE); return }
+        let bits = c.pointee.core_state.color_masks[Int(index)]
+        if data != nil { for k in 0..<4 { raw.offset(data, by: k).pointee = GLint((bits >> u8(k)) & 1) } }
+        return
+    }
+    var values: [f64; 4] = [0; 4]
+    let count = view_values(c, pname, index, &values)
+    if count != 0 {
+        if count > 0 && data != nil { for k in 0..<count { raw.offset(data, by: k).pointee = GLint(view_integer(pname, values[k])) } }
+        return
+    }
+    var value: i64 = 0
+    if !indexed_value(c, pname, index, &value) { return }
+    if data != nil { data.pointee = GLint(truncating: value) }
+}
+
+public unsafe func get_integer_64i_v(_ c: *mut Context, _ pname: GLenum, _ index: GLuint, _ data: *mut GLint64) {
+    // A draw buffer's color mask, as get_integeri_v answers it.
+    if pname == GL_COLOR_WRITEMASK && (c.pointee.api == api_core || c.pointee.es31) {
+        var bits: [GLint; 4] = [0; 4]
+        if index >= GLuint(draw_buffer_masks) { record_error(c, GL_INVALID_VALUE); return }
+        get_integeri_v(c, pname, index, &bits[0])
+        if data != nil { for k in 0..<4 { raw.offset(data, by: k).pointee = GLint64(bits[k]) } }
+        return
+    }
+    var values: [f64; 4] = [0; 4]
+    let count = view_values(c, pname, index, &values)
+    if count != 0 {
+        if count > 0 && data != nil { for k in 0..<count { raw.offset(data, by: k).pointee = GLint64(view_integer(pname, values[k])) } }
+        return
+    }
+    var value: i64 = 0
+    if !indexed_value(c, pname, index, &value) { return }
+    if data != nil { data.pointee = value }
+}
+
+// The binding points a context lets go of when it goes. Share lock held.
+unsafe func release_block_bindings(_ c: *mut Context) {
+    for k in 0..<uniform_binding_points {
+        if c.pointee.uniform_bindings[k].buffer != nil { release_buffer(c.pointee.uniform_bindings[k].buffer) }
+        c.pointee.uniform_bindings[k] = no_block_binding()
+    }
+    if c.pointee.uniform_buffer != nil { release_buffer(c.pointee.uniform_buffer); c.pointee.uniform_buffer = nil }
+}
+
+// A deleted buffer leaves this context's uniform bindings. Share lock held.
+unsafe func unbind_block_buffer(_ c: *mut Context, _ b: *mut GlBuffer) {
+    if c.pointee.uniform_buffer == b { c.pointee.uniform_buffer = nil; release_buffer(b) }
+    for k in 0..<uniform_binding_points {
+        if c.pointee.uniform_bindings[k].buffer == b { c.pointee.uniform_bindings[k] = no_block_binding(); release_buffer(b) }
+    }
+}

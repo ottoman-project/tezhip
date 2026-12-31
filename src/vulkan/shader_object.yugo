@@ -1,0 +1,658 @@
+import conversion.neutral
+import conversion.target
+import core
+import raw
+import vk_icd as vk
+import rumi
+
+// Shader objects (VK_EXT_shader_object), on Metal: vertex, fragment, mesh, task, tessellation, geometry and compute stages, each
+// made on its own (vkCreateShadersEXT) and bound on its own (vkCmdBindShadersEXT), every state from
+// commands. A shader keeps its stage's SPIR-V (its entry point alone, specialized) as an internal
+// module and translates it at creation as a link will (vertex stages fetching generically;
+// fragment stages applying the draw's sample mask), so the target's shader cache holds the
+// translations; a compute shader is an internal compute pipeline. Metal builds whole render pipelines,
+// so the first draw of a combination of bound shaders and pass formats (and topology class) links
+// them: it makes an internal pipeline through make_pipeline from a create info naming every state
+// dynamic (ShaderLinkInfo), kept in the device's link table until one of its shaders is destroyed.
+// The pipeline's baked blend state, samples and alpha bits then take its variants (variants.yugo).
+// Shaders made together with VK_SHADER_CREATE_LINK_STAGE_BIT_EXT are linked at creation for the
+// passes links were last made for (prelink).
+
+let kind_shader_object: u32 = 0x6b760028
+
+// The shader binary vkGetShaderBinaryDataEXT returns: its SPIR-V and options, retranslated when
+// loaded, so it outlives Rumi's versions; the UUID and version name the format.
+let shader_binary_uuid: [u8; 16] = [0x6b, 0x65, 0x6e, 0x74, 0x65, 0x32, 0x2d, 0x73, 0x68, 0x61, 0x64, 0x65, 0x72, 0x6f, 0x62, 0x31]
+let shader_binary_version: u32 = 1
+// Its header's words: magic, format version, stage, next stages, flags, the name's bytes (with its NUL)
+// and the SPIR-V's; then the name, padded to a word, and the SPIR-V.
+let shader_binary_magic: u32 = 0x4f53_4b4b
+let shader_binary_words: Int = 7
+
+// The creation flags Tezhip takes: linking (prelink), subgroup size control, no task stage, dispatch base.
+let shader_flags_taken: u32 = 0x1f
+let shader_link_stage: u32 = 1
+let shader_dispatch_base: u32 = 0x10
+
+@repr("C") struct ShaderObject {
+    var header: Header
+    // Its VkShaderStageFlagBits, the stages that may follow it, and its creation flags.
+    let stage: u32
+    let next_stage: u32
+    let flags: u32
+    // Its SPIR-V as an internal module (ShaderModule.shader its translation), and a fragment stage's
+    // translation applying the draw's sample mask, kept so the shader cache holds it.
+    let module: *mut ShaderModule
+    let variant: *mut target.ShaderHandle
+    // Its entry point's name, with its NUL.
+    let name: *mut u8
+    let name_bytes: Int
+    // An internal pipeline layout of its set layouts and push constant ranges.
+    let layout: vk.VkPipelineLayout
+    // A compute shader's internal compute pipeline.
+    let compute: vk.VkPipeline
+}
+
+// A link: the shaders it took (by slot), the pass formats (Subpass.key) and the topology it was made
+// for, and its internal pipeline.
+// A link's key: its shaders (by slot), its pass's formats (Subpass.key) and its topology (link_topology), bit 31 its clip z of [-w, w] (DrawState.clip_half), bit 30 its last provoking vertex (DrawState.provoking), bits 28-29 its rasterized stream (DrawState.raster_stream).
+struct LinkKey: core.Hashable {
+    let objects: [UInt; 7]
+    let pass: u64
+    let topology: u32
+
+    // One word into the hasher, whose cost each word dominates a lookup in small tables: the shaders'
+    // addresses, the pass's formats and the topology, folded by multiplying and rotating.
+    func hash_into(_ hasher: inout core.Hasher) {
+        var folded: UInt = UInt(self.pass) ^ (UInt(self.topology) << 59)
+        for k in 0..<7 {
+            folded = (folded ^ self.objects[k]) &* 0x9e37_79b9_7f4a_7c15
+            folded = (folded << 29) | (folded >> 35)
+        }
+        hasher.combine_uint(folded)
+    }
+
+    func equals(_ other: borrowing Self) -> Bool {
+        for k in 0..<7 { if self.objects[k] != other.objects[k] { return false } }
+        return self.pass == other.pass && self.topology == other.topology
+    }
+}
+
+func link_key(_ objects: [*mut ShaderObject; 7], _ pass: u64, _ topology: u32) -> LinkKey {
+    var words: [UInt; 7] = [0; 7]
+    for k in 0..<7 { words[k] = raw.address(raw.as_const(objects[k])) }
+    return LinkKey(objects: words, pass: pass, topology: topology)
+}
+
+// The device's links, hashed by their keys: a draw finds its link in constant time (searched in
+// order before, which cost about 0.4 ns a link at each bind of shaders: 0.93 µs a bind and draw
+// with 2,048 links, from 0.11 µs with 8).
+struct ShaderLinkTable {
+    var links: core.HashMap<LinkKey, *mut Pipeline>
+    // The subpasses new links were last made for, the latest first (distinct keys, at most
+    // recent_link_passes), which prelinking links for.
+    var recent: core.Buffer<Subpass>
+}
+
+// How many of the latest links' passes prelinking links a set for: each a Metal pipeline's build
+// at creation (some milliseconds), for passes the set may never draw in.
+let recent_link_passes: Int = 4
+
+struct ShaderLinks {
+    let table: Mutex<ShaderLinkTable>
+}
+
+// A graphics shader's slot among the bound ones (DrawState.objects): 0 vertex, 1 fragment, 2 mesh,
+// 3 task, 4 tessellation control, 5 evaluation, 6 geometry; -1 for others.
+let shader_slots: Int = 7
+func shader_slot(_ stage: u32) -> Int {
+    return if stage == vk.VK_SHADER_STAGE_VERTEX_BIT { 0 } else if stage == vk.VK_SHADER_STAGE_FRAGMENT_BIT { 1 }
+        else if stage == vk.VK_SHADER_STAGE_MESH_BIT_EXT { 2 } else if stage == vk.VK_SHADER_STAGE_TASK_BIT_EXT { 3 }
+        else if stage == vk.VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT { 4 } else if stage == vk.VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT { 5 }
+        else if stage == vk.VK_SHADER_STAGE_GEOMETRY_BIT { 6 } else { -1 }
+}
+
+// The dynamic states every link names (and the neutral bits a draw of one needs set, which binding
+// shaders marks set: Vulkan asks each to be set where it matters, and the others take the draw
+// state's defaults).
+let link_dynamic_states: [u32; 31] = [vk.VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT, vk.VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT,
+    vk.VK_DYNAMIC_STATE_LINE_WIDTH, vk.VK_DYNAMIC_STATE_DEPTH_BIAS, vk.VK_DYNAMIC_STATE_BLEND_CONSTANTS, vk.VK_DYNAMIC_STATE_DEPTH_BOUNDS,
+    vk.VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, vk.VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, vk.VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+    vk.VK_DYNAMIC_STATE_CULL_MODE, vk.VK_DYNAMIC_STATE_FRONT_FACE, vk.VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,
+    vk.VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, vk.VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, vk.VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+    vk.VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE, vk.VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, vk.VK_DYNAMIC_STATE_STENCIL_OP,
+    vk.VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE, vk.VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, vk.VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE,
+    vk.VK_DYNAMIC_STATE_VERTEX_INPUT_EXT, vk.VK_DYNAMIC_STATE_POLYGON_MODE_EXT, vk.VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT,
+    vk.VK_DYNAMIC_STATE_SAMPLE_MASK_EXT, vk.VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT, vk.VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT,
+    vk.VK_DYNAMIC_STATE_ALPHA_TO_ONE_ENABLE_EXT, vk.VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT, vk.VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT,
+    vk.VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT]
+let link_rare_states: u32 = neutral.dynamic_depth_bias | neutral.dynamic_blend_constants | neutral.dynamic_stencil_reference |
+    neutral.dynamic_stencil_compare_mask | neutral.dynamic_stencil_write_mask | neutral.dynamic_raster | neutral.dynamic_depth_stencil |
+    neutral.dynamic_vertex_input | neutral.dynamic_variant | neutral.dynamic_sample_mask
+
+// A link's create info: the bound shaders' stages, and every state dynamic.
+struct ShaderLinkInfo {
+    var info: vk.VkGraphicsPipelineCreateInfo
+    var stages: [vk.VkPipelineShaderStageCreateInfo; 5]
+    var assembly: vk.VkPipelineInputAssemblyStateCreateInfo
+    var tessellation: vk.VkPipelineTessellationStateCreateInfo
+    var viewport: vk.VkPipelineViewportStateCreateInfo
+    var clip: vk.VkPipelineViewportDepthClipControlCreateInfoEXT
+    var raster: vk.VkPipelineRasterizationStateCreateInfo
+    var provoking: vk.VkPipelineRasterizationProvokingVertexStateCreateInfoEXT
+    var stream: vk.VkPipelineRasterizationStateStreamCreateInfoEXT
+    var multisample: vk.VkPipelineMultisampleStateCreateInfo
+    var depth: vk.VkPipelineDepthStencilStateCreateInfo
+    var attachments: [vk.VkPipelineColorBlendAttachmentState; 8]
+    var blend: vk.VkPipelineColorBlendStateCreateInfo
+    var dynamic_states: [u32; 34]
+    var dynamic_state: vk.VkPipelineDynamicStateCreateInfo
+}
+
+// A topology standing for its class in a link (the draw's own is set by command): lists for strips.
+func link_topology(_ topology: u32) -> u32 {
+    let kind = topology_class(topology)
+    return if kind == 0 { vk.VK_PRIMITIVE_TOPOLOGY_POINT_LIST } else if kind == 1 { vk.VK_PRIMITIVE_TOPOLOGY_LINE_LIST }
+        else if kind == 2 { vk.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST } else { topology }
+}
+
+unsafe func drop_shader_object(_ device: *mut DeviceState, _ object: *mut ShaderObject) {
+    forget_links(device, object)
+    let module = object.pointee.module
+    let variant = object.pointee.variant
+    let name = object.pointee.name
+    let name_bytes = object.pointee.name_bytes
+    let layout = live<PipelineLayout, vk.VkPipelineLayout_T>(object.pointee.layout, kind_pipeline_layout)
+    let compute = live<Pipeline, vk.VkPipeline_T>(object.pointee.compute, kind_pipeline)
+    remove(device, object)
+    if module != nil { drop_shader(device, module) }
+    if variant != nil { target.drop_box(variant) }
+    free_array(name, name_bytes)
+    if layout != nil { remove(device, layout) }
+    if compute != nil { drop_pipeline(device, compute) }
+}
+
+// Drops the links of `object` (their pipelines retired as destroyed pipelines are).
+unsafe func forget_links(_ device: *mut DeviceState, _ object: *mut ShaderObject) {
+    let links = device.pointee.shader_links
+    if links == nil { return }
+    var dropped = core.buffer<*mut Pipeline>(capacity: 0)
+    take_links(links, object, &dropped)
+    for pipeline in dropped.span() { drop_pipeline(device, pipeline) }
+}
+
+// Takes the links naming `object` out of the table (under its lock), their pipelines into `dropped`.
+unsafe func take_links(_ links: *mut ShaderLinks, _ object: *mut ShaderObject, _ dropped: inout core.Buffer<*mut Pipeline>) {
+    let table = core.lock_mutex(links.pointee.table)
+    let address = raw.address(raw.as_const(object))
+    var named = core.buffer<LinkKey>(capacity: 0)
+    var cursor = table.pointee.links.make_cursor()
+    while let entry = table.pointee.links.next(&cursor) {
+        var names = false
+        for k in 0..<7 { if entry.pointee.0.objects[k] == address { names = true } }
+        if names { named.append(entry.pointee.0) }
+    }
+    for key in named.span() {
+        if let removed = table.pointee.links.remove(key) { dropped.append(removed.1) }
+    }
+}
+
+// The link of these shaders for this pass and topology in the table, else nil.
+unsafe func find_link(_ links: *mut ShaderLinks, _ objects: [*mut ShaderObject; 7], _ pass: u64, _ topology: u32) -> *mut Pipeline {
+    let table = core.lock_mutex(links.pointee.table)
+    let key = link_key(objects, pass, topology)
+    if let found = table.pointee.links.get(key) { return found.pointee }
+    return nil
+}
+
+// Adds a link to the table and returns the table's: `pipeline`, or one another thread added for the
+// same key first (the caller then drops its own); nil when memory runs out.
+unsafe func add_link(_ links: *mut ShaderLinks, _ objects: [*mut ShaderObject; 7], _ pass: u64, _ topology: u32,
+    _ pipeline: *mut Pipeline) -> *mut Pipeline {
+    let table = core.lock_mutex(links.pointee.table)
+    let key = link_key(objects, pass, topology)
+    if let found = table.pointee.links.get(key) { return found.pointee }
+    if case .err(_) = table.pointee.links.try_insert(key, pipeline) { return nil }
+    return pipeline
+}
+
+// Notes `sub` as the latest pass a link was made for (ShaderLinkTable.recent); false when memory runs out.
+unsafe func note_link_pass(_ links: *mut ShaderLinks, _ sub: Subpass) -> Bool {
+    let table = core.lock_mutex(links.pointee.table)
+    var kept = core.buffer<Subpass>(capacity: recent_link_passes)
+    if case .err(_) = kept.try_append(sub) { return false }
+    for earlier in table.pointee.recent.span() {
+        if kept.count() >= recent_link_passes { break }
+        if earlier.key != sub.key { kept.append(earlier) }
+    }
+    let _ = core.replace(&table.pointee.recent, consume kept)
+    return true
+}
+
+// The passes prelinking links for, copied out of the table.
+unsafe func recent_link_passes_of(_ links: *mut ShaderLinks) -> core.Buffer<Subpass> {
+    let table = core.lock_mutex(links.pointee.table)
+    var copied = core.buffer<Subpass>(capacity: recent_link_passes)
+    for sub in table.pointee.recent.span() { copied.append(sub) }
+    return consume copied
+}
+
+// Shaders made together with VK_SHADER_CREATE_LINK_STAGE_BIT_EXT: their link for each pass links were last made for
+// (ShaderLinkTable.recent: Metal's pipelines
+// need the attachments' formats, which shaders lack), with triangles (patches where they
+// tessellate), so a set made at load finds its link at its first draw in such a pass, its own state
+// drawing the link's own native pipeline (variants.yugo). Other passes and topologies link at the
+// draw. A set of no vertex (or mesh) stage, or of shaders a link refuses, makes none.
+@cold
+@inline(.never)
+unsafe func prelink(_ device: *mut DeviceState, _ count: u32, _ infos: *vk.VkShaderCreateInfoEXT, _ output: *mut vk.VkShaderEXT) {
+    var objects: [*mut ShaderObject; 7] = [nil; 7]
+    for k in 0..<Int(count) {
+        let info = raw.offset_const(infos, by: k).pointee
+        let slot = shader_slot(info.stage)
+        if info.flags & vk.VK_SHADER_CREATE_LINK_STAGE_BIT_EXT == 0 || slot < 0 { continue }
+        objects[slot] = live<ShaderObject, vk.VkShaderEXT_T>(raw.offset(output, by: k).pointee, kind_shader_object)
+    }
+    let meshed = objects[2] != nil
+    let tessellated = objects[4] != nil
+    if (objects[0] != nil) == meshed || (objects[3] != nil && !meshed) || tessellated != (objects[5] != nil) ||
+        (meshed && (tessellated || objects[6] != nil)) { return }
+    let topology = if tessellated { vk.VK_PRIMITIVE_TOPOLOGY_PATCH_LIST } else { vk.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST }
+    let links = shader_links(device)
+    if links == nil { return }
+    let passes = recent_link_passes_of(links)
+    for sub in passes.span() {
+        if find_link(links, objects, sub.key, topology) != nil { continue }
+        var pass = sub
+        let pipeline = make_link(device, objects, topology, raw.as_const(&pass))
+        if pipeline == nil { continue }
+        if add_link(links, objects, sub.key, topology, pipeline) != pipeline { drop_pipeline(device, pipeline) }
+    }
+}
+
+// A little-endian word of `bytes` at byte `at`.
+unsafe func binary_word(_ bytes: *u8, _ at: Int) -> u32 {
+    var word: u32 = 0
+    for i in 0..<4 { word |= u32(raw.offset_const(bytes, by: at + i).pointee) << u32(8 * i) }
+    return word
+}
+
+// The device's link table, made on first use; nil when memory runs out.
+unsafe func shader_links(_ device: *mut DeviceState) -> *mut ShaderLinks {
+    if device.pointee.shader_links != nil { return device.pointee.shader_links }
+    guard let map = core.try_hash_map<LinkKey, *mut Pipeline>(capacity: 8, allocator: core.system_allocator()) else { return nil }
+    let table = ShaderLinkTable(links: consume map, recent: core.buffer<Subpass>(capacity: recent_link_passes))
+    guard case .ok(let locked) = core.try_mutex(consume table, allocator: core.system_allocator()) else { return nil }
+    device.pointee.shader_links = boxed(ShaderLinks(table: consume locked))
+    return device.pointee.shader_links
+}
+
+// The table itself, at the device's end (its shaders, and so its links, gone first).
+unsafe func free_shader_links(_ device: *mut DeviceState) {
+    if device.pointee.shader_links != nil { target.drop_box(device.pointee.shader_links) }
+    device.pointee.shader_links = nil
+}
+
+// vkCreateShadersEXT. A binary of another format is VK_INCOMPATIBLE_SHADER_BINARY_EXT (its shader
+// nil, the others made); any other failure destroys the shaders made and returns nil for all.
+unsafe func create_shaders(_ handle: vk.VkDevice, _ count: u32, _ infos: *vk.VkShaderCreateInfoEXT, _ callbacks: *vk.VkAllocationCallbacks,
+    _ output: *mut vk.VkShaderEXT) -> i32 {
+    let device = device_state(handle)
+    for k in 0..<Int(count) { raw.offset(output, by: k).pointee = nil }
+    if device == nil || !device.pointee.shader_object { return refused }
+    var result = vk.VK_SUCCESS
+    for k in 0..<Int(count) {
+        let status = create_shader_object(handle, device, raw.offset_const(infos, by: k), raw.offset(output, by: k))
+        if status == vk.VK_INCOMPATIBLE_SHADER_BINARY_EXT { result = status; continue }
+        if status != vk.VK_SUCCESS {
+            for j in 0..<Int(count) {
+                let made = live<ShaderObject, vk.VkShaderEXT_T>(raw.offset(output, by: j).pointee, kind_shader_object)
+                if made != nil { drop_shader_object(device, made) }
+                raw.offset(output, by: j).pointee = nil
+            }
+            return status
+        }
+    }
+    prelink(device, count, infos, output)
+    return result
+}
+
+unsafe func create_shader_object(_ handle: vk.VkDevice, _ device: *mut DeviceState, _ input: *vk.VkShaderCreateInfoEXT, _ output: *mut vk.VkShaderEXT) -> i32 {
+    let info = input.pointee
+    let slot = shader_slot(info.stage)
+    let mesh = info.stage == vk.VK_SHADER_STAGE_MESH_BIT_EXT || info.stage == vk.VK_SHADER_STAGE_TASK_BIT_EXT
+    let tessellation = info.stage == vk.VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT || info.stage == vk.VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT
+    if info.flags & ~shader_flags_taken != 0 || (slot < 0 && info.stage != vk.VK_SHADER_STAGE_COMPUTE_BIT) ||
+        (mesh && device.pointee.mesh == 0) || (tessellation && !device.pointee.tessellation) ||
+        (info.stage == vk.VK_SHADER_STAGE_GEOMETRY_BIT && !device.pointee.geometry) || info.pCode == nil || info.codeSize == 0 { return unsupported }
+    // The SPIR-V: given (its entry point taken and specialized), or a binary's (already so).
+    var name_given = info.pName
+    var flags = info.flags
+    var next_stage = info.nextStage
+    var kept: core.Buffer<u8> = core.buffer<u8>(capacity: 0)
+    var binary_name = core.buffer<u8>(capacity: 0)
+    if info.codeType == vk.VK_SHADER_CODE_TYPE_BINARY_EXT {
+        let bytes = raw.cast_const<Void, u8>(info.pCode)
+        let length = Int(info.codeSize)
+        if length < 4 * shader_binary_words { return vk.VK_INCOMPATIBLE_SHADER_BINARY_EXT }
+        let name_bytes = Int(binary_word(bytes, 20))
+        let spirv_bytes = Int(binary_word(bytes, 24))
+        if binary_word(bytes, 0) != shader_binary_magic || binary_word(bytes, 4) != shader_binary_version || binary_word(bytes, 8) != info.stage ||
+            name_bytes < 1 || name_bytes > 4096 || spirv_bytes < 20 || spirv_bytes > length { return vk.VK_INCOMPATIBLE_SHADER_BINARY_EXT }
+        let padded = (name_bytes + 3) / 4 * 4
+        if 4 * shader_binary_words + padded + spirv_bytes != length { return vk.VK_INCOMPATIBLE_SHADER_BINARY_EXT }
+        next_stage = binary_word(bytes, 12)
+        flags = binary_word(bytes, 16) | (info.flags & shader_link_stage)
+        for i in 0..<name_bytes { binary_name.append(raw.offset_const(bytes, by: 4 * shader_binary_words + i).pointee) }
+        if binary_name.span()[name_bytes - 1] != 0 { return vk.VK_INCOMPATIBLE_SHADER_BINARY_EXT }
+        name_given = raw.cast_const<u8, i8>(&binary_name.span()[0])
+        for i in 0..<spirv_bytes { kept.append(raw.offset_const(bytes, by: 4 * shader_binary_words + padded + i).pointee) }
+    } else if info.codeType == vk.VK_SHADER_CODE_TYPE_SPIRV_EXT {
+        if info.codeSize % 4 != 0 || info.pName == nil { return unsupported }
+        var stage_info = raw.assume_init(raw.zeroed<vk.VkPipelineShaderStageCreateInfo>())
+        stage_info.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
+        stage_info.stage = info.stage
+        stage_info.pName = info.pName
+        stage_info.pSpecializationInfo = info.pSpecializationInfo
+        guard let selected = library_stage_code(raw.cast_const<Void, u8>(info.pCode), Int(info.codeSize), stage_info) else { return unsupported }
+        let _ = core.replace(&kept, consume selected)
+    } else {
+        return unsupported
+    }
+    if name_given == nil { return unsupported }
+    // The name, with its NUL.
+    var name_bytes = 1
+    while raw.offset_const(name_given, by: name_bytes - 1).pointee != 0 {
+        name_bytes += 1
+        if name_bytes > 4096 { return unsupported }
+    }
+    let name = array<u8>(name_bytes)
+    if name == nil { return out_of_host_memory }
+    raw.copy_bytes(name, from: raw.cast_const<i8, u8>(name_given), count: name_bytes)
+    // Its layout, internal.
+    var layout_info = raw.assume_init(raw.zeroed<vk.VkPipelineLayoutCreateInfo>())
+    layout_info.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
+    layout_info.setLayoutCount = info.setLayoutCount
+    layout_info.pSetLayouts = info.pSetLayouts
+    layout_info.pushConstantRangeCount = info.pushConstantRangeCount
+    layout_info.pPushConstantRanges = info.pPushConstantRanges
+    var layout_handle: vk.VkPipelineLayout = nil
+    let laid = create_pipeline_layout(handle, raw.as_const(&layout_info), nil, &layout_handle)
+    let layout = live<PipelineLayout, vk.VkPipelineLayout_T>(layout_handle, kind_pipeline_layout)
+    if laid != vk.VK_SUCCESS || layout == nil {
+        free_array(name, name_bytes)
+        return if laid != vk.VK_SUCCESS { laid } else { refused }
+    }
+    // Its translations, as a link (or, for compute, its pipeline) takes them.
+    let bytes = kept.span()
+    var stage_info = raw.assume_init(raw.zeroed<vk.VkPipelineShaderStageCreateInfo>())
+    stage_info.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
+    stage_info.stage = info.stage
+    stage_info.pName = raw.cast_const<u8, i8>(raw.as_const(name))
+    var shader: *mut target.ShaderHandle = nil
+    var variant: *mut target.ShaderHandle = nil
+    if info.stage == vk.VK_SHADER_STAGE_VERTEX_BIT {
+        var generic = [rumi.SpirvFetch(binding: 0, offset: 0, format: rumi.generic_fetch, stride: 0, step: 0); 16]
+        let _ = pipeline_stage_from(device, raw.as_const(&stage_info), &bytes[0], bytes.count, nil, 1, layout, &shader, raw.as_const(&generic[0]), 0, 0, 0, 0)
+    } else if info.stage == vk.VK_SHADER_STAGE_FRAGMENT_BIT {
+        let _ = pipeline_stage_from(device, raw.as_const(&stage_info), &bytes[0], bytes.count, nil, 2, layout, &shader, nil, 0, 0, 0, 0)
+        let _ = pipeline_stage_from(device, raw.as_const(&stage_info), &bytes[0], bytes.count, nil, 2, layout, &variant, nil, 0, 0, 0, u32(1) << 29)
+    } else if info.stage == vk.VK_SHADER_STAGE_MESH_BIT_EXT {
+        let _ = pipeline_stage_from(device, raw.as_const(&stage_info), &bytes[0], bytes.count, nil, rumi.spirv_mesh_shader, layout, &shader, nil, 0, 0, 0, 0)
+    } else if info.stage == vk.VK_SHADER_STAGE_TASK_BIT_EXT {
+        let _ = pipeline_stage_from(device, raw.as_const(&stage_info), &bytes[0], bytes.count, nil, rumi.spirv_task_shader, layout, &shader, nil, 0, 0, 0, 0)
+    }
+    let module = library_module(device, &bytes[0], bytes.count, shader)
+    if module == nil {
+        if variant != nil { target.drop_box(variant) }
+        free_array(name, name_bytes)
+        remove(device, layout)
+        return out_of_host_memory
+    }
+    // A compute shader's pipeline.
+    var compute: vk.VkPipeline = nil
+    if info.stage == vk.VK_SHADER_STAGE_COMPUTE_BIT {
+        var compute_info = raw.assume_init(raw.zeroed<vk.VkComputePipelineCreateInfo>())
+        compute_info.sType = vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO
+        compute_info.flags = if flags & shader_dispatch_base != 0 { dispatch_base_flag } else { 0 }
+        compute_info.stage = stage_info
+        compute_info.stage.module_c = raw.cast<ShaderModule, vk.VkShaderModule_T>(module)
+        compute_info.layout = layout_handle
+        let status = make_compute_pipeline(device, raw.as_const(&compute_info), &compute)
+        if status != vk.VK_SUCCESS {
+            drop_shader(device, module)
+            free_array(name, name_bytes)
+            remove(device, layout)
+            return status
+        }
+    }
+    let object = place(device, ShaderObject(header: Header(kind: kind_shader_object, generation: 0), stage: info.stage, next_stage: next_stage,
+        flags: flags, module: module, variant: variant, name: name, name_bytes: name_bytes, layout: layout_handle, compute: compute))
+    if object == nil {
+        drop_shader(device, module)
+        if variant != nil { target.drop_box(variant) }
+        free_array(name, name_bytes)
+        remove(device, layout)
+        let made = live<Pipeline, vk.VkPipeline_T>(compute, kind_pipeline)
+        if made != nil { drop_pipeline(device, made) }
+        return out_of_host_memory
+    }
+    output.pointee = raw.cast<ShaderObject, vk.VkShaderEXT_T>(object)
+    return vk.VK_SUCCESS
+}
+
+unsafe func destroy_shader_object(_ handle: vk.VkDevice, _ value: vk.VkShaderEXT, _ callbacks: *vk.VkAllocationCallbacks) {
+    let device = device_state(handle)
+    let object = live<ShaderObject, vk.VkShaderEXT_T>(value, kind_shader_object)
+    if device != nil && object != nil { drop_shader_object(device, object) }
+}
+
+// vkGetShaderBinaryDataEXT: the binary's size, or the binary where `data` takes it all (else
+// VK_INCOMPLETE, nothing written and the size 0, as Vulkan says).
+unsafe func shader_binary(_ handle: vk.VkDevice, _ value: vk.VkShaderEXT, _ size: *mut u64, _ data: *mut Void) -> i32 {
+    let object = live<ShaderObject, vk.VkShaderEXT_T>(value, kind_shader_object)
+    if object == nil || size == nil { return refused }
+    let module = object.pointee.module
+    let padded = (object.pointee.name_bytes + 3) / 4 * 4
+    let total = 4 * shader_binary_words + padded + module.pointee.length
+    if data == nil {
+        size.pointee = u64(total)
+        return vk.VK_SUCCESS
+    }
+    if size.pointee < u64(total) {
+        size.pointee = 0
+        return vk.VK_INCOMPLETE
+    }
+    let out = raw.cast<Void, u8>(data)
+    var header: [u32; 7] = [shader_binary_magic, shader_binary_version, object.pointee.stage, object.pointee.next_stage,
+        object.pointee.flags & ~shader_link_stage, u32(object.pointee.name_bytes), u32(module.pointee.length)]
+    raw.copy_bytes(out, from: raw.cast_const<u32, u8>(raw.as_const(&header[0])), count: 4 * shader_binary_words)
+    raw.copy_bytes(raw.offset(out, by: 4 * shader_binary_words), from: raw.as_const(object.pointee.name), count: object.pointee.name_bytes)
+    for i in object.pointee.name_bytes..<padded { raw.offset(out, by: 4 * shader_binary_words + i).pointee = 0 }
+    raw.copy_bytes(raw.offset(out, by: 4 * shader_binary_words + padded), from: raw.as_const(module.pointee.code), count: module.pointee.length)
+    size.pointee = u64(total)
+    return vk.VK_SUCCESS
+}
+
+// vkCmdBindShadersEXT: a compute shader binds its pipeline; graphics shaders take their slots, and the
+// next draw links them (the bound pipeline gone). Binding them marks every state a link reads set.
+unsafe func cmd_bind_shaders(_ handle: vk.VkCommandBuffer, _ count: u32, _ stages: *u32, _ shaders: *vk.VkShaderEXT) {
+    let r = recorder(handle)
+    if r == nil { return }
+    for k in 0..<Int(count) {
+        let stage = raw.offset_const(stages, by: k).pointee
+        var value: vk.VkShaderEXT = nil
+        if shaders != nil { value = raw.offset_const(shaders, by: k).pointee }
+        let object = live<ShaderObject, vk.VkShaderEXT_T>(value, kind_shader_object)
+        if value != nil && (object == nil || object.pointee.stage != stage) { r.pointee.refuse(refused); return }
+        if stage == vk.VK_SHADER_STAGE_COMPUTE_BIT {
+            if object == nil { continue }
+            r.pointee.note(header(object))
+            bind_other_pipeline(r, vk.VK_PIPELINE_BIND_POINT_COMPUTE, live<Pipeline, vk.VkPipeline_T>(object.pointee.compute, kind_pipeline))
+            continue
+        }
+        let slot = shader_slot(stage)
+        if slot < 0 {
+            if object != nil { r.pointee.refuse(unsupported); return }
+            continue
+        }
+        if object != nil { r.pointee.note(header(object)) }
+        // A slot's object counts while its bit is set (a pipeline's bind clears them all, leaving the
+        // slots). Binding any disturbs a pipeline the app bound; a changed object, the link.
+        let draw = &r.pointee.draw
+        let bit = u32(1) << u32(slot)
+        let bound = draw.pointee.objects_bound
+        let previous = if bound & bit != 0 { draw.pointee.objects[slot] } else { nil }
+        draw.pointee.objects[slot] = object
+        if object != nil { draw.pointee.objects_bound = bound | bit } else { draw.pointee.objects_bound = bound & ~bit }
+        if bound == 0 || previous != object {
+            draw.pointee.pipeline = nil
+            draw.pointee.dirty |= pipeline_dirty
+        }
+        draw.pointee.rare_set |= link_rare_states
+    }
+}
+
+// The draw's link of its bound shaders (DrawState.objects) for its pass and topology class: found in
+// the device's table, else made; bound as a pipeline is (cmd_bind_pipeline). False refuses the draw.
+@cold
+@inline(.never)
+unsafe func link_shaders(_ r: *mut Recorder) -> Bool {
+    let device = r.pointee.device
+    let draw = &r.pointee.draw
+    // The objects bound (DrawState.objects_bound's slots).
+    var objects = draw.pointee.objects
+    for k in 0..<shader_slots { if draw.pointee.objects_bound & (u32(1) << u32(k)) == 0 { objects[k] = nil } }
+    // A vertex stage (tessellated by a control and an evaluation stage together, and a geometry stage
+    // after, each optional) or a mesh one (a task stage before it optional), and the draw's topology.
+    let meshed = objects[2] != nil
+    let tessellated = objects[4] != nil || objects[5] != nil
+    if (objects[0] != nil) == meshed || (objects[3] != nil && !meshed) || (!meshed && draw.pointee.rare_set & neutral.dynamic_topology == 0) ||
+        (tessellated && (objects[4] == nil || objects[5] == nil || meshed)) || (objects[6] != nil && meshed) { return false }
+    let topology = if meshed { vk.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST } else { link_topology(draw.pointee.raster[2]) }
+    if tessellated != (topology == vk.VK_PRIMITIVE_TOPOLOGY_PATCH_LIST) { return false }
+    let pass = r.pointee.link_subpass.key
+    let links = shader_links(device)
+    if links == nil { return false }
+    // The key's topology word carries the clip z of [-w, w] in bit 31 (DrawState.clip_half), the last provoking vertex
+    // in bit 30 (DrawState.provoking) and the rasterized stream in bits 28-29 (DrawState.raster_stream).
+    let keyed = topology | (draw.pointee.clip_half << 31) | (draw.pointee.provoking << 30) | ((draw.pointee.raster_stream & 3) << 28)
+    var pipeline = find_link(links, objects, pass, keyed)
+    if pipeline == nil {
+        let made = make_link(device, objects, topology, raw.as_const(&r.pointee.link_subpass), clip_half: draw.pointee.clip_half != 0,
+            provoking_last: draw.pointee.provoking != 0, raster_stream: draw.pointee.raster_stream)
+        if made == nil { return false }
+        pipeline = add_link(links, objects, pass, keyed, made)
+        if pipeline != made { drop_pipeline(device, made) }
+        if pipeline == nil { return false }
+        let _ = note_link_pass(links, r.pointee.link_subpass)
+    }
+    // Bound as cmd_bind_pipeline binds a pipeline whose viewports and scissors commands set.
+    draw.pointee.pipeline = pipeline
+    draw.pointee.pipeline_sets = pipeline.pointee.sets
+    draw.pointee.dirty |= pipeline_dirty | rare_dirty
+    draw.pointee.set_dirty |= pipeline.pointee.sets & draw.pointee.set_bound
+    if pipeline.pointee.views != draw.pointee.views || pipeline.pointee.more != nil { bind_views(r, pipeline) }
+    return true
+}
+
+// A link's pipeline: make_pipeline of the shaders' stages with every state dynamic, for `pass`.
+unsafe func make_link(_ device: *mut DeviceState, _ objects: [*mut ShaderObject; 7], _ topology: u32, _ pass: *Subpass,
+    clip_half: Bool = false, provoking_last: Bool = false, raster_stream: u32 = 0) -> *mut Pipeline {
+    let first = if objects[0] != nil { objects[0] } else { objects[2] }
+    let layout = live<PipelineLayout, vk.VkPipelineLayout_T>(first.pointee.layout, kind_pipeline_layout)
+    if layout == nil { return nil }
+    let made = boxed(ShaderLinkInfo(info: raw.assume_init(raw.zeroed<vk.VkGraphicsPipelineCreateInfo>()),
+        stages: raw.assume_init(raw.zeroed<[vk.VkPipelineShaderStageCreateInfo; 5]>()),
+        assembly: raw.assume_init(raw.zeroed<vk.VkPipelineInputAssemblyStateCreateInfo>()),
+        tessellation: raw.assume_init(raw.zeroed<vk.VkPipelineTessellationStateCreateInfo>()),
+        viewport: raw.assume_init(raw.zeroed<vk.VkPipelineViewportStateCreateInfo>()),
+        clip: raw.assume_init(raw.zeroed<vk.VkPipelineViewportDepthClipControlCreateInfoEXT>()), raster: default_raster(),
+        provoking: raw.assume_init(raw.zeroed<vk.VkPipelineRasterizationProvokingVertexStateCreateInfoEXT>()),
+        stream: raw.assume_init(raw.zeroed<vk.VkPipelineRasterizationStateStreamCreateInfoEXT>()),
+        multisample: default_multisample(), depth: raw.assume_init(raw.zeroed<vk.VkPipelineDepthStencilStateCreateInfo>()),
+        attachments: raw.assume_init(raw.zeroed<[vk.VkPipelineColorBlendAttachmentState; 8]>()),
+        blend: raw.assume_init(raw.zeroed<vk.VkPipelineColorBlendStateCreateInfo>()), dynamic_states: [0; 34],
+        dynamic_state: raw.assume_init(raw.zeroed<vk.VkPipelineDynamicStateCreateInfo>())))
+    if made == nil { return nil }
+    let m = made
+    var count: u32 = 0
+    // Mesh, task, vertex, tessellation control and evaluation, geometry, fragment.
+    let order: [Int; 7] = [2, 3, 0, 4, 5, 6, 1]
+    for k in 0..<7 {
+        let object = objects[order[k]]
+        if object == nil { continue }
+        var stage = raw.assume_init(raw.zeroed<vk.VkPipelineShaderStageCreateInfo>())
+        stage.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
+        stage.stage = object.pointee.stage
+        stage.module_c = raw.cast<ShaderModule, vk.VkShaderModule_T>(object.pointee.module)
+        stage.pName = raw.cast_const<u8, i8>(raw.as_const(object.pointee.name))
+        m.pointee.stages[Int(count)] = stage
+        count += 1
+    }
+    m.pointee.assembly.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO
+    m.pointee.assembly.topology = topology
+    m.pointee.viewport.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO
+    if provoking_last {
+        m.pointee.provoking.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT
+        m.pointee.provoking.provokingVertexMode = vk.VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT
+        m.pointee.raster.pNext = raw.cast_const<vk.VkPipelineRasterizationProvokingVertexStateCreateInfoEXT, Void>(raw.as_const(&m.pointee.provoking))
+    }
+    if raster_stream != 0 {
+        m.pointee.stream.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT
+        m.pointee.stream.rasterizationStream = raster_stream
+        m.pointee.stream.pNext = m.pointee.raster.pNext
+        m.pointee.raster.pNext = raw.cast_const<vk.VkPipelineRasterizationStateStreamCreateInfoEXT, Void>(raw.as_const(&m.pointee.stream))
+    }
+    if clip_half {
+        m.pointee.clip.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT
+        m.pointee.clip.negativeOneToOne = 1
+        m.pointee.viewport.pNext = raw.cast_const<vk.VkPipelineViewportDepthClipControlCreateInfoEXT, Void>(raw.as_const(&m.pointee.clip))
+    }
+    m.pointee.multisample.rasterizationSamples = pass.pointee.samples
+    m.pointee.depth.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO
+    for k in 0..<8 { m.pointee.attachments[k].colorWriteMask = 15 }
+    m.pointee.blend.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO
+    m.pointee.blend.attachmentCount = pass.pointee.color_count
+    m.pointee.blend.pAttachments = raw.as_const(&m.pointee.attachments[0])
+    // A mesh pipeline names no vertex input, topology or primitive restart (Vulkan has it take none).
+    // Without a fragment shader, the sample mask applies in an empty one (make_pipeline's mask stage).
+    let meshed = objects[2] != nil
+    var states = 0
+    for state in link_dynamic_states {
+        if meshed && (state == vk.VK_DYNAMIC_STATE_VERTEX_INPUT_EXT || state == vk.VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY ||
+            state == vk.VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE) { continue }
+        m.pointee.dynamic_states[states] = state
+        states += 1
+    }
+    if device.pointee.color_write_enable { m.pointee.dynamic_states[states] = vk.VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT; states += 1 }
+    // Tessellation: the patch size (the control kernel reads the draw's) and the domain origin from commands.
+    let tessellated = objects[4] != nil
+    if tessellated {
+        m.pointee.dynamic_states[states] = vk.VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT
+        m.pointee.dynamic_states[states + 1] = vk.VK_DYNAMIC_STATE_TESSELLATION_DOMAIN_ORIGIN_EXT
+        states += 2
+        m.pointee.tessellation.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO
+        m.pointee.tessellation.patchControlPoints = 3
+    }
+    m.pointee.dynamic_state.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO
+    m.pointee.dynamic_state.dynamicStateCount = u32(states)
+    m.pointee.dynamic_state.pDynamicStates = raw.as_const(&m.pointee.dynamic_states[0])
+    m.pointee.info.sType = vk.VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO
+    m.pointee.info.stageCount = count
+    m.pointee.info.pStages = raw.as_const(&m.pointee.stages[0])
+    if !meshed { m.pointee.info.pInputAssemblyState = raw.as_const(&m.pointee.assembly) }
+    if tessellated { m.pointee.info.pTessellationState = raw.as_const(&m.pointee.tessellation) }
+    m.pointee.info.pViewportState = raw.as_const(&m.pointee.viewport)
+    m.pointee.info.pRasterizationState = raw.as_const(&m.pointee.raster)
+    m.pointee.info.pMultisampleState = raw.as_const(&m.pointee.multisample)
+    m.pointee.info.pDepthStencilState = raw.as_const(&m.pointee.depth)
+    m.pointee.info.pColorBlendState = raw.as_const(&m.pointee.blend)
+    m.pointee.info.pDynamicState = raw.as_const(&m.pointee.dynamic_state)
+    m.pointee.info.layout = first.pointee.layout
+    var handle: vk.VkPipeline = nil
+    let status = make_pipeline(device, raw.as_const(&m.pointee.info), &handle, pass, layout)
+    target.drop_box(made)
+    if status != vk.VK_SUCCESS { return nil }
+    return live<Pipeline, vk.VkPipeline_T>(handle, kind_pipeline)
+}

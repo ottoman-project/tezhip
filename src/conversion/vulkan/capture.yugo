@@ -1,0 +1,169 @@
+import raw
+import recording
+import vk
+
+// Stream output (transform_feedback packets) through VK_EXT_transform_feedback, for devices that enabled it
+// (Device.streams). A session's packets lie within one pass: each target bound, begin, each target's counter loaded, the
+// draws, each counter stored, and end. Vulkan begins transform feedback with a capturing pipeline bound, so the session's
+// first such draw begins it, and no pipeline is bound until it ends. A counter written in a pass cannot be read in the
+// same pass (a barrier from the transform feedback stage to the indirect one cannot be in a render pass), so frontends end
+// the pass to change pipelines. Queries begin and end outside passes, counting those between.
+
+let capture_none: u32 = 0
+// Begun by its packet, waiting for a draw with a capturing pipeline.
+let capture_waits: u32 = 1
+let capture_active: u32 = 2
+
+struct HostCapture {
+    var phase: u32
+    // The slots up to the last with a target: the counters its begin and end name.
+    var count: u32
+    // Each slot's target; one without a target holds the next's, since Vulkan wants the slots before the last bound too (the
+    // session's pipelines do not name it).
+    var targets: [vk.VkBuffer; 4]
+    var target_offsets: [UInt; 4]
+    var target_sizes: [UInt; 4]
+    // Each target's counter to load (nil starts at its first byte) and to store.
+    var loads: [vk.VkBuffer; 4]
+    var load_offsets: [UInt; 4]
+    var stores: [vk.VkBuffer; 4]
+    var store_offsets: [UInt; 4]
+}
+
+func no_capture() -> HostCapture {
+    return HostCapture(phase: capture_none, count: 0, targets: [nil; 4], target_offsets: [0; 4], target_sizes: [0; 4], loads: [nil; 4], load_offsets: [0; 4], stores: [nil; 4], store_offsets: [0; 4])
+}
+
+// Whether a pass's packets open a session.
+@inline(.never)
+func opens_capture(_ packets: ReadSpan<recording.Packet>) -> Bool {
+    for packet in packets {
+        if packet.op == recording.Opcode.transform_feedback.raw_value() && packet.values[0] == recording.transform_feedback_begin { return true }
+    }
+    return false
+}
+
+// The accesses stream output makes to its targets and counters, at the transform feedback stage but for the counters'
+// reads (the indirect stage's).
+let capture_accesses: u32 = vk.VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | vk.VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT |
+    vk.VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT
+
+// Every stage at which other work reads or writes buffers.
+unsafe func buffer_stages(_ encoder: borrowing Encoder) -> u32 {
+    return draw_read_stages | encoder.device.pointee.more_stages | vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.VK_PIPELINE_STAGE_TRANSFER_BIT
+}
+
+// Before a capturing pass: the work before it that reads its targets, or wrote them or their counters.
+@inline(.never)
+unsafe func before_capture(_ encoder: borrowing Encoder) {
+    barrier(encoder.fns, encoder.command, buffer_stages(encoder) | vk.VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT,
+        vk.VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT | vk.VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+        vk.VK_ACCESS_TRANSFER_WRITE_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT | capture_accesses, capture_accesses)
+}
+
+// After it: whatever reads or writes them next.
+@inline(.never)
+unsafe func after_capture(_ encoder: borrowing Encoder) {
+    barrier(encoder.fns, encoder.command, vk.VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT, buffer_stages(encoder),
+        vk.VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | vk.VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT,
+        vk.VK_ACCESS_INDIRECT_COMMAND_READ_BIT | vk.VK_ACCESS_INDEX_READ_BIT | vk.VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
+        vk.VK_ACCESS_UNIFORM_READ_BIT | vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT | vk.VK_ACCESS_TRANSFER_READ_BIT |
+        vk.VK_ACCESS_TRANSFER_WRITE_BIT)
+}
+
+// A session's packet, within its pass.
+@inline(.never)
+unsafe func capture_packet(_ capture: inout HostCapture, _ device: *mut Device, _ command: vk.VkCommandBuffer, _ packet: recording.Packet) -> Bool {
+    guard case .some(let t) = device.pointee.streams else { return false }
+    let kind = packet.values[0]
+    if kind == recording.transform_feedback_begin {
+        if capture.phase != capture_none { return false }
+        capture.phase = capture_waits
+        return true
+    }
+    if kind == recording.transform_feedback_end {
+        if capture.phase == capture_active {
+            t.vkCmdEndTransformFeedbackEXT(command, 0, capture.count, raw.as_const(&capture.stores[0]), raw.as_const(&capture.store_offsets[0]))
+        }
+        capture = no_capture()
+        return true
+    }
+    let slot = packet.values[1]
+    let buffer = raw.from_void<Buffer>(packet.first)
+    if slot > 3 || buffer == nil || packet.offset % 4 != 0 || packet.length == 0 || packet.offset > buffer.pointee.size ||
+        packet.length > buffer.pointee.size - packet.offset { return false }
+    let handle = buffer.pointee.handle
+    let offset = UInt(packet.offset)
+    if kind == recording.transform_feedback_bind {
+        if capture.phase != capture_none { return false }
+        // Slots come in order.
+        while capture.count <= slot {
+            capture.targets[Int(capture.count)] = handle
+            capture.target_offsets[Int(capture.count)] = offset
+            capture.target_sizes[Int(capture.count)] = UInt(packet.length)
+            capture.count += 1
+        }
+    } else if kind == recording.transform_feedback_load && capture.phase == capture_waits {
+        capture.loads[Int(slot)] = handle
+        capture.load_offsets[Int(slot)] = offset
+    } else if kind == recording.transform_feedback_store && capture.phase != capture_none {
+        capture.stores[Int(slot)] = handle
+        capture.store_offsets[Int(slot)] = offset
+    } else { return false }
+    return true
+}
+
+// Before a draw of a session: transform feedback begins with the first capturing pipeline. A draw whose scissor is empty
+// (`clipped`) then draws with an empty one, since it captures all the same.
+@inline(.never)
+unsafe func capture_draw(_ capture: inout HostCapture, _ device: *mut Device, _ command: vk.VkCommandBuffer, _ pipeline: *mut Pipeline,
+    _ clipped: Bool) -> Bool {
+    if pipeline == nil { return false }
+    if !pipeline.pointee.captures { return true }
+    guard case .some(let t) = device.pointee.streams else { return false }
+    if capture.phase == capture_waits {
+        t.vkCmdBindTransformFeedbackBuffersEXT(command, 0, capture.count, raw.as_const(&capture.targets[0]), raw.as_const(&capture.target_offsets[0]),
+            raw.as_const(&capture.target_sizes[0]))
+        t.vkCmdBeginTransformFeedbackEXT(command, 0, capture.count, raw.as_const(&capture.loads[0]), raw.as_const(&capture.load_offsets[0]))
+        capture.phase = capture_active
+    }
+    if clipped && !pipeline.pointee.counted {
+        let none = vk.VkRect2D(offset: vk.VkOffset2D(x: 0, y: 0), extent: vk.VkExtent2D(width: 0, height: 0))
+        device.pointee.fns.vkCmdSetScissor(command, 0, 1, &none)
+    }
+    return true
+}
+
+// A draw_indirect_count packet of counted_byte_count (Stream.draw_from_counter).
+@inline(.never)
+unsafe func draw_byte_count(_ device: *mut Device, _ command: vk.VkCommandBuffer, _ packet: recording.Packet) -> Bool {
+    guard case .some(let t) = device.pointee.streams else { return false }
+    let v = packet.values
+    let counter = raw.from_void<Buffer>(packet.second)
+    if v[2] != recording.counted_byte_count || counter == nil || v[1] == 0 || v[1] > 2048 || packet.length % 4 != 0 ||
+        counter.pointee.size < 4 || packet.length > counter.pointee.size - 4 { return false }
+    t.vkCmdDrawIndirectByteCountEXT(command, v[3], v[4], counter.pointee.handle, UInt(packet.length), v[5], v[1])
+    return true
+}
+
+// A stream output or primitives-generated query's begin or end, outside passes: its stream is the packet's offset.
+@inline(.never)
+unsafe func stream_query(_ device: *mut Device, _ command: vk.VkCommandBuffer, _ packet: recording.Packet) -> Bool {
+    guard case .some(let t) = device.pointee.streams else { return false }
+    let kind = packet.values[0]
+    let pool = raw.from_void<QueryPool>(packet.first)
+    if kind < recording.transform_feedback_query_begin || kind > recording.transform_feedback_generated_end || pool == nil ||
+        packet.values[1] >= pool.pointee.count || packet.offset > 3 { return false }
+    let query = packet.values[1]
+    let stream = u32(packet.offset)
+    if kind == recording.transform_feedback_query_begin || kind == recording.transform_feedback_generated_begin {
+        device.pointee.fns.vkCmdResetQueryPool(command, pool.pointee.handle, query, 1)
+        t.vkCmdBeginQueryIndexedEXT(command, pool.pointee.handle, query, 0, stream)
+    } else {
+        t.vkCmdEndQueryIndexedEXT(command, pool.pointee.handle, query, stream)
+    }
+    return true
+}
+
+// `pipeline`'s last stage before the rasterizer captures.
+public unsafe func mark_captures(_ pipeline: *mut Pipeline) { pipeline.pointee.captures = true }

@@ -1,0 +1,149 @@
+import core
+import raw
+import vk
+
+// Host memory shared by small resources. A discrete GPU's driver takes a kernel call or several for
+// each vkAllocateMemory and vkFreeMemory (NVIDIA 620 on a GTX 1660 Ti), and a host may
+// cap how many allocations live at once, so resources of at most largest_slot bytes take a slot of
+// a block instead. A block's slots have one size, a power of two, which aligns each to
+// its size: requirements up to it hold by themselves, and slots of at least bufferImageGranularity
+// keep buffers and images apart. Larger resources keep an allocation of their own.
+const smallest_slot: u64 = 1024
+const largest_slot: u64 = 1048576
+const block_bytes: u64 = 16777216
+const block_slots: u64 = 64
+
+// Buffers the program never maps (Direct3D's DEFAULT and IMMUTABLE ones) go in video memory the CPU writes, where a discrete GPU
+// has some: all of it with a resizable BAR, else 256 MiB or so. It is read slowly by the CPU, and never by Tezhip. The driver
+// and other programs use it too, so Tezhip takes three quarters at most, and system memory once those are spent.
+unsafe func take_video(_ target: *mut Device, _ bytes: u64) -> Bool {
+    if target.pointee.video_limit == 0 { return false }
+    if target.pointee.video_used.fetch_add(bytes, ordering: .relaxed) + bytes <= target.pointee.video_limit { return true }
+    return_video(target, bytes)
+    return false
+}
+// Whether `bytes` more would fit now (another thread may take them first).
+public unsafe func has_video_room(_ target: *mut Device, _ bytes: u64) -> Bool {
+    return target.pointee.video_limit != 0 && target.pointee.video_used.load(ordering: .relaxed) + bytes <= target.pointee.video_limit
+}
+unsafe func return_video(_ target: *mut Device, _ bytes: u64) { let _ = target.pointee.video_used.fetch_subtract(bytes, ordering: .relaxed) }
+
+struct Block {
+    let memory: vk.VkDeviceMemory
+    // The whole block's mapping, or nil for device-local memory.
+    let mapping: *mut Void
+    let kind: u32
+    let slot: u64
+    let slots: u32
+    // A bit for each slot in use, and for each that ever was: new system memory reads zeros, and a mapped slot used
+    // again is made to.
+    var used: u64
+    var touched: u64
+    // Whether other devices may import its memory (Device.exports).
+    let exported: Bool
+}
+
+// A slot of a block, or `block` nil.
+public struct Slot {
+    var block: *mut Block
+    var memory: vk.VkDeviceMemory
+    var offset: u64
+    var mapping: *mut Void
+}
+
+unsafe func no_slot() -> Slot { return Slot(block: nil, memory: nil, offset: 0, mapping: nil) }
+
+func slot_bytes(_ target: borrowing Device, _ size: u64, _ alignment: u64) -> u64 {
+    var slot = core.max(smallest_slot, target.granularity)
+    while slot < size || slot < alignment { slot *= 2 }
+    return slot
+}
+
+// A slot of `size` bytes in memory of type `kind`, mapped when `visible`; no_slot when the size takes
+// an allocation of its own or the host has no memory left.
+unsafe func take_slot(_ target: *mut Device, _ kind: u32, _ size: u64, _ alignment: u64, _ visible: Bool, exported: Bool = false) -> Slot {
+    if size == 0 || size > largest_slot || alignment > largest_slot { return no_slot() }
+    let slot = slot_bytes(target.pointee, size, alignment)
+    if slot > largest_slot { return no_slot() }
+    let blocks = core.lock_mutex(target.pointee.blocks)
+    var found: *mut Block = nil
+    for block in blocks.pointee.span() {
+        let b = block
+        if b.pointee.slot == slot && b.pointee.kind == kind && (b.pointee.mapping != nil) == visible && b.pointee.exported == exported &&
+            core.trailing_zeros(~b.pointee.used) < Int(b.pointee.slots) {
+            found = b
+            break
+        }
+    }
+    if found == nil {
+        let slots = core.min(block_slots, block_bytes / slot)
+        // Buffers' blocks are those the host maps.
+        var flags = address_flags()
+        var chain: *Void = if (visible || target.pointee.local_buffers) && has_addresses(target) { raw.as_const(raw.erase(&flags)) } else { nil }
+        var outside = export_info(chain)
+        if exported { chain = raw.as_const(raw.erase(&outside)) }
+        let info = vk.VkMemoryAllocateInfo(sType: vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, pNext: chain,
+            allocationSize: UInt(slots * slot), memoryTypeIndex: kind)
+        var memory: vk.VkDeviceMemory = nil
+        let video = target.pointee.video_limit != 0 && kind == target.pointee.video_type
+        if video && !take_video(target, slots * slot) { return no_slot() }
+        if target.pointee.fns.vkAllocateMemory(target.pointee.handle, &info, nil, &memory) != vk.VK_SUCCESS {
+            if video { return_video(target, slots * slot) }
+            return no_slot()
+        }
+        var mapping: *mut Void = nil
+        if visible && target.pointee.fns.vkMapMemory(target.pointee.handle, memory, 0, UInt(slots * slot), 0, &mapping) != vk.VK_SUCCESS {
+            if video { return_video(target, slots * slot) }
+            target.pointee.fns.vkFreeMemory(target.pointee.handle, memory, nil)
+            return no_slot()
+        }
+        found = host_object(Block(memory: memory, mapping: mapping, kind: kind, slot: slot, slots: u32(slots), used: 0,
+            // Video memory is not known to start as zeros.
+            touched: if video { ~u64(0) } else { 0 }, exported: exported))
+        if found == nil {
+            if video { return_video(target, slots * slot) }
+            target.pointee.fns.vkFreeMemory(target.pointee.handle, memory, nil)
+            return no_slot()
+        }
+        blocks.pointee.append(found)
+    }
+    let index = core.trailing_zeros(~found.pointee.used)
+    let bit = u64(1) << u64(index)
+    let offset = u64(index) * slot
+    var mapping: *mut Void = nil
+    if visible {
+        let bytes = raw.offset(raw.from_void<u8>(found.pointee.mapping), by: Int(offset))
+        if found.pointee.touched & bit != 0 { raw.fill_bytes(bytes, with: 0, count: Int(slot)) }
+        mapping = raw.erase(bytes)
+    }
+    found.pointee.used |= bit
+    found.pointee.touched |= bit
+    return Slot(block: found, memory: found.pointee.memory, offset: offset, mapping: mapping)
+}
+
+// Returns a slot whose resource is destroyed. An empty block is freed unless it is the only one of its
+// size and memory type, which the next resource then reuses.
+unsafe func return_slot(_ target: *mut Device, _ slot: Slot) {
+    if slot.block == nil { return }
+    let blocks = core.lock_mutex(target.pointee.blocks)
+    let block = slot.block
+    block.pointee.used &= ~(u64(1) << (slot.offset / block.pointee.slot))
+    if block.pointee.used != 0 { return }
+    var alike = 0
+    var place = -1
+    for i in 0..<blocks.pointee.count() {
+        let other = blocks.pointee.span()[i]
+        if other == block { place = i }
+        if other.pointee.slot == block.pointee.slot && other.pointee.kind == block.pointee.kind &&
+            (other.pointee.mapping == nil) == (block.pointee.mapping == nil) && other.pointee.exported == block.pointee.exported { alike += 1 }
+    }
+    if alike < 2 || place < 0 { return }
+    let last = blocks.pointee.count() - 1
+    let moved = blocks.pointee.span()[last]
+    blocks.pointee.mutable_span()[place] = moved
+    blocks.pointee.truncate(count: last)
+    if target.pointee.video_limit != 0 && block.pointee.kind == target.pointee.video_type { return_video(target, u64(block.pointee.slots) * block.pointee.slot) }
+    // Freeing memory unmaps it.
+    target.pointee.fns.vkFreeMemory(target.pointee.handle, block.pointee.memory, nil)
+    drop_object(block)
+}

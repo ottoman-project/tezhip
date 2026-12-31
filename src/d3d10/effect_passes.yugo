@@ -1,0 +1,441 @@
+import d3d10_api as d10
+import raw
+
+// Effects: passes.
+// - A pass's plan is made with the effect from its assignments: each stage's shader, the three states, render target
+//   and depth stencil views as object references, and the assignments giving the stencil reference, sample mask and
+//   blend factor (0 each when not assigned, as Windows' descriptions have them).
+// - Each shader's bindings are planned with the effect from its reflection: its constant and texture buffers are the
+//   effect's buffers of their names, its textures the resource variables of theirs (or, for a texture a sampler names
+//   in shader model 4's legacy sampling, that sampler's Texture), its samplers the sampler variables of theirs; a
+//   binding the effect has nothing for binds NULL.
+// - Apply sets what the pass assigns and nothing else: shaders (with their bindings, buffers written from their CPU
+//   copies first when changed), states with the pass's values, views. It allocates nothing.
+// - ComputeStateBlockMask names what Apply sets: the stages assigned and their bindings' slots, the states, the views.
+
+// A binding of a shader: its kind (D3D10_SHADER_INPUT_TYPE: 0 constant buffer, 1 texture buffer, 2 texture,
+// 3 sampler), first slot and count, and its source (nil for none): a buffer's record, a resource or sampler variable's,
+// or (`via_sampler`) a sampler variable whose Texture it binds. A child's shared ones are its pool's.
+public struct ShaderBinding {
+    public var kind: u32
+    public var point: u32
+    public var count: u32
+    public var source: *mut EffectRecord
+    public var via_sampler: Bool
+}
+
+public struct PassPlan {
+    public var shaders: [ObjectRef; 3]            // vertex, geometry, pixel
+    public var states: [ObjectRef; 3]             // rasterizer, depth stencil, blend
+    public var targets: [ObjectRef; 8]
+    public var depth_view: ObjectRef
+    public var stencil_ref: Int                   // assignments' indices in the model, -1 when not assigned
+    public var sample_mask: Int
+    public var blend_factor: Int
+}
+
+func empty_plan() -> PassPlan {
+    return PassPlan(shaders: [unassigned(), unassigned(), unassigned()], states: [unassigned(), unassigned(), unassigned()],
+        targets: [unassigned(), unassigned(), unassigned(), unassigned(), unassigned(), unassigned(), unassigned(), unassigned()],
+        depth_view: unassigned(), stencil_ref: -1, sample_mask: -1, blend_factor: -1)
+}
+
+let stage_vertex: Int = 0
+let stage_geometry: Int = 1
+let stage_pixel: Int = 2
+
+// The registers a shader declares (dcl_constantbuffer, dcl_resource, dcl_sampler in its SHDR or SHEX chunk), a bit
+// each: constant buffers, resources (textures and texture buffers), samplers. fxc's reflection lists what a shader
+// declares; vkd3d's lists every global resource of an effect, used or not, so bindings are kept to what is declared.
+struct Declared { var buffers: [u64; 2]; var resources: [u64; 2]; var samplers: [u64; 2]; var read: Bool }
+func declares(_ set: [u64; 2], _ first: u32, _ count: u32) -> Bool {
+    for k in 0..<count {
+        let r = first + k
+        if r < 128 && (set[Int(r / 64)] >> u64(r % 64)) & 1 != 0 { return true }
+    }
+    return false
+}
+unsafe func token_at(_ words: *u8, _ count: Int, _ at: Int) -> u32 { return chunk_word(words, 4 * count, 4 * at) }
+unsafe func declared(_ code: *u8, _ size: Int) -> Declared {
+    var d = Declared(buffers: [0, 0], resources: [0, 0], samplers: [0, 0], read: false)
+    if code == nil { return d }
+    guard let chunks = dxbc_chunks(raw.anchored_read_span(code, anchor: code, count: size)) else { return d }
+    var k = chunk_index(chunks, tag_shdr)
+    if k == nil { k = chunk_index(chunks, tag_shex) }
+    guard let at_chunk = k else { return d }
+    let words = raw.offset_const(code, by: chunks.list[at_chunk].offset)
+    let count = chunks.list[at_chunk].size / 4
+    let length = Int(token_at(words, count, 1))
+    let end = if length < count { length } else { count }
+    var at = 2
+    while at < end {
+        let token = token_at(words, count, at)
+        let opcode = token & 0x7ff
+        var size = Int((token >> 24) & 0x7f)
+        if opcode == 0x35 { size = Int(token_at(words, count, at + 1)) }     // customdata: its length follows
+        if size == 0 { return d }
+        if opcode == 0x58 || opcode == 0x59 || opcode == 0x5a {
+            var p = at + 1
+            if token >> 31 != 0 {
+                while p < end && token_at(words, count, p) >> 31 != 0 { p += 1 }
+                p += 1
+            }
+            let operand = token_at(words, count, p)
+            p += 1
+            if operand >> 31 != 0 {
+                while p < end && token_at(words, count, p) >> 31 != 0 { p += 1 }
+                p += 1
+            }
+            // An immediate first index: the register.
+            if (operand >> 22) & 7 == 0 {
+                let r = token_at(words, count, p)
+                if r < 128 {
+                    let bit = u64(1) << u64(r % 64)
+                    if opcode == 0x59 { d.buffers[Int(r / 64)] |= bit }
+                    else if opcode == 0x58 { d.resources[Int(r / 64)] |= bit }
+                    else { d.samplers[Int(r / 64)] |= bit }
+                }
+            }
+        }
+        at += size
+    }
+    d.read = true
+    return d
+}
+
+// Plans every shader's bindings; false without memory.
+unsafe func plan_bindings(_ e: *mut EffectObject) -> Bool {
+    var total = 0
+    for k in 0..<e.pointee.shader_count {
+        let reflection = raw.offset(e.pointee.shaders, by: k).pointee.reflection
+        if reflection != nil { total += raw.cast<d10.ID3D10ShaderReflection, ReflectionObject>(reflection).pointee.binding_count }
+    }
+    e.pointee.bindings = allocate_zeroed<ShaderBinding>(total)
+    if total > 0 && e.pointee.bindings == nil { return false }
+    e.pointee.binding_count = total
+    var next = 0
+    let buffers = RecordRange(first: 0, count: e.pointee.buffer_count)
+    let top = RecordRange(first: e.pointee.top_first, count: e.pointee.top_count)
+    for k in 0..<e.pointee.shader_count {
+        let s = raw.offset(e.pointee.shaders, by: k)
+        s.pointee.binding_first = next
+        s.pointee.binding_count = 0
+        if s.pointee.reflection == nil { continue }
+        let reflection = raw.cast<d10.ID3D10ShaderReflection, ReflectionObject>(s.pointee.reflection)
+        let uses = declared(s.pointee.code, s.pointee.size)
+        for b in 0..<reflection.pointee.binding_count {
+            let desc = raw.offset(reflection.pointee.bindings, by: b).pointee
+            if uses.read {
+                let set = if desc.Type == 0 { uses.buffers } else if desc.Type == 3 { uses.samplers } else { uses.resources }
+                if !declares(set, desc.BindPoint, desc.BindCount) { continue }
+            }
+            let name = raw.cast_const<i8, u8>(desc.Name)
+            var binding = ShaderBinding(kind: desc.Type, point: desc.BindPoint, count: desc.BindCount, source: nil, via_sampler: false)
+            if desc.Type == 0 || desc.Type == 1 {
+                binding.source = shared_of(e, find_record(e, buffers, name, false))
+            } else if desc.Type == 2 || desc.Type == 3 {
+                let found = shared_of(e, find_record(e, top, name, false))
+                if found != nil {
+                    if desc.Type == 2 && found.pointee.kind == kind_sampler { binding.via_sampler = true }
+                    let wanted = if desc.Type == 3 || binding.via_sampler { kind_sampler } else { kind_resource }
+                    if found.pointee.kind == wanted { binding.source = found }
+                }
+            } else {
+                continue
+            }
+            if binding.count == 0 || binding.point >= 128 || binding.count > 128 - binding.point { continue }
+            raw.offset(e.pointee.bindings, by: next).pointee = binding
+            next += 1
+            s.pointee.binding_count += 1
+        }
+    }
+    return true
+}
+
+// Plans every pass from its assignments; inline shaders' anonymous variables are numbered as make_objects made them.
+unsafe func plan_passes(_ e: *mut EffectObject) {
+    let m = raw.as_const(&e.pointee.model)
+    var inline = 0
+    for p in 0..<m.pointee.passes.count() {
+        var plan = empty_plan()
+        let range = m.pointee.passes.span()[p].assignments
+        for k in 0..<range.count {
+            let a = m.pointee.assignments.span()[range.first + k]
+            var inline_record: *mut EffectRecord = nil
+            if a.kind == 7 && a.id >= 6 && a.id <= 8 {
+                inline_record = record_at(e, e.pointee.anonymous_first + inline)
+                inline += 1
+            }
+            switch a.id {
+                case 0: plan.states[0] = object_ref(e, a, nil)
+                case 1: plan.states[1] = object_ref(e, a, nil)
+                case 2: plan.states[2] = object_ref(e, a, nil)
+                case 3: if a.index < 8 { plan.targets[Int(a.index)] = object_ref(e, a, nil) }
+                case 4: plan.depth_view = object_ref(e, a, nil)
+                case 6: plan.shaders[stage_vertex] = object_ref(e, a, inline_record)
+                case 7: plan.shaders[stage_pixel] = object_ref(e, a, inline_record)
+                case 8: plan.shaders[stage_geometry] = object_ref(e, a, inline_record)
+                case 9: plan.stencil_ref = range.first + k
+                case 10: plan.blend_factor = range.first + k
+                case 11: plan.sample_mask = range.first + k
+                default: continue
+            }
+        }
+        raw.offset(e.pointee.passes, by: p).pointee.plan = plan
+    }
+}
+
+
+// A pass's numeric value now (0s when not assigned).
+unsafe func pass_value(_ e: *mut EffectObject, _ assignment: Int) -> FxValue {
+    if assignment < 0 { return no_value() }
+    return assignment_value(e, e.pointee.model.assignments.span()[assignment]) ?? no_value()
+}
+
+// The shader a stage's reference names now (nil for none or NULL), in its variable's effect.
+unsafe func stage_entry(_ e: *mut EffectObject, _ ref: ObjectRef) -> *mut EffectShader {
+    let slot = ref_slot(e, ref)
+    if slot < 0 { return nil }
+    let owner = ref.record.pointee.effect
+    return if slot < owner.pointee.shader_count { raw.offset(owner.pointee.shaders, by: slot) } else { nil }
+}
+
+unsafe func pass_get_desc(_ object: *mut d10.ID3D10EffectPass, _ desc: *mut d10.D3D10_PASS_DESC) -> i32 {
+    let p = pass_of(object)
+    if !p.pointee.valid { return e_fail }
+    if desc == nil { return d10.E_INVALIDARG }
+    let e = p.pointee.effect
+    let plan = raw.as_const(&p.pointee.plan)
+    desc.pointee = raw.assume_init(raw.zeroed<d10.D3D10_PASS_DESC>())
+    desc.pointee.Name = raw.cast_const<u8, i8>(p.pointee.name)
+    desc.pointee.Annotations = u32(p.pointee.annotations.count)
+    let vs = stage_entry(e, plan.pointee.shaders[stage_vertex])
+    if vs != nil && vs.pointee.signature != nil {
+        desc.pointee.pIAInputSignature = raw.cast<Void, u8>(blob_pointer(vs.pointee.signature))
+        desc.pointee.IAInputSignatureSize = blob_size(vs.pointee.signature)
+    }
+    desc.pointee.StencilRef = value_u32(pass_value(e, plan.pointee.stencil_ref), 0)
+    desc.pointee.SampleMask = value_u32(pass_value(e, plan.pointee.sample_mask), 0)
+    let factor = pass_value(e, plan.pointee.blend_factor)
+    for k in 0..<4 { desc.pointee.BlendFactor[k] = value_f32(factor, k) }
+    return 0
+}
+
+// A stage's shader variable and index: the effect's invalid shader when not assigned, the stage's null anonymous
+// variable for NULL, else the variable (an inline shader's anonymous one) and the element.
+unsafe func stage_desc(_ object: *mut d10.ID3D10EffectPass, _ stage: Int, _ desc: *mut d10.D3D10_PASS_SHADER_DESC) -> i32 {
+    let p = pass_of(object)
+    if !p.pointee.valid { return e_fail }
+    if desc == nil { return d10.E_INVALIDARG }
+    let e = p.pointee.effect
+    let ref = p.pointee.plan.shaders[stage]
+    var record: *mut EffectRecord = &e.pointee.nulls[Int(kind_shader)]
+    var index: u32 = 0
+    if ref.mode == 1 {
+        let null_stage = if stage == stage_vertex { 0 } else if stage == stage_pixel { 1 } else { 2 }
+        record = record_at(e, e.pointee.anonymous_first + e.pointee.anonymous_count + null_stage)
+    } else if ref.mode >= 2 && ref.record != nil {
+        record = ref.record
+        let element = ref_element(e, ref)
+        index = if element < 0 { 0 } else { u32(element) }
+    }
+    desc.pointee.pShaderVariable = raw.cast<EffectRecord, d10.ID3D10EffectShaderVariable>(record)
+    desc.pointee.ShaderIndex = index
+    return 0
+}
+unsafe func pass_get_vertex_shader_desc(_ object: *mut d10.ID3D10EffectPass, _ desc: *mut d10.D3D10_PASS_SHADER_DESC) -> i32 {
+    return stage_desc(object, stage_vertex, desc)
+}
+unsafe func pass_get_geometry_shader_desc(_ object: *mut d10.ID3D10EffectPass, _ desc: *mut d10.D3D10_PASS_SHADER_DESC) -> i32 {
+    return stage_desc(object, stage_geometry, desc)
+}
+unsafe func pass_get_pixel_shader_desc(_ object: *mut d10.ID3D10EffectPass, _ desc: *mut d10.D3D10_PASS_SHADER_DESC) -> i32 {
+    return stage_desc(object, stage_pixel, desc)
+}
+
+// Writes a buffer's CPU copy to its Direct3D buffer when it changed (not when the application set its own).
+unsafe func upload_buffer(_ e: *mut EffectObject, _ buffer: *mut EffectBuffer) {
+    if !buffer.pointee.dirty || buffer.pointee.resource == nil { return }
+    buffer.pointee.dirty = false
+    if buffer.pointee.user_resource != nil || buffer.pointee.user_view != nil { return }
+    let device = e.pointee.device
+    device.pointee.lpVtbl.pointee.UpdateSubresource(device, raw.cast<d10.ID3D10Buffer, d10.ID3D10Resource>(buffer.pointee.resource), 0, nil,
+        raw.as_const(raw.erase(buffer.pointee.shadow)), 0, 0)
+}
+
+// The Direct3D buffer a constant buffer binding binds (written from its CPU copy first when changed), or nil.
+unsafe func binding_buffer(_ binding: ShaderBinding) -> *mut d10.IUnknown {
+    if binding.source == nil { return nil }
+    let source = binding.source.pointee.effect
+    let buffer = raw.offset(source.pointee.buffers, by: binding.source.pointee.buffer_index)
+    upload_buffer(source, buffer)
+    let resource = if buffer.pointee.user_resource != nil { buffer.pointee.user_resource } else { buffer.pointee.resource }
+    return raw.cast<d10.ID3D10Buffer, d10.IUnknown>(resource)
+}
+
+// Binds a shader's bindings (in `owner`, the shader's effect) on the device of `e`, the applying effect: a run of
+// constant buffers at consecutive slots in one call, each view or sampler binding in one.
+unsafe func bind_shader(_ e: *mut EffectObject, _ owner: *mut EffectObject, _ s: *EffectShader, _ stage: Int) {
+    let device = e.pointee.device
+    let vtable = device.pointee.lpVtbl
+    var objects: [*mut d10.IUnknown; 16] = raw.assume_init(raw.zeroed<[*mut d10.IUnknown; 16]>())
+    let first_object = raw.cast<*mut d10.IUnknown, *mut d10.IUnknown>(&objects[0])
+    let n = s.pointee.binding_count
+    var b = 0
+    while b < n {
+        let binding = raw.offset(owner.pointee.bindings, by: s.pointee.binding_first + b).pointee
+        var count = 0
+        if binding.kind == 0 {
+            while b < n && count < 16 {
+                let next = raw.offset(owner.pointee.bindings, by: s.pointee.binding_first + b).pointee
+                if next.kind != 0 || next.point != binding.point + u32(count) { break }
+                objects[count] = binding_buffer(next)
+                count += 1
+                b += 1
+            }
+            let buffers = raw.as_const(raw.cast<*mut d10.IUnknown, *mut d10.ID3D10Buffer>(first_object))
+            if stage == stage_vertex { vtable.pointee.VSSetConstantBuffers(device, binding.point, u32(count), buffers) }
+            else if stage == stage_geometry { vtable.pointee.GSSetConstantBuffers(device, binding.point, u32(count), buffers) }
+            else { vtable.pointee.PSSetConstantBuffers(device, binding.point, u32(count), buffers) }
+            continue
+        }
+        b += 1
+        count = if binding.count > 16 { 16 } else { Int(binding.count) }
+        if binding.kind == 1 {
+            count = 1
+            objects[0] = nil
+            if binding.source != nil {
+                let source = binding.source.pointee.effect
+                let buffer = raw.offset(source.pointee.buffers, by: binding.source.pointee.buffer_index)
+                upload_buffer(source, buffer)
+                objects[0] = raw.cast<d10.ID3D10ShaderResourceView, d10.IUnknown>(if buffer.pointee.user_view != nil { buffer.pointee.user_view } else { buffer.pointee.view })
+            }
+        } else if binding.kind == 2 {
+            let r = binding.source
+            if r != nil && binding.via_sampler {
+                // The sampler's Texture.
+                count = 1
+                let state = state_from(r, 0)
+                objects[0] = if state == nil { nil } else { ref_view(r.pointee.effect, state.pointee.texture) }
+            } else if r != nil && r.pointee.slot >= 0 {
+                let available = element_count(r)
+                let slots = r.pointee.effect.pointee.slots
+                for k in 0..<count { objects[k] = if k < available { raw.offset(slots, by: r.pointee.slot + k).pointee } else { nil } }
+            } else {
+                for k in 0..<count { objects[k] = nil }
+            }
+        } else if binding.kind == 3 {
+            let r = binding.source
+            let available = if r == nil { 0 } else { element_count(r) }
+            for k in 0..<count {
+                let state = if k < available { state_from(r, u32(k)) } else { nil }
+                objects[k] = if state == nil { nil } else { state.pointee.object }
+            }
+        } else {
+            continue
+        }
+        if binding.kind == 3 {
+            let samplers = raw.as_const(raw.cast<*mut d10.IUnknown, *mut d10.ID3D10SamplerState>(first_object))
+            if stage == stage_vertex { vtable.pointee.VSSetSamplers(device, binding.point, u32(count), samplers) }
+            else if stage == stage_geometry { vtable.pointee.GSSetSamplers(device, binding.point, u32(count), samplers) }
+            else { vtable.pointee.PSSetSamplers(device, binding.point, u32(count), samplers) }
+        } else {
+            let views = raw.as_const(raw.cast<*mut d10.IUnknown, *mut d10.ID3D10ShaderResourceView>(first_object))
+            if stage == stage_vertex { vtable.pointee.VSSetShaderResources(device, binding.point, u32(count), views) }
+            else if stage == stage_geometry { vtable.pointee.GSSetShaderResources(device, binding.point, u32(count), views) }
+            else { vtable.pointee.PSSetShaderResources(device, binding.point, u32(count), views) }
+        }
+    }
+}
+
+// The state a pass's state reference names now (nil for none or NULL).
+unsafe func pass_state(_ e: *mut EffectObject, _ ref: ObjectRef) -> *mut d10.IUnknown {
+    let element = ref_element(e, ref)
+    if element < 0 { return nil }
+    let s = state_from(ref.record, u32(element))
+    return if s == nil { nil } else { s.pointee.object }
+}
+
+unsafe func pass_apply(_ object: *mut d10.ID3D10EffectPass, _ flags: u32) -> i32 {
+    let p = pass_of(object)
+    if !p.pointee.valid { return e_fail }
+    let e = p.pointee.effect
+    let device = e.pointee.device
+    let vtable = device.pointee.lpVtbl
+    let plan = raw.as_const(&p.pointee.plan)
+    for stage in 0..<3 {
+        let ref = plan.pointee.shaders[stage]
+        if ref.mode == 0 { continue }
+        let s = stage_entry(e, ref)
+        let none: *mut d10.IUnknown = nil
+        let shader = if s == nil { none } else { s.pointee.object }
+        if stage == stage_vertex { vtable.pointee.VSSetShader(device, raw.cast<d10.IUnknown, d10.ID3D10VertexShader>(shader)) }
+        else if stage == stage_geometry { vtable.pointee.GSSetShader(device, raw.cast<d10.IUnknown, d10.ID3D10GeometryShader>(shader)) }
+        else { vtable.pointee.PSSetShader(device, raw.cast<d10.IUnknown, d10.ID3D10PixelShader>(shader)) }
+        if s != nil { bind_shader(e, ref.record.pointee.effect, raw.as_const(s), stage) }
+    }
+    if plan.pointee.states[0].mode != 0 {
+        vtable.pointee.RSSetState(device, raw.cast<d10.IUnknown, d10.ID3D10RasterizerState>(pass_state(e, plan.pointee.states[0])))
+    }
+    if plan.pointee.states[1].mode != 0 {
+        vtable.pointee.OMSetDepthStencilState(device, raw.cast<d10.IUnknown, d10.ID3D10DepthStencilState>(pass_state(e, plan.pointee.states[1])),
+            value_u32(pass_value(e, plan.pointee.stencil_ref), 0))
+    }
+    if plan.pointee.states[2].mode != 0 {
+        let factor_value = pass_value(e, plan.pointee.blend_factor)
+        var factor: [f32; 4] = [value_f32(factor_value, 0), value_f32(factor_value, 1), value_f32(factor_value, 2), value_f32(factor_value, 3)]
+        vtable.pointee.OMSetBlendState(device, raw.cast<d10.IUnknown, d10.ID3D10BlendState>(pass_state(e, plan.pointee.states[2])),
+            raw.as_const(&factor[0]), value_u32(pass_value(e, plan.pointee.sample_mask), 0))
+    }
+    // Views: the targets up to the last assigned, and the depth stencil view.
+    var target_count = 0
+    for k in 0..<8 { if plan.pointee.targets[k].mode != 0 { target_count = k + 1 } }
+    if target_count > 0 || plan.pointee.depth_view.mode != 0 {
+        var targets: [*mut d10.ID3D10RenderTargetView; 8] = [nil, nil, nil, nil, nil, nil, nil, nil]
+        for k in 0..<target_count { targets[k] = raw.cast<d10.IUnknown, d10.ID3D10RenderTargetView>(ref_view(e, plan.pointee.targets[k])) }
+        let depth = raw.cast<d10.IUnknown, d10.ID3D10DepthStencilView>(ref_view(e, plan.pointee.depth_view))
+        vtable.pointee.OMSetRenderTargets(device, u32(target_count), raw.as_const(&targets[0]), depth)
+    }
+    return 0
+}
+
+// The device state kinds (D3D10_DEVICE_STATE_TYPES) of a stage: the shader, samplers, resources, constant buffers.
+func stage_kind(_ stage: Int, _ part: u32) -> u32 { return (if stage == stage_vertex { u32(5) } else if stage == stage_geometry { u32(9) } else { u32(13) }) + part }
+
+unsafe func plan_mask(_ e: *mut EffectObject, _ plan: *PassPlan, _ mask: *mut d10.D3D10_STATE_BLOCK_MASK) {
+    for stage in 0..<3 {
+        let ref = plan.pointee.shaders[stage]
+        if ref.mode == 0 { continue }
+        let _ = mask_capture(mask, stage_kind(stage, 0), 0, 1, true)
+        let s = stage_entry(e, ref)
+        if s == nil { continue }
+        for b in 0..<s.pointee.binding_count {
+            let binding = raw.offset(ref.record.pointee.effect.pointee.bindings, by: s.pointee.binding_first + b).pointee
+            let part: u32 = if binding.kind == 0 { 3 } else if binding.kind == 3 { 1 } else { 2 }
+            let _ = mask_capture(mask, stage_kind(stage, part), binding.point, if binding.kind == 1 || binding.via_sampler { 1 } else { binding.count }, true)
+        }
+    }
+    if plan.pointee.states[0].mode != 0 { let _ = mask_capture(mask, 23, 0, 1, true) }
+    if plan.pointee.states[1].mode != 0 { let _ = mask_capture(mask, 3, 0, 1, true) }
+    if plan.pointee.states[2].mode != 0 { let _ = mask_capture(mask, 4, 0, 1, true) }
+    var views = plan.pointee.depth_view.mode != 0
+    for k in 0..<8 { if plan.pointee.targets[k].mode != 0 { views = true } }
+    if views { let _ = mask_capture(mask, 2, 0, 1, true) }
+}
+unsafe func pass_compute_state_block_mask(_ object: *mut d10.ID3D10EffectPass, _ mask: *mut d10.D3D10_STATE_BLOCK_MASK) -> i32 {
+    let p = pass_of(object)
+    if !p.pointee.valid { return e_fail }
+    if mask == nil { return d10.E_INVALIDARG }
+    plan_mask(p.pointee.effect, raw.as_const(&p.pointee.plan), mask)
+    return 0
+}
+unsafe func technique_compute_state_block_mask(_ object: *mut d10.ID3D10EffectTechnique, _ mask: *mut d10.D3D10_STATE_BLOCK_MASK) -> i32 {
+    let t = technique_of(object)
+    if !t.pointee.valid { return e_fail }
+    if mask == nil { return d10.E_INVALIDARG }
+    let e = t.pointee.effect
+    for k in 0..<t.pointee.passes.count {
+        plan_mask(e, raw.as_const(&raw.offset(e.pointee.passes, by: t.pointee.passes.first + k).pointee.plan), mask)
+    }
+    return 0
+}

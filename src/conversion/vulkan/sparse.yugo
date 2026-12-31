@@ -1,0 +1,366 @@
+import conversion.neutral
+import core
+import raw
+import vk
+
+// Tiled resources (Direct3D's) on sparse binding: buffers and 2D images whose 64 KiB tiles map to tiles of memory,
+// changed on the device's queue between its submissions. A mapping change waits for all the work submitted before it and the next
+// submission waits for the change, by a timeline of their own (Device.tile_order). Vulkan reads no mapping back, so each resource
+// keeps its tiles', which copies of mappings take.
+
+let sparse_image_flags: u32 = vk.VK_IMAGE_CREATE_SPARSE_BINDING_BIT | vk.VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT | vk.VK_IMAGE_CREATE_SPARSE_ALIASED_BIT
+let sparse_buffer_flags: u32 = vk.VK_BUFFER_CREATE_SPARSE_BINDING_BIT | vk.VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT | vk.VK_BUFFER_CREATE_SPARSE_ALIASED_BIT
+// VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT.
+let allocate_zeroed: u32 = 0x8
+
+// The memory a tile maps to; nil for none.
+struct TileHome {
+    let memory: vk.VkDeviceMemory
+    let offset: u64
+}
+
+public struct SparseTiles {
+    let owner: *mut Device
+    // A buffer's tiles in order; an image's slice by slice, each its standard levels' tiles row by row, then its tail's.
+    var homes: core.Buffer<TileHome>
+    // An image's: the aspect its tiles hold, a tile's texels, the levels' tiles across and down and each level's first tile in its
+    // slice, the first level of the tail, the tail's tiles and place, and a slice's tiles.
+    var aspect: u32 = 0
+    var block: [u32; 2] = [0; 2]
+    var across: [u32; 16] = [0; 16]
+    var down: [u32; 16] = [0; 16]
+    var starts: [u32; 16] = [0; 16]
+    var first_tail: u32 = 0
+    var tail: u32 = 0
+    var tail_offset: u64 = 0
+    var tail_stride: u64 = 0
+    var slice: u32 = 0
+    // The timeline's value at the last change of its mappings.
+    var changed: u64 = 0
+}
+
+unsafe func no_homes(_ target: *mut Device, _ count: Int) -> SparseTiles? {
+    guard var homes = core.try_buffer<TileHome>(capacity: count, allocator: core.system_allocator()) else { return .none }
+    for _ in 0..<count { homes.append(TileHome(memory: nil, offset: 0)) }
+    return .some(SparseTiles(owner: target, homes: consume homes))
+}
+
+// Waits for the last change of mappings, which a resource must outlive.
+unsafe func settle_tiles(_ tiles: *mut SparseTiles) {
+    let target = tiles.pointee.owner
+    if tiles.pointee.changed == 0 { return }
+    let value = UInt(tiles.pointee.changed)
+    var info = zero<vk.VkSemaphoreWaitInfo>()
+    info.sType = vk.VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO
+    info.semaphoreCount = 1
+    info.pSemaphores = raw.as_const(&target.pointee.tile_order)
+    info.pValues = &value
+    let _ = target.pointee.waits.vkWaitSemaphoresKHR(target.pointee.handle, raw.as_const(&info), UInt.max_value)
+}
+
+// Whether the device has tiled resources, and whether samplers reduce to the minimum and maximum.
+public unsafe func has_tiles(_ target: *mut Device) -> Bool { return if case .some(_) = target.pointee.sparse { target.pointee.zeroes } else { false } }
+// Whether samplers take the swizzle their borders go through (SamplerDesc.swizzle).
+public unsafe func swizzles_borders(_ target: *mut Device) -> Bool { return target.pointee.border_swizzles }
+public unsafe func has_minmax(_ target: *mut Device) -> Bool { return target.pointee.minmax }
+
+// Device-local memory of `size` bytes, zeroed, whose tiles reserved resources map: buffers', which have addresses, or images'.
+public unsafe func allocate_tiles(_ target: *mut Device, _ size: u64, _ buffers: Bool) -> *mut Memory {
+    if size == 0 || !has_tiles(target) { return nil }
+    let device = target.pointee.handle
+    let fns = raw.as_const(&target.pointee.fns)
+    var kind = target.pointee.image_type
+    if buffers {
+        // A probe tells which memory reserved buffers take.
+        var probe = zero<vk.VkBuffer>()
+        var info = buffer_info(buffer_usage(target), neutral.tile_bytes)
+        info.flags = sparse_buffer_flags
+        if fns.pointee.vkCreateBuffer(device, raw.as_const(&info), nil, &probe) != vk.VK_SUCCESS { return nil }
+        var req = zero<vk.VkMemoryRequirements>()
+        fns.pointee.vkGetBufferMemoryRequirements(device, probe, &req)
+        fns.pointee.vkDestroyBuffer(device, probe, nil)
+        guard let local = select_memory(target.pointee.memory, req.memoryTypeBits, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, fallback: false)
+            else { return nil }
+        kind = local
+    }
+    var result = Memory(device: device, fns: fns, handle: nil, mapping: nil, size: size, slot: no_slot(), owner: nil)
+    result.tile_kind = Int(kind)
+    var flags = address_flags()
+    flags.flags = allocate_zeroed | (if buffers && has_addresses(target) { vk.VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT } else { 0 })
+    let info = vk.VkMemoryAllocateInfo(sType: vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, pNext: raw.as_const(raw.erase(&flags)),
+        allocationSize: UInt(size), memoryTypeIndex: kind)
+    if fns.pointee.vkAllocateMemory(device, &info, nil, &result.handle) != vk.VK_SUCCESS { return nil }
+    return host_object(consume result)
+}
+
+// A buffer of `size` bytes (whole tiles), its tiles unmapped.
+public unsafe func reserved_buffer(_ target: *mut Device, _ size: u64) -> *mut Buffer {
+    if !has_tiles(target) || size == 0 || size % neutral.tile_bytes != 0 { return nil }
+    let fns = raw.as_const(&target.pointee.fns)
+    var result = Buffer(device: target.pointee.handle, fns: fns, handle: nil, memory: nil, placement: nil, slot: no_slot(), owner: nil,
+        mapping: nil, size: size, record: nil, tiles: nil)
+    var info = buffer_info(buffer_usage(target), size)
+    info.flags = sparse_buffer_flags
+    guard let tiles = no_homes(target, Int(size / neutral.tile_bytes)) else { return nil }
+    result.tiles = host_object(consume tiles)
+    if result.tiles == nil || fns.pointee.vkCreateBuffer(target.pointee.handle, raw.as_const(&info), nil, &result.handle) != vk.VK_SUCCESS { return nil }
+    var req = zero<vk.VkMemoryRequirements>()
+    fns.pointee.vkGetBufferMemoryRequirements(target.pointee.handle, result.handle, &req)
+    if u64(req.alignment) != neutral.tile_bytes { return nil }
+    return host_object(consume result)
+}
+
+// A 2D image of one sample, its tiles unmapped, otherwise as placed_image makes it; nil for a format the host has no tiles of.
+public unsafe func reserved_image(_ target: *mut Device, _ width: u32, _ height: u32, _ format: u32, _ color: Bool, _ sampled: Bool,
+    _ shape: neutral.ImageShape) -> *mut Image {
+    if !has_tiles(target) { return nil }
+    return make_image(target, nil, 0, width, height, format, color, sampled, shape, nil, true)
+}
+
+// A reserved image's tiles, all unmapped; nil where they are not 64 KiB or its slices share a tail, which Direct3D's cannot be.
+unsafe func image_tiles(_ target: *mut Device, _ image: *Image, _ alignment: u64) -> *mut SparseTiles {
+    guard case .some(let calls) = target.pointee.sparse else { return nil }
+    if alignment != neutral.tile_bytes || image.pointee.mips > 16 { return nil }
+    // Depth and stencil together, or each alone.
+    var found: [vk.VkSparseImageMemoryRequirements; 4] = [zero<vk.VkSparseImageMemoryRequirements>(); 4]
+    var count: u32 = 4
+    calls.vkGetImageSparseMemoryRequirements(target.pointee.handle, image.pointee.handle, &count, &found[0])
+    if count != 1 { return nil }
+    let r = found[0]
+    let block = r.formatProperties.imageGranularity
+    if block.width == 0 || block.height == 0 || block.depth != 1 || u64(r.imageMipTailSize) % neutral.tile_bytes != 0 { return nil }
+    let levels = image.pointee.mips
+    let first = core.min(r.imageMipTailFirstLod, levels)
+    let shared = r.formatProperties.flags & vk.VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT != 0
+    if first < levels && shared && image.pointee.layers > 1 { return nil }
+    var across: [u32; 16] = [0; 16]
+    var down: [u32; 16] = [0; 16]
+    var starts: [u32; 16] = [0; 16]
+    var total: u32 = 0
+    for l in 0..<first {
+        let k = Int(l)
+        across[k] = (core.max(image.pointee.width >> l, 1) + block.width - 1) / block.width
+        down[k] = (core.max(image.pointee.height >> l, 1) + block.height - 1) / block.height
+        starts[k] = total
+        total += across[k] * down[k]
+    }
+    let tail = if first < levels { u32(u64(r.imageMipTailSize) / neutral.tile_bytes) } else { 0 }
+    guard var tiles = no_homes(target, Int(total + tail) * Int(image.pointee.layers)) else { return nil }
+    tiles.aspect = r.formatProperties.aspectMask
+    tiles.block = [block.width, block.height]
+    tiles.across = across
+    tiles.down = down
+    tiles.starts = starts
+    tiles.first_tail = first
+    tiles.tail = tail
+    tiles.tail_offset = u64(r.imageMipTailOffset)
+    tiles.tail_stride = u64(r.imageMipTailStride)
+    tiles.slice = total + tail
+    return host_object(consume tiles)
+}
+
+// A reserved image's tiling (target.ImageTiling's fields); zeros for another image.
+public unsafe func image_tiling(_ image: *mut Image) -> [u32; 5] {
+    let t = image.pointee.tiles
+    if t == nil { return [0; 5] }
+    return [t.pointee.block[0], t.pointee.block[1], 1, t.pointee.first_tail, t.pointee.tail]
+}
+
+// The changes of one update of mappings.
+struct TileBinds {
+    var ranges: core.Buffer<vk.VkSparseMemoryBind>
+    var regions: core.Buffer<vk.VkSparseImageMemoryBind>
+}
+
+func no_binds() -> TileBinds {
+    return TileBinds(ranges: core.buffer<vk.VkSparseMemoryBind>(capacity: 0), regions: core.buffer<vk.VkSparseImageMemoryBind>(capacity: 0))
+}
+
+// The place in SparseTiles.homes of tile (x, y) of `level` and `slice`, or of tile x of the slice's tail; .none past the image's.
+func tile_place(_ t: borrowing SparseTiles, _ level: u32, _ slice: u32, _ x: u32, _ y: u32) -> Int? {
+    var at = u64(slice) * u64(t.slice)
+    if level >= t.first_tail {
+        if x >= t.tail || y != 0 { return .none }
+        at += u64(t.slice - t.tail + x)
+    } else {
+        let l = Int(level)
+        if x >= t.across[l] || y >= t.down[l] { return .none }
+        at += u64(t.starts[l] + y * t.across[l] + x)
+    }
+    return if at < u64(t.homes.count()) { .some(Int(at)) } else { .none }
+}
+
+// Maps the image's tile at (x, y) of `level` and `slice`, or tile x of the slice's tail, to `home`.
+unsafe func map_image_tile(_ image: *mut Image, _ level: u32, _ slice: u32, _ x: u32, _ y: u32, _ home: TileHome, _ binds: inout TileBinds) -> Bool {
+    let t = image.pointee.tiles
+    guard let place = tile_place(t.pointee, level, slice, x, y) else { return false }
+    t.pointee.homes.mutable_span()[place] = home
+    if level >= t.pointee.first_tail {
+        let at = t.pointee.tail_offset + u64(slice) * t.pointee.tail_stride + u64(x) * neutral.tile_bytes
+        binds.ranges.append(vk.VkSparseMemoryBind(resourceOffset: UInt(at), size: UInt(neutral.tile_bytes), memory: home.memory,
+            memoryOffset: UInt(home.offset), flags: 0))
+        return true
+    }
+    let width = t.pointee.block[0]
+    let height = t.pointee.block[1]
+    let left = x * width
+    let top = y * height
+    binds.regions.append(vk.VkSparseImageMemoryBind(
+        subresource: vk.VkImageSubresource(aspectMask: t.pointee.aspect, mipLevel: level, arrayLayer: slice),
+        offset: vk.VkOffset3D(x: i32(left), y: i32(top), z: 0),
+        extent: vk.VkExtent3D(width: core.min(width, core.max(image.pointee.width >> level, 1) - left),
+            height: core.min(height, core.max(image.pointee.height >> level, 1) - top), depth: 1),
+        memory: home.memory, memoryOffset: UInt(home.offset), flags: 0))
+    return true
+}
+
+unsafe func map_buffer_tile(_ buffer: *mut Buffer, _ x: u32, _ home: TileHome, _ binds: inout TileBinds) -> Bool {
+    let t = buffer.pointee.tiles
+    if Int(x) >= t.pointee.homes.count() { return false }
+    t.pointee.homes.mutable_span()[Int(x)] = home
+    let at = UInt(u64(x) * neutral.tile_bytes)
+    let tile = UInt(neutral.tile_bytes)
+    // A run of tiles to consecutive memory, or to none, is one range.
+    let last = binds.ranges.count() - 1
+    if last >= 0 {
+        let end = &binds.ranges.mutable_span()[last]
+        if end.pointee.resourceOffset + end.pointee.size == at && end.pointee.memory == home.memory &&
+            (home.memory == nil || end.pointee.memoryOffset + end.pointee.size == UInt(home.offset)) {
+            end.pointee.size += tile
+            return true
+        }
+    }
+    binds.ranges.append(vk.VkSparseMemoryBind(resourceOffset: at, size: tile, memory: home.memory, memoryOffset: UInt(home.offset), flags: 0))
+    return true
+}
+
+// Updates reserved `buffer`'s or `image`'s (the other nil) mappings to `memory`'s tiles (nil when every operation unmaps), as
+// target.Device.update_tiles says.
+public unsafe func update_tiles(_ target: *mut Device, _ buffer: *mut Buffer, _ image: *mut Image, _ memory: *Memory,
+    _ ops: ReadSpan<neutral.TileOperation>) -> Bool {
+    let tiles = if buffer != nil { buffer.pointee.tiles } else { image.pointee.tiles }
+    if tiles == nil { return false }
+    var binds = no_binds()
+    for op in ops {
+        if op.z != 0 || op.depth != 1 { return false }
+        let count = u64(op.width) * u64(op.height)
+        let mapped = op.memory_tile != neutral.no_tile
+        if mapped && (memory == nil || op.memory_tile > memory.pointee.size / neutral.tile_bytes ||
+            count > memory.pointee.size / neutral.tile_bytes - op.memory_tile) { return false }
+        var tile = op.memory_tile
+        for y in 0..<op.height {
+            for x in 0..<op.width {
+                let home = if mapped { TileHome(memory: memory.pointee.handle, offset: memory.pointee.base + tile * neutral.tile_bytes) }
+                    else { TileHome(memory: nil, offset: 0) }
+                tile += if mapped { 1 } else { 0 }
+                let done = if buffer != nil { map_buffer_tile(buffer, op.x + x, home, &binds) }
+                    else { map_image_tile(image, op.level, op.slice, op.x + x, op.y + y, home, &binds) }
+                if !done { return false }
+            }
+        }
+    }
+    return change_tiles(target, buffer, image, tiles, &binds)
+}
+
+// Gives tiles of one buffer or image (the other pair nil) the mappings of another's, read before any changes.
+public unsafe func copy_tile_mappings(_ target: *mut Device, _ to_buffer: *mut Buffer, _ from_buffer: *mut Buffer, _ to_image: *mut Image,
+    _ from_image: *mut Image, _ ops: ReadSpan<neutral.TileCopy>) -> Bool {
+    let tiles = if to_buffer != nil { to_buffer.pointee.tiles } else { to_image.pointee.tiles }
+    let source = if from_buffer != nil { from_buffer.pointee.tiles } else { from_image.pointee.tiles }
+    if tiles == nil || source == nil { return false }
+    var homes = core.buffer<TileHome>(capacity: ops.count)
+    for op in ops {
+        if op.z != 0 || op.depth != 1 { return false }
+        for y in 0..<op.height {
+            for x in 0..<op.width {
+                let from = op.x + x
+                let place: Int? = if from_buffer != nil { if Int(from) < source.pointee.homes.count() { .some(Int(from)) } else { .none } }
+                    else { tile_place(source.pointee, op.level, op.slice, from, op.y + y) }
+                guard let at = place else { return false }
+                homes.append(source.pointee.homes.span()[at])
+            }
+        }
+    }
+    var binds = no_binds()
+    var k = 0
+    for op in ops {
+        for y in 0..<op.height {
+            for x in 0..<op.width {
+                let home = homes.span()[k]
+                k += 1
+                let done = if to_buffer != nil { map_buffer_tile(to_buffer, op.to_x + x, home, &binds) }
+                    else { map_image_tile(to_image, op.to_level, op.to_slice, op.to_x + x, op.to_y + y, home, &binds) }
+                if !done { return false }
+            }
+        }
+    }
+    return change_tiles(target, to_buffer, to_image, tiles, &binds)
+}
+
+// Submits the changes behind all the work submitted so far; the next submission waits for them (submit).
+unsafe func change_tiles(_ target: *mut Device, _ buffer: *mut Buffer, _ image: *mut Image, _ tiles: *mut SparseTiles, _ binds: inout TileBinds) -> Bool {
+    guard case .some(let calls) = target.pointee.sparse else { return false }
+    finish_sends(target)
+    let queue = target.pointee.queue
+    if target.pointee.tile_order == nil {
+        target.pointee.tile_order = new_timeline(target.pointee.fns, target.pointee.handle, false)
+        if target.pointee.tile_order == nil { return false }
+    }
+    let order = raw.as_const(&target.pointee.tile_order)
+    var values = zero<vk.VkTimelineSemaphoreSubmitInfo>()
+    values.sType = vk.VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO
+    values.signalSemaphoreValueCount = 1
+    // A signal covers every command submitted before it.
+    if !target.pointee.tiles_idle {
+        let reached = UInt(target.pointee.tile_value + 1)
+        values.pSignalSemaphoreValues = &reached
+        var info = zero<vk.VkSubmitInfo>()
+        info.sType = vk.VK_STRUCTURE_TYPE_SUBMIT_INFO
+        info.pNext = raw.as_const(raw.erase(&values))
+        info.signalSemaphoreCount = 1
+        info.pSignalSemaphores = order
+        if target.pointee.fns.vkQueueSubmit(queue, 1, raw.as_const(&info), nil) != vk.VK_SUCCESS { return false }
+        target.pointee.tile_value += 1
+    }
+    let waited = UInt(target.pointee.tile_value)
+    let signaled = UInt(target.pointee.tile_value + 1)
+    values.waitSemaphoreValueCount = 1
+    values.pWaitSemaphoreValues = &waited
+    values.pSignalSemaphoreValues = &signaled
+    var bind = zero<vk.VkBindSparseInfo>()
+    bind.sType = vk.VK_STRUCTURE_TYPE_BIND_SPARSE_INFO
+    bind.pNext = raw.as_const(raw.erase(&values))
+    bind.waitSemaphoreCount = 1
+    bind.pWaitSemaphores = order
+    bind.signalSemaphoreCount = 1
+    bind.pSignalSemaphores = order
+    let ranges = u32(binds.ranges.count())
+    let regions = u32(binds.regions.count())
+    let range_at: *vk.VkSparseMemoryBind = if ranges != 0 { raw.as_const(&binds.ranges.mutable_span()[0]) } else { nil }
+    let region_at: *vk.VkSparseImageMemoryBind = if regions != 0 { raw.as_const(&binds.regions.mutable_span()[0]) } else { nil }
+    var of_buffer = zero<vk.VkSparseBufferMemoryBindInfo>()
+    var of_tail = zero<vk.VkSparseImageOpaqueMemoryBindInfo>()
+    var of_image = zero<vk.VkSparseImageMemoryBindInfo>()
+    if buffer != nil {
+        of_buffer = vk.VkSparseBufferMemoryBindInfo(buffer: buffer.pointee.handle, bindCount: ranges, pBinds: range_at)
+        bind.bufferBindCount = 1
+        bind.pBufferBinds = raw.as_const(&of_buffer)
+    } else {
+        if ranges != 0 {
+            of_tail = vk.VkSparseImageOpaqueMemoryBindInfo(image: image.pointee.handle, bindCount: ranges, pBinds: range_at)
+            bind.imageOpaqueBindCount = 1
+            bind.pImageOpaqueBinds = raw.as_const(&of_tail)
+        }
+        if regions != 0 {
+            of_image = vk.VkSparseImageMemoryBindInfo(image: image.pointee.handle, bindCount: regions, pBinds: region_at)
+            bind.imageBindCount = 1
+            bind.pImageBinds = raw.as_const(&of_image)
+        }
+    }
+    if calls.vkQueueBindSparse(queue, 1, raw.as_const(&bind), nil) != vk.VK_SUCCESS { return false }
+    target.pointee.tile_value += 1
+    target.pointee.tiles_pending = true
+    target.pointee.tiles_idle = true
+    tiles.pointee.changed = target.pointee.tile_value
+    return true
+}

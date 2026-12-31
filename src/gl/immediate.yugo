@@ -1,0 +1,550 @@
+import conversion.target
+import core
+import raw
+import rumi
+
+// glBegin and glEnd, and the conventional attributes' current values (GL 1.5, 2.6 and 2.7).
+//
+// Between the two each glVertex writes one vertex into the context's upload ring: its position, then the other attributes given in
+// this primitive, interleaved, all floats. `template` holds what the next vertex takes, so an attribute command is a store and
+// glVertex a short copy. An attribute first given (or given with more components) after vertices were written widens the vertices:
+// those written take the value it had before. The layout is kept for the next primitive, which usually gives the same ones.
+//
+// A material changed between vertices is part of those after it, and colors go from one to the next along a strip. Fixed function reads
+// no generic attribute but 0, so its vertices have the materials given in a primitive in generic attributes' slots (old_material on:
+// the front's ambient, diffuse, specular and emission colors and shininess, then the back's). A shader's gl_FrontMaterial is one for a
+// draw: there the primitive is drawn in parts (part_primitive).
+//
+// The other commands GL refuses between glBegin and glEnd find no current context there (current.yugo): glBegin hides it, so they
+// need no check of their own.
+
+// Bytes taken from the ring at a time, for as many primitives as fit; and the most the ring gives (past it a buffer of its own).
+let immediate_bytes: Int = 65536
+let ring_most: Int = 1048576
+// Primitives after which the layout is learned again, for an attribute given once and no more.
+let layout_life: u32 = 64
+let old_material: Int = old_generic + 1
+let material_slots: Int = 10
+// The most attributes a vertex is given with materials among them: Metal's stages take 16 (generic 0 among those here).
+let material_most: Int = 15
+
+public struct Immediate {
+    var active: Bool             // between glBegin and glEnd
+    var drawing: Bool            // the draw being recorded reads the ring's vertices (map_inputs)
+    var mode: GLenum
+    var mask: u32                // the attributes the vertices have (compat.yugo's numbers), 0 outside glBegin
+    var kept: u32                // the last primitive's
+    var materials: Bool          // the layout has materials: its generic slots from old_material are theirs
+    var life: u32
+    var sizes: [u8; 32]          // each one's floats, and the float it starts at
+    var offsets: [u8; 32]
+    var stride: Int              // a vertex's floats
+    var template: [f32; 128]
+    var out: *mut f32            // the next vertex's place, how many more fit there, and the primitive's first
+    var room: Int
+    var start: *mut f32
+    var count: Int
+    // The ring's bytes: `head` of them written, held for the recording before submission `submitted`. `owned`: a buffer in place
+    // of the ring's memory, for a primitive the ring cannot hold.
+    var storage: *mut target.ResourceHandle
+    var mapping: *mut u8
+    var base: u64
+    var bytes: Int
+    var head: Int
+    var submitted: u64
+    var owned: *mut Allocation
+    var layout: u64              // names the layout and the bytes as bound: moves when either changes
+}
+
+func no_immediate() -> Immediate {
+    return Immediate(active: false, drawing: false, mode: 0, mask: 0, kept: 0, materials: false, life: 0, sizes: [0; 32], offsets: [0; 32], stride: 0, template: [0; 128], out: nil,
+        room: 0, start: nil, count: 0, storage: nil, mapping: nil, base: 0, bytes: 0, head: 0, submitted: 0, owned: nil, layout: 1)
+}
+
+// The attribute commands: attribute `slot` made (x, y, z, w), of which the command gave `n` (the others GL's 0, 0, 1).
+@inline(.always)
+public unsafe func immediate(_ c: *mut Context, _ slot: Int, _ n: Int, _ x: f32, _ y: f32, _ z: f32, _ w: f32) {
+    let m = c.pointee.compat
+    if m == nil { record_error(c, GL_INVALID_OPERATION); return }
+    let i = &m.pointee.immediate
+    if i.pointee.mask & (u32(1) << u32(slot)) != 0 && Int(i.pointee.sizes[slot]) >= n {
+        let at = raw.offset(&i.pointee.template[0], by: Int(i.pointee.offsets[slot]))
+        let size = i.pointee.sizes[slot]
+        at.pointee = x
+        if size > 1 { raw.offset(at, by: 1).pointee = y }
+        if size > 2 { raw.offset(at, by: 2).pointee = z }
+        if size > 3 { raw.offset(at, by: 3).pointee = w }
+        return
+    }
+    set_attribute(c, m, slot, n, [x, y, z, w])
+}
+
+// glMultiTexCoord*: unit `target_`'s coordinates.
+@inline(.always)
+public unsafe func immediate_coordinate(_ c: *mut Context, _ target_: GLenum, _ n: Int, _ x: f32, _ y: f32, _ z: f32, _ w: f32) {
+    if target_ < GL_TEXTURE0 || target_ >= GL_TEXTURE0 + u32(old_units) { record_error(c, GL_INVALID_ENUM); return }
+    immediate(c, old_coordinate + Int(target_ - GL_TEXTURE0), n, x, y, z, w)
+}
+
+// glVertex*: a vertex of the primitive. Outside glBegin its effect is undefined: none.
+@inline(.always)
+public unsafe func immediate_vertex(_ c: *mut Context, _ n: Int, _ x: f32, _ y: f32, _ z: f32, _ w: f32) {
+    let m = c.pointee.compat
+    if m == nil { record_error(c, GL_INVALID_OPERATION); return }
+    let i = &m.pointee.immediate
+    let size = Int(i.pointee.sizes[old_vertex])
+    if i.pointee.mask & 1 != 0 && size >= n && i.pointee.room > 0 {
+        let out = i.pointee.out
+        out.pointee = x
+        raw.offset(out, by: 1).pointee = y
+        if size > 2 { raw.offset(out, by: 2).pointee = z }
+        if size > 3 { raw.offset(out, by: 3).pointee = w }
+        let stride = i.pointee.stride
+        let template = &i.pointee.template[0]
+        var k = size
+        while k < stride { raw.offset(out, by: k).pointee = raw.offset(template, by: k).pointee; k += 1 }
+        i.pointee.out = raw.offset(out, by: stride)
+        i.pointee.room -= 1
+        i.pointee.count += 1
+        return
+    }
+    vertex_slowly(c, m, n, [x, y, z, w])
+}
+
+@inline(.never)
+unsafe func vertex_slowly(_ c: *mut Context, _ m: *mut CompatState, _ n: Int, _ v: [f32; 4]) {
+    let i = &m.pointee.immediate
+    if !i.pointee.active { return }
+    if i.pointee.mask & 1 == 0 || Int(i.pointee.sizes[old_vertex]) < n { if !widen_vertices(c, m, old_vertex, n) { return } }
+    else if i.pointee.room == 0 && !make_room(c, m, i.pointee.stride) { return }
+    immediate_vertex(c, n, v[0], v[1], v[2], v[3])
+}
+
+// An attribute's value outside glBegin (its current value), or one the primitive's vertices do not have yet.
+@inline(.never)
+unsafe func set_attribute(_ c: *mut Context, _ m: *mut CompatState, _ slot: Int, _ n: Int, _ v: [f32; 4]) {
+    let i = &m.pointee.immediate
+    // (Nothing drawn reads the color index: no vertex has it.)
+    if i.pointee.active && slot != old_index {
+        if !widen_vertices(c, m, slot, n) { return }
+        let at = Int(i.pointee.offsets[slot])
+        for k in 0..<Int(i.pointee.sizes[slot]) { i.pointee.template[at + k] = v[k] }
+        return
+    }
+    set_current_value(c, m, slot, v)
+    // (glBegin's vertices have it: only a draw of arrays or of a display list, which maps its inputs again after one of glBegin's,
+    // reads it.)
+    let layout = m.pointee.arrays.layout
+    if i.pointee.kept & (u32(1) << u32(slot)) == 0 || layout == 0 || layout >= list_layout_first { mark_draw(c, dirty_vertex) }
+}
+
+// The current value of attribute `slot`: a conventional one's, or a generic one's (attributes.yugo's).
+unsafe func set_current_value(_ c: *mut Context, _ m: *mut CompatState, _ slot: Int, _ v: [f32; 4]) {
+    if slot >= old_material && m.pointee.immediate.materials { put_material_value(m, slot - old_material, v); return }
+    if slot >= old_generic {
+        for k in 0..<4 { c.pointee.current_attribs[4 * (slot - old_generic) + k] = core.bit_pattern32(v[k]) }
+        return
+    }
+    // Whether fixed function divides by the coordinates' q (fixed.yugo).
+    if slot >= old_coordinate && (v[3] != 1) != (m.pointee.current[4 * slot + 3] != 1) { fixed_changed(m) }
+    for k in 0..<4 { m.pointee.current[4 * slot + k] = v[k] }
+    if slot == old_color && m.pointee.caps & old_color_material != 0 { follow_color(m) }
+}
+
+unsafe func current_value(_ c: *mut Context, _ m: *mut CompatState, _ slot: Int) -> [f32; 4] {
+    if slot >= old_material && m.pointee.immediate.materials { return material_value(m, slot - old_material) }
+    var v: [f32; 4] = [0; 4]
+    for k in 0..<4 {
+        v[k] = if slot >= old_generic { core.f32_from_bits(c.pointee.current_attribs[4 * (slot - old_generic) + k]) } else { m.pointee.current[4 * slot + k] }
+    }
+    return v
+}
+
+// glVertexAttrib* between glBegin and glEnd: attribute 0 is the vertex. False outside, where its current value is all it sets.
+unsafe func immediate_generic(_ c: *mut Context, _ index: GLuint, _ v: [u32; 4]) -> Bool {
+    let m = c.pointee.compat
+    if m == nil || !m.pointee.immediate.active || index >= GLuint(max_vertex_attribs) { return false }
+    let x: [f32; 4] = [core.f32_from_bits(v[0]), core.f32_from_bits(v[1]), core.f32_from_bits(v[2]), core.f32_from_bits(v[3])]
+    if index == 0 { immediate_vertex(c, 4, x[0], x[1], x[2], x[3]) } else if fixed_on(c, m) {
+        // (Nothing of the primitive reads it.)
+        for k in 0..<4 { c.pointee.current_attribs[4 * Int(index) + k] = v[k] }
+    } else { immediate(c, old_generic + Int(index), 4, x[0], x[1], x[2], x[3]) }
+    return true
+}
+
+// Places the vertices' attributes: the position first, the others after it by number.
+unsafe func place_attributes(_ i: *mut Immediate) {
+    var at = Int(i.pointee.sizes[old_vertex])
+    i.pointee.offsets[old_vertex] = 0
+    var rest = i.pointee.mask & ~u32(1)
+    while rest != 0 {
+        let slot = core.trailing_zeros(rest)
+        rest &= rest - 1
+        i.pointee.offsets[slot] = u8(at)
+        at += Int(i.pointee.sizes[slot])
+    }
+    i.pointee.stride = at
+    i.pointee.layout += 1
+}
+
+// Attribute `slot` given `n` components at least in the vertices, those written made again with it. False without memory.
+@inline(.never)
+unsafe func widen_vertices(_ c: *mut Context, _ m: *mut CompatState, _ slot: Int, _ n: Int) -> Bool {
+    let i = &m.pointee.immediate
+    let old_mask = i.pointee.mask
+    let old_sizes = i.pointee.sizes
+    let old_offsets = i.pointee.offsets
+    let old_stride = i.pointee.stride
+    let old_template = i.pointee.template
+    let from = i.pointee.start
+    let bit = u32(1) << u32(slot)
+    i.pointee.sizes[slot] = u8(if old_mask & bit != 0 { core.max(n, Int(old_sizes[slot])) } else { core.max(n, if slot == old_vertex { 2 } else { 1 }) })
+    i.pointee.mask |= bit
+    place_attributes(i)
+    let before = if slot == old_vertex { [f32(0), 0, 0, 1] } else { current_value(c, m, slot) }
+    // The new layout's vertices from here, past those written (or in new bytes; the old ones stay where they are until submitted).
+    let count = i.pointee.count
+    if !place_vertices(c, m, count + 1) { return false }
+    for v in 0...count {
+        // The vertices, then the template.
+        let source = if v < count { raw.offset_const(raw.as_const(from), by: v * old_stride) } else { &old_template[0] }
+        let to = if v < count { raw.offset(i.pointee.start, by: v * i.pointee.stride) } else { &i.pointee.template[0] }
+        var rest = i.pointee.mask
+        while rest != 0 {
+            let s = core.trailing_zeros(rest)
+            rest &= rest - 1
+            let had = if old_mask & (u32(1) << u32(s)) != 0 { Int(old_sizes[s]) } else { 0 }
+            for k in 0..<Int(i.pointee.sizes[s]) {
+                let x = if k < had { raw.offset_const(source, by: Int(old_offsets[s]) + k).pointee } else if had == 0 { before[k] } else if k == 3 { f32(1) } else { f32(0) }
+                raw.offset(to, by: Int(i.pointee.offsets[s]) + k).pointee = x
+            }
+        }
+    }
+    i.pointee.count = count
+    i.pointee.out = raw.offset(i.pointee.start, by: count * i.pointee.stride)
+    i.pointee.room -= count
+    return true
+}
+
+// Where the primitive's vertices start under the layout as it is: `start` and `out` there, `room` for `least` at least. A vertex's
+// place is a multiple of the stride from the bytes' start, so primitives of one layout share its binding.
+unsafe func place_vertices(_ c: *mut Context, _ m: *mut CompatState, _ least: Int) -> Bool {
+    let i = &m.pointee.immediate
+    let stride = 4 * core.max(i.pointee.stride, 1)
+    // The bytes written so far, those of a primitive under an older layout among them.
+    if i.pointee.out != nil { i.pointee.head = core.max(i.pointee.head, raw.distance(raw.as_const(raw.cast<f32, u8>(i.pointee.out)), from: raw.as_const(i.pointee.mapping))) }
+    let first = (i.pointee.head + stride - 1) / stride
+    if i.pointee.mapping == nil || (first + least + 8) * stride > i.pointee.bytes || i.pointee.submitted != c.pointee.recorder.submitted {
+        if !take_bytes(c, m, core.max(immediate_bytes, 2 * (least + 8) * stride)) { return false }
+        i.pointee.start = raw.cast<u8, f32>(i.pointee.mapping)
+    } else {
+        i.pointee.start = raw.cast<u8, f32>(raw.offset(i.pointee.mapping, by: first * stride))
+    }
+    i.pointee.out = i.pointee.start
+    let used = raw.distance(raw.as_const(raw.cast<f32, u8>(i.pointee.start)), from: raw.as_const(i.pointee.mapping))
+    i.pointee.room = (i.pointee.bytes - used) / stride
+    return true
+}
+
+// New bytes for vertices, `bytes` of them at least. False without memory (GL_OUT_OF_MEMORY recorded, the primitive's vertices dropped).
+unsafe func take_bytes(_ c: *mut Context, _ m: *mut CompatState, _ bytes: Int) -> Bool {
+    let i = &m.pointee.immediate
+    i.pointee.head = 0
+    i.pointee.layout += 1
+    let owned = i.pointee.owned
+    i.pointee.owned = nil
+    if bytes <= ring_most {
+        if let slice = ring_slice(c, u64(bytes)) {
+            i.pointee.storage = slice.storage
+            i.pointee.mapping = slice.mapping
+            i.pointee.base = slice.base
+            i.pointee.bytes = bytes
+            i.pointee.submitted = c.pointee.recorder.submitted
+            storage_release(owned)
+            return true
+        }
+    } else {
+        let made = buffer_memory(device_of(c), u64(bytes))
+        if made != nil {
+            i.pointee.owned = made
+            i.pointee.storage = made.pointee.handle
+            i.pointee.mapping = made.pointee.mapping
+            i.pointee.base = 0
+            i.pointee.bytes = bytes
+            i.pointee.submitted = c.pointee.recorder.submitted
+            storage_release(owned)
+            return true
+        }
+    }
+    storage_release(owned)
+    i.pointee.mapping = nil
+    i.pointee.storage = nil
+    i.pointee.out = nil
+    i.pointee.start = nil
+    i.pointee.room = 0
+    i.pointee.count = 0
+    i.pointee.bytes = 0
+    record_error(c, GL_OUT_OF_MEMORY)
+    return false
+}
+
+// Room for more of the primitive's vertices: twice as many bytes, those written copied there.
+@inline(.never)
+unsafe func make_room(_ c: *mut Context, _ m: *mut CompatState, _ stride: Int) -> Bool {
+    let i = &m.pointee.immediate
+    let count = i.pointee.count
+    let from = i.pointee.start
+    // (The old bytes outlive the copy: the ring keeps them until submission, and a buffer of its own is held here.)
+    let owned = i.pointee.owned
+    i.pointee.owned = nil
+    let bytes = 4 * stride * count
+    let taken = take_bytes(c, m, core.max(immediate_bytes, 4 * bytes))
+    if taken {
+        raw.copy_bytes(i.pointee.mapping, from: raw.as_const(raw.cast<f32, u8>(from)), count: bytes)
+        i.pointee.start = raw.cast<u8, f32>(i.pointee.mapping)
+        i.pointee.out = raw.offset(i.pointee.start, by: stride * count)
+        i.pointee.room = i.pointee.bytes / (4 * stride) - count
+    }
+    storage_release(owned)
+    return taken
+}
+
+// Whether fixed function computes the vertices: no program object is current, or one without a vertex shader.
+@inline(.always)
+unsafe func fixed_on(_ c: *mut Context, _ m: *mut CompatState) -> Bool {
+    return m.pointee.caps & old_vertex_program == 0 &&
+        (c.pointee.program == nil || c.pointee.program == m.pointee.fixed.program || current_program(c).pointee.lacks == lacks_vertex)
+}
+
+unsafe func forget_layout(_ i: *mut Immediate) {
+    i.pointee.kept = 0
+    i.pointee.materials = false
+    i.pointee.stride = 0
+    i.pointee.layout += 1
+}
+
+// Material value `k` of the slots from old_material: its colors in the order GL_AMBIENT, DIFFUSE, SPECULAR, EMISSION, then the shininess.
+unsafe func material_value(_ m: *mut CompatState, _ k: Int) -> [f32; 4] {
+    let x = &m.pointee.materials[k / 5]
+    switch k % 5 {
+        case 0: return x.pointee.ambient
+        case 1: return x.pointee.diffuse
+        case 2: return x.pointee.specular
+        case 3: return x.pointee.emission
+        default: return [x.pointee.shininess, 0, 0, 1]
+    }
+}
+
+// (A color following the current one keeps to it.)
+unsafe func put_material_value(_ m: *mut CompatState, _ k: Int, _ v: [f32; 4]) {
+    if k >= material_slots || material_follows(m, k) { return }
+    let x = &m.pointee.materials[k / 5]
+    switch k % 5 {
+        case 0: x.pointee.ambient = v
+        case 1: x.pointee.diffuse = v
+        case 2: x.pointee.specular = v
+        case 3: x.pointee.emission = v
+        default: x.pointee.shininess = v[0]
+    }
+    old_changed(m, group_material)
+}
+
+unsafe func material_follows(_ m: *mut CompatState, _ k: Int) -> Bool {
+    return m.pointee.caps & old_color_material != 0 && faces_of_enum(m.pointee.material_face) & (1 << (k / 5)) != 0 && k % 5 < 4 && follows(m.pointee.material_mode, k % 5)
+}
+
+// glMaterial between glBegin and glEnd: value `k` part of the vertices from here. False where they cannot have it.
+@inline(.never)
+unsafe func immediate_material(_ c: *mut Context, _ m: *mut CompatState, _ k: Int, _ v: [f32; 4]) -> Bool {
+    let i = &m.pointee.immediate
+    let slot = old_material + k
+    if !fixed_on(c, m) || core.count_ones(i.pointee.mask | (u32(1) << u32(slot))) > material_most { return false }
+    i.pointee.materials = true
+    immediate(c, slot, if k % 5 == 4 { 1 } else { 4 }, v[0], v[1], v[2], v[3])
+    return true
+}
+
+public unsafe func begin(_ c: *mut Context, _ mode: GLenum) {
+    let m = old_state(c)
+    if m == nil { return }
+    if mode > GL_POLYGON { record_error(c, GL_INVALID_ENUM); return }
+    let i = &m.pointee.immediate
+    i.pointee.mode = mode
+    i.pointee.count = 0
+    i.pointee.life += 1
+    let given = if i.pointee.life % layout_life == 0 { u32(0) } else { i.pointee.kept }
+    if given != i.pointee.kept || (i.pointee.materials && !fixed_on(c, m)) { forget_layout(i) }
+    i.pointee.mask = i.pointee.kept
+    i.pointee.active = true
+    let mask = i.pointee.mask
+    if mask != 0 {
+        // The last primitive's layout: each attribute from its current value.
+        var rest = mask & ~u32(1)
+        while rest != 0 {
+            let slot = core.trailing_zeros(rest)
+            rest &= rest - 1
+            let v = current_value(c, m, slot)
+            let at = Int(i.pointee.offsets[slot])
+            for k in 0..<Int(i.pointee.sizes[slot]) {
+                i.pointee.template[at + k] = v[k]
+            }
+            // A component the layout lacks and the value has: the layout is learned again.
+            for k in Int(i.pointee.sizes[slot])..<4 { if v[k] != (if k == 3 { f32(1) } else { f32(0) }) { i.pointee.mask = 0 } }
+        }
+        if i.pointee.mask == 0 { forget_layout(i) }
+        else if !place_vertices(c, m, 1) { i.pointee.mask = 0 }
+    }
+    hide_context()
+}
+
+public unsafe func end(_ c: *mut Context) {
+    let m = old_state(c)
+    if m == nil { return }
+    let i = &m.pointee.immediate
+    if !i.pointee.active { record_error(c, GL_INVALID_OPERATION); return }
+    keep_values(c, m)
+    i.pointee.active = false
+    i.pointee.kept = i.pointee.mask
+    i.pointee.mask = 0
+    show_context(c)
+    draw_vertices(c, m, i.pointee.start, i.pointee.count)
+}
+
+// The template's values made the current ones: what glEnd leaves.
+unsafe func keep_values(_ c: *mut Context, _ m: *mut CompatState) {
+    let i = &m.pointee.immediate
+    var rest = i.pointee.mask & ~u32(1)
+    while rest != 0 {
+        let slot = core.trailing_zeros(rest)
+        rest &= rest - 1
+        var v: [f32; 4] = [0, 0, 0, 1]
+        for k in 0..<Int(i.pointee.sizes[slot]) { v[k] = i.pointee.template[Int(i.pointee.offsets[slot]) + k] }
+        set_current_value(c, m, slot, v)
+    }
+}
+
+// Draws `count` of the primitive's vertices from `start`.
+unsafe func draw_vertices(_ c: *mut Context, _ m: *mut CompatState, _ start: *mut f32, _ count: Int) {
+    let i = &m.pointee.immediate
+    // (The values glEnd kept are no vertex's then: what is drawn next may read them.)
+    if count == 0 || i.pointee.storage == nil { mark_draw(c, dirty_vertex); return }
+    // The recording submitted first where it is full: the vertices' bytes are then held for the next one, before anything else is
+    // taken from the ring.
+    if !full_recording(c) { return }
+    if i.pointee.owned != nil { if !c.pointee.recorder.keep_allocation(i.pointee.owned) { record_error(c, GL_OUT_OF_MEMORY); return } }
+    else if i.pointee.storage.pointee.last_use != u64.max_value && !c.pointee.recorder.hold_ring(i.pointee.storage) { record_error(c, GL_OUT_OF_MEMORY); return }
+    let first = raw.distance(raw.as_const(start), from: raw.as_const(raw.cast<u8, f32>(i.pointee.mapping))) / i.pointee.stride
+    i.pointee.drawing = true
+    m.pointee.lines.vertices = raw.as_const(i.pointee.mapping)
+    if i.pointee.mode >= GL_QUADS { old_arrays(c, i.pointee.mode, GLint(first), GLsizei(count), 1) }
+    else { arrays_draw_shared(c, i.pointee.mode, GLint(first), GLsizei(count), 1) }
+    i.pointee.drawing = false
+}
+
+// The primitive's vertices so far drawn, for a material changed between them: what follows starts again from those a strip or a fan
+// shares with what is drawn. (A line loop takes its last material whole.)
+@inline(.never)
+unsafe func part_primitive(_ c: *mut Context, _ m: *mut CompatState) {
+    let i = &m.pointee.immediate
+    let n = i.pointee.count
+    if n == 0 || i.pointee.mode == GL_LINE_LOOP { return }
+    var drawn_count = n
+    // The vertices kept, by their numbers.
+    var kept: [Int; 4] = [0; 4]
+    var k = 0
+    let each = if i.pointee.mode == GL_POINTS { 1 } else if i.pointee.mode == GL_LINES { 2 } else if i.pointee.mode == GL_TRIANGLES { 3 }
+        else if i.pointee.mode == GL_QUADS { 4 } else { 0 }
+    if each != 0 {
+        drawn_count = n - n % each
+        for v in drawn_count..<n { kept[k] = v; k += 1 }
+    } else if i.pointee.mode == GL_LINE_STRIP { kept[0] = n - 1; k = 1 }
+    else if n < 3 { for v in 0..<n { kept[k] = v; k += 1 }; drawn_count = 0 }
+    else if i.pointee.mode == GL_TRIANGLE_FAN || i.pointee.mode == GL_POLYGON { kept = [0, n - 1, 0, 0]; k = 2 }
+    else {
+        // A strip after an odd count turns its triangles: a vertex twice keeps them so.
+        if n % 2 != 0 { kept[0] = if i.pointee.mode == GL_TRIANGLE_STRIP { n - 2 } else { n - 3 }; k = 1 }
+        kept[k] = n - 2
+        kept[k + 1] = n - 1
+        k += 2
+    }
+    let stride = i.pointee.stride
+    var held: [f32; 512] = [0; 512]
+    for v in 0..<k { for f in 0..<stride { held[v * stride + f] = raw.offset(i.pointee.start, by: kept[v] * stride + f).pointee } }
+    let mask = i.pointee.mask
+    let template = i.pointee.template
+    keep_values(c, m)
+    i.pointee.active = false
+    i.pointee.kept = mask
+    i.pointee.mask = 0
+    if drawn_count > 0 { draw_vertices(c, m, i.pointee.start, drawn_count) }
+    i.pointee.active = true
+    i.pointee.mask = mask
+    i.pointee.template = template
+    i.pointee.count = 0
+    if !place_vertices(c, m, k + 1) { return }
+    for f in 0..<(k * stride) { raw.offset(i.pointee.start, by: f).pointee = held[f] }
+    i.pointee.out = raw.offset(i.pointee.start, by: k * stride)
+    i.pointee.room -= k
+    i.pointee.count = k
+}
+
+// glRect*: a polygon of its four corners at z 0.
+public unsafe func rectf(_ c: *mut Context, _ x0: GLfloat, _ y0: GLfloat, _ x1: GLfloat, _ y1: GLfloat) {
+    if old_state(c) == nil { return }
+    if c.pointee.compat.pointee.list.open { list_rectangle(c, x0, y0, x1, y1); if !list_runs(c) { return } }
+    begin(c, GL_POLYGON)
+    immediate_vertex(c, 2, x0, y0, 0, 1)
+    immediate_vertex(c, 2, x1, y0, 0, 1)
+    immediate_vertex(c, 2, x1, y1, 0, 1)
+    immediate_vertex(c, 2, x0, y1, 0, 1)
+    end(c)
+}
+public unsafe func rectd(_ c: *mut Context, _ x0: GLdouble, _ y0: GLdouble, _ x1: GLdouble, _ y1: GLdouble) { rectf(c, f32(x0), f32(y0), f32(x1), f32(y1)) }
+public unsafe func recti(_ c: *mut Context, _ x0: GLint, _ y0: GLint, _ x1: GLint, _ y1: GLint) { rectf(c, f32(x0), f32(y0), f32(x1), f32(y1)) }
+public unsafe func rects(_ c: *mut Context, _ x0: GLshort, _ y0: GLshort, _ x1: GLshort, _ y1: GLshort) { rectf(c, f32(x0), f32(y0), f32(x1), f32(y1)) }
+public unsafe func rectfv(_ c: *mut Context, _ a: *GLfloat, _ b: *GLfloat) {
+    if a != nil && b != nil { rectf(c, a.pointee, raw.offset_const(a, by: 1).pointee, b.pointee, raw.offset_const(b, by: 1).pointee) }
+}
+public unsafe func rectdv(_ c: *mut Context, _ a: *GLdouble, _ b: *GLdouble) {
+    if a != nil && b != nil { rectd(c, a.pointee, raw.offset_const(a, by: 1).pointee, b.pointee, raw.offset_const(b, by: 1).pointee) }
+}
+public unsafe func rectiv(_ c: *mut Context, _ a: *GLint, _ b: *GLint) {
+    if a != nil && b != nil { recti(c, a.pointee, raw.offset_const(a, by: 1).pointee, b.pointee, raw.offset_const(b, by: 1).pointee) }
+}
+public unsafe func rectsv(_ c: *mut Context, _ a: *GLshort, _ b: *GLshort) {
+    if a != nil && b != nil { rects(c, a.pointee, raw.offset_const(a, by: 1).pointee, b.pointee, raw.offset_const(b, by: 1).pointee) }
+}
+
+// The attribute commands' component types as their values (GL 4.6, 2.3.5): colors and normals of integers normalized.
+@inline(.always)
+public func unit_b(_ x: GLbyte) -> f32 { return core.max(f32(x) / 127, -1) }
+@inline(.always)
+public func unit_s(_ x: GLshort) -> f32 { return core.max(f32(x) / 32767, -1) }
+public func unit_i(_ x: GLint) -> f32 { return signed_unit(x) }
+@inline(.always)
+public func unit_ub(_ x: GLubyte) -> f32 { return f32(x) / 255 }
+@inline(.always)
+public func unit_us(_ x: GLushort) -> f32 { return f32(x) / 65535 }
+public func unit_ui(_ x: GLuint) -> f32 { return f32(f64(x) / 4294967295.0) }
+
+// The packed attribute commands (glVertexP3ui and its kin): attribute `slot` (or the vertex) of `n` components from one word.
+public unsafe func immediate_packed(_ c: *mut Context, _ slot: Int, _ n: Int, _ type_: GLenum, _ word: GLuint, _ normalized: Bool) {
+    if type_ != GL_INT_2_10_10_10_REV && type_ != GL_UNSIGNED_INT_2_10_10_10_REV { record_error(c, GL_INVALID_ENUM); return }
+    let v = packed_values(n, type_, word, normalized)
+    if slot == old_vertex { immediate_vertex(c, n, v[0], v[1], v[2], v[3]) } else { immediate(c, slot, n, v[0], v[1], v[2], v[3]) }
+}
+
+func packed_values(_ n: Int, _ type_: GLenum, _ word: GLuint, _ normalized: Bool) -> [f32; 4] {
+    var array = default_array()
+    array.type_ = type_
+    array.normalized = normalized
+    var v: [f32; 4] = [0, 0, 0, 1]
+    var given = word
+    unsafe { for k in 0..<n { v[k] = f32(component_value(raw.cast_const<u32, u8>(raw.as_const(&given)), array, k)) } }
+    return v
+}
+
+public unsafe func coordinate_packed(_ c: *mut Context, _ target_: GLenum, _ n: Int, _ type_: GLenum, _ word: GLuint) {
+    if target_ < GL_TEXTURE0 || target_ >= GL_TEXTURE0 + u32(old_units) { record_error(c, GL_INVALID_ENUM); return }
+    immediate_packed(c, old_coordinate + Int(target_ - GL_TEXTURE0), n, type_, word, false)
+}

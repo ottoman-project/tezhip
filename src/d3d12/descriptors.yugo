@@ -1,0 +1,511 @@
+import conversion.d3d
+import conversion.neutral
+import conversion.target
+import core
+import d3d12_api as dx
+import io
+import raw
+import sync
+import rumi
+
+// Even without a resource, the descriptor tells the backend which binding the shader
+// reads. Raw and structured views both use storage buffers, including read-only SRVs.
+unsafe func null_srv_kind(_ desc: borrowing dx.D3D12_SHADER_RESOURCE_VIEW_DESC) -> u32 {
+    if desc.ViewDimension == dx.D3D12_SRV_DIMENSION_BUFFER {
+        if desc.Format == dx.DXGI_FORMAT_UNKNOWN || desc.anonymous_3.Buffer.Flags & 1 != 0 { return neutral.kind_storage_buffer }
+        return neutral.kind_uniform_texel
+    }
+    if desc.ViewDimension == dx.D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE { return 0 }
+    return neutral.kind_sampled_image
+}
+
+unsafe func null_uav_kind(_ desc: borrowing dx.D3D12_UNORDERED_ACCESS_VIEW_DESC) -> u32 {
+    if desc.ViewDimension == dx.D3D12_UAV_DIMENSION_BUFFER {
+        if desc.Format == dx.DXGI_FORMAT_UNKNOWN || desc.anonymous_2.Buffer.Flags & 1 != 0 { return neutral.kind_storage_buffer }
+        return neutral.kind_storage_texel
+    }
+    return neutral.kind_storage_image
+}
+
+// Descriptor heaps. A CBV/SRV/UAV or sampler heap is the target's descriptor
+// heap: writes put descriptors in it at once, shader-visible heaps bind as heap sets, and a
+// descriptor's index is its handle's offset from the heap's base over 32 bytes. An RTV heap keeps
+// each view's resource, which passes take when a list sets its targets.
+
+// An RTV or DSV heap's view: the texture it renders to, its targets object (the texture's own,
+// which lives as long as the texture), the format it renders in, and its level and layers, which
+// targets objects of several views take; a DSV's D3D12_DSV_FLAGS.
+public struct Slot {
+    var resource: sync.Weak<Allocation>? = .none
+    var targets: *mut target.ResourceHandle
+    var format: u32 = 0
+    var level: u32 = 0
+    var layer: u32 = 0
+    var layers: u32 = 0
+    var flags: u32 = 0
+
+    func allocation() -> sync.Shared<Allocation>? {
+        guard let weak = self.resource else { return .none }
+        return sync.upgrade(weak)
+    }
+}
+
+// An RTV's or DSV's view as targets objects of several views take it: its targets object, format,
+// level and layers, and a DSV's flags (its texture held apart, which keeps the targets alive).
+struct TargetView {
+    var targets: *mut target.ResourceHandle
+    var format: u32
+    var level: u32
+    var layer: u32
+    var layers: u32
+    var flags: u32
+}
+
+func no_target_view() -> TargetView { return TargetView(targets: nil, format: 0, level: 0, layer: 0, layers: 0, flags: 0) }
+
+// A render target or depth-stencil target bound: its texture, which keeps the target alive, its
+// targets object, format, level and layers, and a DSV's flags.
+struct BoundTarget {
+    let allocation: sync.Shared<Allocation>
+    let targets: *mut target.ResourceHandle
+    let format: u32
+    let level: u32
+    let layer: u32
+    let layers: u32
+    let flags: u32
+}
+
+func empty_slot() -> Slot { return Slot(targets: nil) }
+
+// A UAV written to a CPU (non-shader-visible) CBV/SRV/UAV heap: its resource and description, which
+// ClearUnorderedAccessView* read from the CPU handle they name (clears.yugo).
+struct UavRecord {
+    var resource: sync.Weak<Allocation>? = .none
+    var desc: dx.D3D12_UNORDERED_ACCESS_VIEW_DESC
+    var described: Bool = false
+}
+
+unsafe func empty_uav() -> UavRecord { return UavRecord(desc: raw.assume_init(raw.zeroed<dx.D3D12_UNORDERED_ACCESS_VIEW_DESC>())) }
+
+// The plain view of an array view of one layer on Metal (flat_key); nil for other views, and on host Vulkan, whose descriptors do.
+unsafe func flat_view(_ device: *target.Device, _ a: borrowing Allocation, _ key: ViewKey) -> *mut target.ResourceHandle {
+    guard device.pointee.uses_metal(), let flat = flat_key(key) else { return nil }
+    return a.view(device, flat)
+}
+
+struct DescriptorHeap {
+    let desc: dx.D3D12_DESCRIPTOR_HEAP_DESC
+    let base: u64
+    // An RTV or DSV heap's views; nil for other heaps.
+    let slots: *mut Slot
+    // A CBV/SRV/UAV or sampler heap's target heap; nil for RTV heaps.
+    let native: *mut target.ResourceHandle
+    // A CPU CBV/SRV/UAV heap's UAV records; nil for other heaps.
+    let uavs: *mut UavRecord
+
+    unsafe func slot(_ index: u64) -> *mut Slot { return raw.offset(self.slots, by: Int(index)) }
+
+    // The descriptor at `index` is no UAV (any other write, a null view).
+    unsafe func forget_uav(_ index: u32) {
+        if self.uavs != nil { raw.replace(raw.offset(self.uavs, by: Int(index)), with: empty_uav()) }
+    }
+
+    deinit {
+        unsafe {
+            target.drop_box(self.native)
+            if self.slots != nil {
+                let count = Int(self.desc.NumDescriptors)
+                for i in 0..<count { raw.destroy(raw.offset(self.slots, by: i)) }
+                raw.deallocate(self.slots, count: count, allocator: raw.system_allocator())
+            }
+            if self.uavs != nil {
+                let count = Int(self.desc.NumDescriptors)
+                for i in 0..<count { raw.destroy(raw.offset(self.uavs, by: i)) }
+                raw.deallocate(self.uavs, count: count, allocator: raw.system_allocator())
+            }
+        }
+    }
+}
+
+public struct HeapHandle {
+    let heap: sync.Shared<DescriptorHeap>
+
+    public unsafe func description() -> *dx.D3D12_DESCRIPTOR_HEAP_DESC { return &self.heap.pointee.desc }
+    public func base() -> u64 { return self.heap.pointee.base }
+}
+
+// A sampler's neutral description as a key, for one target sampler a distinct state.
+struct SamplerKey: core.Hashable {
+    let words: [u32; 14]
+}
+
+func sampler_key(_ d: borrowing neutral.SamplerDesc) -> SamplerKey {
+    return SamplerKey(words: [d.min_filter, d.mag_filter, d.mip_filter, d.address[0], d.address[1], d.address[2], core.bit_pattern32(d.min_lod),
+        core.bit_pattern32(d.max_lod), d.border, d.anisotropy, d.compare, d.unnormalized, d.reduction, core.bit_pattern32(d.lod_bias)])
+}
+
+// The device's samplers, one for each distinct state written: Metal's argument buffers take at
+// most 1,024 of them.
+struct SamplerCache {
+    var states: core.HashMap<SamplerKey, *mut target.ResourceHandle>
+
+    deinit { unsafe { for entry in borrow self.states { target.drop_box(entry.pointee.1) } } }
+}
+
+let sampler_limit: Int = 1024
+
+// A descriptor at a CPU handle: its heap, while the registry lock is held (PublishedHeap unpublishes a heap before letting it go), and index.
+struct DescriptorAt {
+    let heap: *DescriptorHeap
+    let index: u32
+}
+
+extension ResourceRegistry {
+    unsafe mutating func create_heap(_ device: *target.Device, _ desc: dx.D3D12_DESCRIPTOR_HEAP_DESC) -> HeapHandle? {
+        let count = Int(desc.NumDescriptors)
+        let bytes = u64(desc.NumDescriptors) * u64(descriptor_stride(desc.Type))
+        let base = if desc.Flags & dx.D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE != 0 { reserve_heap_address(bytes) } else { reserve_address(bytes) }
+        if base == 0 { return .none }
+        var slots: *mut Slot = nil
+        var native: *mut target.ResourceHandle = nil
+        if desc.Type == dx.D3D12_DESCRIPTOR_HEAP_TYPE_RTV || desc.Type == dx.D3D12_DESCRIPTOR_HEAP_TYPE_DSV {
+            guard let memory = raw.allocate<Slot>(count: count, allocator: raw.system_allocator()) else { return .none }
+            for i in 0..<count { raw.initialize(raw.offset(memory, by: i), to: empty_slot()) }
+            slots = memory
+        } else {
+            native = device.pointee.descriptor_heap(desc.Type == dx.D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, desc.NumDescriptors,
+                visible: desc.Flags & dx.D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE != 0)
+            if native == nil { return .none }
+        }
+        // A CPU CBV/SRV/UAV heap records its UAVs, for clears.
+        var uavs: *mut UavRecord = nil
+        if desc.Type == dx.D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && desc.Flags & dx.D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE == 0 {
+            guard let memory = raw.allocate<UavRecord>(count: count, allocator: raw.system_allocator()) else {
+                target.drop_box(native)
+                return .none
+            }
+            for i in 0..<count { raw.initialize(raw.offset(memory, by: i), to: empty_uav()) }
+            uavs = memory
+        }
+        let entry = DescriptorHeap(desc: desc, base: base, slots: slots, native: native, uavs: uavs)
+        guard case .ok(let heap) = sync.try_shared(consume entry, allocator: core.system_allocator()),
+            self.heaps.insert(base, base, heap) else { return .none }
+        return .some(HeapHandle(heap: heap))
+    }
+
+    // The descriptor a CPU handle names in a heap of type `kind`.
+    unsafe func descriptor(_ address: u64, _ kind: u32) -> DescriptorAt? {
+        var base: u64 = 0
+        let heap = self.heaps.peek(address, &base)
+        if heap == nil || heap.pointee.desc.Type != kind { return .none }
+        let index = descriptor_index(address, base, u64(heap.pointee.desc.NumDescriptors))
+        if index == u64.max_value { return .none }
+        return .some(DescriptorAt(heap: heap, index: u32(index)))
+    }
+
+    unsafe func rtv_slot(_ address: u64) -> *mut Slot {
+        guard let at = self.descriptor(address, dx.D3D12_DESCRIPTOR_HEAP_TYPE_RTV) else { return nil }
+        return at.heap.pointee.slot(u64(at.index))
+    }
+
+    unsafe func dsv_slot(_ address: u64) -> *mut Slot {
+        guard let at = self.descriptor(address, dx.D3D12_DESCRIPTOR_HEAP_TYPE_DSV) else { return nil }
+        return at.heap.pointee.slot(u64(at.index))
+    }
+
+    unsafe func bound(_ slot: *mut Slot) -> BoundTarget? {
+        if slot == nil || slot.pointee.targets == nil { return .none }
+        guard let owner = slot.pointee.allocation() else { return .none }
+        return .some(BoundTarget(allocation: owner, targets: slot.pointee.targets, format: slot.pointee.format, level: slot.pointee.level,
+            layer: slot.pointee.layer, layers: slot.pointee.layers, flags: slot.pointee.flags))
+    }
+
+    // OMSetRenderTargets' lookup of an RTV or DSV slot: its texture into `held` (one owner update,
+    // as recording threads contend on them) and its view into `view`; false for a null view.
+    unsafe func take_view(_ slot: *mut Slot, _ held: *mut sync.Shared<Allocation>?, _ view: *mut TargetView) -> Bool {
+        if slot == nil || slot.pointee.targets == nil { return false }
+        guard let owner = slot.pointee.allocation() else { return false }
+        held.pointee = .some(owner)
+        view.pointee = TargetView(targets: slot.pointee.targets, format: slot.pointee.format, level: slot.pointee.level,
+            layer: slot.pointee.layer, layers: slot.pointee.layers, flags: slot.pointee.flags)
+        return true
+    }
+
+    // The UAV a CPU handle names in a CPU heap: its resource (if alive) and description (if given).
+    unsafe func uav_record(_ address: u64, _ resource: inout sync.Shared<Allocation>?, _ desc: *mut dx.D3D12_UNORDERED_ACCESS_VIEW_DESC) -> Bool {
+        guard let at = self.descriptor(address, dx.D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) else { return false }
+        if at.heap.pointee.uavs == nil { return false }
+        let record = raw.offset(at.heap.pointee.uavs, by: Int(at.index))
+        guard let weak = record.pointee.resource, let owner = sync.upgrade(weak) else { return false }
+        resource = .some(owner)
+        if !record.pointee.described { return false }
+        desc.pointee = record.pointee.desc
+        return true
+    }
+
+    // The render target an RTV's CPU handle names.
+    unsafe func render_target(_ address: u64) -> BoundTarget? { return self.bound(self.rtv_slot(address)) }
+
+    // The depth-stencil target a DSV's CPU handle names.
+    unsafe func depth_target(_ address: u64) -> BoundTarget? { return self.bound(self.dsv_slot(address)) }
+
+    public unsafe func write_dsv(_ device: *target.Device, _ handle: *AllocationHandle, _ desc: *dx.D3D12_DEPTH_STENCIL_VIEW_DESC,
+        _ address: u64) {
+        let slot = self.dsv_slot(address)
+        if slot == nil { return }
+        raw.replace(slot, with: empty_slot())
+        if handle == nil { return }
+        let owner = handle.pointee.allocation
+        if owner.pointee.buffer() { return }
+        guard let key = dsv_key(owner.pointee, desc) else { return }
+        let targets = owner.pointee.view(device, key)
+        if targets == nil { return }
+        slot.pointee.resource = .some(sync.downgrade(owner))
+        slot.pointee.targets = targets
+        slot.pointee.format = owner.pointee.native
+        slot.pointee.level = key.words[1]
+        slot.pointee.layer = key.words[2]
+        slot.pointee.layers = key.words[3]
+        slot.pointee.flags = if desc == nil { u32(0) } else { desc.pointee.Flags }
+    }
+
+    public unsafe func write_rtv(_ device: *target.Device, _ handle: *AllocationHandle, _ desc: *dx.D3D12_RENDER_TARGET_VIEW_DESC,
+        _ address: u64) {
+        let slot = self.rtv_slot(address)
+        if slot == nil { return }
+        raw.replace(slot, with: empty_slot())
+        if handle == nil { return }
+        let owner = handle.pointee.allocation
+        if owner.pointee.buffer() { return }
+        guard let key = rtv_key(owner.pointee, desc) else { return }
+        let targets = owner.pointee.view(device, key)
+        if targets == nil { return }
+        slot.pointee.resource = .some(sync.downgrade(owner))
+        slot.pointee.targets = targets
+        slot.pointee.format = target_format(owner.pointee, key)
+        slot.pointee.level = key.words[1]
+        slot.pointee.layer = key.words[2]
+        slot.pointee.layers = key.words[3]
+    }
+
+    // A texture's SRV, or a null one.
+    public unsafe func write_srv(_ device: *target.Device, _ handle: *AllocationHandle, _ desc: *dx.D3D12_SHADER_RESOURCE_VIEW_DESC,
+        _ address: u64) {
+        guard let at = self.descriptor(address, dx.D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) else { return }
+        let heap = at.heap.pointee.native
+        heap.pointee.heap_null(at.index, kind: if handle == nil && desc != nil { null_srv_kind(desc.pointee) } else { 0 })
+        at.heap.pointee.forget_uav(at.index)
+        // An acceleration structure's names its address alone.
+        if desc != nil && desc.pointee.ViewDimension == dx.D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE {
+            if handle == nil { let _ = heap.pointee.heap_structure(at.index, u64(desc.pointee.anonymous_3.RaytracingAccelerationStructure.Location)) }
+            return
+        }
+        if handle == nil { return }
+        let owner = handle.pointee.allocation
+        if owner.pointee.buffer() {
+            if desc == nil || desc.pointee.ViewDimension != dx.D3D12_SRV_DIMENSION_BUFFER { return }
+            let b = desc.pointee.anonymous_3.Buffer
+            guard let view = buffer_view(device, owner.pointee, desc.pointee.Format, u64(b.FirstElement), b.NumElements, b.StructureByteStride,
+                b.Flags & 1 != 0, false) else { return }
+            write_buffer_view(device, heap, at.index, owner.pointee, view, false)
+            return
+        }
+        guard var key = srv_key(owner.pointee, desc) else { return }
+        let least = srv_min_lod(desc)
+        if least > 0 && device.pointee.view_clamps() { key = clamped_key(key, least) }
+        let view = owner.pointee.view(device, key)
+        if view != nil { let _ = heap.pointee.heap_image(at.index, view.pointee, false, min_lod: least, one: one_sample(owner.pointee, key),
+            flat: flat_view(device, owner.pointee, key)) }
+    }
+
+    // A UAV, or a null one; a structured buffer's with its counter, 4 bytes of buffer `counter` at
+    // the view's CounterOffsetInBytes (Metal).
+    public unsafe func write_uav(_ device: *target.Device, _ handle: *AllocationHandle, _ counter: *AllocationHandle,
+        _ desc: *dx.D3D12_UNORDERED_ACCESS_VIEW_DESC, _ address: u64) {
+        guard let at = self.descriptor(address, dx.D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) else { return }
+        let heap = at.heap.pointee.native
+        heap.pointee.heap_null(at.index, kind: if handle == nil && desc != nil { null_uav_kind(desc.pointee) } else { 0 })
+        at.heap.pointee.forget_uav(at.index)
+        if handle == nil { return }
+        let owner = handle.pointee.allocation
+        // Its record, for clears through this CPU handle.
+        if at.heap.pointee.uavs != nil {
+            let record = raw.offset(at.heap.pointee.uavs, by: Int(at.index))
+            record.pointee.resource = .some(sync.downgrade(owner))
+            if desc != nil { record.pointee.desc = desc.pointee }
+            record.pointee.described = desc != nil
+        }
+        if owner.pointee.buffer() {
+            if desc == nil || desc.pointee.ViewDimension != dx.D3D12_UAV_DIMENSION_BUFFER { return }
+            let b = desc.pointee.anonymous_2.Buffer
+            // A counter of a structured view only, within its buffer.
+            var counted = false
+            if counter != nil {
+                let c = counter.pointee.allocation
+                if b.StructureByteStride == 0 || !c.pointee.buffer() || b.CounterOffsetInBytes % 4 != 0 ||
+                    u64(b.CounterOffsetInBytes) + 4 > u64(c.pointee.desc.Width) { return }
+                counted = true
+            } else if b.CounterOffsetInBytes != 0 { return }
+            guard let view = buffer_view(device, owner.pointee, desc.pointee.Format, u64(b.FirstElement), b.NumElements, b.StructureByteStride,
+                b.Flags & 1 != 0, true) else { return }
+            write_buffer_view(device, heap, at.index, owner.pointee, view, true)
+            if counted {
+                let _ = heap.pointee.heap_counter(at.index, counter.pointee.allocation.pointee.storage.pointee, u64(b.CounterOffsetInBytes))
+            }
+            return
+        }
+        guard let key = uav_key(owner.pointee, desc) else { return }
+        let view = owner.pointee.view(device, key)
+        if view != nil { let _ = heap.pointee.heap_image(at.index, view.pointee, true, flat: flat_view(device, owner.pointee, key)) }
+    }
+
+    // A CBV of the buffer range at the view's GPU address, or a null one.
+    public unsafe func write_cbv(_ desc: *dx.D3D12_CONSTANT_BUFFER_VIEW_DESC, _ address: u64) {
+        guard let at = self.descriptor(address, dx.D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) else { return }
+        let heap = at.heap.pointee.native
+        heap.pointee.heap_null(at.index, kind: if desc == nil || desc.pointee.BufferLocation == 0 { neutral.kind_uniform_buffer } else { 0 })
+        at.heap.pointee.forget_uav(at.index)
+        if desc == nil || !constant_view(u64(desc.pointee.BufferLocation), desc.pointee.SizeInBytes) { return }
+        var offset: u64 = 0
+        guard let owner = self.buffer(u64(desc.pointee.BufferLocation), &offset) else { return }
+        let size = clamped_size(owner.pointee, offset, desc.pointee.SizeInBytes)
+        let _ = heap.pointee.heap_buffer(at.index, owner.pointee.storage.pointee, offset, u64(size), false)
+    }
+
+    // A sampler: the device's target sampler of its state, made at its first write.
+    public unsafe mutating func write_sampler(_ device: *target.Device, _ desc: *dx.D3D12_SAMPLER_DESC, _ address: u64) {
+        guard let at = self.descriptor(address, dx.D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) else { return }
+        let heap = at.heap.pointee.native
+        heap.pointee.heap_null(at.index)
+        if desc == nil { return }
+        let d = desc.pointee
+        guard let state = d3d.neutral_sampler(d.Filter, [d.AddressU, d.AddressV, d.AddressW], d.MipLODBias, d.MaxAnisotropy,
+            d.ComparisonFunc, d.BorderColor, d.MinLOD, d.MaxLOD, minmax: minmax_filtering(device)) else { return }
+        let made = self.sampler_of(device, state)
+        if made != nil { let _ = heap.pointee.heap_sampler(at.index, made.pointee) }
+    }
+
+    // The device's target sampler of a state, made at its first use; nil when it cannot be.
+    unsafe mutating func sampler_of(_ device: *target.Device, _ state: borrowing neutral.SamplerDesc) -> *mut target.ResourceHandle {
+        let key = sampler_key(state)
+        if let found = self.samplers.states.get(key) { return found.pointee }
+        if self.samplers.states.count() >= sampler_limit { return nil }
+        let made = device.pointee.sampler_state(&state)
+        if made == nil { return nil }
+        if case .err(_) = self.samplers.states.try_insert(key, made) {
+            target.drop_box(made)
+            return nil
+        }
+        return made
+    }
+
+    // A static sampler's index in the device's static sampler heap, written at its first use;
+    // .none for one Direct3D refuses or the heap cannot hold.
+    unsafe mutating func static_index(_ device: *target.Device, _ s: rumi.D3D12StaticSampler) -> u32? {
+        if self.statics == nil { return .none }
+        // D3D12_STATIC_BORDER_COLOR: transparent black, opaque black, opaque white, and (1.2) the
+        // opaque ones' integer forms.
+        let border: [f32; 4] = if s.border == 0 { [0, 0, 0, 0] } else if s.border == 1 || s.border == 3 { [0, 0, 0, 1] } else { [1, 1, 1, 1] }
+        guard let state = d3d.neutral_sampler(s.filter, s.address, core.f32_from_bits(s.lod_bias), s.anisotropy, s.comparison, border,
+            core.f32_from_bits(s.min_lod), core.f32_from_bits(s.max_lod), minmax: minmax_filtering(device)) else { return .none }
+        let key = sampler_key(state)
+        if let found = self.static_indices.get(key) { return .some(found.pointee) }
+        let capacity = self.statics.pointee.heap_count()
+        var index = u32(self.static_indices.count())
+        if index >= capacity { return .none }
+        // Rumi embeds this index in SPIR-V. A first-seen numbering changes the shader when
+        // concurrent root signature creations race on the next launch. Give each state a
+        // preferred slot, probing only on collision. Never move a slot a live shader uses.
+        var slot: u64 = 0
+        var fingerprint: u64 = 0
+        if capacity <= 256, case .some(_) = device.pointee.compute_cache_version() {
+            var hash = Identity()
+            for word in key.words { hash.word(u64(word)) }
+            fingerprint = hash.a
+            index = self.sampler_hints.preferred(fingerprint, capacity)
+            for _ in 0..<Int(capacity) {
+                let bit = u64(1) << u64(index % 64)
+                if self.static_slots[Int(index / 64)] & bit == 0 { slot = bit; break }
+                index = (index + 1) % capacity
+            }
+            if slot == 0 { return .none }
+        }
+        let made = self.sampler_of(device, state)
+        if made == nil || !self.statics.pointee.heap_sampler(index, made.pointee) { return .none }
+        if case .err(_) = self.static_indices.try_insert(key, index) { return .none }
+        if slot != 0 {
+            self.static_slots[Int(index / 64)] |= slot
+            if self.sampler_hints.trace && u64(index) != fingerprint % u64(capacity) {
+                io.eprint_line("tezhip_sampler_hint \(fingerprint)=\(index)")
+            }
+        }
+        return .some(index)
+    }
+
+    // CopyDescriptorsSimple's copy of `count` descriptors of heap type `kind`.
+    public unsafe func copy_descriptors(_ to: u64, _ from: u64, _ count: u32, _ kind: u32) -> Bool {
+        if count == 0 { return true }
+        guard let dst = self.descriptor(to, kind), let src = self.descriptor(from, kind),
+            u64(dst.index) + u64(count) <= u64(dst.heap.pointee.desc.NumDescriptors),
+            u64(src.index) + u64(count) <= u64(src.heap.pointee.desc.NumDescriptors) else { return false }
+        if kind != dx.D3D12_DESCRIPTOR_HEAP_TYPE_RTV && kind != dx.D3D12_DESCRIPTOR_HEAP_TYPE_DSV {
+            // UAV records follow their descriptors into CPU heaps.
+            if dst.heap.pointee.uavs != nil {
+                for k in 0..<count {
+                    let i = if dst.heap.pointee.base == src.heap.pointee.base && dst.index > src.index { count - 1 - k } else { k }
+                    let to = raw.offset(dst.heap.pointee.uavs, by: Int(dst.index + i))
+                    if src.heap.pointee.uavs == nil { raw.replace(to, with: empty_uav()); continue }
+                    let from = raw.offset(src.heap.pointee.uavs, by: Int(src.index + i))
+                    to.pointee.resource = from.pointee.resource
+                    to.pointee.desc = from.pointee.desc
+                    to.pointee.described = from.pointee.described
+                }
+            }
+            return dst.heap.pointee.native.pointee.heap_copy(dst.index, src.heap.pointee.native.pointee, src.index, count)
+        }
+        // RTV and DSV views, backwards where the ranges overlap in one heap.
+        for k in 0..<count {
+            let i = if dst.heap.pointee.base == src.heap.pointee.base && dst.index > src.index { count - 1 - k } else { k }
+            let from = src.heap.pointee.slot(u64(src.index + i))
+            let to = dst.heap.pointee.slot(u64(dst.index + i))
+            to.pointee.resource = from.pointee.resource
+            to.pointee.targets = from.pointee.targets
+            to.pointee.format = from.pointee.format
+            to.pointee.level = from.pointee.level
+            to.pointee.layer = from.pointee.layer
+            to.pointee.layers = from.pointee.layers
+            to.pointee.flags = from.pointee.flags
+        }
+        return true
+    }
+}
+
+// Writes a buffer view at `index` of a heap: a storage buffer range, or a texel view.
+unsafe func write_buffer_view(_ device: *target.Device, _ heap: *mut target.ResourceHandle, _ index: u32, _ owner: borrowing Allocation,
+    _ view: BufferView, _ storage: Bool) {
+    guard let key = view.texels else {
+        let _ = heap.pointee.heap_buffer(index, owner.storage.pointee, view.offset, view.size, true)
+        return
+    }
+    let texels = owner.view(device, key)
+    if texels != nil { let _ = heap.pointee.heap_texels(index, texels.pointee, storage, skip: view.skip) }
+}
+
+// An SRV's ResourceMinLODClamp relative to its first level (the view's level space, which Metal's
+// min_lod_clamp takes): what samples with a clamp of their own read no level below. 0 for a default view and the views that have none.
+unsafe func srv_min_lod(_ desc: *dx.D3D12_SHADER_RESOURCE_VIEW_DESC) -> f32 {
+    if desc == nil { return 0 }
+    let u = desc.pointee.anonymous_3
+    let dim = desc.pointee.ViewDimension
+    var clamp: f32 = 0
+    var first: u32 = 0
+    if dim == dx.D3D12_SRV_DIMENSION_TEXTURE1D { clamp = u.Texture1D.ResourceMinLODClamp; first = u.Texture1D.MostDetailedMip }
+    else if dim == dx.D3D12_SRV_DIMENSION_TEXTURE1DARRAY { clamp = u.Texture1DArray.ResourceMinLODClamp; first = u.Texture1DArray.MostDetailedMip }
+    else if dim == dx.D3D12_SRV_DIMENSION_TEXTURE2D { clamp = u.Texture2D.ResourceMinLODClamp; first = u.Texture2D.MostDetailedMip }
+    else if dim == dx.D3D12_SRV_DIMENSION_TEXTURE2DARRAY { clamp = u.Texture2DArray.ResourceMinLODClamp; first = u.Texture2DArray.MostDetailedMip }
+    else if dim == dx.D3D12_SRV_DIMENSION_TEXTURE3D { clamp = u.Texture3D.ResourceMinLODClamp; first = u.Texture3D.MostDetailedMip }
+    else if dim == dx.D3D12_SRV_DIMENSION_TEXTURECUBE { clamp = u.TextureCube.ResourceMinLODClamp; first = u.TextureCube.MostDetailedMip }
+    else if dim == dx.D3D12_SRV_DIMENSION_TEXTURECUBEARRAY { clamp = u.TextureCubeArray.ResourceMinLODClamp; first = u.TextureCubeArray.MostDetailedMip }
+    let relative = clamp - f32(first)
+    return if relative > 0 { relative } else { 0 }
+}

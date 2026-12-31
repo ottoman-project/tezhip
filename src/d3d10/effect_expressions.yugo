@@ -1,0 +1,264 @@
+import core
+import d3d10_api as d10
+import math
+import raw
+
+// Effects: expressions. fxc writes an assignment's value or index that is not a constant or a
+// variable as FXLVM code: a DXBC container (at the assignment's offset in the unstructured section, after its size)
+// holding the code (FXLC), its literals (CLI4) and a constant table (CTAB) naming the variables it reads. vkd3d's
+// disassembler (fx.c) documents the format; Tezhip runs it when the assignment is used.
+// - Registers are 32-bit words addressed by component (register × 4 + component): literals, constants (the CTAB's
+//   variables' values in their buffer's layout, a register 16 bytes), temporaries, and the output (four components).
+// - An instruction: its opcode and component count (with a flag making its first source a scalar), its sources and
+//   destination. Words keep their bits: float operations read them as floats, integer ones as integers, comparisons
+//   write ~0 or 0, conversions change the representation (itof, ftou, ftob...). `dot` sums its components into one;
+//   `dotswiz` sums its sources' pairwise products (source k with source n + k).
+// - Windows' interpreter reads only the first component of some operations' sources, giving that one result in every
+//   component: observed for not, or, floor and ceil (Wine's d3d10 tests, test_effect_value_expression), and taken for
+//   and and xor with or. Tezhip does the same.
+// - log is log2 of the absolute value, and 0 for 0, as Windows has it (the same test).
+// - An argument may be indexed (one level): its address plus four times the index register's word (a uint); reads
+//   outside a file give 0, writes outside it are dropped.
+// - Code Tezhip cannot run (an unknown opcode, more indexing, a malformed container) gives no value: the property keeps
+//   what it had, as for any assignment without one.
+// - The result is the output's words, in the property's representation (fxc converts with ftou or ftob first).
+
+let file_literal: u32 = 1
+let file_constant: u32 = 2
+let file_output: u32 = 4
+let file_temporary: u32 = 7
+let temporary_words: Int = 256
+
+let tag_fxlc: u32 = 0x434c5846
+let tag_cli4: u32 = 0x34494c43
+let tag_ctab: u32 = 0x42415443
+
+struct Argument { var file: u32; var address: u32; var index_file: u32; var index_address: u32; var indexed: Bool }
+func no_argument() -> Argument { return Argument(file: 0, address: 0, index_file: 0, index_address: 0, indexed: false) }
+
+struct Machine {
+    var e: *mut EffectObject
+    var literals: *u8
+    var literal_count: Int
+    var table: *u8                 // the CTAB chunk
+    var table_size: Int
+    var temporaries: [u32; 256]
+    var output: [u32; 4]
+}
+
+unsafe func chunk_word(_ at: *u8, _ size: Int, _ offset: Int) -> u32 {
+    if offset < 0 || offset > size - 4 { return 0 }
+    let p = raw.offset_const(at, by: offset)
+    return u32(p.pointee) | (u32(raw.offset_const(p, by: 1).pointee) << 8) | (u32(raw.offset_const(p, by: 2).pointee) << 16) |
+        (u32(raw.offset_const(p, by: 3).pointee) << 24)
+}
+
+// A constant register's word: the CTAB entry holding the register names a variable, whose value it is.
+unsafe func constant_word(_ m: borrowing Machine, _ address: u32) -> u32 {
+    let register = address / 4
+    let count = Int(chunk_word(m.table, m.table_size, 12))
+    let entries = Int(chunk_word(m.table, m.table_size, 16))
+    if count > 4096 { return 0 }
+    for k in 0..<count {
+        let entry = entries + 20 * k
+        let indices = chunk_word(m.table, m.table_size, entry + 4)
+        let first = indices >> 16
+        let span = chunk_word(m.table, m.table_size, entry + 8) & 0xffff
+        if register < first || register - first >= span { continue }
+        let name_offset = Int(chunk_word(m.table, m.table_size, entry))
+        if name_offset <= 0 || name_offset >= m.table_size { return 0 }
+        let r = constant_variable(m.e, raw.offset_const(m.table, by: name_offset), m.table_size - name_offset)
+        if r == nil { return 0 }
+        let p = place_of(r, false)
+        return load_word(p, Int(register - first) * 16 + Int(address % 4) * 4)
+    }
+    return 0
+}
+// The top-level variable a CTAB name (NUL-terminated within `room` bytes) names, or nil.
+unsafe func constant_variable(_ e: *mut EffectObject, _ name: *u8, _ room: Int) -> *mut EffectRecord {
+    var n = 0
+    while n < room && raw.offset_const(name, by: n).pointee != 0 { n += 1 }
+    if n == room { return nil }
+    return shared_of(e, find_record(e, RecordRange(first: e.pointee.top_first, count: e.pointee.top_count), name, false))
+}
+
+unsafe func address_of(_ m: borrowing Machine, _ a: Argument, _ k: u32) -> u32 {
+    var address = a.address + k
+    if a.indexed {
+        let index = read_file(m, a.index_file, a.index_address)
+        address = fx_add(address, fx_mul(index, 4))
+    }
+    return address
+}
+unsafe func read_file(_ m: borrowing Machine, _ file: u32, _ address: u32) -> u32 {
+    switch file {
+        case 1:
+            return if Int(address) < m.literal_count { chunk_word(m.literals, 4 * m.literal_count, 4 * Int(address)) } else { 0 }
+        case 2: return constant_word(m, address)
+        case 4: return if address < 4 { m.output[Int(address)] } else { 0 }
+        case 7: return if Int(address) < temporary_words { m.temporaries[Int(address)] } else { 0 }
+        default: return 0
+    }
+}
+unsafe func read_argument(_ m: borrowing Machine, _ a: Argument, _ k: u32) -> u32 { return read_file(m, a.file, address_of(m, a, k)) }
+unsafe func write_argument(_ m: inout Machine, _ a: Argument, _ k: u32, _ value: u32) {
+    let address = address_of(m, a, k)
+    if a.file == file_temporary && Int(address) < temporary_words { m.temporaries[Int(address)] = value }
+    else if a.file == file_output && address < 4 { m.output[Int(address)] = value }
+}
+
+func f(_ w: u32) -> f32 { return core.f32_from_bits(w) }
+func w(_ x: f32) -> u32 { return core.bit_pattern32(x) }
+func flag(_ b: Bool) -> u32 { return if b { 0xffff_ffff } else { 0 } }
+func i(_ w: u32) -> i32 { return i32(truncating: w) }
+
+// One component of a unary or binary operation; nil for an opcode Tezhip does not run.
+func operate(_ opcode: u32, _ a: u32, _ b: u32, _ c: u32) -> u32? {
+    switch opcode {
+        case 0x100: return .some(a)
+        case 0x101: return .some(w(-f(a)))
+        case 0x103: return .some(w(1 / f(a)))
+        case 0x104: return .some(w(f(a) - core.floor(f(a))))
+        case 0x105: return .some(w(math.exp2(f(a))))
+        case 0x106:
+            let x = f(a)
+            return .some(if x == 0 { u32(0) } else { w(math.log2(if x < 0 { -x } else { x })) })
+        case 0x107: return .some(w(1 / core.sqrt(f(a))))
+        case 0x108: return .some(w(math.sin(f(a))))
+        case 0x109: return .some(w(math.cos(f(a))))
+        case 0x10a: return .some(w(math.asin(f(a))))
+        case 0x10b: return .some(w(math.acos(f(a))))
+        case 0x10c: return .some(w(math.atan(f(a))))
+        case 0x112: return .some(w(core.sqrt(f(a))))
+        case 0x120: return .some(u32(truncating: 0 &- i(a)))
+        case 0x121: return .some(~a)
+        case 0x130: return .some(w(f32(i(a))))
+        case 0x131: return .some(w(f32(a)))
+        case 0x133:
+            let x = f(a)
+            return .some(if x != x || x <= 0 { u32(0) } else if x >= 4294967296.0 { u32(0xffff_ffff) } else { u32(x) })
+        case 0x137: return .some(flag(f(a) != 0))
+        case 0x139: return .some(w(core.floor(f(a))))
+        case 0x13a: return .some(w(core.ceil(f(a))))
+        case 0x200: return .some(if f(a) < f(b) { a } else { b })
+        case 0x201: return .some(if f(a) > f(b) { a } else { b })
+        case 0x202: return .some(w(if f(a) < f(b) { 1 } else { 0 }))
+        case 0x203: return .some(w(if f(a) >= f(b) { 1 } else { 0 }))
+        case 0x204: return .some(w(f(a) + f(b)))
+        case 0x205: return .some(w(f(a) * f(b)))
+        case 0x206: return .some(w(math.atan2(f(a), f(b))))
+        case 0x208: return .some(w(f(a) / f(b)))
+        case 0x210: return .some(flag(i(a) < i(b)))
+        case 0x211: return .some(flag(i(a) >= i(b)))
+        case 0x212: return .some(flag(a == b))
+        case 0x213: return .some(flag(a != b))
+        case 0x214: return .some(flag(a >= b))
+        case 0x215: return .some(flag(a < b))
+        case 0x216: return .some(a &+ b)
+        case 0x219: return .some(a &* b)
+        case 0x21a: return .some(if b == 0 { u32(0xffff_ffff) } else { a / b })
+        case 0x21b: return .some(if b == 0 { u32(0xffff_ffff) } else { a % b })
+        case 0x21d: return .some(if i(a) < i(b) { a } else { b })
+        case 0x21e: return .some(if i(a) > i(b) { a } else { b })
+        case 0x21f: return .some(if a < b { a } else { b })
+        case 0x220: return .some(if a > b { a } else { b })
+        case 0x230: return .some(a & b)
+        case 0x231: return .some(a | b)
+        case 0x233: return .some(a ^ b)
+        case 0x234: return .some(a << (b & 31))
+        case 0x235: return .some(u32(truncating: i(a) >> i32(b & 31)))
+        case 0x236: return .some(a >> (b & 31))
+        case 0x301: return .some(if a != 0 { b } else { c })
+        default: return nil
+    }
+}
+
+// Runs the expression whose size and container lie at `offset`; nil for one Tezhip cannot run.
+unsafe func evaluate_expression(_ e: *mut EffectObject, _ offset: u32) -> FxValue? {
+    let reader = raw.as_const(&e.pointee.model.reader)
+    guard let size = fx_data_word(reader.pointee, offset) else { return nil }
+    let blob = fx_data(reader.pointee, fx_add(offset, 4), Int(size))
+    if blob == nil { return nil }
+    guard let chunks = dxbc_chunks(raw.anchored_read_span(blob, anchor: blob, count: Int(size))) else { return nil }
+    guard let code_chunk = chunk_index(chunks, tag_fxlc) else { return nil }
+    let code = raw.offset_const(blob, by: chunks.list[code_chunk].offset)
+    let code_size = chunks.list[code_chunk].size
+    var m = Machine(e: e, literals: nil, literal_count: 0, table: nil, table_size: 0, temporaries: raw.assume_init(raw.zeroed<[u32; 256]>()),
+        output: [0, 0, 0, 0])
+    if let k = chunk_index(chunks, tag_cli4) {
+        let literals = raw.offset_const(blob, by: chunks.list[k].offset)
+        let count = Int(chunk_word(literals, chunks.list[k].size, 0))
+        if count <= (chunks.list[k].size - 4) / 4 {
+            m.literals = raw.offset_const(literals, by: 4)
+            m.literal_count = count
+        }
+    }
+    if let k = chunk_index(chunks, tag_ctab) {
+        m.table = raw.offset_const(blob, by: chunks.list[k].offset)
+        m.table_size = chunks.list[k].size
+    }
+    var at = 0
+    let count = chunk_word(code, code_size, at)
+    at += 4
+    if count > 4096 { return nil }
+    var args: [Argument; 9] = [no_argument(), no_argument(), no_argument(), no_argument(), no_argument(), no_argument(), no_argument(),
+        no_argument(), no_argument()]
+    for _ in 0..<Int(count) {
+        if at > code_size - 8 { return nil }
+        let instruction = chunk_word(code, code_size, at)
+        let source_count = Int(chunk_word(code, code_size, at + 4))
+        at += 8
+        if source_count >= 9 { return nil }
+        for k in 0...source_count {
+            let indices = chunk_word(code, code_size, at)
+            if indices > 1 || at > code_size - 4 - 8 * (Int(indices) + 1) { return nil }
+            var a = no_argument()
+            if indices == 1 {
+                a.indexed = true
+                a.index_file = chunk_word(code, code_size, at + 4)
+                a.index_address = chunk_word(code, code_size, at + 8)
+                a.file = chunk_word(code, code_size, at + 12)
+                a.address = chunk_word(code, code_size, at + 16)
+            } else {
+                a.file = chunk_word(code, code_size, at + 4)
+                a.address = chunk_word(code, code_size, at + 8)
+            }
+            args[k] = a
+            at += 4 + 8 * (Int(indices) + 1)
+        }
+        let opcode = (instruction >> 20) & 0x7ff
+        let components = instruction & 0xffff
+        let scalar = instruction & 0x8000_0000 != 0
+        let first_only = opcode == 0x121 || opcode == 0x139 || opcode == 0x13a || opcode == 0x230 || opcode == 0x231 || opcode == 0x233
+        let destination = args[source_count]
+        if components == 0 || components > 4 { return nil }
+        if opcode == 0x500 {
+            // dot: the components' products summed into one.
+            var sum: f32 = 0
+            for k in 0..<components { sum += f(read_argument(m, args[0], if scalar { 0 } else { k })) * f(read_argument(m, args[1], k)) }
+            write_argument(&m, destination, 0, w(sum))
+            continue
+        }
+        if opcode == 0x70e {
+            // dotswiz: source k times source n + k, summed.
+            let n = source_count / 2
+            var sum: f32 = 0
+            for k in 0..<n { sum += f(read_argument(m, args[k], 0)) * f(read_argument(m, args[n + k], 0)) }
+            write_argument(&m, destination, 0, w(sum))
+            continue
+        }
+        if source_count < 1 || source_count > 3 { return nil }
+        // Sources are read before the destination is written, component by component.
+        var results: [u32; 4] = [0, 0, 0, 0]
+        for k in 0..<components {
+            let at = if first_only { u32(0) } else { k }
+            let a = read_argument(m, args[0], if scalar { 0 } else { at })
+            let b = if source_count > 1 { read_argument(m, args[1], at) } else { u32(0) }
+            let c = if source_count > 2 { read_argument(m, args[2], at) } else { u32(0) }
+            guard let r = operate(opcode, a, b, c) else { return nil }
+            results[Int(k)] = r
+        }
+        for k in 0..<components { write_argument(&m, destination, k, results[Int(k)]) }
+    }
+    return .some(FxValue(words: m.output, types: [0, 0, 0, 0], count: 4))
+}

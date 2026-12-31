@@ -1,0 +1,743 @@
+import core
+import raw
+
+// Tezhip's shader IR (KIR): one SSA IR between shader
+// frontends (SPIR-V now, DXBC later) and backends (the CPU program, MSL, SPIR-V). Its
+// shape follows Mesa's NIR: SSA values, typed ALU operations, deref chains, intrinsics,
+// a texture instruction and structured control flow as a tree. Departures: values may
+// be composites, `switch` is a node with fallthrough, and function variables stay in
+// memory. Everything lives in flat arenas indexed by Int; references never dangle
+// because nothing is freed before kir_sweep.
+let kir_max_types: Int = 4096
+
+let kir_max_constants: Int = 8192
+
+let kir_max_variables: Int = 16384
+
+package let kir_max_functions: Int = 64          // rumi_max_functions
+
+package let kir_max_parameters: Int = 8          // per function, as the CPU program allows
+
+package let kir_max_instructions: Int = 524288   // Direct3D's 11 bytecode takes about 24 an instruction
+
+package let kir_max_operands: Int = 4194304
+
+let kir_max_nodes: Int = 262144 // up to four for each of rumi_max_blocks
+
+package let kir_max_depth: Int = 256             // structured nesting; deeper input is refused (budget)
+
+// Types, interned except structs and arrays, which carry layout decorations.
+public enum KirTypeKind: core.Equatable, core.Format {
+    case void_; case bool_; case int_; case float_; case vector; case matrix; case array; case runtime_array
+    case struct_; case pointer; case image; case sampler; case sampled_image; case function
+    // SPV_KHR_ray_query: an acceleration structure (a descriptor, UniformConstant) and a ray query
+    // object (in function or private memory), which the KirRay operations take by pointer.
+    case acceleration; case ray_query
+}
+
+package struct KirType {
+    package var kind: KirTypeKind
+    package var bits: Int           // scalars: 32
+    package var signed: Bool        // int_
+    package var element: Int        // vector, matrix (column type), arrays, pointer (pointee), sampled image (image),
+                            // image (sampled scalar type), function (return type)
+    package var count: Int          // vector components, matrix columns, array length, struct members, function parameters
+    package var first: Int          // struct: first member; function: first parameter type in `type_lists`
+    package var length: Int         // array: the constant giving the length
+    package var stride: Int         // arrays: ArrayStride, 0 when undecorated
+    package var storage: Int        // pointer: SPIR-V storage class
+    package var dim: Int; package var depth: Int; package var arrayed: Int; package var multisampled: Int; package var sampled: Int; package var format: Int  // image
+    package var block: Bool; package var buffer_block: Bool   // struct decorations
+}
+
+// A struct member's layout: Offset (or -1), MatrixStride (or 0), 1 ColMajor / 2 RowMajor
+// (or 0), BuiltIn (or -1).
+package struct KirMember { package let type_: Int; package var offset: Int; package var matrix_stride: Int; package var major: Int; package var builtin: Int }
+
+// Constants. Scalars keep their bits; composites list their parts; null and undefined
+// values are typed zeros (the CPU reads undefined values as zero).
+public enum KirConstKind: core.Equatable, core.Format { case scalar; case composite; case null; case true_; case false_; case undef }
+
+package struct KirConst {
+    package let kind: KirConstKind
+    package let type_: Int
+    package let first: Int; package let count: Int   // scalar: `words[first]`; composite: part constants `words[first..]`
+    package let spec: Bool                   // an OpSpecConstant* (no SpecId: Tezhip never specializes)
+}
+
+// Variables: globals (function -1) and function variables. Decorations Tezhip uses are
+// fields; others it passes through are in `decorations`.
+package struct KirVar {
+    package let type_: Int            // pointer type
+    package let storage: Int          // SPIR-V storage class
+    package let initializer: Int      // constant, or -1
+    package let function: Int         // -1 for globals
+    package var set: Int; package var binding: Int; package var location: Int; package var builtin: Int
+    package var interpolation: Int    // rumi_smooth, rumi_no_perspective, rumi_flat
+}
+
+// Decorations Tezhip keeps without interpreting them (RelaxedPrecision, Invariant,
+// Restrict, Aliased, Volatile, Coherent, NonWritable, NonReadable, Flat or
+// NoPerspective on members, and a geometry output's Stream, which kir_geometry reads), so a
+// round trip keeps them.
+public enum KirTarget: core.Equatable, core.Format { case type_; case member; case variable }
+
+package struct KirDecoration { package let target: KirTarget; package let index: Int; package let member: Int; package let decoration: u32; package let value: u32 }
+
+// A private decoration (no SPIR-V one; kir_to_spirv drops it): a rasterizer-ordered view (Direct3D's ROV), whose
+// accesses from overlapping fragments happen in primitive order. Metal's MSL gives its fragment functions'
+// declarations of it [[raster_order_group(0)]].
+package let kir_decoration_rov: u32 = 0x7fff_0001
+// Another: a globally coherent view (HLSL's globallycoherent), whose writes other threadgroups see past a device memory
+// barrier. MSL 3.2 declares it coherent(device) or memory_coherence_device; SPIR-V has it as Coherent, which
+// kir_to_spirv writes. (The SPIR-V front end's own Coherent decorations change no MSL)
+package let kir_decoration_coherent: u32 = 0x7fff_0002
+
+// Whether any instruction names variable `v`: Vulkan requires only resources a shader
+// statically uses to be in its pipeline layout, and a resource no instruction names is not
+// used.
+package func kir_variable_referenced(_ s: borrowing KirShader, _ v: Int) -> Bool {
+    for r in s.operands.span() { if r.kind == .variable && r.index == v { return true } }
+    return false
+}
+
+// Whether the position output is invariant: SPIR-V's Invariant (18) on a BuiltIn Position variable or block
+// member (GLSL's `invariant gl_Position`). Metal keeps it as [[position, invariant]], compiled preserving
+// invariance (native/metal/shader.mm).
+package func kir_position_invariant(_ s: borrowing KirShader) -> Bool {
+    for d in s.decorations.span() {
+        if d.decoration != 18 { continue }
+        if d.target == .variable && d.index >= 0 && d.index < s.variables.count() && s.variables.span()[d.index].builtin == 0 { return true }
+        if d.target == .member && d.index >= 0 && d.index < s.types.count() {
+            let first = s.types.span()[d.index].first
+            if first >= 0 && first + d.member < s.members.count() && s.members.span()[first + d.member].builtin == 0 { return true }
+        }
+    }
+    return false
+}
+
+// Whether variable `v` carries a kept decoration (Centroid, 16, which the backends
+// interpolate by).
+package func kir_variable_decorated(_ s: borrowing KirShader, _ v: Int, _ decoration: u32) -> Bool {
+    for d in s.decorations.span() { if d.target == .variable && d.index == v && d.decoration == decoration { return true } }
+    return false
+}
+
+// The value of variable `v`'s decoration `decoration` (XfbBuffer, XfbStride, Offset), or -1 without it.
+package func kir_variable_decoration(_ s: borrowing KirShader, _ v: Int, _ decoration: u32) -> Int {
+    for d in s.decorations.span() { if d.target == .variable && d.index == v && d.decoration == decoration { return Int(d.value) } }
+    return -1
+}
+
+// The value of struct type `structure`'s member `member`'s kept decoration `decoration` (Stream, XfbBuffer,
+// XfbStride of a captured block's member), or -1 without it.
+package func kir_member_decoration(_ s: borrowing KirShader, _ structure: Int, _ member: Int, _ decoration: u32) -> Int {
+    for d in s.decorations.span() {
+        if d.target == .member && d.index == structure && d.member == member && d.decoration == decoration { return Int(d.value) }
+    }
+    return -1
+}
+
+// Storage image formats: the SPIR-V Image Format's texel kind (rumi_kind_*)
+// for every declared format, each one of Tezhip's (Rgba32f 1 to R8Snorm 20 float, Rgba32i
+// 21 to R8i 29 signed, Rgba32ui 30 to R8ui 39 unsigned), and -1 for any other. Unknown (0)
+// takes the kind of the image's sampled type and its view's format.
+package func kir_storage_format(_ format: Int) -> Int {
+    if format >= 1 && format <= 20 { return rumi_kind_float }
+    if format >= 21 && format <= 29 { return rumi_kind_signed }
+    if format >= 30 && format <= 39 { return rumi_kind_unsigned }
+    return -1
+}
+
+// The texel kind (rumi_kind_*) of an image's sampled type.
+package func kir_image_kind(_ s: borrowing KirShader, _ sampled: Int) -> Int {
+    let t = s.types.span()[sampled]
+    return if t.kind == .float_ { rumi_kind_float } else if t.signed { rumi_kind_signed } else { rumi_kind_unsigned }
+}
+
+// Whether a variable is an input attachment the rewrite reads as an image.
+package func kir_is_input_attachment(_ s: borrowing KirShader, _ v: Int) -> Bool {
+    for a in s.input_attachments.span() { if a == v { return true } }
+    return false
+}
+
+// Whether a buffer variable is read-only: NonWritable (24) on the variable, or on
+// every member of its block, as GLSL's `readonly` writes it.
+func kir_buffer_read_only(_ s: borrowing KirShader, _ v: Int) -> Bool {
+    if kir_variable_decorated(s, v, 24) { return true }
+    let block = kir_buffer_block(s, v)
+    let t = s.types.span()[block]
+    if t.kind != .struct_ || t.count == 0 { return false }
+    for m in 0..<t.count {
+        var marked = false
+        for d in s.decorations.span() { if d.target == .member && d.index == block && d.member == m && d.decoration == 24 { marked = true } }
+        if !marked { return false }
+    }
+    return true
+}
+
+// Whether a buffer variable can be written: storage buffers, unless read-only.
+package func kir_buffer_writable(_ s: borrowing KirShader, _ v: Int) -> Bool {
+    let variable = s.variables.span()[v]
+    let block = s.types.span()[kir_buffer_block(s, v)]
+    return (variable.storage == 12 || block.buffer_block) && !kir_buffer_read_only(s, v)
+}
+
+// The block type of a buffer variable: its pointee, or an array of buffers' element.
+package func kir_buffer_block(_ s: borrowing KirShader, _ v: Int) -> Int {
+    let pointee = s.types.span()[s.variables.span()[v].type_].element
+    let t = s.types.span()[pointee]
+    return if kir_any_array(t) { t.element } else { pointee }
+}
+
+// Whether a type is an array of a length, or a runtime array: of the length its binding gives,
+// as an array of descriptors may be (descriptor indexing's runtime arrays).
+package func kir_any_array(_ t: KirType) -> Bool { return t.kind == .array || t.kind == .runtime_array }
+
+package struct KirFunction {
+    package let type_: Int            // function type
+    package let result: Int           // return type
+    package let first: Int; package let count: Int   // parameters in `parameters`
+    package let control: u32          // FunctionControl mask
+    package var root: Int             // the root node, whose list 0 is the body
+}
+
+package struct KirParameter { package let type_: Int; package let function: Int }
+
+// SSA references. `literal` holds a 32-bit literal operand in `index`.
+public enum KirRefKind: core.Equatable, core.Format { case none; case instruction; case constant; case variable; case parameter; case function; case literal }
+
+public struct KirRef: core.Equatable, core.Format { public let kind: KirRefKind; public let index: Int }
+
+package func kir_none() -> KirRef { return KirRef(kind: .none, index: -1) }
+
+package func kir_instruction_ref(_ index: Int) -> KirRef { return KirRef(kind: .instruction, index: index) }
+
+package func kir_constant_ref(_ index: Int) -> KirRef { return KirRef(kind: .constant, index: index) }
+
+package func kir_literal(_ value: u32) -> KirRef { return KirRef(kind: .literal, index: Int(value)) }
+
+// Value operations on 32-bit lanes and composites (SPIR-V's core value instructions).
+// The enums never derive equality (TEZHIP-YUGO-008); code matches them with switch.
+package enum KirAlu {
+    case fneg; case fadd; case fsub; case fmul; case fdiv; case frem; case fmod
+    case ineg; case iadd; case isub; case imul; case udiv; case sdiv; case umod; case srem; case smod
+    case shr; case sar; case shl; case ior; case ixor; case iand; case inot
+    // Bit fields: insert (base, insert, offset, count), signed and unsigned extract (base,
+    // offset, count), reverse and count (base), as SPIR-V's OpBitField* and OpBit*.
+    case bitfield_insert; case bitfield_sextract; case bitfield_uextract; case bit_reverse; case bit_count
+    case f2u; case f2s; case s2f; case u2f; case uconvert; case sconvert; case fconvert; case bitcast; case copy
+    // FConvert rounding toward zero (FPRoundingMode RTZ, which 16-bit storage takes on conversions
+    // to 16-bit floats); plain FConvert rounds to nearest even, as Metal converts.
+    case fconvert_rtz
+    // Extended arithmetic, each a struct of two results: the low bits and the carry, the borrow
+    // or (multiplications) the high bits.
+    case iadd_carry; case isub_borrow; case umul_extended; case smul_extended
+    case ieq; case ine; case ugt; case sgt; case uge; case sge; case ult; case slt; case ule; case sle
+    case foeq; case fueq; case fone; case fune; case folt; case fult; case fogt; case fugt; case fole; case fule; case foge; case fuge
+    case isnan; case isinf
+    case leq; case lne; case lor; case land; case lnot; case select; case any; case all
+    case dot; case vector_times_scalar; case matrix_times_scalar; case vector_times_matrix; case matrix_times_vector
+    case matrix_times_matrix; case transpose
+    // OpOuterProduct 147: the matrix whose column c is the first vector times lane c of the
+    // second.
+    case outer_product
+    // Integer dot products (SPV_KHR_integer_dot_product, OpSDot 4450 to OpSUDotAccSat 4455): two
+    // integer vectors of one width (or, with a literal PackedVectorFormat4x8Bit after them, two
+    // 32-bit scalars of four 8-bit lanes), signed, unsigned, or signed by unsigned, into an integer
+    // scalar at least as wide: the low bits of the exact sum, or (AccSat) that sum plus an
+    // accumulator of the result's type, saturated signed (SDot, SUDot) or unsigned (UDot).
+    case sdot; case udot; case sudot; case sdot_acc_sat; case udot_acc_sat; case sudot_acc_sat
+    // OpQuantizeToF16 116: each lane rounded to the nearest 16-bit float, as a 32-bit one; ±0
+    // for magnitudes below half's smallest normal, infinity past its largest.
+    case quantize_f16
+    case construct            // operands: the parts
+    case extract              // operands: the composite, then literal indices
+    case insert               // operands: the object, the composite, then literal indices
+    case shuffle              // operands: two vectors, then literal selectors
+    case extract_dynamic      // operands: the vector, the index
+    case insert_dynamic       // operands: the vector, the component, the index
+}
+
+// GLSL.std.450 instructions the CPU implements, by number.
+package enum KirGlsl {
+    case round; case round_even; case trunc; case fabs; case sabs; case fsign; case ssign; case floor; case ceil; case fract
+    case radians; case degrees; case sin; case cos; case tan; case asin; case acos; case atan; case atan2; case pow
+    case exp; case log; case exp2; case log2; case sqrt; case inverse_sqrt; case fmin; case umin; case smin; case fmax
+    case umax; case smax; case fclamp; case uclamp; case sclamp; case fmix; case step; case smoothstep; case fma
+    case length; case distance; case cross; case normalize; case reflect; case nmin; case nmax; case nclamp
+    // Refract(I, N, eta): with k = 1 - eta²(1 - dot(N, I)²), zero when k < 0, else
+    // eta·I - (eta·dot(N, I) + sqrt(k))·N; eta is a scalar of I's component type.
+    case refract
+    case find_lsb; case find_smsb; case find_umsb
+    // Packing a float vector into a 32-bit integer (PackSnorm4x8 54, PackUnorm4x8 55,
+    // PackSnorm2x16 56, PackUnorm2x16 57, PackHalf2x16 58) and unpacking one (UnpackSnorm2x16
+    // 60, UnpackUnorm2x16 61, UnpackHalf2x16 62, UnpackSnorm4x8 63, UnpackUnorm4x8 64).
+    case pack_snorm4x8; case pack_unorm4x8; case pack_snorm2x16; case pack_unorm2x16; case pack_half2x16
+    case unpack_snorm2x16; case unpack_unorm2x16; case unpack_half2x16; case unpack_snorm4x8; case unpack_unorm4x8
+    // Determinant and MatrixInverse of a square 32-bit float matrix (2 to 4 columns); the
+    // determinant is a float scalar, the inverse the matrix's type, undefined when singular.
+    case determinant; case matrix_inverse
+    // Pull-model interpolation, InterpolateAtCentroid, AtSample and AtOffset, whose first
+    // operand is a pointer to a fragment input variable (the sample an integer, the offset a
+    // float vec2 from the pixel's centre); Metal's alone.
+    case interpolate_centroid; case interpolate_sample; case interpolate_offset
+    // Hyperbolic functions and their inverses (Sinh 19 to Atanh 24), lane by lane.
+    case sinh; case cosh; case tanh; case asinh; case acosh; case atanh
+    // Modf(x, i) 35 and Frexp(x, e) 51 return the fraction or significand and write the whole
+    // part or exponent through their pointer operand; ModfStruct 36 and FrexpStruct 52 return
+    // both as a two-member struct. Ldexp(x, e) 53, x · 2^e with an integer exponent.
+    case modf; case modf_struct; case frexp; case frexp_struct; case ldexp
+    // FaceForward(N, I, Nref) 70: N if dot(Nref, I) < 0, else -N.
+    case face_forward
+}
+
+// Whether a GLSL.std.450 instruction is one of the pull-model interpolations.
+package func kir_glsl_interpolates(_ g: KirGlsl) -> Bool {
+    switch g { case .interpolate_centroid, .interpolate_sample, .interpolate_offset: return true; default: return false }
+}
+
+// Pointer derivations, as in NIR, except that a chain starts at a variable or pointer
+// parameter itself: a struct member (operands: base, the member's integer constant) or an
+// array, vector or matrix element (operands: base, index value).
+// An access chain step: a struct member, an array (or vector, matrix) element, or (OpPtrAccessChain
+// on a physical storage buffer pointer) the pointee `index` whole pointees on, its pointer type's
+// stride apart.
+package enum KirDeref { case struct_; case array; case element }
+
+package enum KirIntrinsic {
+    case load                 // operands: pointer
+    case store                // operands: pointer, value
+    case atomic_or            // operands: pointer, scope, semantics, value
+    case array_length         // operands: pointer to the block, literal member
+    case ddx; case ddy; case ddx_fine; case ddy_fine; case ddx_coarse; case ddy_coarse
+    case fwidth; case fwidth_fine; case fwidth_coarse
+    // The other integer atomics, on buffer or workgroup memory (kir_atomic_operands),
+    // and OpControlBarrier (execution scope, memory scope, semantics; no result) and
+    // OpMemoryBarrier (memory scope, semantics; no result), whose operands are constants.
+    case atomic(KirAtomic)
+    case barrier
+    case memory_barrier
+    // OpImageTexelPointer, a texel of a storage image or storage texel buffer as the
+    // pointer its atomics take. Operands: the image's pointer (UniformConstant), the
+    // coordinate, the sample (constant 0); the result a pointer in Image storage (11) to the
+    // image's 32-bit integer sampled type.
+    case texel_pointer
+    // A geometry program's OpEmitVertex and OpEndPrimitive (no operands), and their stream
+    // forms OpEmitStreamVertex and OpEndStreamPrimitive (operand: the stream, a constant).
+    // kir_geometry.yugo lowers them before any backend sees them.
+    case emit; case cut; case emit_stream; case cut_stream
+    // OpDemoteToHelperInvocation (no operands, no result): the fragment invocation goes on as a
+    // helper, its outputs, stores and atomics without effect; and OpIsHelperInvocationEXT (no
+    // operands, a bool), which loads of the HelperInvocation built-in become in modules that
+    // demote, since demoting changes it.
+    case demote; case is_helper
+    // VK_EXT_mesh_shader: OpSetMeshOutputsEXT in a mesh stage (operands: the vertex and primitive
+    // counts; no result), and OpEmitMeshTasksEXT in a task stage (operands: the mesh workgroups in
+    // x, y and z; no result), which the frontend follows with a return, as it ends the invocation.
+    case set_mesh_outputs; case emit_tasks
+}
+
+// Integer atomics after OpAtomicOr. Operands: pointer, scope, semantics, then the
+// value for the read-modify-write operations and store; compare_exchange takes the
+// unequal semantics after the equal ones, then the value and the comparator. Store has no
+// result.
+package enum KirAtomic {
+    case load; case store; case exchange; case compare_exchange; case increment; case decrement
+    case add; case sub; case smin; case umin; case smax; case umax; case and_; case xor
+    // OpAtomicFAddEXT (SPV_EXT_shader_atomic_float_add): a 32-bit float add on buffer memory.
+    case fadd
+}
+
+package func kir_atomic_from_opcode(_ op: Int) -> Optional<KirAtomic> {
+    switch op {
+        case 227: return .some(.load)
+        case 228: return .some(.store)
+        case 229: return .some(.exchange)
+        case 230: return .some(.compare_exchange)
+        case 232: return .some(.increment)
+        case 233: return .some(.decrement)
+        case 234: return .some(.add)
+        case 235: return .some(.sub)
+        case 236: return .some(.smin)
+        case 237: return .some(.umin)
+        case 238: return .some(.smax)
+        case 239: return .some(.umax)
+        case 240: return .some(.and_)
+        case 242: return .some(.xor)
+        case 6035: return .some(.fadd)
+        default: return .none
+    }
+}
+
+package func kir_atomic_opcode(_ a: KirAtomic) -> u32 {
+    switch a {
+        case .load: return 227; case .store: return 228; case .exchange: return 229; case .compare_exchange: return 230
+        case .increment: return 232; case .decrement: return 233; case .add: return 234; case .sub: return 235
+        case .smin: return 236; case .umin: return 237; case .smax: return 238; case .umax: return 239; case .and_: return 240; case .xor: return 242
+        case .fadd: return 6035
+    }
+}
+
+// The operand count of each atomic.
+package func kir_atomic_operands(_ a: KirAtomic) -> Int {
+    switch a {
+        case .load, .increment, .decrement: return 3
+        case .compare_exchange: return 6
+        default: return 4
+    }
+}
+
+package func kir_atomic_stores(_ a: KirAtomic) -> Bool { switch a { case .store: return true; default: return false } }
+
+package func kir_atomic_reads_only(_ a: KirAtomic) -> Bool { switch a { case .load: return true; default: return false } }
+
+// Whether the memory barrier at `at` stands alone, no control barrier following it at
+// once to carry out its ordering; Metal then needs MSL 3.2's fence.
+package func kir_fence_alone(_ s: borrowing KirShader, _ at: Int) -> Bool {
+    let next = s.instructions.span()[at].next
+    if next < 0 { return true }
+    guard case .intrinsic(let after) = s.instructions.span()[next].op else { return true }
+    guard case .barrier = after else { return true }
+    return false
+}
+
+// Texture operations. Operands: the handle (a sampled image, or an image), then the
+// coordinate, then the depth reference or gather component where the operation takes
+// one, then SPIR-V's image operands in mask order; `aux` holds the image-operand mask.
+package enum KirTex {
+    case sample; case sample_lod; case sample_dref; case sample_dref_lod
+    case sample_proj; case sample_proj_lod; case sample_proj_dref; case sample_proj_dref_lod
+    case fetch; case gather; case gather_dref
+    case query_size_lod; case query_levels; case query_lod
+    case query_size; case query_samples   // multisampled images: OpImageQuerySize, OpImageQuerySamples
+    // Storage images: OpImageRead (image, coordinate) and OpImageWrite (image,
+    // coordinate, texel; no result). OpImageQuerySize applies to them too.
+    case read; case write
+    case combine              // OpSampledImage: image, sampler
+    case image                // OpImage: the image of a sampled image
+    // Direct3D's residency status (tiled resources): operands the texel of a
+    // sample, fetch or gather flagged kir_flag_residency, and a 32-bit unsigned zero; the result a
+    // 32-bit unsigned 0 when every texel the operation read was resident, else 1. Metal's sparse
+    // texture functions give it; SPIR-V, without sparse residency, gives the zero.
+    case residency
+}
+
+// Ray queries (SPV_KHR_ray_query). Operands: the ray query's pointer first. initialize: then the
+// acceleration structure, ray flags, cull mask, origin, t min, direction, t max; generate: the
+// hit's t. The getters with an Intersection operand (0 candidate, 1 committed, a constant) take it
+// second: intersection_type, t, custom_index, instance_id, sbt_offset, geometry_index,
+// primitive_index, barycentrics, front_face, object_direction, object_origin, object_to_world,
+// world_to_object. t_min, flags, aabb_opaque, world_direction and world_origin take none.
+package enum KirRay {
+    case initialize; case terminate; case generate; case confirm; case proceed
+    // OpTraceRayKHR: a ray tracing pipeline's trace (no query: its first operand the structure).
+    // OpExecuteCallableKHR (`call`: the record's index, the data's pointer), OpReportIntersectionKHR
+    // (`report`: the distance and kind; a bool), and the hit's fate before an any-hit stage's end
+    // (`ignore_hit`, `terminate_ray`, no operands; the stage then ends as a kill).
+    case trace; case call; case report; case ignore_hit; case terminate_ray
+    // OpConvertUToAccelerationStructureKHR: a structure from its device address (a 64-bit integer
+    // or a vector of two 32-bit ones; no query).
+    case from_address
+    // OpRayQueryGetIntersectionTriangleVertexPositionsKHR (the query, the intersection): the
+    // triangle's three positions (SPV_KHR_ray_tracing_position_fetch).
+    case positions
+    case intersection_type; case t_min; case flags; case t; case custom_index; case instance_id; case sbt_offset
+    case geometry_index; case primitive_index; case barycentrics; case front_face; case aabb_opaque
+    case object_direction; case object_origin; case world_direction; case world_origin; case object_to_world; case world_to_object
+}
+
+// Storage image operations, matched by switch as the enums never derive equality.
+package func kir_tex_writes(_ tex: KirTex) -> Bool { switch tex { case .write: return true; default: return false } }
+
+func kir_tex_storage(_ tex: KirTex) -> Bool { switch tex { case .read, .write: return true; default: return false } }
+
+// Block-ending jumps. `aux` names the construct a break or continue leaves (its node).
+public enum KirJump: core.Equatable, core.Format { case break_; case continue_; case return_; case kill; case unreachable }
+
+// The group non-uniform operations, over Metal's SIMD groups, in compute
+// alone. Operands: the execution scope, the constant Subgroup (3), then the operation's own value. elect
+// (none), all and any (a bool), all_equal (a scalar or vector).
+// Subgroup operations (OpGroupNonUniform*): vote (elect, all, any, all_equal); ballot
+// (broadcast, broadcast_first, ballot, inverse_ballot, ballot_bit_extract, ballot_bit_count,
+// ballot_find_lsb, ballot_find_msb); shuffles; arithmetic (iadd to lxor, the GroupOperation in the
+// instruction's aux: 0 reduce, 1 inclusive scan, 2 exclusive scan, 3 clustered reduce); quads.
+package enum KirGroup: core.Equatable {
+    case elect; case all; case any; case all_equal
+    case broadcast; case broadcast_first; case ballot; case inverse_ballot; case ballot_bit_extract; case ballot_bit_count
+    case ballot_find_lsb; case ballot_find_msb
+    case shuffle; case shuffle_xor; case shuffle_up; case shuffle_down
+    case iadd; case fadd; case imul; case fmul; case smin; case umin; case fmin; case smax; case umax; case fmax
+    case and_; case or_; case xor; case land; case lor; case lxor
+    case quad_broadcast; case quad_swap
+    // OpGroupNonUniformRotateKHR (4431, SPV_KHR_subgroup_rotate): the value of the lane `delta`
+    // after the invocation's, wrapping in the subgroup or (a fourth operand, a constant power of
+    // two) in its cluster.
+    case rotate
+}
+
+// The OpGroupNonUniform* opcodes, 333 (Elect) to 366 (QuadSwap), in KirGroup's order.
+let kir_group_opcodes: [Int; 34] = [333, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348,
+    349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, 363, 364, 365, 366]
+let kir_group_cases: [KirGroup; 34] = [.elect, .all, .any, .all_equal, .broadcast, .broadcast_first, .ballot, .inverse_ballot,
+    .ballot_bit_extract, .ballot_bit_count, .ballot_find_lsb, .ballot_find_msb, .shuffle, .shuffle_xor, .shuffle_up, .shuffle_down,
+    .iadd, .fadd, .imul, .fmul, .smin, .umin, .fmin, .smax, .umax, .fmax, .and_, .or_, .xor, .land, .lor, .lxor, .quad_broadcast, .quad_swap]
+
+package func kir_group_from_opcode(_ op: Int) -> Optional<KirGroup> {
+    if op == 4431 { return .some(.rotate) }
+    if op < 333 || op > 366 { return .none }
+    return .some(kir_group_cases[op - 333])
+}
+
+package func kir_group_opcode(_ g: KirGroup) -> u32 {
+    if g == .rotate { return 4431 }
+    for k in 0..<34 { if kir_group_cases[k] == g { return u32(kir_group_opcodes[k]) } }
+    return 0
+}
+
+// The vote operations, which Rumi's SPIR-V always passes on (the others where the host has them, KirShader.groups).
+// Those whose SPIR-V names a group operation (KirInstruction.aux: 0 reduce, 1 and 2 inclusive and exclusive scans, 3 clustered).
+package func kir_group_operated(_ g: KirGroup) -> Bool {
+    let op = kir_group_opcode(g)
+    return op == 342 || (op >= 349 && op <= 364)
+}
+
+package func kir_group_votes(_ g: KirGroup) -> Bool {
+    switch g { case .elect, .all, .any, .all_equal: return true; default: return false }
+}
+
+// Booleans and 32-bit integers and floats, and with shaderSubgroupExtendedTypes 8-, 16- and
+// 64-bit integers and 16- and 64-bit floats, scalars or vectors.
+package func kir_group_value_type(_ s: borrowing KirShader, _ type_: Int) -> Bool {
+    if type_ < 0 { return false }
+    var t = s.types.span()[type_]
+    if t.kind == .vector { t = s.types.span()[t.element] }
+    return t.kind == .bool_ || (t.kind == .int_ && t.bits != 0) || (t.kind == .float_ && (t.bits == 32 || t.bits == 16 || t.bits == 64))
+}
+
+package enum KirOp {
+    case alu(KirAlu); case glsl(KirGlsl); case deref(KirDeref); case intrinsic(KirIntrinsic); case tex(KirTex)
+    case group(KirGroup)
+    case ray(KirRay)          // SPV_KHR_ray_query
+    case phi                  // operands: (value, predecessor block node as a literal) pairs
+    case call                 // operands: the function, then arguments
+    case jump(KirJump)        // return: optional value operand
+}
+
+package let kir_flag_exact: Int = 1   // NoContraction: one rounding per operation
+// An access chain whose indices may differ between invocations (NonUniform): Direct3D's
+// NonUniformResourceIndex, an index into an array of descriptors.
+package let kir_flag_nonuniform: Int = 8
+// The Vulkan memory model's availability and visibility on a load, store or image access
+// (MakePointerAvailable / MakeTexelAvailable on writes, MakePointerVisible / MakeTexelVisible on
+// reads): Rumi's MSL fences after the write and before the read.
+package let kir_flag_available: Int = 2
+package let kir_flag_visible: Int = 4
+// A sample, fetch or gather whose residency a KirTex.residency reads.
+package let kir_flag_residency: Int = 16
+// A window: a load or store of one to four consecutive words of a buffer of words, its pointer the first word's and its
+// value a uint or a vector of them, bounded word by word (reads past the buffer 0, writes there dropped), and all together
+// where an operand after a load's pointer or a store's value, a bool, fails. Direct3D's front ends make them for Metal's
+// robust modules alone; no SPIR-V is written of them. `whole`: that bool also says every word is inside.
+package let kir_flag_window: Int = 32
+package let kir_flag_whole: Int = 64
+// A float multiply and add (or subtract) that may round once together. Direct3D's front ends mark the ones their programs
+// allow, in compute programs alone; Rumi's MSL joins a marked pair within a block, whatever its exact
+// flags say, and SPIR-V goes by those.
+package let kir_flag_fuse: Int = 128
+
+package struct KirInstruction {
+    package var op: KirOp
+    package var type_: Int            // result type, -1 without a result
+    package var first: Int; package var count: Int   // operands
+    package var aux: Int              // tex: image-operand mask; jumps: target construct node; else 0
+    package var flags: Int
+    package var block: Int            // the block node, or -1 once removed
+    package var prev: Int; package var next: Int
+    package var word: Int; package var id: Int   // source word and id, for ShaderError
+}
+
+// Structured control flow. A list is a child of a node: the root's list 0 is a function
+// body; an if's lists 0 and 1 are then and else; a loop's are body and continue; a
+// switch's list 0 holds its case nodes; a case's list 0 is its body. Lists alternate
+// block / construct / block, start and end with a block, and never hold two adjacent
+// blocks (NIR's rule), except a switch's list, which holds only cases.
+public enum KirNodeKind: core.Equatable, core.Format { case root; case block; case if_; case loop; case switch_; case case_ }
+
+struct KirNode {
+    package var kind: KirNodeKind
+    package var parent: Int; package var list: Int      // the list holding this node: parent node and list index
+    package var prev: Int; package var next: Int        // siblings
+    package var head: Int; package var tail: Int        // block: first and last instruction
+    package var condition: KirRef               // if: condition; switch: selector
+    package var first: [Int; 2]; package var last: [Int; 2]   // child lists
+    package var literals: Int; package var literal_count: Int // case: values in `words` (two words each, low then high, under a 64-bit selector)
+    package var default_: Bool; package var fallthrough: Bool  // case
+    package var function: Int
+    package var word: Int
+    package var label: Int    // block: the SPIR-V label translated first into it, 0 when the frontend made it
+    package var limit: Int    // loop: the last word of its header's SPIR-V block (a guard there is refused)
+}
+
+// Module facts SPIR-V carries outside functions.
+// compute: GLCompute. geometry: a geometry program, lowered to a compute kernel by
+// the rewrite (kir_geometry.yugo), so no backend sees the stage itself. tessellation_control and
+// tessellation_evaluation: SPIR-V's hull and domain stages, likewise for the rewrite to
+// lower and no backend to see. Mesh and task: SPIR-V's MeshEXT and TaskEXT
+// (VK_EXT_mesh_shader), workgroups like compute's, which Rumi's MSL makes Metal mesh and object
+// functions.
+// The ray tracing stages (SPV_KHR_ray_tracing) run inside a ray tracing pipeline's kernel on Metal
+// (msl.kir_to_msl_ray_pipeline).
+public enum KirStage: core.Equatable, core.Format { case vertex; case fragment; case compute; case geometry; case tessellation_control; case tessellation_evaluation; case mesh; case task
+    case ray_generation; case intersection; case any_hit; case closest_hit; case miss; case callable }
+
+struct KirEntry {
+    package var stage: KirStage
+    package var function: Int
+    package var name: Int; package var name_words: Int     // the entry point's name in `words`
+    package var origin_upper_left: Bool; package var early_fragment_tests: Bool
+    package var stencil_replacing: Bool = false   // StencilRefReplacingEXT, separate from declaring the extension
+    package var depth_replacing: Bool; package var depth_greater: Bool; package var depth_less: Bool; package var depth_unchanged: Bool
+    package var local_size: [Int; 3]               // compute: LocalSize, or the WorkgroupSize constant; 0 when absent
+    // Geometry: the input primitive's execution mode (19 points, 20 lines, 21 lines with
+    // adjacency, 22 triangles, 23 triangles with adjacency), the output's (27 points, 28 line
+    // strips, 29 triangle strips), OutputVertices and Invocations; 0 when absent.
+    package var geometry_input: u32 = 0; package var geometry_output: u32 = 0; package var output_vertices: Int = 0; package var invocations: Int = 0
+    // Tessellation (either stage; SPIR-V lets either declare them): the domain's execution
+    // mode (22 triangles, 24 quads, 25 isolines), the spacing's (1 equal, 2 fractional even, 3
+    // fractional odd), the winding's (4 clockwise, 5 counter-clockwise), and point mode; 0 or false
+    // when absent. A control stage's OutputVertices is output_vertices.
+    package var tess_domain: u32 = 0; package var tess_spacing: u32 = 0; package var tess_order: u32 = 0; package var point_mode: Bool = false
+    // A mesh stage's output primitive's execution mode (27 OutputPoints, 5269 OutputLinesEXT, 5298
+    // OutputTrianglesEXT) and OutputPrimitivesEXT; its OutputVertices is output_vertices; 0 when absent.
+    package var mesh_output: u32 = 0; package var output_primitives: Int = 0
+    // Transform feedback: the Xfb execution mode, under which the stage's outputs decorated XfbBuffer, XfbStride
+    // and Offset are captured while it is active (msl.kir_msl_capture_layout).
+    package var xfb: Bool = false
+    // OpenGL's PixelCenterInteger (KirShader.gl).
+    package var pixel_center_integer: Bool = false
+    // Direct3D's: uniform buffers hold whole rows of four words, so a robust Metal stage bounds a row's read once
+    // (msl's KirMsl.constant_rows).
+    package var constant_rows: Bool = false
+}
+
+// Declarations in creation order: each refers only to earlier ones, so emitters may
+// write them in this order (a type, a constant or a global variable).
+public enum KirDeclKind: core.Equatable, core.Format { case type_; case constant; case variable }
+
+struct KirDecl { package let kind: KirDeclKind; package let index: Int }
+
+// A Direct3D resource variable's register range: its class (0 constant buffers, 1 shader
+// resources, 2 samplers, 3 UAVs, the D3D layouts' d3d_constants to d3d_uavs), space, and first and
+// last registers (0xffff_ffff unbounded). A range of more than one register is an array (a runtime
+// array when unbounded), its element i register lower + i.
+// A KirD3DRange's space for a range read straight from a descriptor heap by heap index (Shader
+// Model 6.6's ResourceDescriptorHeap and SamplerDescriptorHeap): lower 0, upper 0xffffffff.
+public let kir_d3d_heap_space: u32 = 0xffff_ffff
+
+public struct KirD3DRange {
+    public let variable: Int
+    public let class_: u32
+    public let space: u32
+    public let lower: u32
+    public let upper: u32
+}
+
+public struct KirShader {
+    package var types: core.Buffer<KirType>
+    package var members: core.Buffer<KirMember>
+    package var type_lists: core.Buffer<Int>       // function parameter types
+    package var constants: core.Buffer<KirConst>
+    package var words: core.Buffer<u32>            // constant bits, composite parts, case literals, names
+    package var variables: core.Buffer<KirVar>
+    package var decorations: core.Buffer<KirDecoration>
+    package var functions: core.Buffer<KirFunction>
+    package var parameters: core.Buffer<KirParameter>
+    package var instructions: core.Buffer<KirInstruction>
+    package var operands: core.Buffer<KirRef>
+    package var nodes: core.Buffer<KirNode>
+    package var decls: core.Buffer<KirDecl>
+    package var capabilities: core.Buffer<u32>
+    package var stencil_export: Bool               // SPV_EXT_shader_stencil_export
+    // SPV_EXT_shader_viewport_index_layer, for the raster pass-through's Layer and
+    // ViewportIndex (ShaderViewportIndexLayerEXT, 5254).
+    package var viewport_layer: Bool = false
+    // SPIR-V for a host with VK_EXT_fragment_shader_interlock: a fragment program's rasterizer-ordered views
+    // (kir_decoration_rov) are accessed in primitive order (kir_to_spirv_interlock.yugo).
+    package var interlock: Bool = false
+    // SPIR-V for a host with shaderResourceResidency and shaderResourceMinLod: residency reads (KirTex.residency) and samples'
+    // MinLod are written, which are otherwise resident and left out.
+    package var sparse: Bool = false
+    // SPIR-V for a host with every subgroup operation; others take votes alone.
+    package var groups: Bool = false
+    // The module's SPIR-V version (1.0 to 1.3), which its re-emission keeps; Tezhip's own modules 1.0.
+    package var version: u32 = 0x00010000
+    // SPV_KHR_device_group, for DeviceIndex (DeviceGroup, 4437), until kir_device_index makes it 0.
+    package var device_group: Bool = false
+    // SPV_KHR_multiview, for ViewIndex (MultiView, 4439): Metal stages read it from the word
+    // Tezhip binds for each view's pass (kir_msl_view_buffer); SPIR-V keeps the built-in.
+    package var multiview: Bool = false
+    // SPV_KHR_shader_draw_parameters, for BaseVertex, BaseInstance and DrawIndex (DrawParameters, 4427),
+    // until the vertex capture reads them from the draw block (kir_vx_retype, kir_vx_draw_parameters).
+    package var draw_parameters: Bool = false
+    // Physical storage buffer pointers (SPV_KHR_physical_storage_buffer, the PhysicalStorageBuffer64
+    // addressing model): pointers of storage class 5349 are values, addresses of buffer memory.
+    package var physical_buffers: Bool = false
+    // Descriptor indexing (SPV_EXT_descriptor_indexing or its capabilities): Rumi's MSL reads
+    // runtime arrays and non-uniform indices through Metal's argument buffers; its SPIR-V
+    // declares the extension, and NonUniform on the values kir_flag_nonuniform marks.
+    package var descriptor_indexing: Bool = false
+    // Subgroup operations needing each invocation's lane (inverse ballots, ballot counts' scans,
+    // scans Metal lacks), whose SubgroupLocalInvocationId input the frontend then declares.
+    package var needs_lane: Bool = false
+    // 8- and 16-bit values in uniform, storage or push-constant blocks (SPV_KHR_8bit_storage,
+    // SPV_KHR_16bit_storage): Rumi's MSL reads them from their words and writes them alone; its
+    // SPIR-V passes them on to a host offering 8- and 16-bit storage.
+    package var storage16: Bool = false
+    // The module declared SPV_KHR_16bit_storage or SPV_KHR_8bit_storage, which its SPIR-V declares again.
+    package var ext_storage16: Bool = false
+    package var ext_storage8: Bool = false
+    // The Vulkan memory model (OpMemoryModel Vulkan, SPV_KHR_vulkan_memory_model): orderings on
+    // atomics, availability and visibility on accesses, which Rumi's MSL keeps with fences; its
+    // SPIR-V, which writes the GLSL450 model, refuses such modules.
+    package var vulkan_memory_model: Bool = false
+    // Atomics on 32-bit floats in buffers (VK_EXT_shader_atomic_float): Rumi's MSL takes them as
+    // Metal's atomic_float; its SPIR-V passes them on.
+    package var float_atomics: Bool = false
+    // Whether the module declared SPV_EXT_shader_atomic_float_add, which Rumi's SPIR-V
+    // re-declares beside the module's AtomicFloat32AddEXT capability.
+    package var ext_float_add: Bool = false
+    // Whether the module takes DemoteToHelperInvocation (its loads of HelperInvocation then read
+    // is_helper), and whether it declared SPV_EXT_demote_to_helper_invocation, which Rumi's
+    // SPIR-V re-declares.
+    package var demotes: Bool = false
+    package var ext_demote: Bool = false
+    // Whether the module declared SPV_KHR_integer_dot_product, which Rumi's SPIR-V re-declares.
+    package var ext_dot: Bool = false
+    package var glsl: Bool                         // GLSL.std.450 imported
+    // Read as OpenGL's SPIR-V (GL_ARB_gl_spirv), for spirv_to_glsl alone: doubles, atomic counters, plain uniforms, rectangle
+    // and multisampled storage images, and fragments from either corner, which no backend takes.
+    package var gl: Bool = false
+    package var entry: KirEntry
+    package var aliases: Int                       // pointer copies the frontend replaced by their source
+    package var switch_back_edge: Bool             // an OpSwitch targets a loop header (the rewrite refuses it)
+    var input_attachments: core.Buffer<Int>   // variables kir_subpass made ordinary images
+    // Direct3D shader model 5.1's resource ranges: for each resource variable
+    // of such a program, its register class, space and registers. An empty list leaves a D3D
+    // program's resource variables as ever: set its class, binding its register.
+    package var d3d_ranges: core.Buffer<KirD3DRange>
+    public func stage() -> KirStage { return self.entry.stage }
+    public func instruction_count() -> Int { return self.instructions.count() }
+    public func node_count() -> Int { return self.nodes.count() }
+    public func function_count() -> Int { return self.functions.count() }
+    public func aliases() -> Int { return self.aliases }
+    // Bytes of the arenas' contents, for budget accounting.
+    public func storage_bytes() -> Int {
+        return raw.size_of<KirShader>() + self.types.count() * raw.size_of<KirType>() + self.members.count() * raw.size_of<KirMember>() +
+            self.type_lists.count() * 8 + self.constants.count() * raw.size_of<KirConst>() + self.words.count() * 4 +
+            self.variables.count() * raw.size_of<KirVar>() + self.decorations.count() * raw.size_of<KirDecoration>() +
+            self.functions.count() * raw.size_of<KirFunction>() + self.parameters.count() * raw.size_of<KirParameter>() +
+            self.instructions.count() * raw.size_of<KirInstruction>() + self.operands.count() * raw.size_of<KirRef>() +
+            self.nodes.count() * raw.size_of<KirNode>() + self.decls.count() * raw.size_of<KirDecl>() + self.capabilities.count() * 4
+    }
+}

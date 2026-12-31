@@ -1,0 +1,587 @@
+import conversion.sharing
+import conversion.d3d
+import conversion.neutral
+import conversion.target
+import core
+import d3d9_api as dx
+import raw
+import sync
+
+// 2D textures (IDirect3DTexture9). A DEFAULT or MANAGED texture is an image with its mip
+// chain and a view sampling it through its format's swizzle; a SYSTEMMEM or SCRATCH texture is its levels'
+// buffers alone, which UpdateTexture copies from. Each level is a surface contained in the texture (its
+// references count in the texture's), so GetSurfaceLevel, LockRect and SetRenderTarget reach it as any
+// surface. A MANAGED or DYNAMIC texture's levels are shadowed (surface.yugo): their buffers hold their
+// contents, locks read nothing back, and unlocks upload what they locked.
+//
+// Each texture has an id never reused, which tables name its view by.
+
+const cube_texture_iid = dx.GUID(Data1: 0xfff32f81, Data2: 0xd953, Data3: 0x473a, Data4: [0x92, 0x23, 0x93, 0xd6, 0x52, 0xab, 0xa9, 0x3f])
+const volume_texture_iid = dx.GUID(Data1: 0x2518526c, Data2: 0xe789, Data3: 0x4111, Data4: [0xa7, 0xb9, 0x47, 0xef, 0x32, 0x8d, 0x13, 0xe6])
+const texture_iid = dx.GUID(Data1: 0x85c31227, Data2: 0x3de5, Data3: 0x4f00, Data4: [0x9b, 0x3a, 0xf1, 0x1a, 0xc3, 0x8c, 0x18, 0xb5])
+const base_texture_iid = dx.GUID(Data1: 0x580ca87e, Data2: 0x1d3c, Data3: 0x4d54, Data4: [0x99, 0x1d, 0xb7, 0xd3, 0xe3, 0xc2, 0x98, 0xce])
+static let texture_ids: sync.Atomic<u64> = sync.atomic(u64(1))
+let most_levels: Int = 15
+// Texture kinds: 2D, cube (six faces, each a surface a level) and volume (a volume a level).
+let plane_kind: u32 = 0
+let cube_kind: u32 = 1
+let volume_kind: u32 = 2
+
+@repr(ordered) struct TextureObject {
+    let interface: dx.IDirect3DTexture9
+    let count: sync.Atomic<u64>
+    let device: *mut DeviceObject
+    let destroy: unsafe (*mut Void) -> Void
+    let id: u64
+    let kind: u32
+    let format: d3d.D3d9Format
+    let d3d_format: u32
+    let width: u32
+    let height: u32
+    let depth: u32
+    let levels: u32
+    let usage: u32
+    let pool: u32
+    // A GPU texture's image and sampling view; nil for a CPU texture.
+    var image: *mut target.ResourceHandle
+    var view: *mut target.ResourceHandle
+    // SetLOD's level; a depth texture's sampler key bits (tables.yugo's compare bit for the shadow maps) and reads (1
+    // compared, 2 raw: INTZ). Beside `pool` and `view`, which SetTexture and the tables read too.
+    var lod: u32
+    var sampler_bits: u32
+    var depth_read: u32
+    // Each face's levels as surfaces (face * 15 + level), or a volume texture's levels as volumes.
+    var surfaces: [*mut SurfaceObject; 90]
+    var volumes: [*mut VolumeObject; 15]
+    // The sRGB view SRGBTEXTURE reads through (draw.yugo's srgb_view), made when first read; nil before.
+    var srgb_view: *mut target.ResourceHandle
+    var filter: u32
+    var private_data: *mut d3d.PrivateData
+    // SYSTEMMEM and MANAGED textures' dirty regions (dirty.yugo): a bit a dirty layer, and its box in level 0's
+    // coordinates (left, top, front, right, bottom, back).
+    var dirty: u32 = 0
+    var dirty_boxes: [[u32; 6]; 6] = [[0; 6]; 6]
+
+    // A MANAGED texture's levels its GPU copy does not match yet, a bit a level for each layer: all at creation,
+    // cleared by an unlock uploading a whole level, uploaded when it is set (dirty.yugo).
+    var unsynced: [u16; 6] = [0; 6]
+    // The device's eviction count it was last uploaded at (EvictManagedResources, dirty.yugo).
+    var epoch: u32 = 0
+    // SetPriority's value, which MANAGED textures keep (others answer 0).
+    var priority: u32 = 0
+    // Its image's bytes, counted in its device's `texture_bytes` while it lives.
+    var image_bytes: u64 = 0
+    // A shared texture's entry in libtezhip_dxgi's registry (sharing.yugo), released as it goes; 0 for others.
+    var share: u64 = 0
+
+    deinit {
+        unsafe {
+            if self.image_bytes != 0 { let _ = self.device.pointee.texture_bytes.fetch_subtract(self.image_bytes, ordering: .relaxed) }
+            for k in 0..<90 { target.drop_object(self.surfaces[k]) }
+            for k in 0..<most_levels { target.drop_object(self.volumes[k]) }
+            target.drop_box(self.srgb_view)
+            target.drop_box(self.view)
+            target.drop_box(self.image)
+            d3d.drop_private(self.private_data)
+            if self.share != 0 { sharing.dxgi_share_release(self.share, 0) }
+        }
+    }
+}
+
+unsafe func texture_of<I>(_ interface: *mut I) -> *mut TextureObject { return raw.cast<I, TextureObject>(interface) }
+
+extension TextureObject {
+    func faces() -> u32 { return if self.kind == cube_kind { 6 } else { 1 } }
+    func surface(_ face: u32, _ level: u32) -> *mut SurfaceObject { return self.surfaces[Int(face * 15 + level)] }
+}
+unsafe func destroy_texture(_ object: *mut Void) { target.drop_object(raw.from_void<TextureObject>(object)) }
+
+// `interface` as one of `device`'s textures; nil for another's, or for an object not a TezhipD texture.
+unsafe func local_texture(_ interface: *mut dx.IDirect3DBaseTexture9, _ device: *mut DeviceObject) -> *mut TextureObject {
+    if interface == nil { return nil }
+    // Known by the header's destroy function, not the vtable (programs overwrite it; Windows reads none here).
+    if raw.cast<dx.IDirect3DBaseTexture9, ResourceHeader>(interface).pointee.destroy != destroy_texture { return nil }
+    let texture = raw.cast<dx.IDirect3DBaseTexture9, TextureObject>(interface)
+    return if texture.pointee.device == device { texture } else { nil }
+}
+
+// The levels a full chain of `width` by `height` has.
+func full_chain(_ width: u32, _ height: u32) -> u32 {
+    var side = core.max(width, height)
+    var levels: u32 = 1
+    while side > 1 {
+        side >>= 1
+        levels += 1
+    }
+    return levels
+}
+
+// Whether a DXT1 to DXT5 resource's `width` and `height` are whole 4x4 blocks (Windows refuses others; ATI1 and ATI2
+// are not checked); any size for other formats.
+func dxt_aligned(_ format: u32, _ width: u32, _ height: u32) -> Bool {
+    if format < 0x3154_5844 || format > 0x3554_5844 || format & 0xff_ffff != 0x54_5844 { return true }
+    return width % 4 == 0 && height % 4 == 0
+}
+
+// The levels a full chain of `width` by `height` by `depth` has.
+func full_chain3(_ width: u32, _ height: u32, _ depth: u32) -> u32 { return full_chain(core.max(width, depth), height) }
+
+// CreateTexture, CreateCubeTexture (a `width` edge, six faces) and CreateVolumeTexture: `levels` (0 for the full
+// chain) of `kind` in `format`. D3DUSAGE_AUTOGENMIPMAP textures have one level (CheckDeviceFormat answers
+// D3DOK_NOAUTOGEN). Render target textures are DEFAULT's (volumes never render); depth textures (DEPTHSTENCIL
+// usage, a sampled depth format) are DEFAULT's 2D textures, their levels depth-stencil surfaces, compared on sampling
+// (the shadow maps) or read raw (INTZ, DF24, DF16).
+unsafe func create_texture(_ device: *mut DeviceObject, _ kind: u32, _ width: u32, _ height: u32, _ depth: u32, _ levels: u32, _ usage: u32,
+    _ d3d_format: u32, _ pool: u32, _ output: *mut *mut Void, _ shared: *mut *mut Void, _ adopt: *mut *mut target.ResourceHandle) -> i32 {
+    if output == nil { return invalid_call }
+    output.pointee = nil
+    let limit: u32 = if kind == volume_kind { 2048 } else { 16384 }
+    // A 9Ex SYSTEMMEM 2D texture of one level may keep its level in the program's memory, whose address `shared`
+    // holds (d3d9ex.c's test_user_memory); a 9Ex DEFAULT texture is shared or opens a shared one (sharing.yugo).
+    var user: *mut u8 = nil
+    if shared != nil {
+        // A Direct3D 9 device answers E_NOTIMPL to shared handles (Windows 10; device.c's test_shared_handle).
+        if !device.pointee.extended { return not_implemented }
+        if pool == dx.D3DPOOL_DEFAULT { return shared_texture(device, kind, width, height, levels, usage, d3d_format, output, shared) }
+        if pool != dx.D3DPOOL_SYSTEMMEM || kind != plane_kind || levels != 1 || shared.pointee == nil {
+            return invalid_call
+        }
+        user = raw.from_void<u8>(shared.pointee)
+    }
+    if width == 0 || height == 0 || depth == 0 || width > limit || height > limit || depth > limit || pool > dx.D3DPOOL_SCRATCH {
+        return invalid_call
+    }
+    if pool == dx.D3DPOOL_MANAGED && device.pointee.extended { return invalid_call }
+    let allowed = dx.D3DUSAGE_RENDERTARGET | dx.D3DUSAGE_DYNAMIC | dx.D3DUSAGE_AUTOGENMIPMAP | dx.D3DUSAGE_WRITEONLY | dx.D3DUSAGE_SOFTWAREPROCESSING |
+        dx.D3DUSAGE_DEPTHSTENCIL
+    if usage & ~allowed != 0 { return invalid_call }
+    let depth_usage = usage & dx.D3DUSAGE_DEPTHSTENCIL != 0
+    if depth_usage && (pool != dx.D3DPOOL_DEFAULT || kind != plane_kind || usage & (dx.D3DUSAGE_RENDERTARGET | dx.D3DUSAGE_DYNAMIC | dx.D3DUSAGE_AUTOGENMIPMAP) != 0) {
+        return invalid_call
+    }
+    let target_usage = usage & dx.D3DUSAGE_RENDERTARGET != 0
+    // DYNAMIC: not in MANAGED, nor a SCRATCH volume texture (Windows; device.c's test_volume_locking).
+    if (target_usage && (pool != dx.D3DPOOL_DEFAULT || kind == volume_kind)) || (usage & dx.D3DUSAGE_DYNAMIC != 0 && pool == dx.D3DPOOL_MANAGED) ||
+        (usage & dx.D3DUSAGE_DYNAMIC != 0 && pool == dx.D3DPOOL_SCRATCH && kind == volume_kind) ||
+        (target_usage && usage & dx.D3DUSAGE_DYNAMIC != 0) { return invalid_call }
+    guard let format = d3d.d3d9_format(d3d_format) else { return invalid_call }
+    // Textures take no WRITEONLY usage (a buffer's); DXT1 to DXT5 resources are whole blocks (Windows' runtime checks
+    // both).
+    if usage & dx.D3DUSAGE_WRITEONLY != 0 { return invalid_call }
+    if !dxt_aligned(d3d_format, width, height) { return invalid_call }
+    // NULL render target textures (DEFAULT): levels without images, read as unbound (draw.yugo's texture tables).
+    let null_target = format.kind == d3d.d3d9_null && target_usage && pool == dx.D3DPOOL_DEFAULT && kind == plane_kind
+    // A depth format's texture without DEPTHSTENCIL: sampled alone, made where depth textures are (CheckDeviceFormat
+    // answers both; device.c's test_resource_access). DYNAMIC makes it lockable, its levels shadowed as other DYNAMIC
+    // textures' are: the lock holds the depth as Tezhip stores it (32-bit floats for D24 formats, 16-bit for D16), a
+    // layout Windows leaves to the driver.
+    let sampled_depth = !depth_usage && format.kind == d3d.d3d9_depth && depth_texture_format(d3d_format, format) && pool == dx.D3DPOOL_DEFAULT &&
+        kind == plane_kind && usage & (dx.D3DUSAGE_RENDERTARGET | dx.D3DUSAGE_AUTOGENMIPMAP) == 0
+    if depth_usage { if format.kind != d3d.d3d9_depth || !depth_texture_format(d3d_format, format) { return invalid_call } }
+    else if format.kind != d3d.d3d9_color && format.kind != d3d.d3d9_block && !((format.kind == d3d.d3d9_memory || format.kind == d3d.d3d9_yuv) && pool == dx.D3DPOOL_SCRATCH) &&
+        !null_target && !sampled_depth {
+        return invalid_call
+    }
+    if target_usage && format.flags & d3d.d3d9_renders == 0 && !null_target { return invalid_call }
+    let chain = full_chain3(width, height, if kind == volume_kind { depth } else { 1 })
+    let autogen = usage & dx.D3DUSAGE_AUTOGENMIPMAP != 0
+    // AUTOGENMIPMAP: one level asked for, not in SYSTEMMEM, not on volume textures (Windows).
+    if autogen && (levels > 1 || pool == dx.D3DPOOL_SYSTEMMEM || kind == volume_kind) { return invalid_call }
+    let count = if autogen { u32(1) } else if levels == 0 { chain } else { levels }
+    if count > chain { return invalid_call }
+    let gpu = pool == dx.D3DPOOL_DEFAULT || pool == dx.D3DPOOL_MANAGED
+    let faces: u32 = if kind == cube_kind { 6 } else { 1 }
+    let platform = device.pointee.platform
+    var image: *mut target.ResourceHandle = nil
+    var view: *mut target.ResourceHandle = nil
+    var image_size: u64 = 0
+    if gpu && !null_target {
+        let formats = d3d.d3d9_srgb_view(format.view) != 0
+        let shape = if kind == volume_kind {
+            neutral.ImageShape(mips: count, layers: 1, cube: 0, dims: 3, depth: depth, samples: 1, storage: 0, formats: if formats { 1 } else { 0 }, host: 0)
+        } else { neutral_shape(count, faces, if kind == cube_kind { 1 } else { 0 }, 1, formats) }
+        var size: u64 = 0
+        var alignment: u64 = 0
+        let attached = target_usage || depth_usage
+        // A shared texture opened (sharing.yugo) takes the image made over the other device's, which it does not count.
+        if adopt != nil && adopt.pointee != nil {
+            image = adopt.pointee
+            adopt.pointee = nil
+        } else if adopt != nil && !platform.pointee.uses_metal() {
+            // One other devices will open (sharing.yugo): host Vulkan makes it so from the start.
+            image = platform.pointee.shared_image(width, height, format.view, attached, true, shape)
+            if image == nil { return out_of_memory }
+        } else {
+            if !platform.pointee.image_requirements(width, height, format.view, attached, true, shape, &size, &alignment) { return invalid_call }
+            image = platform.pointee.whole_image(size, width, height, format.view, attached, true, shape)
+            image_size = size
+            if image == nil { return out_of_memory }
+        }
+        let view_type = if kind == cube_kind { neutral.view_cube } else if kind == volume_kind { neutral.view_3d } else { neutral.view_2d }
+        view = platform.pointee.view(image.pointee, view_type, 0, count, 0, faces, false, format.swizzle, 0)
+        if view == nil {
+            target.drop_box(image)
+            return out_of_memory
+        }
+    }
+    let vtable = texture_vtable(device, kind)
+    let texture = target.box_object(TextureObject(interface: dx.IDirect3DTexture9(lpVtbl: vtable), count: sync.atomic(u64(1)),
+        device: device, destroy: destroy_texture, id: texture_ids.fetch_add(1, ordering: .relaxed), kind: kind, format: format, d3d_format: d3d_format,
+        width: width, height: height, depth: if kind == volume_kind { depth } else { 1 }, levels: count, usage: usage, pool: pool, image: image,
+        view: view, lod: 0, sampler_bits: 0, depth_read: 0, surfaces: [nil; 90], volumes: [nil; 15], srgb_view: nil, filter: dx.D3DTEXF_LINEAR, private_data: nil))
+    if texture == nil {
+        target.drop_box(view)
+        target.drop_box(image)
+        return out_of_memory
+    }
+    texture.pointee.image_bytes = image_size
+    if image_size != 0 { let _ = device.pointee.texture_bytes.fetch_add(image_size, ordering: .relaxed) }
+    if depth_usage || sampled_depth {
+        let raw_read = format.flags & d3d.d3d9_raw_depth != 0
+        texture.pointee.depth_read = if raw_read { 2 } else { 1 }
+        texture.pointee.sampler_bits = if raw_read { 0 } else { sampler_compare }
+    }
+    let shadowed = pool == dx.D3DPOOL_MANAGED || usage & dx.D3DUSAGE_DYNAMIC != 0
+    // A SYSTEMMEM, SCRATCH or MANAGED 2D or cube texture's levels share one buffer, face by face and level by level,
+    // as Windows lays them out (device.c's test_miptree_layout; programs write every level through the first's lock).
+    var levels_buffer: *mut target.ResourceHandle = nil
+    if pool != dx.D3DPOOL_DEFAULT && kind != volume_kind && user == nil {
+        let total = level_memory_total(d3d_format, format, width, height, count, faces)
+        if total > u64(u32.max_value) { target.drop_object(texture); return out_of_memory }
+        levels_buffer = platform.pointee.reachable_buffer(u32(total))
+        if levels_buffer == nil { target.drop_object(texture); return out_of_memory }
+        raw.fill_bytes(raw.from_void<u8>(levels_buffer.pointee.mapping()), with: 0, count: Int(total))
+    }
+    for level in 0..<count {
+        let w = core.max(width >> level, u32(1))
+        let h = core.max(height >> level, u32(1))
+        if kind == volume_kind {
+            let desc = dx._D3DVOLUME_DESC(Format: d3d_format, Type: dx.D3DRTYPE_VOLUME, Usage: usage, Pool: pool, Width: w, Height: h,
+                Depth: core.max(depth >> level, u32(1)))
+            let volume = new_volume(device, desc, format, if gpu { image } else { nil }, level, raw.erase(texture), shadowed)
+            if volume == nil {
+                target.drop_object(texture)
+                return out_of_memory
+            }
+            texture.pointee.volumes[Int(level)] = volume
+            continue
+        }
+        for face in 0..<faces {
+            let desc = dx.D3DSURFACE_DESC(Format: d3d_format, Type: dx.D3DRTYPE_SURFACE, Usage: usage, Pool: pool, MultiSampleType: dx.D3DMULTISAMPLE_NONE,
+                MultiSampleQuality: 0, Width: w, Height: h)
+            let surface = if null_target { new_surface(device, desc, format, true, raw.erase(texture), false) }
+                else if gpu { level_surface(device, desc, format, image, level, face, raw.erase(texture), shadowed) }
+                else if levels_buffer != nil || user != nil { level_surface_in(device, desc, format, raw.erase(texture), level, face) }
+                else { new_surface(device, desc, format, false, raw.erase(texture), false) }
+            if surface == nil {
+                target.drop_box(levels_buffer)
+                target.drop_object(texture)
+                return out_of_memory
+            }
+            // A DEFAULT ATI1 or ATI2 texture's levels lock (read back and written back), as Windows' runtime takes them.
+            if pool == dx.D3DPOOL_DEFAULT && texel_pitched(d3d_format) { surface.pointee.lockable = true }
+            if user != nil {
+                surface.pointee.user = user
+                surface.pointee.pitch = d3d.d3d9_row_bytes(format, desc.Width)
+            }
+            if levels_buffer != nil {
+                surface.pointee.buffer = target.box(levels_buffer.pointee)
+                surface.pointee.buffer_offset = level_memory(d3d_format, format, width, height, count, face, level)
+            }
+            texture.pointee.surfaces[Int(face * 15 + level)] = surface
+        }
+    }
+    target.drop_box(levels_buffer)
+    if pool == dx.D3DPOOL_SYSTEMMEM { texture.pointee.all_dirty() }
+    if pool == dx.D3DPOOL_MANAGED {
+        for layer in 0..<faces { texture.pointee.unsynced[Int(layer)] = u16((u32(1) << count) - 1) }
+        let state = enter_device(device)
+        texture.pointee.epoch = state.pointee.managed_epoch
+        leave_device(device)
+    }
+    let _ = device_add_ref(device)
+    note_created(raw.erase(texture))
+    output.pointee = raw.erase(texture)
+    return ok
+}
+
+// Where face `face`'s level `level` starts in a texture's shared level buffer: after every earlier face's levels (each
+// face's run of levels aligned to 16 bytes, as Windows lays them) and this face's earlier levels.
+func level_memory(_ d3d_format: u32, _ format: d3d.D3d9Format, _ width: u32, _ height: u32, _ count: u32, _ face: u32, _ level: u32) -> u64 {
+    var face_bytes: u64 = 0
+    var before: u64 = 0
+    for l in 0..<count {
+        let bytes = lock_stride(d3d_format, format, core.max(width >> l, u32(1)), core.max(height >> l, u32(1)))
+        if l < level { before += bytes }
+        face_bytes += bytes
+    }
+    return u64(face) * ((face_bytes + 15) & ~u64(15)) + before
+}
+
+// The shared level buffer's size: every face's levels, and room for the last face's block rows where a texel-pitched
+// level's run is shorter than its blocks (levels not a whole block, or ATI1's half a byte a texel).
+func level_memory_total(_ d3d_format: u32, _ format: d3d.D3d9Format, _ width: u32, _ height: u32, _ count: u32, _ faces: u32) -> u64 {
+    var end: u64 = 0
+    for l in 0..<count {
+        let w = core.max(width >> l, u32(1))
+        let h = core.max(height >> l, u32(1))
+        end = core.max(end, level_memory(d3d_format, format, width, height, count, faces - 1, l) + block_bytes(format, w, h))
+    }
+    return core.max(end, level_memory(d3d_format, format, width, height, count, faces, 0))
+}
+
+// A CPU texture's level as a surface contained in `container`, its memory the texture's shared buffer (set by the
+// caller).
+unsafe func level_surface_in(_ device: *mut DeviceObject, _ desc: dx.D3DSURFACE_DESC, _ format: d3d.D3d9Format, _ container: *mut Void,
+    _ level: u32, _ layer: u32) -> *mut SurfaceObject {
+    return target.box_object(SurfaceObject(interface: dx.IDirect3DSurface9(lpVtbl: surface_vtable(device)), count: sync.atomic(u64(0)),
+        device: device, destroy: destroy_surface, id: surface_ids.fetch_add(1, ordering: .relaxed), container: container, desc: desc, format: format,
+        image: nil, level: level, layer: layer, buffer: nil, user: nil, pitch: surface_pitch(format, desc.Width), rows: (desc.Height + format.block - 1) / format.block,
+        locked: false, lock_flags: 0, lockable: false, private_data: nil, resolved: nil))
+}
+
+// A GPU texture's level as a surface contained in `container`, sharing the texture's image.
+unsafe func level_surface(_ device: *mut DeviceObject, _ desc: dx.D3DSURFACE_DESC, _ format: d3d.D3d9Format, _ image: *mut target.ResourceHandle,
+    _ level: u32, _ layer: u32, _ container: *mut Void, _ shadowed: Bool) -> *mut SurfaceObject {
+    let shared = target.box(image.pointee)
+    if shared == nil { return nil }
+    let surface = target.box_object(SurfaceObject(interface: dx.IDirect3DSurface9(lpVtbl: surface_vtable(device)), count: sync.atomic(u64(0)),
+        device: device, destroy: destroy_surface, id: surface_ids.fetch_add(1, ordering: .relaxed), container: container, desc: desc, format: format,
+        image: shared, level: level, layer: layer, buffer: nil, user: nil, pitch: surface_pitch(format, desc.Width), rows: (desc.Height + format.block - 1) / format.block,
+        locked: false, lock_flags: 0, lockable: shadowed, private_data: nil, resolved: nil, shadow: shadowed))
+    if surface == nil { target.drop_box(shared) }
+    return surface
+}
+
+unsafe func texture_add_ref<I>(_ this: *mut I) -> u32 { return resource_add_ref(raw.erase(texture_of(this))) }
+unsafe func texture_release<I>(_ this: *mut I) -> u32 { return resource_release(raw.erase(texture_of(this))) }
+
+unsafe func texture_query<I>(_ this: *mut I, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if output == nil { return bad_pointer }
+    output.pointee = nil
+    if id == nil { return invalid_call }
+    let guid = id.pointee
+    let kind = texture_of(this).pointee.kind
+    let own = if kind == cube_kind { cube_texture_iid } else if kind == volume_kind { volume_texture_iid } else { texture_iid }
+    if !same_iid(guid, own) && !same_iid(guid, base_texture_iid) && !same_iid(guid, resource_iid) && !same_iid(guid, unknown_iid) {
+        return no_interface
+    }
+    let _ = texture_add_ref(this)
+    output.pointee = raw.erase(this)
+    return ok
+}
+
+unsafe func texture_device<I>(_ this: *mut I, _ output: *mut *mut dx.IDirect3DDevice9) -> i32 {
+    if output == nil { return invalid_call }
+    let device = texture_of(this).pointee.device
+    let _ = device_add_ref(device)
+    output.pointee = raw.cast<DeviceObject, dx.IDirect3DDevice9>(device)
+    return ok
+}
+
+unsafe func texture_set_private<I>(_ this: *mut I, _ guid: *dx.GUID, _ data: *Void, _ size: u32, _ flags: u32) -> i32 {
+    return set_private(&texture_of(this).pointee.private_data, guid, data, size, flags)
+}
+unsafe func texture_get_private<I>(_ this: *mut I, _ guid: *dx.GUID, _ data: *mut Void, _ size: *mut u32) -> i32 {
+    return get_private(&texture_of(this).pointee.private_data, guid, data, size)
+}
+unsafe func texture_free_private<I>(_ this: *mut I, _ guid: *dx.GUID) -> i32 { return free_private(&texture_of(this).pointee.private_data, guid) }
+// Priorities: kept by MANAGED resources (the old value answered), 0 for the others (device.c's test_resource_priority).
+unsafe func texture_set_priority<I>(_ this: *mut I, _ priority: u32) -> u32 {
+    let texture = texture_of(this)
+    if texture.pointee.pool != dx.D3DPOOL_MANAGED { return 0 }
+    let old = texture.pointee.priority
+    texture.pointee.priority = priority
+    return old
+}
+unsafe func texture_priority<I>(_ this: *mut I) -> u32 { return texture_of(this).pointee.priority }
+unsafe func texture_type<I>(_ this: *mut I) -> u32 {
+    let kind = texture_of(this).pointee.kind
+    return if kind == cube_kind { dx.D3DRTYPE_CUBETEXTURE } else if kind == volume_kind { dx.D3DRTYPE_VOLUMETEXTURE } else { dx.D3DRTYPE_TEXTURE }
+}
+
+// SetLOD (MANAGED textures only; the previous LOD back) and GetLOD. The LOD is stored; sampling from it arrives
+// with MAXMIPLEVEL.
+unsafe func texture_set_lod<I>(_ this: *mut I, _ lod: u32) -> u32 {
+    let texture = texture_of(this)
+    if texture.pointee.pool != dx.D3DPOOL_MANAGED { return 0 }
+    let previous = texture.pointee.lod
+    texture.pointee.lod = core.min(lod, texture.pointee.levels - 1)
+    if texture.pointee.lod != previous {
+        // Bound tables sample from the texture's LOD (draw.yugo's bind_table).
+        let device = texture.pointee.device
+        let state = enter_device(device)
+        state.pointee.dirty |= dirty_pixel_textures | dirty_vertex_textures
+        leave_device(device)
+    }
+    return previous
+}
+unsafe func texture_lod<I>(_ this: *mut I) -> u32 { return texture_of(this).pointee.lod }
+unsafe func texture_level_count<I>(_ this: *mut I) -> u32 { return texture_of(this).pointee.levels }
+
+unsafe func texture_set_filter<I>(_ this: *mut I, _ filter: u32) -> i32 {
+    let texture = texture_of(this)
+    if filter == dx.D3DTEXF_NONE || filter > dx.D3DTEXF_ANISOTROPIC { return invalid_call }
+    texture.pointee.filter = filter
+    return ok
+}
+unsafe func texture_filter<I>(_ this: *mut I) -> u32 { return texture_of(this).pointee.filter }
+
+unsafe func texture_level_desc<I>(_ this: *mut I, _ level: u32, _ output: *mut dx.D3DSURFACE_DESC) -> i32 {
+    let texture = texture_of(this)
+    if output == nil || level >= texture.pointee.levels { return invalid_call }
+    output.pointee = texture.pointee.surface(0, level).pointee.desc
+    return ok
+}
+
+unsafe func texture_surface_level<I>(_ this: *mut I, _ level: u32, _ output: *mut *mut dx.IDirect3DSurface9) -> i32 {
+    let texture = texture_of(this)
+    if output == nil { return invalid_call }
+    output.pointee = nil
+    if level >= texture.pointee.levels { return invalid_call }
+    let surface = texture.pointee.surface(0, level)
+    let _ = texture_add_ref(this)
+    output.pointee = surface_interface(surface)
+    return ok
+}
+
+unsafe func texture_lock<I>(_ this: *mut I, _ level: u32, _ output: *mut dx.D3DLOCKED_RECT, _ rect: *dx.RECT, _ flags: u32) -> i32 {
+    let texture = texture_of(this)
+    if level >= texture.pointee.levels { return invalid_call }
+    return lock_surface(texture.pointee.surface(0, level), output, rect, flags, false)
+}
+
+unsafe func texture_unlock<I>(_ this: *mut I, _ level: u32) -> i32 {
+    let texture = texture_of(this)
+    if level >= texture.pointee.levels { return invalid_call }
+    // Through the texture, an unlocked level answers D3D_OK, as Windows does.
+    let surface = texture.pointee.surface(0, level)
+    return if surface.pointee.locked { unlock_surface(surface) } else { ok }
+}
+
+
+static let texture_methods: dx.IDirect3DTexture9Vtbl = dx.IDirect3DTexture9Vtbl(
+    QueryInterface: texture_query<dx.IDirect3DTexture9>,
+    AddRef: texture_add_ref<dx.IDirect3DTexture9>,
+    Release: texture_release<dx.IDirect3DTexture9>,
+    GetDevice: texture_device<dx.IDirect3DTexture9>,
+    SetPrivateData: texture_set_private<dx.IDirect3DTexture9>,
+    GetPrivateData: texture_get_private<dx.IDirect3DTexture9>,
+    FreePrivateData: texture_free_private<dx.IDirect3DTexture9>,
+    SetPriority: texture_set_priority<dx.IDirect3DTexture9>,
+    GetPriority: texture_priority<dx.IDirect3DTexture9>,
+    PreLoad: ignore0<dx.IDirect3DTexture9>,
+    GetType: texture_type<dx.IDirect3DTexture9>,
+    SetLOD: texture_set_lod<dx.IDirect3DTexture9>,
+    GetLOD: texture_lod<dx.IDirect3DTexture9>,
+    GetLevelCount: texture_level_count<dx.IDirect3DTexture9>,
+    SetAutoGenFilterType: texture_set_filter<dx.IDirect3DTexture9>,
+    GetAutoGenFilterType: texture_filter<dx.IDirect3DTexture9>,
+    GenerateMipSubLevels: ignore0<dx.IDirect3DTexture9>,
+    GetLevelDesc: texture_level_desc<dx.IDirect3DTexture9>,
+    GetSurfaceLevel: texture_surface_level<dx.IDirect3DTexture9>,
+    LockRect: texture_lock<dx.IDirect3DTexture9>,
+    UnlockRect: texture_unlock<dx.IDirect3DTexture9>,
+    AddDirtyRect: texture_dirty_rect<dx.IDirect3DTexture9>)
+
+// A cube texture's faces (D3DCUBEMAP_FACES, 0 to 5) and a volume texture's volumes.
+unsafe func cube_level_desc<I>(_ this: *mut I, _ level: u32, _ output: *mut dx.D3DSURFACE_DESC) -> i32 {
+    let texture = texture_of(this)
+    if output == nil || level >= texture.pointee.levels { return invalid_call }
+    output.pointee = texture.pointee.surface(0, level).pointee.desc
+    return ok
+}
+unsafe func cube_surface<I>(_ this: *mut I, _ face: u32, _ level: u32, _ output: *mut *mut dx.IDirect3DSurface9) -> i32 {
+    let texture = texture_of(this)
+    if output == nil { return invalid_call }
+    output.pointee = nil
+    if face >= 6 || level >= texture.pointee.levels { return invalid_call }
+    let _ = texture_add_ref(this)
+    output.pointee = surface_interface(texture.pointee.surface(face, level))
+    return ok
+}
+unsafe func cube_lock<I>(_ this: *mut I, _ face: u32, _ level: u32, _ output: *mut dx.D3DLOCKED_RECT, _ rect: *dx.RECT, _ flags: u32) -> i32 {
+    let texture = texture_of(this)
+    if face >= 6 || level >= texture.pointee.levels { return invalid_call }
+    return lock_surface(texture.pointee.surface(face, level), output, rect, flags, false)
+}
+unsafe func cube_unlock<I>(_ this: *mut I, _ face: u32, _ level: u32) -> i32 {
+    let texture = texture_of(this)
+    if face >= 6 || level >= texture.pointee.levels { return invalid_call }
+    let surface = texture.pointee.surface(face, level)
+    return if surface.pointee.locked { unlock_surface(surface) } else { ok }
+}
+
+unsafe func volume_level_desc<I>(_ this: *mut I, _ level: u32, _ output: *mut dx._D3DVOLUME_DESC) -> i32 {
+    let texture = texture_of(this)
+    if output == nil || level >= texture.pointee.levels { return invalid_call }
+    output.pointee = texture.pointee.volumes[Int(level)].pointee.desc
+    return ok
+}
+unsafe func volume_level<I>(_ this: *mut I, _ level: u32, _ output: *mut *mut dx.IDirect3DVolume9) -> i32 {
+    let texture = texture_of(this)
+    if output == nil { return invalid_call }
+    output.pointee = nil
+    if level >= texture.pointee.levels { return invalid_call }
+    let _ = texture_add_ref(this)
+    output.pointee = raw.cast<VolumeObject, dx.IDirect3DVolume9>(texture.pointee.volumes[Int(level)])
+    return ok
+}
+unsafe func volume_texture_lock<I>(_ this: *mut I, _ level: u32, _ output: *mut dx._D3DLOCKED_BOX, _ box: *dx._D3DBOX, _ flags: u32) -> i32 {
+    let texture = texture_of(this)
+    if level >= texture.pointee.levels { return invalid_call }
+    return volume_lock<dx.IDirect3DVolume9>(raw.cast<VolumeObject, dx.IDirect3DVolume9>(texture.pointee.volumes[Int(level)]), output, box, flags)
+}
+unsafe func volume_texture_unlock<I>(_ this: *mut I, _ level: u32) -> i32 {
+    let texture = texture_of(this)
+    if level >= texture.pointee.levels { return invalid_call }
+    return volume_unlock<dx.IDirect3DVolume9>(raw.cast<VolumeObject, dx.IDirect3DVolume9>(texture.pointee.volumes[Int(level)]))
+}
+
+static let cube_texture_methods: dx.IDirect3DCubeTexture9Vtbl = dx.IDirect3DCubeTexture9Vtbl(
+    QueryInterface: texture_query<dx.IDirect3DCubeTexture9>,
+    AddRef: texture_add_ref<dx.IDirect3DCubeTexture9>,
+    Release: texture_release<dx.IDirect3DCubeTexture9>,
+    GetDevice: texture_device<dx.IDirect3DCubeTexture9>,
+    SetPrivateData: texture_set_private<dx.IDirect3DCubeTexture9>,
+    GetPrivateData: texture_get_private<dx.IDirect3DCubeTexture9>,
+    FreePrivateData: texture_free_private<dx.IDirect3DCubeTexture9>,
+    SetPriority: texture_set_priority<dx.IDirect3DCubeTexture9>,
+    GetPriority: texture_priority<dx.IDirect3DCubeTexture9>,
+    PreLoad: ignore0<dx.IDirect3DCubeTexture9>,
+    GetType: texture_type<dx.IDirect3DCubeTexture9>,
+    SetLOD: texture_set_lod<dx.IDirect3DCubeTexture9>,
+    GetLOD: texture_lod<dx.IDirect3DCubeTexture9>,
+    GetLevelCount: texture_level_count<dx.IDirect3DCubeTexture9>,
+    SetAutoGenFilterType: texture_set_filter<dx.IDirect3DCubeTexture9>,
+    GetAutoGenFilterType: texture_filter<dx.IDirect3DCubeTexture9>,
+    GenerateMipSubLevels: ignore0<dx.IDirect3DCubeTexture9>,
+    GetLevelDesc: cube_level_desc<dx.IDirect3DCubeTexture9>,
+    GetCubeMapSurface: cube_surface<dx.IDirect3DCubeTexture9>,
+    LockRect: cube_lock<dx.IDirect3DCubeTexture9>,
+    UnlockRect: cube_unlock<dx.IDirect3DCubeTexture9>,
+    AddDirtyRect: cube_dirty_rect<dx.IDirect3DCubeTexture9>)
+
+static let volume_texture_methods: dx.IDirect3DVolumeTexture9Vtbl = dx.IDirect3DVolumeTexture9Vtbl(
+    QueryInterface: texture_query<dx.IDirect3DVolumeTexture9>,
+    AddRef: texture_add_ref<dx.IDirect3DVolumeTexture9>,
+    Release: texture_release<dx.IDirect3DVolumeTexture9>,
+    GetDevice: texture_device<dx.IDirect3DVolumeTexture9>,
+    SetPrivateData: texture_set_private<dx.IDirect3DVolumeTexture9>,
+    GetPrivateData: texture_get_private<dx.IDirect3DVolumeTexture9>,
+    FreePrivateData: texture_free_private<dx.IDirect3DVolumeTexture9>,
+    SetPriority: texture_set_priority<dx.IDirect3DVolumeTexture9>,
+    GetPriority: texture_priority<dx.IDirect3DVolumeTexture9>,
+    PreLoad: ignore0<dx.IDirect3DVolumeTexture9>,
+    GetType: texture_type<dx.IDirect3DVolumeTexture9>,
+    SetLOD: texture_set_lod<dx.IDirect3DVolumeTexture9>,
+    GetLOD: texture_lod<dx.IDirect3DVolumeTexture9>,
+    GetLevelCount: texture_level_count<dx.IDirect3DVolumeTexture9>,
+    SetAutoGenFilterType: texture_set_filter<dx.IDirect3DVolumeTexture9>,
+    GetAutoGenFilterType: texture_filter<dx.IDirect3DVolumeTexture9>,
+    GenerateMipSubLevels: ignore0<dx.IDirect3DVolumeTexture9>,
+    GetLevelDesc: volume_level_desc<dx.IDirect3DVolumeTexture9>,
+    GetVolumeLevel: volume_level<dx.IDirect3DVolumeTexture9>,
+    LockBox: volume_texture_lock<dx.IDirect3DVolumeTexture9>,
+    UnlockBox: volume_texture_unlock<dx.IDirect3DVolumeTexture9>,
+    AddDirtyBox: volume_dirty_box<dx.IDirect3DVolumeTexture9>)

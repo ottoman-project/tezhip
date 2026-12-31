@@ -1,0 +1,78 @@
+import core
+
+// D3D11's depth
+// bias on a 24-bit UNORM depth target, which Tezhip holds as float depth on Metal (D24S8 on
+// Depth32Float_Stencil8). Metal's own bias takes a float target's units there, 2^(E - 23)
+// for the primitive's largest depth exponent E, where D3D11's
+// takes 1 / (2^24 - 1). A pixel program then writes its depth itself: D3D11's rasterized depth z
+// (FragCoord.z) plus
+//   bias = c + s * max(|dz/dx|, |dz/dy|), clamped by k: min(bias, k) for k > 0, max(bias, k) for k < 0,
+// clamped to [0, 1], as Metal clamps a written depth (and D3D11 a biased one). c, s and k are the
+// push block's floats at bytes 12, 16 and 20, which the typed module pushes after the vertex bases
+// and the rasterizer's sample count (DepthBias / (2^24 - 1), SlopeScaledDepthBias and
+// DepthBiasClamp). The typed module pushes s and k as 0 when there is no clamp and gives Metal's own
+// bias the slope term, which it computes exactly from the triangle's plane and applies to a written
+// depth too; with a clamp the derivatives' slope serves, within z's float spacing times s. The value
+// is computed at the start of main, where control flow is uniform for the derivatives, kept in a
+// Private variable, and stored to FragDepth before each return.
+package struct KirDepthBias { package let depth: KirRef; package let value: KirRef }
+
+// The push block: { uint base_vertex; uint base_instance; uint raster_samples; float c; float s; float k; }.
+package func kir_depth_bias_block(_ s: inout KirShader) -> Result<KirRef, ShaderError> {
+    let u = kir_scalar_type(&s, .int_, false)?
+    let f = kir_scalar_type(&s, .float_, false)?
+    let block = kir_make_struct(&s, core.read_span([u, u, u, f, f, f]), core.read_span([0, 4, 8, 12, 16, 20]), block: true, buffer_block: false)?
+    let pointer = kir_pointer_type(&s, kir_push_constant, block)?
+    return kir_make_variable(&s, pointer)
+}
+
+// The biased depth, computed in `block` from FragCoord (`frag_coord`) and the push block
+// (`push`); the FragDepth output it is stored to, the program made depth-replacing.
+package func kir_depth_bias_prologue(_ s: inout KirShader, _ block: Int, _ push: KirRef, _ frag_coord: KirRef) -> Result<KirDepthBias, ShaderError> {
+    let f = kir_scalar_type(&s, .float_, false)?
+    let b = kir_scalar_type(&s, .bool_, false)?
+    let i = kir_scalar_type(&s, .int_, true)?
+    let vec4 = kir_vector_type(&s, f, 4)?
+    let position = kir_make_load(&s, block, vec4, frag_coord)?
+    let z = kir_make(&s, block, .alu(.extract), f, core.read_span([position, kir_literal(u32(2))]))?
+    var words: [KirRef; 3] = [z; 3]
+    for w in 0..<3 {
+        let member = kir_constant_ref(kir_scalar_constant(&s, i, u32(3 + w))?)
+        let pointer = kir_make_chain(&s, block, push, core.read_span([member]))?
+        words[w] = kir_make_load(&s, block, f, pointer)?
+    }
+    let dx = kir_make(&s, block, .intrinsic(.ddx), f, core.read_span([z]))?
+    let dy = kir_make(&s, block, .intrinsic(.ddy), f, core.read_span([z]))?
+    let ax = kir_make(&s, block, .glsl(.fabs), f, core.read_span([dx]))?
+    let ay = kir_make(&s, block, .glsl(.fabs), f, core.read_span([dy]))?
+    let slope = kir_make(&s, block, .glsl(.fmax), f, core.read_span([ax, ay]))?
+    let scaled = kir_make(&s, block, .alu(.fmul), f, core.read_span([words[1], slope]))?
+    let total = kir_make(&s, block, .alu(.fadd), f, core.read_span([words[0], scaled]))?
+    let zero = kir_constant_ref(kir_scalar_constant(&s, f, 0)?)
+    let one = kir_constant_ref(kir_scalar_constant(&s, f, core.bit_pattern32(1.0))?)
+    let positive = kir_make(&s, block, .alu(.fogt), b, core.read_span([words[2], zero]))?
+    let negative = kir_make(&s, block, .alu(.folt), b, core.read_span([words[2], zero]))?
+    let low = kir_make(&s, block, .glsl(.fmin), f, core.read_span([total, words[2]]))?
+    let high = kir_make(&s, block, .glsl(.fmax), f, core.read_span([total, words[2]]))?
+    let kept = kir_make(&s, block, .alu(.select), f, core.read_span([negative, high, total]))?
+    let clamped = kir_make(&s, block, .alu(.select), f, core.read_span([positive, low, kept]))?
+    let biased = kir_make(&s, block, .alu(.fadd), f, core.read_span([z, clamped]))?
+    let value = kir_make(&s, block, .glsl(.fclamp), f, core.read_span([biased, zero, one]))?
+    let private_pointer = kir_pointer_type(&s, 6, f)?
+    let copy = kir_add_variable(&s, KirVar(type_: private_pointer, storage: 6, initializer: -1, function: -1, set: -1, binding: -1,
+        location: -1, builtin: -1, interpolation: rumi_smooth))?
+    kir_make_store(&s, block, KirRef(kind: .variable, index: copy), value)?
+    let output = kir_pointer_type(&s, kir_output, f)?
+    let depth = kir_make_variable(&s, output, builtin: 22)?   // FragDepth
+    s.entry.depth_replacing = true
+    return .ok(KirDepthBias(depth: depth, value: KirRef(kind: .variable, index: copy)))
+}
+
+// FragDepth from the biased value, before the instruction at `before` (a return), or appended to
+// `block` with `before` -1.
+package func kir_depth_bias_store(_ s: inout KirShader, _ block: Int, _ before: Int, _ bias: KirDepthBias) -> Result<(), ShaderError> {
+    let f = kir_scalar_type(&s, .float_, false)?
+    let value = kir_emit(&s, block, before, .intrinsic(.load), f, core.read_span([bias.value]), 0)?
+    _ = kir_emit(&s, block, before, .intrinsic(.store), -1, core.read_span([bias.depth, value]), 0)?
+    return .ok(())
+}

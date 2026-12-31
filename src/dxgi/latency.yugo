@@ -1,0 +1,289 @@
+import conversion.d3d
+import core
+import dxgi_api as dx
+import raw
+import sync
+
+// Waitable objects for DXGI: a swap chain made with
+// DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT gives the program a HANDLE that is signaled
+// while fewer than its maximum frame latency of frames are in flight. On Windows it is a semaphore
+// counting from the latency, which each completed present releases and each wait takes, and which
+// raising the latency releases by the difference (lowering it takes nothing back); here it
+// is that count, kept in a slot of a process-wide table, against the serials of the presents'
+// submissions on their device's timeline, which the swap chain's presenter waits for
+// (conversion/d3d/presenting.yugo).
+//
+// A HANDLE is a token naming a slot, the slot's generation and a handle number, as windows' HWNDs
+// are (windows.yugo), so a forged, closed or stale one is refused without being dereferenced. As on
+// Windows, each GetFrameLatencyWaitableObject gives a new handle of the same object, which the
+// program closes; the swap chain names its object with handle number 0, which no program has. A
+// slot is freed once its swap chain has gone and every handle is closed. A wait blocks outside the
+// table's lock, in slices on the timeline; the swap chain going waits for such waits to end before
+// its presenter can.
+
+const wait_slots = 64
+// Presents whose serials a slot keeps: a wait for an older one waits for the oldest kept, which
+// completes after it.
+const kept_presents = 32
+let wait_tag: u64 = 0x4b48_0000_0000_0000
+// Handle numbers 1 to 31 are the program's (bits 40 to 47 of a token).
+let most_handles: u64 = 32
+// Win32's wait results, and INFINITE.
+let wait_object_0: u32 = 0
+let wait_timeout: u32 = 0x102
+let wait_failed: u32 = 0xffff_ffff
+let wait_infinite: u32 = 0xffff_ffff
+// A wait on the timeline blocks for at most this long (nanoseconds) at a time.
+let wait_slice: u64 = 2_000_000
+
+struct WaitSlot {
+    var used: Bool                 // the slot holds an object
+    var handles: u32               // the program's open handles, by number (bit 0 unused)
+    var presenter: *mut d3d.Presenter   // held; nil once the swap chain has gone
+    var generation: u32
+    var latency: u32
+    var released: u64              // the latency's releases: its first value, then each raise
+    var lost: Bool
+    var users: u32                 // waits blocked on the device's timeline
+    var acquired: u64              // waits that succeeded
+    var presents: u64              // presents made
+    var serials: [u64; kept_presents]
+    var native: *mut Void          // the system's own object, given to the program instead (native.windows.yugo)
+}
+
+static var waits: [WaitSlot; wait_slots] = [WaitSlot(used: false, handles: 0, presenter: nil, generation: 0, latency: 1, released: 1, lost: false,
+    users: 0, acquired: 0, presents: 0, serials: [0; kept_presents], native: nil); wait_slots]
+static let wait_lock: sync.Atomic<u32> = zeroed
+// How often a present was made or anything else changed that a wait for one yet to come looks at. Those wait on it: a program that keeps
+// one frame in flight waits in every frame, so a pause between looks would lengthen each.
+static let wait_changes: sync.Atomic<u32> = zeroed
+
+func waits_changed() {
+    let _ = wait_changes.fetch_add(1, ordering: .releasing)
+    sync.wake_all(wait_changes)
+}
+
+func lock_waits() {
+    while true {
+        if case .ok(_) = wait_lock.compare_exchange(expected: 0, desired: 1, ordering: .acquiring, failure_ordering: .relaxed) { return }
+    }
+}
+
+func unlock_waits() { wait_lock.store(0, ordering: .releasing) }
+
+func wait_token(_ slot: Int, _ generation: u32) -> u64 { return wait_tag | (u64(generation) << 8) | u64(slot) }
+
+unsafe func handle_bits(_ handle: *mut Void) -> u64 {
+    return u64(raw.distance(raw.as_const(raw.cast<Void, u8>(handle)), from: nil))
+}
+unsafe func handle_of(_ bits: u64) -> *mut Void {
+    var anchor: u8 = 0
+    return raw.erase(raw.with_address(&anchor, UInt(bits)))
+}
+
+// The slot a handle names while its object lives; -1 otherwise. Call with the lock held.
+unsafe func wait_slot(_ handle: *mut Void) -> Int {
+    let token = handle_bits(handle) & ~(u64(0xff) << 40)
+    if token & 0xffff_0000_0000_0000 != wait_tag { return -1 }
+    let slot = Int(token & 0xff)
+    if slot >= wait_slots { return -1 }
+    if !waits[slot].used || wait_token(slot, waits[slot].generation) != token { return -1 }
+    return slot
+}
+
+// A program's handle's number, 1 to 31; 0 for the swap chain's own name or a bad number.
+unsafe func handle_number(_ handle: *mut Void) -> u32 {
+    let number = (handle_bits(handle) >> 40) & 0xff
+    return if number < most_handles { u32(number) } else { 0 }
+}
+
+// The slot of a handle the program holds open; -1 otherwise. Call with the lock held.
+unsafe func open_slot(_ handle: *mut Void) -> Int {
+    let slot = wait_slot(handle)
+    let number = handle_number(handle)
+    if slot < 0 || number == 0 || waits[slot].handles & (u32(1) << number) == 0 { return -1 }
+    return slot
+}
+
+// GetFrameLatencyWaitableObject: a new handle of the swap chain's object (`object`, its own
+// name); nil when 31 are open.
+unsafe func waitable_handle(_ object: *mut Void) -> *mut Void {
+    lock_waits()
+    let slot = wait_slot(object)
+    var handle: *mut Void = nil
+    if slot >= 0 && waits[slot].native != nil {
+        handle = native_waitable_handle(waits[slot].native)
+    } else if slot >= 0 {
+        for number in 1..<Int(most_handles) {
+            if waits[slot].handles & (u32(1) << u32(number)) != 0 { continue }
+            waits[slot].handles |= u32(1) << u32(number)
+            handle = handle_of(handle_bits(object) | (u64(number) << 40))
+            break
+        }
+    }
+    unlock_waits()
+    return handle
+}
+
+// A new waitable object on `presenter`'s timeline, which it holds, signaled `latency` times before
+// any present; nil when every slot is taken.
+unsafe func waitable_make(_ presenter: *mut d3d.Presenter, _ latency: u32) -> *mut Void {
+    lock_waits()
+    var free = -1
+    for s in 0..<wait_slots { if !waits[s].used { free = s; break } }
+    if free < 0 { unlock_waits(); return nil }
+    let generation = waits[free].generation
+    let _ = d3d.presenter_add_ref(presenter)
+    waits[free] = WaitSlot(used: true, handles: 0, presenter: presenter, generation: generation, latency: latency, released: u64(latency), lost: false, users: 0,
+        acquired: 0, presents: 0, serials: [0; kept_presents], native: nil)
+    let handle = handle_of(wait_token(free, generation))
+    unlock_waits()
+    // Its thread takes handle 1.
+    let own = waitable_handle(handle)
+    let native = native_waitable(own)
+    if native == nil {
+        let _ = close_handle(own)
+    } else {
+        lock_waits()
+        waits[free].native = native
+        unlock_waits()
+    }
+    return handle
+}
+
+// A present, whose submission signals the timeline with `serial` when it completes.
+unsafe func waitable_present(_ handle: *mut Void, _ serial: u64) {
+    lock_waits()
+    let slot = wait_slot(handle)
+    if slot >= 0 {
+        waits[slot].serials[Int(waits[slot].presents % u64(kept_presents))] = serial
+        waits[slot].presents += 1
+    }
+    unlock_waits()
+    waits_changed()
+}
+
+unsafe func waitable_set_latency(_ handle: *mut Void, _ latency: u32) {
+    lock_waits()
+    let slot = wait_slot(handle)
+    if slot >= 0 {
+        if latency > waits[slot].latency { waits[slot].released += u64(latency - waits[slot].latency) }
+        waits[slot].latency = latency
+    }
+    unlock_waits()
+    waits_changed()
+}
+
+// The device was lost: waits succeed at once, so a program waiting each frame reaches its Present
+// and learns of it there.
+unsafe func waitable_lost(_ handle: *mut Void) {
+    lock_waits()
+    let slot = wait_slot(handle)
+    if slot >= 0 { waits[slot].lost = true }
+    unlock_waits()
+    waits_changed()
+}
+
+// The swap chain goes: its object no longer signals, and once no wait uses its presenter, the
+// presenter is released. The slot is freed when the handle is closed as well.
+unsafe func waitable_detach(_ handle: *mut Void) {
+    lock_waits()
+    let slot = wait_slot(handle)
+    if slot < 0 { unlock_waits(); return }
+    let presenter = waits[slot].presenter
+    waits[slot].presenter = nil
+    waits_changed()
+    while waits[slot].users != 0 {
+        unlock_waits()
+        pause(100)
+        lock_waits()
+    }
+    if waits[slot].handles == 0 {
+        waits[slot].used = false
+        waits[slot].generation &+= 1
+    }
+    unlock_waits()
+    if presenter != nil { let _ = d3d.presenter_release(presenter) }
+}
+
+// Win32's WaitForSingleObject for Tezhip's handles: the object is signaled while fewer waits have
+// succeeded than its latency's releases plus the presents completed.
+@export("C", name: "tezhip_dxgi_wait_handle")
+unsafe func wait_handle(_ handle: *mut Void, _ milliseconds: u32) -> u32 {
+    let budget: u64 = u64(milliseconds) * 1_000_000
+    let begun = if milliseconds == wait_infinite || milliseconds == 0 { i64(0) } else { sync.monotonic_nanoseconds() }
+    var waited: u64 = 0
+    while true {
+        let seen = wait_changes.load(ordering: .acquiring)
+        lock_waits()
+        let slot = open_slot(handle)
+        if slot < 0 { unlock_waits(); return wait_failed }
+        // Once the swap chain has gone, nothing signals it: a wait times out at once.
+        if waits[slot].presenter == nil { unlock_waits(); return wait_timeout }
+        let acquired = waits[slot].acquired
+        let latency = waits[slot].released
+        let presents = waits[slot].presents
+        if waits[slot].lost || acquired < latency {
+            waits[slot].acquired += 1
+            unlock_waits()
+            return wait_object_0
+        }
+        // The present that must complete first; it may not have been made yet.
+        let needed = acquired - latency
+        if needed < presents {
+            let oldest: u64 = if presents > u64(kept_presents) { presents - u64(kept_presents) } else { 0 }
+            let serial = waits[slot].serials[Int(core.max(needed, oldest) % u64(kept_presents))]
+            let presenter = waits[slot].presenter
+            waits[slot].users += 1
+            unlock_waits()
+            let slice = if milliseconds == wait_infinite { wait_slice } else { core.min(wait_slice, budget - waited) }
+            let done = presenter.pointee.methods.pointee.wait(presenter, serial, slice) != 0
+            lock_waits()
+            waits[slot].users -= 1
+            if done && waits[slot].acquired == acquired {
+                waits[slot].acquired += 1
+                unlock_waits()
+                return wait_object_0
+            }
+            unlock_waits()
+        } else {
+            unlock_waits()
+            if milliseconds == 0 { return wait_timeout }
+            let _ = sync.wait(wait_changes, expected: seen, timeout_nanoseconds: if milliseconds == wait_infinite { -1 } else { i64(budget - waited) })
+        }
+        if milliseconds == wait_infinite { continue }
+        if milliseconds != 0 { waited = u64(sync.monotonic_nanoseconds() - begun) }
+        if waited >= budget { return wait_timeout }
+    }
+}
+
+// Win32's CloseHandle for Tezhip's handles (waitable objects, and shared resources' NT handles): FALSE for a
+// handle not open (closed, forged, or the swap chain's own name).
+@export("C", name: "tezhip_dxgi_close_handle")
+unsafe func close_handle(_ handle: *mut Void) -> i32 {
+    // Shared resources' NT handles (sharing.yugo).
+    if is_nt_handle(handle) { return close_nt(handle) }
+    lock_waits()
+    let slot = open_slot(handle)
+    if slot < 0 { unlock_waits(); return 0 }
+    waits[slot].handles &= ~(u32(1) << handle_number(handle))
+    if waits[slot].presenter == nil && waits[slot].users == 0 && waits[slot].handles == 0 {
+        waits[slot].used = false
+        waits[slot].generation &+= 1
+    }
+    unlock_waits()
+    waits_changed()
+    return 1
+}
+
+// POSIX's struct timespec, for nanosleep (usleep is declared once, by the Vulkan frontend).
+@repr(ordered) struct SleepTime {
+    var seconds: i64
+    var nanoseconds: i64
+}
+@extern("C", name: "nanosleep") unsafe func nanosleep(_ wanted: *SleepTime, _ remaining: *mut SleepTime) -> i32
+
+unsafe func pause(_ microseconds: u32) {
+    var wanted = SleepTime(seconds: 0, nanoseconds: i64(microseconds) * 1000)
+    let _ = nanosleep(raw.as_const(&wanted), nil)
+}

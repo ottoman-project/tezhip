@@ -1,0 +1,518 @@
+import conversion.target
+import core
+import d3d12_api as dx
+import raw
+import sync
+
+// Cached pipelines: ID3D12PipelineState::GetCachedBlob, the CachedPSO such a blob comes back in, and
+// ID3D12PipelineLibrary1.
+// - A pipeline's identity is 128 bits over all its description says: its root signature, shaders and states. A blob holds
+//   identities, and a library's names beside theirs. Compute PSOs may also carry their Vulkan cache data. The
+//   application still supplies the full description. The host matches compiled data against the actual translated stage.
+// - A library also keeps the pipelines stored in it or loaded from it, so that loading one again makes nothing.
+// - A blob is of one version of Tezhip's format (D3D12_ERROR_DRIVER_VERSION_MISMATCH otherwise) and one adapter
+//   (D3D12_ERROR_ADAPTER_NOT_FOUND), and one damaged or of another description is E_INVALIDARG.
+
+let error_adapter_not_found: i32 = i32(truncating: u32(0x887e_0001))
+let error_version_mismatch: i32 = i32(truncating: u32(0x887e_0002))
+
+// A blob, in 32-bit words: 'TZPL', the format's version, what it holds, its entries, the adapter's vendor and device, and a hash of all
+// that follows and precedes (two words, taken as 0 in it). Then a pipeline's identity (4 words), or each entry of a library: its
+// identity, its name's UTF-16 units and the name, padded to a word.
+let blob_magic: u32 = 0x4c50_5a54
+let blob_version: u32 = 1
+let blob_pipeline: u32 = 1
+let blob_library: u32 = 2
+let blob_header: Int = 8
+let blob_hash: Int = 6
+let identity_bytes: Int = 4 * (blob_header + 4)
+// Native compute blobs keep the first 48 bytes stable for launchers that group their
+// files by a probe PSO's header. Driver output can vary even for the same stage.
+// Words 6 and 7 give the driver version and number of static samplers. The checksum
+// follows the identity, then one word per sampler. The native payload starts
+// with 'TZSP' and a 64-bit SPIR-V fingerprint, followed by up to 16 MiB of
+// opaque data. Keep this out of the stable header shared by cache directories.
+// The same SPIR-V can use different native pipeline layouts. Keep existing direct
+// heap caches warm and give descriptor sets a separate version in the stable header.
+unsafe func compute_blob_version(_ device: *target.Device) -> u32 {
+    return if device.pointee.uses_direct_heaps() { 2 } else { 3 }
+}
+let compute_hash: Int = identity_bytes / 4
+let compute_prefix: Int = identity_bytes + 8
+let compute_spirv: u32 = 0x5053_5a54
+let compute_tag_bytes: Int = 12
+let cache_limit: UInt = 16 * 1024 * 1024
+let name_most: Int = 32767
+
+// 128 bits over the words given it, two lanes mixed by different odd constants.
+public struct Identity: core.Hashable {
+    var a: u64 = 0x9e37_79b9_7f4a_7c15
+    var b: u64 = 0xc2b2_ae3d_27d4_eb4f
+
+    mutating func word(_ value: u64) {
+        self.a = (self.a ^ value) &* 0xff51_afd7_ed55_8ccd
+        self.a = self.a ^ (self.a >> 32)
+        self.b = ((self.b &+ value) ^ (self.b >> 29)) &* 0x9fb2_1c65_1e98_df25
+    }
+
+    // `count` bytes, their count first.
+    unsafe mutating func bytes(_ data: *u8, _ count: Int) {
+        if data == nil { self.word(0); return }
+        self.word(u64(count))
+        var at = 0
+        while at + 8 <= count {
+            var value: u64 = 0
+            raw.copy_bytes(raw.cast<u64, u8>(&value), from: raw.offset_const(data, by: at), count: 8)
+            self.word(value)
+            at += 8
+        }
+        if at < count {
+            var value: u64 = 0
+            raw.copy_bytes(raw.cast<u64, u8>(&value), from: raw.offset_const(data, by: at), count: count - at)
+            self.word(value)
+        }
+    }
+
+    unsafe mutating func text(_ name: *u8) {
+        if name == nil { self.word(0); return }
+        var length = 0
+        while raw.offset_const(name, by: length).pointee != 0 { length += 1 }
+        self.bytes(name, length)
+    }
+
+    unsafe mutating func shader(_ code: dx.D3D12_SHADER_BYTECODE) {
+        self.bytes(raw.cast_const<Void, u8>(code.pShaderBytecode), Int(code.BytecodeLength))
+    }
+
+    func matches(_ other: Identity) -> Bool { return self.a == other.a && self.b == other.b }
+}
+
+unsafe func root_identity(_ root: borrowing RootHandle) -> Identity {
+    var id = Identity()
+    let bytes = root.layout.pointee.bytes.span()
+    if bytes.count != 0 { id.bytes(&bytes[0], bytes.count) }
+    return id
+}
+
+unsafe func compute_identity(_ d: *dx.D3D12_COMPUTE_PIPELINE_STATE_DESC, _ root: borrowing RootHandle) -> Identity {
+    var id = root_identity(root)
+    id.word(1)
+    id.shader(d.pointee.CS)
+    return id
+}
+
+unsafe func graphics_identity(_ given: *dx.D3D12_GRAPHICS_PIPELINE_STATE_DESC, _ root: borrowing RootHandle, _ meshlet: MeshletCode) -> Identity {
+    var id = root_identity(root)
+    let d = given.pointee
+    id.word(if meshlet.bounds { 3 } else { 2 })
+    for code in [d.VS, d.PS, d.DS, d.HS, d.GS, meshlet.mesh, meshlet.amplification] { id.shader(code) }
+    let so = d.StreamOutput
+    id.word(u64(so.NumEntries) | (u64(so.NumStrides) << 32))
+    id.word(u64(so.RasterizedStream))
+    if so.pSODeclaration != nil {
+        for k in 0..<Int(core.min(so.NumEntries, 512)) {
+            let e = raw.offset_const(so.pSODeclaration, by: k).pointee
+            id.text(raw.cast_const<i8, u8>(e.SemanticName))
+            id.word(u64(e.Stream) | (u64(e.SemanticIndex) << 32))
+            id.word(u64(e.StartComponent) | (u64(e.ComponentCount) << 8) | (u64(e.OutputSlot) << 16))
+        }
+    }
+    if so.pBufferStrides != nil { for k in 0..<Int(core.min(so.NumStrides, 4)) { id.word(u64(raw.offset_const(so.pBufferStrides, by: k).pointee)) } }
+    let blend = d.BlendState
+    id.word(u64(blend.AlphaToCoverageEnable) | (u64(blend.IndependentBlendEnable) << 32))
+    for t in blend.RenderTarget {
+        id.word(u64(t.BlendEnable) | (u64(t.LogicOpEnable) << 32))
+        id.word(u64(t.SrcBlend) | (u64(t.DestBlend) << 32))
+        id.word(u64(t.BlendOp) | (u64(t.SrcBlendAlpha) << 32))
+        id.word(u64(t.DestBlendAlpha) | (u64(t.BlendOpAlpha) << 32))
+        id.word(u64(t.LogicOp) | (u64(t.RenderTargetWriteMask) << 32))
+    }
+    let r = d.RasterizerState
+    id.word(u64(d.SampleMask) | (u64(r.FillMode) << 32))
+    id.word(u64(r.CullMode) | (u64(r.FrontCounterClockwise) << 32))
+    id.word(u64(u32(truncating: r.DepthBias)) | (u64(core.bit_pattern32(r.DepthBiasClamp)) << 32))
+    id.word(u64(core.bit_pattern32(r.SlopeScaledDepthBias)) | (u64(r.DepthClipEnable) << 32))
+    id.word(u64(r.MultisampleEnable) | (u64(r.AntialiasedLineEnable) << 32))
+    id.word(u64(r.ForcedSampleCount) | (u64(r.ConservativeRaster) << 32))
+    let z = d.DepthStencilState
+    id.word(u64(z.DepthEnable) | (u64(z.DepthWriteMask) << 32))
+    id.word(u64(z.DepthFunc) | (u64(z.StencilEnable) << 32))
+    id.word(u64(z.StencilReadMask) | (u64(z.StencilWriteMask) << 8))
+    for face in [z.FrontFace, z.BackFace] {
+        id.word(u64(face.StencilFailOp) | (u64(face.StencilDepthFailOp) << 32))
+        id.word(u64(face.StencilPassOp) | (u64(face.StencilFunc) << 32))
+    }
+    let layout = d.InputLayout
+    id.word(u64(layout.NumElements))
+    if layout.pInputElementDescs != nil {
+        for k in 0..<Int(core.min(layout.NumElements, 64)) {
+            let e = raw.offset_const(layout.pInputElementDescs, by: k).pointee
+            id.text(raw.cast_const<i8, u8>(e.SemanticName))
+            id.word(u64(e.SemanticIndex) | (u64(e.Format) << 32))
+            id.word(u64(e.InputSlot) | (u64(e.AlignedByteOffset) << 32))
+            id.word(u64(e.InputSlotClass) | (u64(e.InstanceDataStepRate) << 32))
+        }
+    }
+    id.word(u64(d.IBStripCutValue) | (u64(d.PrimitiveTopologyType) << 32))
+    id.word(u64(d.NumRenderTargets) | (u64(d.DSVFormat) << 32))
+    for k in 0..<Int(core.min(d.NumRenderTargets, 8)) { id.word(u64(d.RTVFormats[k])) }
+    id.word(u64(d.SampleDesc.Count) | (u64(d.SampleDesc.Quality) << 32))
+    return id
+}
+
+
+// Hash all bytes before and after the two checksum words, including both lengths.
+unsafe func hash_of_blob(_ data: *u8, _ size: Int, _ at: Int) -> u64 {
+    var id = Identity()
+    id.bytes(data, 4 * at)
+    let after = 4 * (at + 2)
+    id.bytes(raw.offset_const(data, by: after), size - after)
+    return id.a ^ id.b
+}
+
+unsafe func put_blob_word(_ data: *mut u8, _ at: Int, _ value: u32) {
+    var word = value
+    raw.copy_bytes(raw.offset(data, by: 4 * at), from: raw.as_const(raw.cast<u32, u8>(&word)), count: 4)
+}
+unsafe func get_blob_word(_ data: *u8, _ at: Int) -> u32 {
+    var word: u32 = 0
+    raw.copy_bytes(raw.cast<u32, u8>(&word), from: raw.offset_const(data, by: 4 * at), count: 4)
+    return word
+}
+unsafe func put_identity(_ data: *mut u8, _ at: Int, _ id: Identity) {
+    put_blob_word(data, at, u32(truncating: id.a)); put_blob_word(data, at + 1, u32(id.a >> 32))
+    put_blob_word(data, at + 2, u32(truncating: id.b)); put_blob_word(data, at + 3, u32(id.b >> 32))
+}
+unsafe func get_identity(_ data: *u8, _ at: Int) -> Identity {
+    return Identity(a: u64(get_blob_word(data, at)) | (u64(get_blob_word(data, at + 1)) << 32), b: u64(get_blob_word(data, at + 2)) | (u64(get_blob_word(data, at + 3)) << 32))
+}
+
+// Writes the header of a blob whose words after it are written.
+unsafe func seal_blob(_ data: *mut u8, _ size: Int, _ kind: u32, _ entries: u32, _ device: *target.Device, native: Bool = false) {
+    let adapter = device.pointee.identity()
+    put_blob_word(data, 0, blob_magic); put_blob_word(data, 1, if native { compute_blob_version(device) } else { blob_version })
+    put_blob_word(data, 2, kind); put_blob_word(data, 3, entries)
+    put_blob_word(data, 4, adapter[0]); put_blob_word(data, 5, adapter[1])
+    let at = if native { compute_hash } else { blob_hash }
+    let hash = hash_of_blob(raw.as_const(data), size, at)
+    put_blob_word(data, at, u32(truncating: hash)); put_blob_word(data, at + 1, u32(hash >> 32))
+}
+
+// Whether a blob is Tezhip's, of `kind`, this version and this adapter, and whole: 0, or what is wrong.
+unsafe func check_blob(_ data: *u8, _ size: UInt, _ kind: u32, _ device: *target.Device, native: Bool = false) -> i32 {
+    if data == nil || size < UInt(4 * blob_header) || size > 0x7fff_ffff || get_blob_word(data, 0) != blob_magic { return invalid_argument }
+    let version = get_blob_word(data, 1)
+    if version != blob_version && !(native && version == compute_blob_version(device)) { return error_version_mismatch }
+    let at = if version == blob_version { blob_hash } else { compute_hash }
+    if size < UInt(4 * (at + 2)) { return invalid_argument }
+    let adapter = device.pointee.identity()
+    if get_blob_word(data, 4) != adapter[0] || get_blob_word(data, 5) != adapter[1] { return error_adapter_not_found }
+    let hash = hash_of_blob(data, Int(size), at)
+    if get_blob_word(data, 2) != kind || get_blob_word(data, at) != u32(truncating: hash) || get_blob_word(data, at + 1) != u32(hash >> 32) { return invalid_argument }
+    return 0
+}
+
+// A description's CachedPSO: 0 for none, or a blob of this device's whose pipeline is `id`'s.
+unsafe func check_cached(_ cached: dx.D3D12_CACHED_PIPELINE_STATE, _ id: Identity, _ device: *target.Device) -> i32 {
+    if cached.CachedBlobSizeInBytes == 0 { return 0 }
+    let data = raw.cast_const<Void, u8>(cached.pCachedBlob)
+    let status = check_blob(data, cached.CachedBlobSizeInBytes, blob_pipeline, device)
+    if status != 0 { return status }
+    if cached.CachedBlobSizeInBytes != UInt(4 * (blob_header + 4)) || !get_identity(data, blob_header).matches(id) { return invalid_argument }
+    return 0
+}
+
+struct ComputeCacheInput {
+    let bytes: *u8
+    let size: UInt = 0
+    let code: u64? = .none
+}
+
+// Validate the envelope before translation. Older native data lacks the SPIR-V
+// tag, so ask the caller for an uncached retry as for a change of driver.
+unsafe func compute_cache_input(_ cached: dx.D3D12_CACHED_PIPELINE_STATE, _ id: Identity, _ device: *target.Device, _ slots: ReadSpan<u32>)
+    -> Result<ComputeCacheInput, i32> {
+    let size = cached.CachedBlobSizeInBytes
+    if size == 0 { return .ok(ComputeCacheInput(bytes: nil)) }
+    let tag = compute_prefix + 4 * slots.count
+    let prefix = tag + compute_tag_bytes
+    if size < UInt(identity_bytes) || size > UInt(prefix) + cache_limit { return .err(invalid_argument) }
+    let data = raw.cast_const<Void, u8>(cached.pCachedBlob)
+    let status = check_blob(data, size, blob_pipeline, device, native: true)
+    if status != 0 { return .err(status) }
+    if get_blob_word(data, 3) != 1 || !get_identity(data, blob_header).matches(id) { return .err(invalid_argument) }
+    guard let version = device.pointee.compute_cache_version() else {
+        if size != UInt(identity_bytes) { return .err(error_version_mismatch) }
+        return .ok(ComputeCacheInput(bytes: nil))
+    }
+    if get_blob_word(data, 1) == blob_version || get_blob_word(data, 6) != version ||
+        get_blob_word(data, 7) != u32(slots.count) { return .err(error_version_mismatch) }
+    if size < UInt(tag) { return .err(invalid_argument) }
+    if size < UInt(prefix) || get_blob_word(data, tag / 4) != compute_spirv { return .err(error_version_mismatch) }
+    let count = size - UInt(prefix)
+    for i in 0..<slots.count {
+        if get_blob_word(data, compute_prefix / 4 + i) != slots[i] { return .err(error_version_mismatch) }
+    }
+    let code = u64(get_blob_word(data, tag / 4 + 1)) | (u64(get_blob_word(data, tag / 4 + 2)) << 32)
+    let initial: *u8 = if count == 0 { nil } else { raw.offset_const(data, by: prefix) }
+    if count != 0 && !device.pointee.accepts_compute_cache(initial, count) { return .err(error_version_mismatch) }
+    return .ok(ComputeCacheInput(bytes: initial, size: count, code: .some(code)))
+}
+
+unsafe func pipeline_identity(_ handle: borrowing PipelineHandle) -> Identity {
+    return switch borrow handle {
+        case .graphics(let graphics): graphics.pointee.state.pointee.identity
+        case .compute(let compute): compute.pointee.state.pointee.identity
+    }
+}
+
+unsafe func cached_blob(_ interface: *mut dx.ID3D12PipelineState, _ output: *mut *mut dx.ID3DBlob) -> i32 {
+    if output == nil { return dx.E_INVALIDARG }
+    output.pointee = nil
+    let object = raw.cast<dx.ID3D12PipelineState, ChildObject<dx.ID3D12PipelineState, PipelineHandle>>(interface)
+    let device = device_object(object.pointee.owner).pointee.backend.device()
+    var size = identity_bytes
+    var native: *mut target.ResourceHandle = nil
+    var version: u32 = 0
+    var prefix = compute_prefix + compute_tag_bytes
+    if case .compute(let compute) = borrow object.pointee.data, let driver = device.pointee.compute_cache_version() {
+        native = compute.pointee.state.pointee.pipeline.handle
+        version = driver
+        let count = device.pointee.compute_cache_data(native, nil, 0)
+        prefix += 4 * compute.pointee.state.pointee.root.pointee.statics.count()
+        size = prefix
+        if count > 32 && count <= cache_limit { size += Int(count) }
+    }
+    guard let data = raw.allocate<u8>(count: size, allocator: raw.system_allocator()) else { return dx.E_OUTOFMEMORY }
+    put_identity(data, blob_header, pipeline_identity(object.pointee.data))
+    if native != nil, case .compute(let compute) = borrow object.pointee.data {
+        let count = UInt(size - prefix)
+        let slots = compute.pointee.state.pointee.root.pointee.statics.span()
+        put_blob_word(data, 6, version)
+        put_blob_word(data, 7, u32(slots.count))
+        for i in 0..<slots.count { put_blob_word(data, compute_prefix / 4 + i, slots[i]) }
+        let tag = compute_prefix / 4 + slots.count
+        let stage = compute.pointee.state.pointee.kernel.stage
+        let code = if stage == nil { u64(0) } else { stage.pointee.compute_code() }
+        put_blob_word(data, tag, compute_spirv)
+        put_blob_word(data, tag + 1, u32(truncating: code))
+        put_blob_word(data, tag + 2, u32(code >> 32))
+        if count != 0 {
+            let bytes = raw.offset(data, by: prefix)
+            if device.pointee.compute_cache_data(native, bytes, count) != count || !device.pointee.accepts_compute_cache(raw.as_const(bytes), count) {
+                raw.deallocate(data, count: size, allocator: raw.system_allocator())
+                return target_failure
+            }
+        }
+    }
+    seal_blob(data, size, blob_pipeline, 1, device, native: native != nil)
+    let blob = own_blob(data, size)
+    if blob == nil { return dx.E_OUTOFMEMORY }
+    output.pointee = raw.cast<dx.ID3D10Blob, dx.ID3DBlob>(blob)
+    return 0
+}
+
+
+struct LibraryEntry {
+    let name: core.Buffer<u8>
+    let identity: Identity
+    // The pipeline, once stored here or loaded.
+    var pipeline: PipelineHandle?
+}
+
+struct LibraryState {
+    var entries: core.Buffer<LibraryEntry>
+    // Each entry's index by its name's hash.
+    var names: core.HashMap<Identity, Int>
+    var size: Int
+}
+
+public struct PublishedLibrary { let state: Mutex<LibraryState> }
+
+typealias LibraryObject = ChildObject<dx.ID3D12PipelineLibrary1, PublishedLibrary>
+
+unsafe func library_state(_ interface: *mut dx.ID3D12PipelineLibrary1) -> *Mutex<LibraryState> {
+    return &raw.cast<dx.ID3D12PipelineLibrary1, LibraryObject>(interface).pointee.data.state
+}
+
+// A name's bytes; -1 for none or one too long.
+unsafe func name_bytes(_ name: *u16) -> Int {
+    if name == nil { return -1 }
+    var length = 0
+    while raw.offset_const(name, by: length).pointee != 0 {
+        length += 1
+        if length > name_most { return -1 }
+    }
+    return 2 * length
+}
+
+unsafe func entry_bytes(_ name: Int) -> Int { return 20 + ((name + 3) & ~3) }
+
+// Adds an entry: E_INVALIDARG for a name the library has.
+unsafe func add_entry(_ state: *mut LibraryState, _ name: *u8, _ bytes: Int, _ identity: Identity, _ pipeline: PipelineHandle?) -> i32 {
+    var key = Identity()
+    key.bytes(name, bytes)
+    if let _ = state.pointee.names.get(key) { return dx.E_INVALIDARG }
+    guard var copy = core.try_buffer<u8>(capacity: bytes, allocator: core.system_allocator()),
+        core.try_append_bytes(&copy, raw.anchored_read_span(name, anchor: name, count: bytes)) else { return dx.E_OUTOFMEMORY }
+    let index = state.pointee.entries.count()
+    if case .err(_) = state.pointee.names.try_insert(key, index) { return dx.E_OUTOFMEMORY }
+    if case .err(_) = state.pointee.entries.try_append(LibraryEntry(name: consume copy, identity: identity, pipeline: pipeline)) {
+        let _ = state.pointee.names.remove(key)
+        return dx.E_OUTOFMEMORY
+    }
+    state.pointee.size += entry_bytes(bytes)
+    return 0
+}
+
+unsafe func library_query(_ interface: *mut dx.ID3D12PipelineLibrary1, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return child_query<dx.ID3D12PipelineLibrary1, PublishedLibrary>(interface, id, output, dx.IID_ID3D12PipelineLibrary1,
+        dx.IID_ID3D12PipelineLibrary)
+}
+
+unsafe func library_store(_ interface: *mut dx.ID3D12PipelineLibrary1, _ name: *u16, _ pipeline: *mut dx.ID3D12PipelineState) -> i32 {
+    let bytes = name_bytes(name)
+    let owner = raw.cast<dx.ID3D12PipelineLibrary1, LibraryObject>(interface).pointee.owner
+    let handle = pipeline_handle(pipeline, raw.as_const(owner))
+    if bytes < 0 || handle == nil { return dx.E_INVALIDARG }
+    let held = core.lock_mutex(library_state(interface).pointee)
+    return add_entry(&held.pointee, raw.cast_const<u16, u8>(name), bytes, pipeline_identity(handle.pointee), .some(handle.pointee))
+}
+
+// The entry of `name`, or -1.
+unsafe func find_entry(_ state: *mut LibraryState, _ name: *u16) -> Int {
+    let bytes = name_bytes(name)
+    if bytes < 0 { return -1 }
+    var key = Identity()
+    key.bytes(raw.cast_const<u16, u8>(name), bytes)
+    if let index = state.pointee.names.get(key) { return index.pointee }
+    return -1
+}
+
+// What `name` names, when its description is `id`'s: its pipeline in `output` where the library has it (S_OK), S_FALSE where it is to
+// be made, or E_INVALIDARG.
+unsafe func load_entry(_ interface: *mut dx.ID3D12PipelineLibrary1, _ name: *u16, _ id: Identity, _ output: *mut *mut Void) -> i32 {
+    let held = core.lock_mutex(library_state(interface).pointee)
+    let at = find_entry(&held.pointee, name)
+    if at < 0 { return dx.E_INVALIDARG }
+    let entry = &held.pointee.entries.span()[at]
+    if !entry.pointee.identity.matches(id) { return dx.E_INVALIDARG }
+    guard case .some(let pipeline) = borrow entry.pointee.pipeline else { return 1 }
+    let owner = raw.cast<dx.ID3D12PipelineLibrary1, LibraryObject>(interface).pointee.owner
+    return publish_pipeline(owner, .ok(pipeline.pointee), output)
+}
+
+// Keeps the pipeline just made for `name`.
+unsafe func keep_loaded(_ interface: *mut dx.ID3D12PipelineLibrary1, _ name: *u16, _ made: *mut Void) {
+    let handle = &raw.cast<Void, ChildObject<dx.ID3D12PipelineState, PipelineHandle>>(made).pointee.data
+    let held = core.lock_mutex(library_state(interface).pointee)
+    let at = find_entry(&held.pointee, name)
+    if at >= 0 { held.pointee.entries.mutable_span()[at].pipeline = .some(handle.pointee) }
+}
+
+unsafe func library_load(_ interface: *mut dx.ID3D12PipelineLibrary1, _ name: *u16, _ d: *StreamedPipeline, _ id: *dx.GUID,
+    _ output: *mut *mut Void) -> i32 {
+    if output == nil { return dx.E_INVALIDARG }
+    output.pointee = nil
+    if !create_iid(id, dx.IID_ID3D12PipelineState) { return dx.E_NOINTERFACE }
+    let owner = raw.cast<dx.ID3D12PipelineLibrary1, LibraryObject>(interface).pointee.owner
+    let none = dx.D3D12_SHADER_BYTECODE(pShaderBytecode: nil, BytecodeLength: 0)
+    let named = if d.pointee.computing { d.pointee.compute.pRootSignature } else { d.pointee.graphics.pRootSignature }
+    let first = if d.pointee.computing { d.pointee.compute.CS } else if d.pointee.meshlet.mesh.BytecodeLength != 0 { d.pointee.meshlet.mesh } else { d.pointee.graphics.VS }
+    guard case .ok(let root) = pipeline_root_handle(owner, named, first, if d.pointee.computing { none } else { d.pointee.graphics.PS },
+        compute: d.pointee.computing)
+        else { return dx.E_INVALIDARG }
+    let identity = if d.pointee.computing { compute_identity(&d.pointee.compute, root) } else { graphics_identity(&d.pointee.graphics, root, d.pointee.meshlet) }
+    let found = load_entry(interface, name, identity, output)
+    if found != 1 { return found }
+    let status = create_streamed(owner, d, id, output)
+    if status == 0 { keep_loaded(interface, name, output.pointee) }
+    return status
+}
+
+unsafe func library_graphics(_ interface: *mut dx.ID3D12PipelineLibrary1, _ name: *u16, _ desc: *dx.D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if desc == nil { cleared(output); return dx.E_INVALIDARG }
+    let d = StreamedPipeline(graphics: desc.pointee, compute: raw.assume_init(raw.zeroed<dx.D3D12_COMPUTE_PIPELINE_STATE_DESC>()), meshlet: no_meshlet(),
+        computing: false)
+    return library_load(interface, name, &d, id, output)
+}
+
+unsafe func library_compute(_ interface: *mut dx.ID3D12PipelineLibrary1, _ name: *u16, _ desc: *dx.D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if desc == nil { cleared(output); return dx.E_INVALIDARG }
+    let d = StreamedPipeline(graphics: default_graphics(), compute: desc.pointee, meshlet: no_meshlet(), computing: true)
+    return library_load(interface, name, &d, id, output)
+}
+
+unsafe func library_stream(_ interface: *mut dx.ID3D12PipelineLibrary1, _ name: *u16, _ desc: *dx.D3D12_PIPELINE_STATE_STREAM_DESC,
+    _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    cleared(output)
+    switch read_stream(desc) {
+        case .err(let status): return status
+        case .ok(let d): return library_load(interface, name, &d, id, output)
+    }
+}
+
+unsafe func library_size(_ interface: *mut dx.ID3D12PipelineLibrary1) -> UInt {
+    let held = core.lock_mutex(library_state(interface).pointee)
+    return UInt(held.pointee.size)
+}
+
+unsafe func library_serialize(_ interface: *mut dx.ID3D12PipelineLibrary1, _ data: *mut Void, _ room: UInt) -> i32 {
+    let held = core.lock_mutex(library_state(interface).pointee)
+    let size = held.pointee.size
+    if data == nil || room < UInt(size) { return dx.E_INVALIDARG }
+    let out = raw.cast<Void, u8>(data)
+    raw.fill_bytes(out, with: 0, count: size)
+    var at = blob_header
+    for k in 0..<held.pointee.entries.count() {
+        let entry = &held.pointee.entries.span()[k]
+        let name = entry.pointee.name.span()
+        put_identity(out, at, entry.pointee.identity)
+        put_blob_word(out, at + 4, u32(name.count / 2))
+        if name.count != 0 { raw.copy_bytes(raw.offset(out, by: 4 * (at + 5)), from: &name[0], count: name.count) }
+        at += entry_bytes(name.count) / 4
+    }
+    let owner = raw.cast<dx.ID3D12PipelineLibrary1, LibraryObject>(interface).pointee.owner
+    seal_blob(out, size, blob_library, u32(held.pointee.entries.count()), device_object(owner).pointee.backend.device())
+    return 0
+}
+
+static var library_methods: dx.ID3D12PipelineLibrary1Vtbl = dx.ID3D12PipelineLibrary1Vtbl(QueryInterface: library_query,
+    AddRef: child_add_ref<dx.ID3D12PipelineLibrary1, PublishedLibrary>, Release: child_release<dx.ID3D12PipelineLibrary1, PublishedLibrary>,
+    GetPrivateData: get_private<dx.ID3D12PipelineLibrary1>, SetPrivateData: set_private<dx.ID3D12PipelineLibrary1>,
+    SetPrivateDataInterface: set_private_interface<dx.ID3D12PipelineLibrary1>, SetName: set_name<dx.ID3D12PipelineLibrary1>,
+    GetDevice: child_device<dx.ID3D12PipelineLibrary1, PublishedLibrary>, StorePipeline: library_store,
+    LoadGraphicsPipeline: library_graphics, LoadComputePipeline: library_compute, GetSerializedSize: library_size,
+    Serialize: library_serialize, LoadPipeline: library_stream)
+
+// ID3D12Device1::CreatePipelineLibrary: an empty library, or a serialized one's names.
+unsafe func pipeline_library(_ interface: *mut dx.ID3D12Device10, _ blob: *Void, _ size: UInt, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    cleared(output)
+    let owner = base(interface)
+    let data = raw.cast_const<Void, u8>(blob)
+    if (data == nil) != (size == 0) { return dx.E_INVALIDARG }
+    if size != 0 {
+        let status = check_blob(data, size, blob_library, device_object(owner).pointee.backend.device())
+        if status != 0 { return status }
+    }
+    if !create_iid(id, dx.IID_ID3D12PipelineLibrary) && !create_iid(id, dx.IID_ID3D12PipelineLibrary1) { return dx.E_NOINTERFACE }
+    if output == nil { return 1 }
+    guard let names = core.try_hash_map<Identity, Int>(capacity: 0, allocator: core.system_allocator()) else { return dx.E_OUTOFMEMORY }
+    var state = LibraryState(entries: core.buffer<LibraryEntry>(capacity: 0), names: consume names, size: 4 * blob_header)
+    if size != 0 {
+        let words = Int(size) / 4
+        var at = blob_header
+        for _ in 0..<Int(get_blob_word(data, 3)) {
+            if at + 5 > words { return dx.E_INVALIDARG }
+            let units = Int(get_blob_word(data, at + 4))
+            if units > name_most || at + entry_bytes(2 * units) / 4 > words { return dx.E_INVALIDARG }
+            let status = add_entry(&state, raw.offset_const(data, by: 4 * (at + 5)), 2 * units, get_identity(data, at), .none)
+            if status != 0 { return status }
+            at += entry_bytes(2 * units) / 4
+        }
+    }
+    guard case .ok(let locked) = core.try_mutex(consume state, allocator: core.system_allocator()) else { return dx.E_OUTOFMEMORY }
+    return publish_child(new_child(dx.ID3D12PipelineLibrary1(lpVtbl: &library_methods), owner, PublishedLibrary(state: consume locked)), output)
+}

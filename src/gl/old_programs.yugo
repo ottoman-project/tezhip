@@ -1,0 +1,516 @@
+import conversion.target
+import core
+import raw
+import rumi
+import rumi.glsl
+
+// ARB assembly programs: the objects of glGenProgramsARB, their parameters, and the programs draws make of them.
+// Rumi writes each as a shader when it is loaded (rumi/glsl/arb_program.yugo). While one is enabled and no program object is current it
+// is a stage of the context's program, paired with the other or with a fixed-function half as halves.yugo pairs a program object of
+// one stage; it is the stage such a program object lacks, too.
+
+let assembly_parameters: Int = 256        // program.env's and each program's program.local's
+let assembly_matrices: Int = 8
+let assembly_matrix_depth: Int = 4
+let assembly_first_matrix: Int = 10       // their stacks, past the model-view, projection and texture matrices'
+// (The specification asks 72 to 128 instructions and 12 to 16 temporaries at least. Nothing here is native to an ARB machine: these bound the work.)
+let assembly_instructions: Int = 16384
+let assembly_temporaries: Int = 256
+let assembly_bindings: Int = 1024
+let assembly_addresses: Int = 8
+let assembly_inputs: Int = 12             // a fragment program's: two colors, eight coordinates, fog, the position
+
+public struct AssemblyProgram {
+    var refs: u32
+    var name: GLuint
+    var stage: Int                        // 0 a vertex program, 1 a fragment program
+    var text: core.Buffer<u8>             // the one loaded last
+    var code: *mut GlCode                 // its shader and state; nil until one is loaded
+    var clipped: *mut GlCode              // a position-invariant program's with the user clip planes, made when they are on
+    var invariant: Bool
+    var counts: [i32; 8]                  // instructions, temporaries, parameters, attributes, address registers; arithmetic and texture instructions, indirections
+    var locals: core.Buffer<f32>          // program.local's, as far as they were set
+    var version: u64                      // moves as they do (old_versions)
+}
+
+public struct AssemblyState {
+    var bound: [*mut AssemblyProgram; 2]
+    var own: [*mut AssemblyProgram; 2]    // program 0 of each target, made when it is used
+    var environment: [core.Buffer<f32>; 2]
+    var seen: [u64; 2]                    // the bound programs' versions as the state's groups have them
+    var depth: [f32; 2]                   // the depth range, likewise
+    var position: i32                     // GL_PROGRAM_ERROR_POSITION_ARB, and the string, which ends with a NUL
+    var message: core.Buffer<u8>
+    var codes: [*mut GlCode; 2]           // the assembly stages of the pair drawn last (compared alone), and what it lacks (lacks_*)
+    var pair: *mut GlCode
+    var lacks: u8
+}
+
+func no_assembly() -> AssemblyState {
+    return AssemblyState(bound: [nil; 2], own: [nil; 2], environment: [core.buffer<f32>(capacity: 0), core.buffer<f32>(capacity: 0)], seen: [0; 2], depth: [0, 1],
+        position: -1, message: core.buffer<u8>(capacity: 0), codes: [nil; 2], pair: nil, lacks: 0)
+}
+
+func assembly_limits(_ units: Int, _ buffers: Int) -> glsl.ArbLimits {
+    return glsl.ArbLimits(instructions: assembly_instructions, temporaries: assembly_temporaries, parameters: assembly_bindings, addresses: assembly_addresses,
+        environment: assembly_parameters, locals: assembly_parameters, generics: 16, units: units, matrices: assembly_matrices, buffers: buffers)
+}
+
+unsafe func make_assembly(_ name: GLuint, _ stage: Int) -> *mut AssemblyProgram {
+    return target.box(AssemblyProgram(refs: 1, name: name, stage: stage, text: core.buffer<u8>(capacity: 0), code: nil, clipped: nil, invariant: false, counts: [0; 8],
+        locals: core.buffer<f32>(capacity: 0), version: old_versions.fetch_add(1, ordering: .relaxed) + 1))
+}
+
+// Share lock held.
+unsafe func release_assembly(_ g: *mut ShareGroup, _ p: *mut AssemblyProgram) {
+    if p == nil { return }
+    p.pointee.refs -= 1
+    if p.pointee.refs != 0 { return }
+    hold_code(g, &p.pointee.code, nil)
+    hold_code(g, &p.pointee.clipped, nil)
+    target.drop_box(p)
+}
+
+unsafe func free_assembly(_ g: *mut ShareGroup, _ m: *mut CompatState) {
+    for k in 0..<2 {
+        release_assembly(g, m.pointee.assembly.bound[k])
+        release_assembly(g, m.pointee.assembly.own[k])
+        m.pointee.assembly.bound[k] = nil
+        m.pointee.assembly.own[k] = nil
+    }
+}
+
+// The state a target's commands are of: the stage; -1, the error recorded, for another target or context.
+unsafe func assembly_stage(_ c: *mut Context, _ target_: GLenum) -> Int {
+    if old_state(c) == nil { return -1 }
+    if target_ == GL_VERTEX_PROGRAM_ARB { return 0 }
+    if target_ == GL_FRAGMENT_PROGRAM_ARB { return 1 }
+    record_error(c, GL_INVALID_ENUM)
+    return -1
+}
+
+// The program bound to a target: nil without memory.
+unsafe func bound_assembly(_ c: *mut Context, _ m: *mut CompatState, _ stage: Int) -> *mut AssemblyProgram {
+    let a = &m.pointee.assembly
+    if a.pointee.bound[stage] != nil { return a.pointee.bound[stage] }
+    if a.pointee.own[stage] == nil { a.pointee.own[stage] = make_assembly(0, stage) }
+    let p = a.pointee.own[stage]
+    if p == nil { record_error(c, GL_OUT_OF_MEMORY); return nil }
+    p.pointee.refs += 1
+    a.pointee.bound[stage] = p
+    return p
+}
+
+public unsafe func gen_programs_arb(_ c: *mut Context, _ n: GLsizei, _ names: *mut GLuint) {
+    if old_state(c) == nil { return }
+    if n < 0 { record_error(c, GL_INVALID_VALUE); return }
+    let g = c.pointee.share
+    lock_share(g)
+    let made = g.pointee.assembly.generate(Int(n), names)
+    unlock_share(g)
+    if !made { record_error(c, GL_OUT_OF_MEMORY) }
+}
+
+public unsafe func delete_programs_arb(_ c: *mut Context, _ n: GLsizei, _ names: *GLuint) {
+    let m = old_state(c)
+    if m == nil { return }
+    if n < 0 { record_error(c, GL_INVALID_VALUE); return }
+    let g = c.pointee.share
+    lock_share(g)
+    for k in 0..<Int(n) {
+        let p = g.pointee.assembly.free(raw.offset_const(names, by: k).pointee)
+        if p == nil { continue }
+        for s in 0..<2 { if m.pointee.assembly.bound[s] == p { m.pointee.assembly.bound[s] = nil; release_assembly(g, p) } }
+        release_assembly(g, p)
+    }
+    unlock_share(g)
+    fixed_changed(m)
+}
+
+public unsafe func is_program_arb(_ c: *mut Context, _ name: GLuint) -> GLboolean {
+    if old_state(c) == nil { return 0 }
+    let g = c.pointee.share
+    lock_share(g)
+    let found = g.pointee.assembly.object(name) != nil
+    unlock_share(g)
+    return if found { 1 } else { 0 }
+}
+
+// A name is an object of the target it is first bound to.
+public unsafe func bind_program_arb(_ c: *mut Context, _ target_: GLenum, _ name: GLuint) {
+    let stage = assembly_stage(c, target_)
+    if stage < 0 { return }
+    let m = c.pointee.compat
+    let g = c.pointee.share
+    lock_share(g)
+    var p: *mut AssemblyProgram = nil
+    var error: GLenum = 0
+    if name != 0 {
+        p = g.pointee.assembly.object(name)
+        if p == nil {
+            p = make_assembly(name, stage)
+            if p == nil || !g.pointee.assembly.put(name, p) { target.drop_box(p); error = GL_OUT_OF_MEMORY }
+        } else if p.pointee.stage != stage { error = GL_INVALID_OPERATION }
+    }
+    if error == 0 {
+        if p != nil { p.pointee.refs += 1 }
+        release_assembly(g, m.pointee.assembly.bound[stage])
+        m.pointee.assembly.bound[stage] = p
+    }
+    unlock_share(g)
+    if error != 0 { record_error(c, error); return }
+    fixed_changed(m)
+}
+
+// `t`'s shader, and its rows as items of the state: nil without memory.
+unsafe func assembly_code(_ t: borrowing glsl.ArbProgram, _ stage: Int) -> *mut GlCode {
+    let p = make_code(code_program, 0, 0)
+    if p == nil { return nil }
+    p.pointee.named = false
+    p.pointee.assembled = true
+    p.pointee.executable_id = executable_ids.fetch_add(1, ordering: .relaxed)
+    p.pointee.held = u32(1) << u32(stage)
+    p.pointee.lacks = if stage == 0 { lacks_fragment } else { lacks_vertex }
+    let source = t.source.span()
+    if stage == 0 { for b in source { p.pointee.vertex_source.append(b) } } else {
+        for b in source { p.pointee.fragment_source.append(b) }
+        p.pointee.reads_old = read_old_state(source)
+    }
+    let rows = t.rows.span()
+    var k = 0
+    while k < rows.count {
+        let r = rows[k]
+        let at = i32(16 * k)
+        var taken = 1
+        if r.kind == glsl.arb_constant {
+            let v = t.constants.span()
+            let from = 4 * Int(r.index)
+            p.pointee.constant_rows.append(ConstantRow(offset: at, values: [v[from], v[from + 1], v[from + 2], v[from + 3]]))
+            k += 1
+            continue
+        }
+        var item = state_item(item_depth_range, 0, at)
+        if r.kind == glsl.arb_env || r.kind == glsl.arb_local {
+            while taken < assembly_parameters && k + taken < rows.count && rows[k + taken].kind == r.kind && Int(rows[k + taken].index) == Int(r.index) + taken { taken += 1 }
+            item = state_item(item_program_rows + u8(stage) + (if r.kind == glsl.arb_local { 2 } else { 0 }), Int(r.index), at)
+            item.index = item.index | (u16(taken - 1) << 8)
+        } else if r.kind == glsl.arb_matrix {
+            // (A matrix's rows in order are its transpose as the block has matrices.)
+            var whole = r.row == 0 && k + 4 <= rows.count
+            if whole { for j in 1..<4 { let x = rows[k + j]; if x.kind != r.kind || x.which != r.which || x.index != r.index || Int(x.row) != j { whole = false } } }
+            let turned = r.which ^ item_transpose
+            if whole { item = state_item(turned, Int(r.index), at); taken = 4 }
+            else { item = state_item(item_matrix_row, Int(turned) | (Int(r.index) << 5) | (Int(r.row) << 8), at) }
+        } else if r.kind == glsl.arb_material {
+            item = if r.which & 7 == 4 { state_item(item_shininess, Int(r.which >> 3), at) } else { state_item(item_material + r.which, 0, at) }
+        } else if r.kind == glsl.arb_light {
+            let kinds: [u8; 7] = [item_light, item_light + 1, item_light + 2, item_light + 3, item_light + 4, item_attenuation_row, item_spot]
+            item = state_item(kinds[Int(r.which)], Int(r.index), at)
+        } else if r.kind == glsl.arb_light_model { item = state_item(item_model_ambient + r.which, 0, at) }
+        else if r.kind == glsl.arb_product { item = state_item(item_product_row, Int(r.index) | (Int(r.which) << 3), at) }
+        else if r.kind == glsl.arb_generation { item = state_item(item_eye_plane + r.which, Int(r.index), at) }
+        else if r.kind == glsl.arb_environment { item = state_item(item_environment, Int(r.index), at) }
+        else if r.kind == glsl.arb_fog { item = state_item(if r.which == 0 { item_fog } else { item_fog_row }, 0, at) }
+        else if r.kind == glsl.arb_clip { item = state_item(item_clip_plane, Int(r.index), at) }
+        else if r.kind == glsl.arb_point { item = state_item(if r.which == 0 { item_point_row } else { item_attenuation }, 0, at) }
+        p.pointee.state_items.append(item)
+        k += taken
+    }
+    return p
+}
+
+public unsafe func program_string_arb(_ c: *mut Context, _ target_: GLenum, _ format: GLenum, _ len: GLsizei, _ string: *Void) {
+    let stage = assembly_stage(c, target_)
+    if stage < 0 { return }
+    if format != GL_PROGRAM_FORMAT_ASCII_ARB { record_error(c, GL_INVALID_ENUM); return }
+    if len < 0 { record_error(c, GL_INVALID_VALUE); return }
+    let m = c.pointee.compat
+    let p = bound_assembly(c, m, stage)
+    if p == nil { return }
+    let text = raw.anchored_read_span(raw.cast_const<Void, u8>(string), anchor: string, count: if string == nil { 0 } else { Int(len) })
+    let made = glsl.arb_translate(text, vertex: stage == 0, limits: assembly_limits(texture_units, draw_buffers_most), planes: 0)
+    let a = &m.pointee.assembly
+    a.pointee.position = made.position
+    a.pointee.message.clear()
+    for b in made.message.span() { a.pointee.message.append(b) }
+    a.pointee.message.append(0)
+    if made.position >= 0 { record_error(c, GL_INVALID_OPERATION); return }
+    let code = assembly_code(made, stage)
+    if code == nil { record_error(c, GL_OUT_OF_MEMORY); return }
+    let g = c.pointee.share
+    lock_share(g)
+    p.pointee.text.clear()
+    for b in text { p.pointee.text.append(b) }
+    p.pointee.invariant = made.invariant
+    p.pointee.counts = [made.instructions, made.temporaries, made.parameters, made.attributes, made.addresses, made.alu, made.lookups, made.indirections]
+    hold_code(g, &p.pointee.clipped, nil)
+    if p.pointee.code != nil { release_code(g, p.pointee.code) }
+    p.pointee.code = code
+    unlock_share(g)
+    fixed_changed(m)
+}
+
+// The floats of `b` from parameter `index` on made `count` of `v`: false without memory.
+unsafe func set_parameters(_ b: *mut core.Buffer<f32>, _ index: Int, _ count: Int, _ v: *f32) -> Bool {
+    let end = 4 * (index + count)
+    if b.pointee.count() < end {
+        if !b.pointee.try_reserve(capacity: core.min(core.max(end, 2 * b.pointee.count()), 4 * assembly_parameters)) { return false }
+        while b.pointee.count() < end { b.pointee.append(0) }
+    }
+    let to = &b.pointee.mutable_span()[4 * index]
+    for k in 0..<4 * count { raw.offset(to, by: k).pointee = raw.offset_const(v, by: k).pointee }
+    return true
+}
+
+@inline(.always)
+unsafe func put_parameters(_ c: *mut Context, _ target_: GLenum, _ index: GLuint, _ count: GLsizei, _ v: *f32, _ local: Bool) {
+    let stage = assembly_stage(c, target_)
+    if stage < 0 { return }
+    if count < 0 || u64(index) + u64(core.max(count, 0)) > u64(assembly_parameters) { record_error(c, GL_INVALID_VALUE); return }
+    if count == 0 || v == nil { return }
+    let m = c.pointee.compat
+    if !local {
+        if !set_parameters(&m.pointee.assembly.environment[stage], Int(index), Int(count), v) { record_error(c, GL_OUT_OF_MEMORY); return }
+        old_changed(m, group_vertex_program + stage)
+        return
+    }
+    let p = bound_assembly(c, m, stage)
+    if p == nil { return }
+    if !set_parameters(&p.pointee.locals, Int(index), Int(count), v) { record_error(c, GL_OUT_OF_MEMORY); return }
+    p.pointee.version = old_versions.fetch_add(1, ordering: .relaxed) + 1
+}
+
+unsafe func put_doubles(_ c: *mut Context, _ target_: GLenum, _ index: GLuint, _ v: *GLdouble, _ local: Bool) {
+    var x: [f32; 4] = [0; 4]
+    if v != nil { for k in 0..<4 { x[k] = f32(raw.offset_const(v, by: k).pointee) } }
+    put_parameters(c, target_, index, 1, raw.as_const(&x[0]), local)
+}
+
+public unsafe func program_env_parameter_4f_arb(_ c: *mut Context, _ target_: GLenum, _ index: GLuint, _ x: GLfloat, _ y: GLfloat, _ z: GLfloat, _ w: GLfloat) {
+    var v: [f32; 4] = [x, y, z, w]
+    put_parameters(c, target_, index, 1, raw.as_const(&v[0]), false)
+}
+public unsafe func program_env_parameter_4d_arb(_ c: *mut Context, _ target_: GLenum, _ index: GLuint, _ x: GLdouble, _ y: GLdouble, _ z: GLdouble, _ w: GLdouble) {
+    program_env_parameter_4f_arb(c, target_, index, f32(x), f32(y), f32(z), f32(w))
+}
+public unsafe func program_env_parameter_4fv_arb(_ c: *mut Context, _ target_: GLenum, _ index: GLuint, _ v: *GLfloat) { put_parameters(c, target_, index, 1, v, false) }
+public unsafe func program_env_parameter_4dv_arb(_ c: *mut Context, _ target_: GLenum, _ index: GLuint, _ v: *GLdouble) { put_doubles(c, target_, index, v, false) }
+public unsafe func program_env_parameters_4fv_ext(_ c: *mut Context, _ target_: GLenum, _ index: GLuint, _ count: GLsizei, _ v: *GLfloat) {
+    put_parameters(c, target_, index, count, v, false)
+}
+
+public unsafe func program_local_parameter_4f_arb(_ c: *mut Context, _ target_: GLenum, _ index: GLuint, _ x: GLfloat, _ y: GLfloat, _ z: GLfloat, _ w: GLfloat) {
+    var v: [f32; 4] = [x, y, z, w]
+    put_parameters(c, target_, index, 1, raw.as_const(&v[0]), true)
+}
+public unsafe func program_local_parameter_4d_arb(_ c: *mut Context, _ target_: GLenum, _ index: GLuint, _ x: GLdouble, _ y: GLdouble, _ z: GLdouble, _ w: GLdouble) {
+    program_local_parameter_4f_arb(c, target_, index, f32(x), f32(y), f32(z), f32(w))
+}
+public unsafe func program_local_parameter_4fv_arb(_ c: *mut Context, _ target_: GLenum, _ index: GLuint, _ v: *GLfloat) { put_parameters(c, target_, index, 1, v, true) }
+public unsafe func program_local_parameter_4dv_arb(_ c: *mut Context, _ target_: GLenum, _ index: GLuint, _ v: *GLdouble) { put_doubles(c, target_, index, v, true) }
+public unsafe func program_local_parameters_4fv_ext(_ c: *mut Context, _ target_: GLenum, _ index: GLuint, _ count: GLsizei, _ v: *GLfloat) {
+    put_parameters(c, target_, index, count, v, true)
+}
+
+// A parameter read back; .none with the error recorded.
+unsafe func read_parameter(_ c: *mut Context, _ target_: GLenum, _ index: GLuint, _ local: Bool) -> Optional<[f32; 4]> {
+    let stage = assembly_stage(c, target_)
+    if stage < 0 { return .none }
+    if index >= GLuint(assembly_parameters) { record_error(c, GL_INVALID_VALUE); return .none }
+    let m = c.pointee.compat
+    var from = &m.pointee.assembly.environment[stage]
+    if local {
+        let p = bound_assembly(c, m, stage)
+        if p == nil { return .none }
+        from = &p.pointee.locals
+    }
+    var v: [f32; 4] = [0; 4]
+    let at = 4 * Int(index)
+    if at + 4 <= from.pointee.count() { for k in 0..<4 { v[k] = from.pointee.span()[at + k] } }
+    return .some(v)
+}
+
+public unsafe func get_program_env_parameterfv_arb(_ c: *mut Context, _ target_: GLenum, _ index: GLuint, _ out: *mut GLfloat) {
+    if let v = read_parameter(c, target_, index, false) { for k in 0..<4 { raw.offset(out, by: k).pointee = v[k] } }
+}
+public unsafe func get_program_env_parameterdv_arb(_ c: *mut Context, _ target_: GLenum, _ index: GLuint, _ out: *mut GLdouble) {
+    if let v = read_parameter(c, target_, index, false) { for k in 0..<4 { raw.offset(out, by: k).pointee = f64(v[k]) } }
+}
+public unsafe func get_program_local_parameterfv_arb(_ c: *mut Context, _ target_: GLenum, _ index: GLuint, _ out: *mut GLfloat) {
+    if let v = read_parameter(c, target_, index, true) { for k in 0..<4 { raw.offset(out, by: k).pointee = v[k] } }
+}
+public unsafe func get_program_local_parameterdv_arb(_ c: *mut Context, _ target_: GLenum, _ index: GLuint, _ out: *mut GLdouble) {
+    if let v = read_parameter(c, target_, index, true) { for k in 0..<4 { raw.offset(out, by: k).pointee = f64(v[k]) } }
+}
+
+public unsafe func get_program_string_arb(_ c: *mut Context, _ target_: GLenum, _ pname: GLenum, _ string: *mut Void) {
+    let stage = assembly_stage(c, target_)
+    if stage < 0 { return }
+    if pname != GL_PROGRAM_STRING_ARB { record_error(c, GL_INVALID_ENUM); return }
+    let p = bound_assembly(c, c.pointee.compat, stage)
+    if p == nil || string == nil { return }
+    let out = raw.cast<Void, u8>(string)
+    for k in 0..<p.pointee.text.count() { raw.offset(out, by: k).pointee = p.pointee.text.span()[k] }
+}
+
+public unsafe func get_programiv_arb(_ c: *mut Context, _ target_: GLenum, _ pname: GLenum, _ params: *mut GLint) {
+    let stage = assembly_stage(c, target_)
+    if stage < 0 { return }
+    let p = bound_assembly(c, c.pointee.compat, stage)
+    if p == nil || params == nil { return }
+    let n = &p.pointee.counts
+    var v = 0
+    switch pname {
+        case GL_PROGRAM_LENGTH_ARB: v = p.pointee.text.count()
+        case GL_PROGRAM_FORMAT_ARB: v = Int(GL_PROGRAM_FORMAT_ASCII_ARB)
+        case GL_PROGRAM_BINDING_ARB: v = Int(p.pointee.name)
+        // (Every resource is as native as another.)
+        case GL_PROGRAM_INSTRUCTIONS_ARB, GL_PROGRAM_NATIVE_INSTRUCTIONS_ARB: v = Int(n.pointee[0])
+        case GL_PROGRAM_TEMPORARIES_ARB, GL_PROGRAM_NATIVE_TEMPORARIES_ARB: v = Int(n.pointee[1])
+        case GL_PROGRAM_PARAMETERS_ARB, GL_PROGRAM_NATIVE_PARAMETERS_ARB: v = Int(n.pointee[2])
+        case GL_PROGRAM_ATTRIBS_ARB, GL_PROGRAM_NATIVE_ATTRIBS_ARB: v = Int(n.pointee[3])
+        case GL_MAX_PROGRAM_INSTRUCTIONS_ARB, GL_MAX_PROGRAM_NATIVE_INSTRUCTIONS_ARB: v = assembly_instructions
+        case GL_MAX_PROGRAM_TEMPORARIES_ARB, GL_MAX_PROGRAM_NATIVE_TEMPORARIES_ARB: v = assembly_temporaries
+        case GL_MAX_PROGRAM_PARAMETERS_ARB, GL_MAX_PROGRAM_NATIVE_PARAMETERS_ARB: v = assembly_bindings
+        case GL_MAX_PROGRAM_ATTRIBS_ARB, GL_MAX_PROGRAM_NATIVE_ATTRIBS_ARB: v = if stage == 0 { 16 } else { assembly_inputs }
+        case GL_MAX_PROGRAM_LOCAL_PARAMETERS_ARB, GL_MAX_PROGRAM_ENV_PARAMETERS_ARB: v = assembly_parameters
+        case GL_PROGRAM_UNDER_NATIVE_LIMITS_ARB: v = 1
+        default: {
+            if stage == 0 {
+                switch pname {
+                    case GL_PROGRAM_ADDRESS_REGISTERS_ARB, GL_PROGRAM_NATIVE_ADDRESS_REGISTERS_ARB: v = Int(n.pointee[4])
+                    case GL_MAX_PROGRAM_ADDRESS_REGISTERS_ARB, GL_MAX_PROGRAM_NATIVE_ADDRESS_REGISTERS_ARB: v = assembly_addresses
+                    default: { record_error(c, GL_INVALID_ENUM); return }
+                }
+            } else {
+                switch pname {
+                    case GL_PROGRAM_ALU_INSTRUCTIONS_ARB, GL_PROGRAM_NATIVE_ALU_INSTRUCTIONS_ARB: v = Int(n.pointee[5])
+                    case GL_PROGRAM_TEX_INSTRUCTIONS_ARB, GL_PROGRAM_NATIVE_TEX_INSTRUCTIONS_ARB: v = Int(n.pointee[6])
+                    case GL_PROGRAM_TEX_INDIRECTIONS_ARB, GL_PROGRAM_NATIVE_TEX_INDIRECTIONS_ARB: v = Int(n.pointee[7])
+                    case GL_MAX_PROGRAM_ALU_INSTRUCTIONS_ARB, GL_MAX_PROGRAM_NATIVE_ALU_INSTRUCTIONS_ARB, GL_MAX_PROGRAM_TEX_INSTRUCTIONS_ARB,
+                        GL_MAX_PROGRAM_NATIVE_TEX_INSTRUCTIONS_ARB, GL_MAX_PROGRAM_TEX_INDIRECTIONS_ARB, GL_MAX_PROGRAM_NATIVE_TEX_INDIRECTIONS_ARB: v = assembly_instructions
+                    default: { record_error(c, GL_INVALID_ENUM); return }
+                }
+            }
+        }
+    }
+    params.pointee = GLint(v)
+}
+
+// glGet*'s values of all this.
+unsafe func assembly_values(_ c: *mut Context, _ m: *mut CompatState, _ pname: GLenum) -> Optional<GlValues> {
+    var v = GlValues(values: [0; 40], count: 1, kind: 0)
+    switch pname {
+        case GL_PROGRAM_ERROR_POSITION_ARB: v.values[0] = f64(m.pointee.assembly.position)
+        case GL_MAX_PROGRAM_MATRICES_ARB: v.values[0] = f64(assembly_matrices)
+        case GL_MAX_PROGRAM_MATRIX_STACK_DEPTH_ARB: v.values[0] = f64(assembly_matrix_depth)
+        case GL_CURRENT_MATRIX_STACK_DEPTH_ARB, GL_CURRENT_MATRIX_ARB, GL_TRANSPOSE_CURRENT_MATRIX_ARB: {
+            let stack = current_stack(c, m)
+            if stack < 0 { return .some(v) }
+            if pname == GL_CURRENT_MATRIX_STACK_DEPTH_ARB { v.values[0] = f64(m.pointee.matrices.tops[stack] + 1); return .some(v) }
+            let top = top_matrix(m, stack).pointee
+            let x = if pname == GL_TRANSPOSE_CURRENT_MATRIX_ARB { transposed(top) } else { top }
+            for k in 0..<16 { v.values[k] = f64(x[k]) }
+            v.count = 16
+            v.kind = 3
+        }
+        default: return .none
+    }
+    return .some(v)
+}
+
+unsafe func assembly_message(_ m: *mut CompatState) -> *i8 {
+    let b = &m.pointee.assembly.message
+    if b.pointee.count() == 0 { b.pointee.append(0) }
+    return raw.cast_const<u8, i8>(raw.as_const(&b.pointee.mutable_span()[0]))
+}
+
+// Whether an assembly program is stage `stage` where no program object has one.
+@inline(.always)
+unsafe func assembles(_ m: *mut CompatState, _ stage: Int) -> Bool { return m.pointee.caps & (if stage == 0 { old_vertex_program } else { old_fragment_program }) != 0 }
+
+// What the programs read that no version of CompatState's told of: the bound programs' own parameters, and the depth range.
+unsafe func follow_assembly(_ c: *mut Context, _ m: *mut CompatState) {
+    let a = &m.pointee.assembly
+    for k in 0..<2 {
+        let p = a.pointee.bound[k]
+        if p == nil || p.pointee.version == a.pointee.seen[k] { continue }
+        a.pointee.seen[k] = p.pointee.version
+        old_changed(m, group_vertex_program + k)
+    }
+    let near = f32(c.pointee.state.depth_range[0])
+    let far = f32(c.pointee.state.depth_range[1])
+    if near != a.pointee.depth[0] || far != a.pointee.depth[1] { a.pointee.depth = [near, far]; old_changed(m, group_depth) }
+}
+
+// The code of the program bound for `stage`, share lock held: nil with the error recorded where none is loaded.
+unsafe func assembled_code(_ c: *mut Context, _ m: *mut CompatState, _ stage: Int) -> *mut GlCode {
+    let p = m.pointee.assembly.bound[stage]
+    if p == nil || p.pointee.code == nil { record_locked_error(c, GL_INVALID_OPERATION); return nil }
+    if !p.pointee.invariant || c.pointee.state.caps & cap_clip_distances == 0 { return p.pointee.code }
+    if p.pointee.clipped == nil {
+        let made = glsl.arb_translate(p.pointee.text.span(), vertex: true, limits: assembly_limits(texture_units, draw_buffers_most), planes: 0xff)
+        p.pointee.clipped = assembly_code(made, 0)
+        if p.pointee.clipped == nil { record_locked_error(c, GL_OUT_OF_MEMORY); return nil }
+    }
+    return p.pointee.clipped
+}
+
+// Before a draw with an assembly program enabled and no program object current: the pair of the stages made the context's program. False
+// when nothing is drawn, the error recorded. (The pair counts as fixed function's program: glUseProgram gave none.)
+@inline(.always)
+unsafe func assembled_drawable(_ c: *mut Context, _ m: *mut CompatState, _ points: Bool) -> Bool {
+    follow_assembly(c, m)
+    let f = &m.pointee.fixed
+    let layout = if m.pointee.immediate.drawing { m.pointee.immediate.layout } else { u64(0) }
+    if !f.pointee.stale && f.pointee.epoch == image_epoch.load(ordering: .relaxed) && f.pointee.points == points && f.pointee.layout == layout &&
+        f.pointee.lined == m.pointee.lines.kind && c.pointee.program != nil && c.pointee.program == m.pointee.assembly.pair { return true }
+    return assemble(c, m, points, layout)
+}
+
+@inline(.never)
+unsafe func assemble(_ c: *mut Context, _ m: *mut CompatState, _ points: Bool, _ layout: u64) -> Bool {
+    let a = &m.pointee.assembly
+    let f = &m.pointee.fixed
+    let g = c.pointee.share
+    let kind = m.pointee.lines.kind
+    let epoch = image_epoch.load(ordering: .relaxed)
+    lock_share(g)
+    defer { unlock_share(g) }
+    var codes: [*mut GlCode; 2] = [nil; 2]
+    for k in 0..<2 { if assembles(m, k) { codes[k] = assembled_code(c, m, k); if codes[k] == nil { return false } } }
+    let part = if codes[0] == nil { 0 } else if codes[1] == nil { 1 } else { -1 }
+    // (Halves' keys are no whole program's: fixed function's next draw finds its own.)
+    let key = if part < 0 { FixedKey(words: [fixed_halves; 12]) } else { half_key(c, m, codes[1 - part], points) }
+    let same = c.pointee.program != nil && c.pointee.program == a.pointee.pair && f.pointee.program == a.pointee.pair && codes[0] == a.pointee.codes[0] &&
+        codes[1] == a.pointee.codes[1] && f.pointee.lined == kind && key.equals(f.pointee.key)
+    if !same {
+        var stages: [*mut GlCode; 6] = [codes[0], codes[1], nil, nil, nil, nil]
+        if part >= 0 {
+            stages[part] = kept_half(g, m, key)
+            if stages[part] == nil { record_locked_error(c, GL_OUT_OF_MEMORY); return false }
+        }
+        if kind != 0 {
+            stages[2] = lines_code(m, kind)
+            if stages[2] == nil { record_locked_error(c, GL_OUT_OF_MEMORY); return false }
+        }
+        let x = pair_of(c, stages, keeper: if part == 0 { 1 } else { 0 })
+        if x == nil { record_locked_error(c, GL_OUT_OF_MEMORY); return false }
+        if !x.pointee.linked { record_locked_error(c, GL_INVALID_OPERATION); return false }
+        if !x.pointee.adopted { for k in 0..<2 { adopt_half(x, stages[k], u8(k)) } }
+        a.pointee.codes = codes
+        a.pointee.pair = x
+        a.pointee.lacks = if part == 0 { lacks_vertex } else if part == 1 { lacks_fragment } else { 0 }
+        f.pointee.key = key
+        f.pointee.program = x
+        hold_code(g, &c.pointee.program, x)
+        c.pointee.uniform_program = nil
+        refresh_geometry_check(c)
+    }
+    f.pointee.lined = kind
+    f.pointee.stale = false
+    f.pointee.epoch = epoch
+    f.pointee.points = points
+    f.pointee.layout = layout
+    return true
+}

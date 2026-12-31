@@ -1,0 +1,824 @@
+import conversion.target
+import core
+import raw
+import rumi
+import sync
+
+// The vertices of display lists (lists.yugo).
+//
+// A list's primitives are packed as it is compiled: their vertices one after another, interleaved floats as glBegin writes them
+// (immediate.yugo), in memory the share group's lists fill together. Primitives with no other command between them share their
+// layout and are drawn as one, whatever their modes, by indices that make triangles, lines or points of them all.
+//
+// An attribute the vertices do not have is the current value when the list is called, as GL has it. One first given after some of
+// the vertices takes for those the value it had in the list, if the list gave it one. If not, what those vertices have is known only
+// when the list is called: they are left to be drawn apart, or, in the middle of a primitive, the primitive is kept as commands
+// (unpack_primitive). glMaterial between glBegin and glEnd keeps it as commands too.
+
+// The memory lists' vertices fill, a block at a time, and the most a list's vertices take of one shared with others.
+let list_block: Int = 262144
+let list_block_share: Int = 65536
+// The layouts a block's vertices are told apart by; past these a list gets one of its own, as if in another block.
+let list_layouts: Int = 8
+
+public struct ListLayout {
+    var mask: u32
+    var sizes: [u8; 32]
+    var id: u64
+}
+
+// Where the share group's next list's vertices go. Share lock.
+public struct ListMemory {
+    var block: *mut Allocation
+    var head: Int
+    var layouts: [ListLayout; 8]
+    var count: Int
+}
+
+func no_list_memory() -> ListMemory { return ListMemory(block: nil, head: 0, layouts: [ListLayout(mask: 0, sizes: [0; 32], id: 0); 8], count: 0) }
+
+// Vertices' layouts are named by numbers glBegin's own never reach (Immediate.layout).
+let list_layout_first: u64 = 1 << 63
+static let list_layout_ids: sync.Atomic<u64> = sync.atomic(u64(1) << 63)
+
+struct ListRange { var mode: GLenum; var first: u32; var count: u32 }
+
+public struct ListVertices {
+    var mask: u32                               // the attributes they have (compat.yugo's numbers), and each one's floats and place
+    var sizes: [u8; 32]
+    var offsets: [u8; 32]
+    var stride: Int
+    var layout: u64
+    var block: *mut Allocation
+    var first: u32                              // the first one, counted from the block's start
+    var count: u32
+    var last: [f32; 128]                        // the last vertex, whose attributes are current after them
+    var primitives: core.Buffer<ListRange>
+    // The same as lists of points, lines and triangles, in order: ranges of indices, which are made when first drawn with, for each
+    // of quads.yugo's orders (which vertex of each is first).
+    var joined: core.Buffer<ListRange>
+    var indices: [*mut Allocation; 3]
+}
+
+// ListPacking.within
+let packing_nothing: u32 = 0
+let packing_primitive: u32 = 1        // between glBegin and glEnd, the vertices packed
+let packing_commands: u32 = 2         // between them, kept as commands
+
+// The vertices being packed, and what of the current values the list has given.
+public struct ListPacking {
+    var within: u32
+    var mode: GLenum
+    var start: Int                    // the primitive's first vertex
+    var count: Int
+    var mask: u32
+    var stride: Int
+    var sizes: [u8; 32]
+    var offsets: [u8; 32]
+    var template: [f32; 128]
+    var data: core.Buffer<f32>
+    var primitives: core.Buffer<ListRange>
+    // The values the list has given (`known`) and their components, those given since the vertices began without being part of them
+    // (`pending`), and those from before the vertices, which they have.
+    var known: u32
+    var pending: u32
+    var given: [u8; 32]
+    var values: [f32; 128]
+    var before_known: u32
+    var before: [f32; 128]
+}
+
+func open_packing() -> Optional<ListPacking> {
+    guard let data = core.try_buffer<f32>(capacity: 0, allocator: core.system_allocator()),
+        let primitives = core.try_buffer<ListRange>(capacity: 0, allocator: core.system_allocator()) else { return .none }
+    return .some(ListPacking(within: packing_nothing, mode: 0, start: 0, count: 0, mask: 0, stride: 0, sizes: [0; 32], offsets: [0; 32], template: [0; 128],
+        data: consume data, primitives: consume primitives, known: 0, pending: 0, given: [0; 32], values: [0; 128], before_known: 0, before: [0; 128]))
+}
+
+unsafe func start_packing(_ p: *mut ListPacking) {
+    p.pointee.within = packing_nothing
+    p.pointee.known = 0
+    start_vertices(p)
+}
+
+unsafe func start_vertices(_ p: *mut ListPacking) {
+    p.pointee.mask = 0
+    p.pointee.stride = 0
+    p.pointee.count = 0
+    p.pointee.start = 0
+    p.pointee.pending = 0
+    p.pointee.data.clear()
+    p.pointee.primitives.clear()
+    p.pointee.before_known = p.pointee.known
+    p.pointee.before = p.pointee.values
+}
+
+unsafe func drop_vertices(_ v: *mut ListVertices) {
+    storage_release(v.pointee.block)
+    for k in 0..<3 { storage_release(v.pointee.indices[k]) }
+    target.drop_box(v)
+}
+
+// Attribute `slot` as a command: `n` components of `v`.
+unsafe func put_attribute(_ l: *mut ListState, _ slot: Int, _ n: Int, _ v: [f32; 4]) { put_vector(l, own_attribute, u64(slot) | (u64(n) << 8), v) }
+
+unsafe func put_vector(_ l: *mut ListState, _ kind: u32, _ what: u64, _ v: [f32; 4]) {
+    let words: [u64; 3] = [what, u64(core.bit_pattern32(v[0])) | (u64(core.bit_pattern32(v[1])) << 32), u64(core.bit_pattern32(v[2])) | (u64(core.bit_pattern32(v[3])) << 32)]
+    put_own(l, kind, core.read_span(words))
+}
+
+unsafe func packed_value(_ p: *mut ListPacking, _ slot: Int) -> [f32; 4] {
+    return [p.pointee.values[4 * slot], p.pointee.values[4 * slot + 1], p.pointee.values[4 * slot + 2], p.pointee.values[4 * slot + 3]]
+}
+
+unsafe func keep_value(_ p: *mut ListPacking, _ slot: Int, _ n: Int, _ v: [f32; 4]) {
+    for k in 0..<4 { p.pointee.values[4 * slot + k] = v[k] }
+    p.pointee.given[slot] = u8(n)
+    p.pointee.known |= u32(1) << u32(slot)
+}
+
+// The attribute commands while a list is compiled: gl.immediate's and its kin's parts.
+public unsafe func list_immediate(_ c: *mut Context, _ slot: Int, _ n: Int, _ x: f32, _ y: f32, _ z: f32, _ w: f32) {
+    let l = &c.pointee.compat.pointee.list
+    l.pointee.within = true
+    list_attribute(c, slot, n, [x, y, z, w])
+    if list_runs(c) { immediate(c, slot, n, x, y, z, w) }
+}
+
+public unsafe func list_immediate_coordinate(_ c: *mut Context, _ target_: GLenum, _ n: Int, _ x: f32, _ y: f32, _ z: f32, _ w: f32) {
+    let l = &c.pointee.compat.pointee.list
+    l.pointee.within = true
+    if target_ < GL_TEXTURE0 || target_ >= GL_TEXTURE0 + u32(old_units) { list_error(c, GL_INVALID_ENUM); if list_runs(c) { record_error(c, GL_INVALID_ENUM) }; return }
+    list_immediate(c, old_coordinate + Int(target_ - GL_TEXTURE0), n, x, y, z, w)
+}
+
+public unsafe func list_immediate_vertex(_ c: *mut Context, _ n: Int, _ x: f32, _ y: f32, _ z: f32, _ w: f32) {
+    let l = &c.pointee.compat.pointee.list
+    l.pointee.within = true
+    list_vertex(c, n, [x, y, z, w])
+    if list_runs(c) { immediate_vertex(c, n, x, y, z, w) }
+}
+
+public unsafe func list_immediate_packed(_ c: *mut Context, _ slot: Int, _ n: Int, _ type_: GLenum, _ word: GLuint, _ normalized: Bool) {
+    let l = &c.pointee.compat.pointee.list
+    l.pointee.within = true
+    if type_ != GL_INT_2_10_10_10_REV && type_ != GL_UNSIGNED_INT_2_10_10_10_REV {
+        list_error(c, GL_INVALID_ENUM)
+        if list_runs(c) { record_error(c, GL_INVALID_ENUM) }
+        return
+    }
+    let v = packed_values(n, type_, word, normalized)
+    if slot == old_vertex { list_immediate_vertex(c, n, v[0], v[1], v[2], v[3]) } else { list_immediate(c, slot, n, v[0], v[1], v[2], v[3]) }
+}
+
+public unsafe func list_coordinate_packed(_ c: *mut Context, _ target_: GLenum, _ n: Int, _ type_: GLenum, _ word: GLuint) {
+    if target_ < GL_TEXTURE0 || target_ >= GL_TEXTURE0 + u32(old_units) { list_immediate_coordinate(c, target_, n, 0, 0, 0, 0); return }
+    list_immediate_packed(c, old_coordinate + Int(target_ - GL_TEXTURE0), n, type_, word, false)
+}
+
+unsafe func list_generic(_ c: *mut Context, _ index: GLuint, _ v: [u32; 4]) {
+    let l = &c.pointee.compat.pointee.list
+    l.pointee.within = true
+    let x: [f32; 4] = [core.f32_from_bits(v[0]), core.f32_from_bits(v[1]), core.f32_from_bits(v[2]), core.f32_from_bits(v[3])]
+    if l.pointee.packing.within == packing_primitive {
+        if index == 0 { list_vertex(c, 4, x) } else { list_attribute(c, old_generic + Int(index), 4, x) }
+        return
+    }
+    // (Whether attribute 0 is a vertex is its caller's glBegin to say.)
+    close_packing(c)
+    put_vector(l, own_generic, u64(index), x)
+    if index != 0 { keep_value(&l.pointee.packing, old_generic + Int(index), 4, x) }
+}
+
+unsafe func list_attribute(_ c: *mut Context, _ slot: Int, _ n: Int, _ v: [f32; 4]) {
+    let l = &c.pointee.compat.pointee.list
+    let p = &l.pointee.packing
+    let bit = u32(1) << u32(slot)
+    if p.pointee.within == packing_commands || (p.pointee.within == packing_nothing && p.pointee.count == 0) {
+        // (Called between another's glBegin and glEnd it is part of that one's vertices, so it is kept though the value is known.)
+        put_attribute(l, slot, n, v)
+        keep_value(p, slot, n, v)
+        p.pointee.before_known = p.pointee.known
+        for k in 0..<4 { p.pointee.before[4 * slot + k] = v[k] }
+        return
+    }
+    // The value the vertices have without it is no part of them.
+    if p.pointee.mask & bit == 0 && p.pointee.before_known & bit != 0 && same_value(p, slot, v) { keep_value(p, slot, n, v); p.pointee.pending &= ~bit; return }
+    let drawn = slot != old_index
+    if p.pointee.within == packing_primitive && drawn && (p.pointee.mask & bit == 0 || Int(p.pointee.sizes[slot]) < n) {
+        if !take_attribute(c, slot, n) { put_attribute(l, slot, n, v); keep_value(p, slot, n, v); return }
+    }
+    keep_value(p, slot, n, v)
+    if p.pointee.mask & bit != 0 && drawn {
+        if Int(p.pointee.sizes[slot]) < n { widen_packing(l, slot, n) }
+        for k in 0..<Int(p.pointee.sizes[slot]) { p.pointee.template[Int(p.pointee.offsets[slot]) + k] = v[k] }
+    } else { p.pointee.pending |= bit }
+}
+
+unsafe func same_value(_ p: *mut ListPacking, _ slot: Int, _ v: [f32; 4]) -> Bool {
+    for k in 0..<4 { if core.bit_pattern32(p.pointee.before[4 * slot + k]) != core.bit_pattern32(v[k]) { return false } }
+    return true
+}
+
+// Attribute `slot` made part of the primitive's vertices, `n` components at least. False where the primitive is commands from here.
+@inline(.never)
+unsafe func take_attribute(_ c: *mut Context, _ slot: Int, _ n: Int) -> Bool {
+    let l = &c.pointee.compat.pointee.list
+    let p = &l.pointee.packing
+    let bit = u32(1) << u32(slot)
+    if p.pointee.mask & bit == 0 && p.pointee.count > 0 && p.pointee.before_known & bit == 0 {
+        // The vertices before it have a value only the list's caller knows.
+        if p.pointee.count > p.pointee.start { unpack_primitive(c); return false }
+        let mode = p.pointee.mode
+        p.pointee.within = packing_nothing
+        close_packing(c)
+        p.pointee.within = packing_primitive
+        p.pointee.mode = mode
+    }
+    widen_packing(l, slot, n)
+    return true
+}
+
+// The vertices' layout with `n` components at least of attribute `slot`, those packed made again with it: its value before them where
+// they had none.
+@inline(.never)
+unsafe func widen_packing(_ l: *mut ListState, _ slot: Int, _ n: Int) {
+    let p = &l.pointee.packing
+    let bit = u32(1) << u32(slot)
+    let old_mask = p.pointee.mask
+    let old_sizes = p.pointee.sizes
+    let old_offsets = p.pointee.offsets
+    let old_stride = p.pointee.stride
+    let old_template = p.pointee.template
+    let had = if old_mask & bit != 0 { Int(old_sizes[slot]) } else { 0 }
+    p.pointee.sizes[slot] = u8(core.max(core.max(n, had), if slot == old_vertex { 2 } else { 1 }))
+    let filled = had == 0 && p.pointee.count > 0 && slot != old_vertex
+    if filled {
+        // (As many components as the value before them has, too.)
+        let x = 4 * slot
+        let needed = if p.pointee.before[x + 3] != 1 { 4 } else if p.pointee.before[x + 2] != 0 { 3 } else if p.pointee.before[x + 1] != 0 { 2 } else { 1 }
+        p.pointee.sizes[slot] = u8(core.max(Int(p.pointee.sizes[slot]), needed))
+    }
+    p.pointee.mask |= bit
+    var at = Int(p.pointee.sizes[old_vertex])
+    if p.pointee.mask & 1 == 0 { at = 0 }
+    p.pointee.offsets[old_vertex] = 0
+    var rest = p.pointee.mask & ~u32(1)
+    while rest != 0 {
+        let s = core.trailing_zeros(rest)
+        rest &= rest - 1
+        p.pointee.offsets[s] = u8(at)
+        at += Int(p.pointee.sizes[s])
+    }
+    p.pointee.stride = at
+    let count = p.pointee.count
+    guard let made = core.try_buffer<f32>(capacity: core.max(count, 32) * at, allocator: core.system_allocator()) else { l.pointee.failed = true; return }
+    var data = consume made
+    let source = p.pointee.data.span()
+    for v in 0...count {
+        rest = p.pointee.mask
+        while rest != 0 {
+            let s = core.trailing_zeros(rest)
+            rest &= rest - 1
+            let kept = if old_mask & (u32(1) << u32(s)) != 0 { Int(old_sizes[s]) } else { 0 }
+            for k in 0..<Int(p.pointee.sizes[s]) {
+                var x: f32 = if k == 3 { 1 } else { 0 }
+                if k < kept { x = if v < count { source[v * old_stride + Int(old_offsets[s]) + k] } else { old_template[Int(old_offsets[s]) + k] } }
+                else if kept == 0 && filled { x = p.pointee.before[4 * s + k] }
+                if v < count { if case .err(_) = data.try_append(x) { l.pointee.failed = true; return } } else { p.pointee.template[Int(p.pointee.offsets[s]) + k] = x }
+            }
+        }
+    }
+    p.pointee.data = consume data
+}
+
+unsafe func list_vertex(_ c: *mut Context, _ n: Int, _ v: [f32; 4]) {
+    let l = &c.pointee.compat.pointee.list
+    let p = &l.pointee.packing
+    if p.pointee.within != packing_primitive {
+        close_packing(c)
+        put_vector(l, own_vertex, u64(n) << 8, v)
+        return
+    }
+    if p.pointee.mask & 1 == 0 || Int(p.pointee.sizes[old_vertex]) < n { widen_packing(l, old_vertex, n) }
+    let size = Int(p.pointee.sizes[old_vertex])
+    for k in 0..<p.pointee.stride {
+        if case .err(_) = p.pointee.data.try_append(if k < size { v[k] } else { p.pointee.template[k] }) { l.pointee.failed = true }
+    }
+    // (Memory gone, the list is not kept: its vertices are not counted, so nothing reads them.)
+    if l.pointee.failed { p.pointee.data.truncate(count: p.pointee.count * p.pointee.stride); return }
+    p.pointee.count += 1
+}
+
+public unsafe func list_begin(_ c: *mut Context, _ mode: GLenum) {
+    c.pointee.compat.pointee.list.within = false
+    start_primitive(c, mode)
+    if list_runs(c) { begin(c, mode) }
+}
+
+unsafe func start_primitive(_ c: *mut Context, _ mode: GLenum) {
+    let l = &c.pointee.compat.pointee.list
+    let p = &l.pointee.packing
+    if p.pointee.within != packing_nothing { list_error(c, GL_INVALID_OPERATION); return }
+    if mode > GL_POLYGON {
+        // Its error, and what follows it, are the call's.
+        close_packing(c)
+        let words: [u64; 1] = [u64(mode)]
+        put_own(l, own_begin, core.read_span(words))
+        return
+    }
+    // Attributes given since the last primitive are part of this one, and of those before it by the value they had.
+    var given = p.pointee.pending & ~(u32(1) << u32(old_index))
+    if given & ~p.pointee.before_known != 0 || p.pointee.count > list_most { close_packing(c); given = 0 }
+    while given != 0 {
+        let slot = core.trailing_zeros(given)
+        given &= given - 1
+        widen_packing(l, slot, Int(p.pointee.given[slot]))
+        for k in 0..<Int(p.pointee.sizes[slot]) { p.pointee.template[Int(p.pointee.offsets[slot]) + k] = p.pointee.values[4 * slot + k] }
+        p.pointee.pending &= ~(u32(1) << u32(slot))
+    }
+    p.pointee.within = packing_primitive
+    p.pointee.mode = mode
+    p.pointee.start = p.pointee.count
+}
+
+// The vertices after which no other primitive joins them.
+let list_most: Int = 1048576
+
+public unsafe func list_end(_ c: *mut Context) {
+    let l = &c.pointee.compat.pointee.list
+    l.pointee.within = true
+    end_primitive(c)
+    if list_runs(c) { end(c) }
+}
+
+unsafe func end_primitive(_ c: *mut Context) {
+    let l = &c.pointee.compat.pointee.list
+    let p = &l.pointee.packing
+    if p.pointee.within != packing_primitive {
+        // (Outside glBegin here: another list's, or its caller's, or an error when it is called.)
+        close_packing(c)
+        put_word(l, u64(list_own | list_within | own_end))
+        p.pointee.within = packing_nothing
+        return
+    }
+    p.pointee.within = packing_nothing
+    let whole = whole_vertices(p.pointee.mode, p.pointee.count - p.pointee.start)
+    p.pointee.count = p.pointee.start + whole
+    if !l.pointee.failed { p.pointee.data.truncate(count: p.pointee.count * p.pointee.stride) }
+    if whole == 0 { return }
+    let n = p.pointee.primitives.count()
+    let separate = p.pointee.mode == GL_POINTS || p.pointee.mode == GL_LINES || p.pointee.mode == GL_TRIANGLES || p.pointee.mode == GL_QUADS
+    if separate && n > 0 && p.pointee.primitives.span()[n - 1].mode == p.pointee.mode { p.pointee.primitives.mutable_span()[n - 1].count += u32(whole); return }
+    if case .err(_) = p.pointee.primitives.try_append(ListRange(mode: p.pointee.mode, first: u32(p.pointee.start), count: u32(whole))) { l.pointee.failed = true }
+}
+
+// Of `n` vertices of a primitive of `mode`, those of whole points, lines, triangles or quadrilaterals.
+func whole_vertices(_ mode: GLenum, _ n: Int) -> Int {
+    switch mode {
+        case GL_POINTS: return n
+        case GL_LINES: return n - n % 2
+        case GL_LINE_STRIP, GL_LINE_LOOP: return if n < 2 { 0 } else { n }
+        case GL_TRIANGLES: return n - n % 3
+        case GL_QUADS: return n - n % 4
+        case GL_QUAD_STRIP: return if n < 4 { 0 } else { n - n % 2 }
+        default: return if n < 3 { 0 } else { n }
+    }
+}
+
+// The open primitive's vertices so far as commands, and what follows them until glEnd.
+@inline(.never)
+unsafe func unpack_primitive(_ c: *mut Context) {
+    let l = &c.pointee.compat.pointee.list
+    let p = &l.pointee.packing
+    guard let made = core.try_buffer<f32>(capacity: 0, allocator: core.system_allocator()) else { l.pointee.failed = true; p.pointee.within = packing_commands; return }
+    var data = consume made
+    if l.pointee.failed { p.pointee.within = packing_commands; return }
+    let start = p.pointee.start
+    let count = p.pointee.count
+    let stride = p.pointee.stride
+    for k in (start * stride)..<(count * stride) { if case .err(_) = data.try_append(p.pointee.data.span()[k]) { l.pointee.failed = true; p.pointee.within = packing_commands; return } }
+    // Its layout, and the values it leaves; the vertices before it are closed without it.
+    let mask = p.pointee.mask
+    let sizes = p.pointee.sizes
+    let offsets = p.pointee.offsets
+    let template = p.pointee.template
+    p.pointee.count = start
+    p.pointee.data.truncate(count: start * stride)
+    p.pointee.within = packing_nothing
+    close_packing(c)
+    let words: [u64; 1] = [u64(p.pointee.mode)]
+    put_own(l, own_begin, core.read_span(words))
+    p.pointee.within = packing_commands
+    let vertices = data.span()
+    for v in 0...(count - start) {
+        var rest = mask & ~u32(1)
+        while rest != 0 {
+            let slot = core.trailing_zeros(rest)
+            rest &= rest - 1
+            var x: [f32; 4] = [0, 0, 0, 1]
+            for k in 0..<Int(sizes[slot]) { x[k] = if v < count - start { vertices[v * stride + Int(offsets[slot]) + k] } else { template[Int(offsets[slot]) + k] } }
+            put_attribute(l, slot, Int(sizes[slot]), x)
+        }
+        if v == count - start { break }
+        var x: [f32; 4] = [0, 0, 0, 1]
+        for k in 0..<Int(sizes[old_vertex]) { x[k] = vertices[v * stride + k] }
+        put_vector(l, own_vertex, u64(sizes[old_vertex]) << 8, x)
+    }
+}
+
+// The packed vertices made the list's, the values given since after them, and packing started again.
+unsafe func close_packing(_ c: *mut Context) {
+    let l = &c.pointee.compat.pointee.list
+    let p = &l.pointee.packing
+    if p.pointee.count == 0 && p.pointee.mask == 0 && p.pointee.pending == 0 { return }
+    var after = p.pointee.pending
+    if p.pointee.count > 0 && !l.pointee.failed {
+        if !keep_vertices(c, l, p) { l.pointee.failed = true }
+        let words: [u64; 1] = [u64(l.pointee.list.pointee.vertices.count() - 1)]
+        if !l.pointee.failed { put_own(l, own_vertices, core.read_span(words)) }
+        // (What the last vertex has is current after them; a value given after it is not in it.)
+        var rest = p.pointee.mask & ~u32(1)
+        while rest != 0 {
+            let slot = core.trailing_zeros(rest)
+            rest &= rest - 1
+            for k in 0..<Int(p.pointee.sizes[slot]) {
+                let last = p.pointee.data.span()[(p.pointee.count - 1) * p.pointee.stride + Int(p.pointee.offsets[slot]) + k]
+                if core.bit_pattern32(last) != core.bit_pattern32(p.pointee.template[Int(p.pointee.offsets[slot]) + k]) { after |= u32(1) << u32(slot) }
+            }
+        }
+    } else { after |= p.pointee.mask & ~u32(1) }
+    while after != 0 {
+        let slot = core.trailing_zeros(after)
+        after &= after - 1
+        put_attribute(l, slot, Int(p.pointee.given[slot]), packed_value(p, slot))
+    }
+    start_vertices(p)
+}
+
+// The packed vertices written to memory and appended to the list. False without memory.
+unsafe func keep_vertices(_ c: *mut Context, _ l: *mut ListState, _ p: *mut ListPacking) -> Bool {
+    guard let joined = core.try_buffer<ListRange>(capacity: 0, allocator: core.system_allocator()),
+        let empty = core.try_buffer<ListRange>(capacity: 0, allocator: core.system_allocator()) else { return false }
+    var last: [f32; 128] = [0; 128]
+    let stride = p.pointee.stride
+    for k in 0..<stride { last[k] = p.pointee.data.span()[(p.pointee.count - 1) * stride + k] }
+    let v = target.box(ListVertices(mask: p.pointee.mask, sizes: p.pointee.sizes, offsets: p.pointee.offsets, stride: stride, layout: 0, block: nil, first: 0,
+        count: u32(p.pointee.count), last: last, primitives: consume empty, joined: consume joined, indices: [nil; 3]))
+    if v == nil { return false }
+    var at: u32 = 0
+    for r in p.pointee.primitives.span() {
+        if case .err(_) = v.pointee.primitives.try_append(r) { drop_vertices(v); return false }
+        let kind = joined_mode(r.mode)
+        let n = joined_count(r.mode, r.count)
+        let held = v.pointee.joined.count()
+        if held > 0 && v.pointee.joined.span()[held - 1].mode == kind { v.pointee.joined.mutable_span()[held - 1].count += n }
+        else if case .err(_) = v.pointee.joined.try_append(ListRange(mode: kind, first: at, count: n)) { drop_vertices(v); return false }
+        at += n
+    }
+    if !place_list_vertices(c, v, p) { drop_vertices(v); return false }
+    if case .err(_) = l.pointee.list.pointee.vertices.try_append(v) { drop_vertices(v); return false }
+    return true
+}
+
+unsafe func place_list_vertices(_ c: *mut Context, _ v: *mut ListVertices, _ p: *mut ListPacking) -> Bool {
+    let step = 4 * p.pointee.stride
+    let bytes = p.pointee.count * step
+    let g = c.pointee.share
+    if bytes > list_block_share {
+        v.pointee.block = buffer_memory(device_of(c), u64(bytes))
+        if v.pointee.block == nil { return false }
+        v.pointee.layout = list_layout_ids.fetch_add(1, ordering: .relaxed)
+    } else {
+        lock_share(g)
+        defer { unlock_share(g) }
+        let x = &g.pointee.list_memory
+        // A vertex's place is a multiple of the stride from the block's start, so lists of one layout share its binding.
+        var first = (x.pointee.head + step - 1) / step
+        if x.pointee.block == nil || first * step + bytes > list_block {
+            let block = buffer_memory(device_of(c), u64(list_block))
+            if block == nil { return false }
+            storage_release(x.pointee.block)
+            x.pointee.block = block
+            x.pointee.head = 0
+            x.pointee.count = 0
+            first = 0
+        }
+        v.pointee.first = u32(first)
+        v.pointee.block = x.pointee.block
+        usage_retain(&x.pointee.block.pointee.usage)
+        x.pointee.head = first * step + bytes
+        for k in 0..<x.pointee.count { if x.pointee.layouts[k].mask == v.pointee.mask && same_sizes(&x.pointee.layouts[k].sizes, &v.pointee.sizes, v.pointee.mask) { v.pointee.layout = x.pointee.layouts[k].id } }
+        if v.pointee.layout == 0 {
+            v.pointee.layout = list_layout_ids.fetch_add(1, ordering: .relaxed)
+            if x.pointee.count < list_layouts {
+                x.pointee.layouts[x.pointee.count] = ListLayout(mask: v.pointee.mask, sizes: v.pointee.sizes, id: v.pointee.layout)
+                x.pointee.count += 1
+            }
+        }
+    }
+    raw.copy_bytes(raw.offset(v.pointee.block.pointee.mapping, by: Int(v.pointee.first) * step), from: raw.cast_const<f32, u8>(raw.as_const(&p.pointee.data.mutable_span()[0])), count: bytes)
+    return true
+}
+
+unsafe func same_sizes(_ a: *mut [u8; 32], _ b: *mut [u8; 32], _ mask: u32) -> Bool {
+    var rest = mask
+    while rest != 0 {
+        let k = core.trailing_zeros(rest)
+        rest &= rest - 1
+        if a.pointee[k] != b.pointee[k] { return false }
+    }
+    return true
+}
+
+// Primitives as lists
+
+func joined_mode(_ mode: GLenum) -> GLenum { return if mode == GL_POINTS { GL_POINTS } else if mode <= GL_LINE_STRIP { GL_LINES } else { GL_TRIANGLES } }
+
+func joined_count(_ mode: GLenum, _ n: u32) -> u32 {
+    switch mode {
+        case GL_LINE_LOOP: return 2 * n
+        case GL_LINE_STRIP: return 2 * (n - 1)
+        case GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN: return 3 * (n - 2)
+        case GL_QUADS, GL_QUAD_STRIP, GL_POLYGON: return old_counts(mode, n).1
+        default: return n
+    }
+}
+
+// Index `k` of a primitive of `n` vertices as a list, in quads.yugo's `order`: the vertex flat colors come from is a line's or a
+// triangle's last (0), its first (1), or, by the first vertex convention, that convention's first (2).
+func joined_corner(_ mode: GLenum, _ n: u32, _ order: Int, _ k: u32) -> u32 {
+    if mode >= GL_QUADS { return old_corner(mode, order, k) }
+    if mode == GL_POINTS { return k }
+    if mode <= GL_LINE_STRIP {
+        let each = k / 2
+        let end = if order == 1 { 1 - k % 2 } else { k % 2 }
+        let vertex = if mode == GL_LINES { 2 * each + end } else { each + end }
+        return if vertex == n { 0 } else { vertex }
+    }
+    let each = k / 3
+    let corner = Int(k % 3)
+    // The triangle's vertices with the flat one last, turned for an order that has it first.
+    let last: [u32; 3] = if mode == GL_TRIANGLES { [3 * each, 3 * each + 1, 3 * each + 2] }
+        else if mode == GL_TRIANGLE_FAN { if order == 2 { [each + 2, 0, each + 1] } else { [0, each + 1, each + 2] } }
+        else if each % 2 == 0 { if order == 2 { [each + 1, each + 2, each] } else { [each, each + 1, each + 2] } }
+        else { if order == 2 { [each + 2, each + 1, each] } else { [each + 1, each, each + 2] } }
+    if mode == GL_TRIANGLES && order == 2 { return last[corner] }
+    return if order == 0 { last[corner] } else { last[(corner + 2) % 3] }
+}
+
+// The vertices' indices in `order`, made on first use; nil without memory. Share lock held.
+unsafe func joined_indices(_ c: *mut Context, _ v: *mut ListVertices, _ order: Int) -> *mut Allocation {
+    let found = v.pointee.indices[order]
+    if found != nil { return found }
+    var total: u32 = 0
+    for r in v.pointee.joined.span() { total += r.count }
+    let wide = joined_wide(v)
+    let made = buffer_memory(device_of(c), u64(total) * (if wide { 4 } else { 2 }))
+    if made == nil { return nil }
+    var at = 0
+    for r in v.pointee.primitives.span() {
+        for k in 0..<joined_count(r.mode, r.count) {
+            let vertex = r.first + joined_corner(r.mode, r.count, order, k)
+            if wide { raw.offset(raw.cast<u8, u32>(made.pointee.mapping), by: at).pointee = vertex } else { raw.offset(raw.cast<u8, u16>(made.pointee.mapping), by: at).pointee = u16(vertex) }
+            at += 1
+        }
+    }
+    v.pointee.indices[order] = made
+    return made
+}
+
+// (0xffff is a restart where strips are drawn, so no index is it.)
+unsafe func joined_wide(_ v: *mut ListVertices) -> Bool { return v.pointee.count > 65535 }
+
+// The part of glBegin's state (Immediate) that says where a draw's vertices are.
+struct GivenVertices {
+    var kept: u32
+    var materials: Bool
+    var sizes: [u8; 32]
+    var offsets: [u8; 32]
+    var stride: Int
+    var storage: *mut target.ResourceHandle
+    var base: u64
+    var layout: u64
+}
+
+unsafe func draw_list_vertices(_ c: *mut Context, _ m: *mut CompatState, _ v: *mut ListVertices) {
+    let i = &m.pointee.immediate
+    if i.pointee.active { give_primitives(c, v); return }
+    let held = GivenVertices(kept: i.pointee.kept, materials: i.pointee.materials, sizes: i.pointee.sizes, offsets: i.pointee.offsets, stride: i.pointee.stride,
+        storage: i.pointee.storage, base: i.pointee.base, layout: i.pointee.layout)
+    give_vertices(i, GivenVertices(kept: v.pointee.mask, materials: false, sizes: v.pointee.sizes, offsets: v.pointee.offsets, stride: v.pointee.stride,
+        storage: v.pointee.block.pointee.handle, base: 0, layout: v.pointee.layout))
+    i.pointee.drawing = true
+    m.pointee.lines.vertices = raw.as_const(v.pointee.block.pointee.mapping)
+    let apart = draw_check_feedback | draw_check_point_fill | draw_check_geometry | draw_check_pipeline
+    if v.pointee.primitives.count() == 1 || c.pointee.draw_checks & apart != 0 || lists_apart(c, m) {
+        for k in 0..<v.pointee.primitives.count() {
+            let r = v.pointee.primitives.span()[k]
+            // (The recording submitted first where it is full, as the vertices are kept for the one that draws them.)
+            if !full_recording(c) { break }
+            if !c.pointee.recorder.keep_allocation(v.pointee.block) { record_error(c, GL_OUT_OF_MEMORY); break }
+            if r.mode >= GL_QUADS { old_arrays(c, r.mode, GLint(v.pointee.first + r.first), GLsizei(r.count), 1) }
+            else { arrays_draw_shared(c, r.mode, GLint(v.pointee.first + r.first), GLsizei(r.count), 1) }
+        }
+    } else { for k in 0..<v.pointee.joined.count() { draw_joined(c, v, v.pointee.joined.span()[k]) } }
+    i.pointee.drawing = false
+    // What the last vertex has is current from here (keep_values', with no need to map inputs again: draws of other vertices do).
+    var rest = v.pointee.mask & ~u32(1)
+    while rest != 0 {
+        let slot = core.trailing_zeros(rest)
+        rest &= rest - 1
+        var x: [f32; 4] = [0, 0, 0, 1]
+        for k in 0..<Int(v.pointee.sizes[slot]) { x[k] = v.pointee.last[Int(v.pointee.offsets[slot]) + k] }
+        let now = current_value(c, m, slot)
+        if core.bit_pattern32(x[0]) != core.bit_pattern32(now[0]) || core.bit_pattern32(x[1]) != core.bit_pattern32(now[1]) ||
+            core.bit_pattern32(x[2]) != core.bit_pattern32(now[2]) || core.bit_pattern32(x[3]) != core.bit_pattern32(now[3]) { set_current_value(c, m, slot, x) }
+    }
+    give_vertices(i, held)
+}
+
+// The primitives of a list called between glBegin and glEnd: the first one's glBegin is an error, its vertices the open primitive's, and
+// its glEnd ends that one.
+@inline(.never)
+unsafe func give_primitives(_ c: *mut Context, _ v: *mut ListVertices) {
+    let from = raw.offset_const(raw.as_const(raw.cast<u8, f32>(v.pointee.block.pointee.mapping)), by: Int(v.pointee.first) * v.pointee.stride)
+    for k in 0..<v.pointee.primitives.count() {
+        let r = v.pointee.primitives.span()[k]
+        if k == 0 { record_error(c, GL_INVALID_OPERATION) } else { begin(c, r.mode) }
+        for j in 0..<Int(r.count) {
+            let vertex = raw.offset_const(from, by: (Int(r.first) + j) * v.pointee.stride)
+            // The position last: it makes the vertex.
+            var rest = v.pointee.mask & ~u32(1)
+            while true {
+                let slot = if rest == 0 { 0 } else { core.trailing_zeros(rest) }
+                var x: [f32; 4] = [0, 0, 0, 1]
+                let n = Int(v.pointee.sizes[slot])
+                for at in 0..<n { x[at] = raw.offset_const(vertex, by: Int(v.pointee.offsets[slot]) + at).pointee }
+                if rest == 0 { immediate_vertex(c, n, x[0], x[1], x[2], x[3]); break }
+                immediate(c, slot, n, x[0], x[1], x[2], x[3])
+                rest &= rest - 1
+            }
+        }
+        end(c)
+    }
+}
+
+unsafe func give_vertices(_ i: *mut Immediate, _ g: GivenVertices) {
+    i.pointee.kept = g.kept
+    i.pointee.materials = g.materials
+    i.pointee.sizes = g.sizes
+    i.pointee.offsets = g.offsets
+    i.pointee.stride = g.stride
+    i.pointee.storage = g.storage
+    i.pointee.base = g.base
+    i.pointee.layout = g.layout
+}
+
+// Range `r` of the vertices' indices drawn.
+unsafe func draw_joined(_ c: *mut Context, _ v: *mut ListVertices, _ r: ListRange) {
+    if arrays_drawable(c, r.mode, GLsizei(r.count), 1, false, 0, nil) == no_draw { return }
+    if c.pointee.program == nil { undrawn(c); return }
+    if !full_recording(c) { return }
+    let turned = rewrite_order(c, c.pointee.program, r.mode) == rewrite_rotated
+    let order = if c.pointee.state.provoking == GL_FIRST_VERTEX_CONVENTION { 2 } else if turned { 1 } else { 0 }
+    let g = c.pointee.share
+    lock_share(g)
+    var error: GLenum = GL_OUT_OF_MEMORY
+    let indices = joined_indices(c, v, order)
+    if indices != nil && c.pointee.recorder.keep_allocation(indices) && c.pointee.recorder.keep_allocation(v.pointee.block) {
+        error = record_draw(c, r.mode, r.first, r.count, indices.pointee.handle, 0, joined_wide(v), v.pointee.first, v.pointee.first + v.pointee.count - 1, base: i32(v.pointee.first))
+    }
+    unlock_share(g)
+    if error != 0 { draw_failed(c, error) }
+}
+
+// The commands that become vertices
+
+unsafe func list_rectangle(_ c: *mut Context, _ x0: f32, _ y0: f32, _ x1: f32, _ y1: f32) {
+    let l = &c.pointee.compat.pointee.list
+    l.pointee.within = false
+    if l.pointee.packing.within != packing_nothing { list_error(c, GL_INVALID_OPERATION); return }
+    start_primitive(c, GL_POLYGON)
+    list_vertex(c, 2, [x0, y0, 0, 1])
+    list_vertex(c, 2, [x1, y0, 0, 1])
+    list_vertex(c, 2, [x1, y1, 0, 1])
+    list_vertex(c, 2, [x0, y1, 0, 1])
+    end_primitive(c)
+}
+
+public unsafe func list_array_element(_ c: *mut Context, _ index: GLint) {
+    c.pointee.compat.pointee.list.within = true
+    if index < 0 { list_error(c, GL_INVALID_VALUE) } else { list_element(c, Int(index)) }
+    if list_runs(c) { array_element(c, index) }
+}
+
+// Element `index` of each enabled array, as array_element gives it.
+unsafe func list_element(_ c: *mut Context, _ index: Int) {
+    let generic = &c.pointee.vertex_array.pointee.attribs
+    for k in 1..<32 {
+        if k == old_index || k == old_generic { continue }
+        let array = if k >= old_generic { generic.pointee[k - old_generic] } else { old_array(c, k) }
+        if !array.enabled || (array.buffer != nil && array.buffer.pointee.storage == nil) { continue }
+        if k > old_generic && c.pointee.compat.pointee.list.packing.within != packing_primitive {
+            let v = element_of(array, index)
+            put_vector(&c.pointee.compat.pointee.list, own_generic, u64(k - old_generic), v)
+        } else { list_attribute(c, k, Int(array.size), element_of(array, index)) }
+    }
+    let array = if generic.pointee[0].enabled { generic.pointee[0] } else { old_array(c, old_vertex) }
+    if array.enabled && (array.buffer == nil || array.buffer.pointee.storage != nil) { list_vertex(c, Int(array.size), element_of(array, index)) }
+}
+
+// Whether a draw of the arrays is recorded: false, its error the list's, where it is wrong. (Arrays the GPU wrote are read back.)
+unsafe func list_draws(_ c: *mut Context, _ mode: GLenum, _ count: GLsizei) -> Bool {
+    let l = &c.pointee.compat.pointee.list
+    l.pointee.within = false
+    if l.pointee.packing.within != packing_nothing { list_error(c, GL_INVALID_OPERATION); return false }
+    if mode > GL_POLYGON { list_error(c, GL_INVALID_ENUM); return false }
+    if count < 0 { list_error(c, GL_INVALID_VALUE); return false }
+    for k in 0..<32 {
+        let array = if k >= old_generic { c.pointee.vertex_array.pointee.attribs[k - old_generic] } else { old_array(c, k) }
+        if !array.enabled || array.buffer == nil { continue }
+        if array.buffer.pointee.mapped { list_error(c, GL_INVALID_OPERATION); return false }
+        if array.buffer.pointee.captured && !settle_captured(c, array.buffer) { l.pointee.failed = true; return false }
+    }
+    return true
+}
+
+unsafe func list_range(_ c: *mut Context, _ mode: GLenum, _ first: GLint, _ count: GLsizei) {
+    if first < 0 { list_error(c, GL_INVALID_VALUE); return }
+    if !list_draws(c, mode, count) { return }
+    start_primitive(c, mode)
+    for k in 0..<Int(count) { list_element(c, Int(first) + k) }
+    end_primitive(c)
+}
+
+unsafe func list_indexed(_ c: *mut Context, _ mode: GLenum, _ count: GLsizei, _ type_: GLenum, _ indices: *Void, _ base: GLint) {
+    if !index_type_valid(type_, c.pointee.api) { list_error(c, GL_INVALID_ENUM); return }
+    if !list_draws(c, mode, count) { return }
+    let b = c.pointee.element_buffer
+    var source = indices
+    if b != nil {
+        let offset = u64(raw.distance(raw.cast_const<Void, u8>(indices), from: nil))
+        if b.pointee.storage == nil || offset + u64(count) * u64(index_bytes(type_)) > b.pointee.size || b.pointee.mapped { list_error(c, GL_INVALID_OPERATION); return }
+        if b.pointee.captured && !settle_captured(c, b) { c.pointee.compat.pointee.list.failed = true; return }
+        source = raw.cast_const<u8, Void>(raw.offset_const(raw.as_const(b.pointee.storage.pointee.mapping), by: Int(offset)))
+    }
+    if source == nil { return }
+    let restart = restart_value(c, type_)
+    start_primitive(c, mode)
+    for k in 0..<Int(count) {
+        let index = source_index(source, type_, 0, k)
+        if u64(index) == restart { end_primitive(c); start_primitive(c, mode); continue }
+        list_element(c, Int(index) + Int(base))
+    }
+    end_primitive(c)
+}
+
+public unsafe func list_draw_arrays(_ c: *mut Context, _ mode: GLenum, _ first: GLint, _ count: GLsizei) {
+    list_range(c, mode, first, count)
+    if list_runs(c) { draw_arrays(c, mode, first, count) }
+}
+
+public unsafe func list_multi_draw_arrays(_ c: *mut Context, _ mode: GLenum, _ first: *GLint, _ count: *GLsizei, _ draws: GLsizei) {
+    c.pointee.compat.pointee.list.within = false
+    if draws < 0 { list_error(c, GL_INVALID_VALUE) }
+    else if first != nil && count != nil { for k in 0..<Int(draws) { list_range(c, mode, raw.offset_const(first, by: k).pointee, raw.offset_const(count, by: k).pointee) } }
+    if list_runs(c) { multi_draw_arrays(c, mode, first, count, draws) }
+}
+
+public unsafe func list_draw_elements(_ c: *mut Context, _ mode: GLenum, _ count: GLsizei, _ type_: GLenum, _ indices: *Void) {
+    list_draw_elements_base_vertex(c, mode, count, type_, indices, 0)
+}
+
+public unsafe func list_draw_elements_base_vertex(_ c: *mut Context, _ mode: GLenum, _ count: GLsizei, _ type_: GLenum, _ indices: *Void, _ base: GLint) {
+    list_indexed(c, mode, count, type_, indices, base)
+    if list_runs(c) { draw_elements_base_vertex(c, mode, count, type_, indices, base) }
+}
+
+public unsafe func list_draw_range_elements(_ c: *mut Context, _ mode: GLenum, _ start: GLuint, _ end: GLuint, _ count: GLsizei, _ type_: GLenum, _ indices: *Void) {
+    list_draw_range_elements_base_vertex(c, mode, start, end, count, type_, indices, 0)
+}
+
+public unsafe func list_draw_range_elements_base_vertex(_ c: *mut Context, _ mode: GLenum, _ start: GLuint, _ end: GLuint, _ count: GLsizei, _ type_: GLenum,
+    _ indices: *Void, _ base: GLint) {
+    c.pointee.compat.pointee.list.within = false
+    if end < start { list_error(c, GL_INVALID_VALUE); if list_runs(c) { record_error(c, GL_INVALID_VALUE) }; return }
+    list_draw_elements_base_vertex(c, mode, count, type_, indices, base)
+}
+
+public unsafe func list_multi_draw_elements(_ c: *mut Context, _ mode: GLenum, _ count: *GLsizei, _ type_: GLenum, _ indices: **Void, _ draws: GLsizei) {
+    list_multi_draw_elements_base_vertex(c, mode, count, type_, indices, draws, nil)
+}
+
+public unsafe func list_multi_draw_elements_base_vertex(_ c: *mut Context, _ mode: GLenum, _ count: *GLsizei, _ type_: GLenum, _ indices: **Void, _ draws: GLsizei,
+    _ base: *GLint) {
+    c.pointee.compat.pointee.list.within = false
+    if draws < 0 { list_error(c, GL_INVALID_VALUE) }
+    else if count != nil && indices != nil {
+        for k in 0..<Int(draws) {
+            list_indexed(c, mode, raw.offset_const(count, by: k).pointee, type_, raw.offset_const(indices, by: k).pointee, if base != nil { raw.offset_const(base, by: k).pointee } else { 0 })
+        }
+    }
+    if list_runs(c) { multi_draw_elements_base_vertex(c, mode, count, type_, indices, draws, base) }
+}

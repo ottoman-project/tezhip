@@ -1,0 +1,346 @@
+import core
+import raw
+
+// Pixel transfer (GL 4.6's compatibility profile, 8.4.3 and 8.4.4): glPixelTransfer's scales and biases and
+// glPixelMap's tables, applied to pixels on their way in (glDrawPixels, glCopyPixels, glTexImage and glTexSubImage) and out
+// (glReadPixels). They are nearly always as they start, which `active` says.
+
+let transfer_scales: u32 = 1              // a color's scales and biases are not 1 and 0
+let transfer_maps: u32 = 2                // GL_MAP_COLOR
+let transfer_depth: u32 = 4
+let transfer_index: u32 = 8               // GL_INDEX_SHIFT, GL_INDEX_OFFSET or GL_MAP_STENCIL
+let transfer_colors: u32 = transfer_scales | transfer_maps
+
+let map_most: Int = 256                   // GL_MAX_PIXEL_MAP_TABLE
+let map_count: Int = 10
+// The maps in the order of their enums from GL_PIXEL_MAP_I_TO_I.
+let map_i_to_i: Int = 0
+let map_s_to_s: Int = 1
+let map_i_to_r: Int = 2
+let map_r_to_r: Int = 6
+
+// What glPushAttrib(GL_PIXEL_MODE_BIT) saves of it.
+struct TransferValues {
+    var scale: [f32; 4]
+    var bias: [f32; 4]
+    var depth_scale: f32
+    var depth_bias: f32
+    var shift: i32
+    var offset: i32
+    var map_color: u32
+    var map_stencil: u32
+    var zoom: [f32; 2]
+}
+
+public struct TransferState {
+    var active: u32
+    var values: TransferValues
+    var sizes: [i32; 10]
+    var maps: core.Buffer<f32>            // `map_most` entries each; none before the first glPixelMap (every table is one 0)
+    var scratch: core.Buffer<f32>         // an upload's pixels as transferred
+    var bits: core.Buffer<u8>             // a bitmap's rows (pixels.yugo's bitmap_rows)
+}
+
+func no_transfer() -> TransferState {
+    return TransferState(active: 0, values: TransferValues(scale: [1; 4], bias: [0; 4], depth_scale: 1, depth_bias: 0, shift: 0, offset: 0, map_color: 0,
+        map_stencil: 0, zoom: [1, 1]), sizes: [1; 10], maps: core.buffer<f32>(capacity: 0), scratch: core.buffer<f32>(capacity: 0), bits: core.buffer<u8>(capacity: 0))
+}
+
+unsafe func refresh_transfer(_ m: *mut CompatState) {
+    let t = &m.pointee.transfer
+    let v = &t.pointee.values
+    var active: u32 = 0
+    for k in 0..<4 { if v.pointee.scale[k] != 1 || v.pointee.bias[k] != 0 { active |= transfer_scales } }
+    if v.pointee.map_color != 0 { active |= transfer_maps }
+    if v.pointee.depth_scale != 1 || v.pointee.depth_bias != 0 { active |= transfer_depth }
+    if v.pointee.shift != 0 || v.pointee.offset != 0 || v.pointee.map_stencil != 0 { active |= transfer_index }
+    t.pointee.active = active
+}
+
+unsafe func restore_transfer(_ m: *mut CompatState, _ v: TransferValues) {
+    m.pointee.transfer.values = v
+    refresh_transfer(m)
+    old_changed(m, group_pixels)
+}
+
+public unsafe func pixel_zoom(_ c: *mut Context, _ x: GLfloat, _ y: GLfloat) {
+    let m = old_state(c)
+    if m != nil { m.pointee.transfer.values.zoom = [x, y] }
+}
+
+public unsafe func pixel_transferi(_ c: *mut Context, _ pname: GLenum, _ param: GLint) { set_transfer(c, pname, f32(param), param) }
+public unsafe func pixel_transferf(_ c: *mut Context, _ pname: GLenum, _ param: GLfloat) {
+    let bounded = if param != param { f32(0) } else { core.min(core.max(param, -2147483648.0), 2147483520.0) }
+    set_transfer(c, pname, param, i32(if bounded < 0 { bounded - 0.5 } else { bounded + 0.5 }))
+}
+
+// The component GL_RED_SCALE to GL_ALPHA_BIAS (less GL_RED_SCALE) names, and whether it is its bias: -1 for GL_ZOOM_X and _Y between.
+func transfer_component(_ pname: GLenum) -> (Int, Bool) {
+    switch pname {
+        case GL_RED_SCALE: return (0, false)
+        case GL_RED_BIAS: return (0, true)
+        case GL_GREEN_SCALE: return (1, false)
+        case GL_GREEN_BIAS: return (1, true)
+        case GL_BLUE_SCALE: return (2, false)
+        case GL_BLUE_BIAS: return (2, true)
+        case GL_ALPHA_SCALE: return (3, false)
+        case GL_ALPHA_BIAS: return (3, true)
+        default: return (-1, false)
+    }
+}
+
+unsafe func set_transfer(_ c: *mut Context, _ pname: GLenum, _ value: f32, _ whole: i32) {
+    let m = old_state(c)
+    if m == nil { return }
+    let v = &m.pointee.transfer.values
+    let (component, bias) = transfer_component(pname)
+    if component >= 0 { if bias { v.pointee.bias[component] = value } else { v.pointee.scale[component] = value } } else {
+        switch pname {
+            case GL_MAP_COLOR: v.pointee.map_color = if value != 0 { 1 } else { 0 }
+            case GL_MAP_STENCIL: v.pointee.map_stencil = if value != 0 { 1 } else { 0 }
+            case GL_INDEX_SHIFT: v.pointee.shift = whole
+            case GL_INDEX_OFFSET: v.pointee.offset = whole
+            case GL_DEPTH_SCALE: v.pointee.depth_scale = value
+            case GL_DEPTH_BIAS: v.pointee.depth_bias = value
+            default: { record_error(c, GL_INVALID_ENUM); return }
+        }
+    }
+    refresh_transfer(m)
+    old_changed(m, group_pixels)
+}
+
+// The maps
+
+// A map's place by its enum, -1 for none.
+func map_of(_ map: GLenum) -> Int { return if map >= GL_PIXEL_MAP_I_TO_I && map <= GL_PIXEL_MAP_A_TO_A { Int(map - GL_PIXEL_MAP_I_TO_I) } else { -1 } }
+
+unsafe func map_value(_ m: *mut CompatState, _ map: Int, _ index: Int) -> f32 {
+    let maps = m.pointee.transfer.maps.span()
+    return if maps.count == 0 { 0 } else { maps[map * map_most + index] }
+}
+
+// `count` values of `each` bytes from client memory or the unpack buffer; nil with GL's error recorded, or for none given.
+unsafe func map_source(_ c: *mut Context, _ values: *Void, _ count: GLsizei, _ each: Int) -> *u8 {
+    let b = c.pointee.pixel_unpack_buffer
+    if b == nil { return raw.cast_const<Void, u8>(values) }
+    let at = u64(raw.distance(raw.cast_const<Void, u8>(values), from: nil))
+    if at % u64(each) != 0 || b.pointee.mapped || b.pointee.storage == nil || at + u64(count) * u64(each) > b.pointee.size { record_error(c, GL_INVALID_OPERATION); return nil }
+    if !settle_captured(c, b) { record_error(c, GL_OUT_OF_MEMORY); return nil }
+    return raw.offset_const(raw.as_const(b.pointee.storage.pointee.mapping), by: Int(at))
+}
+
+// A map's values as a display list takes them: where they are, nil for none.
+unsafe func list_map(_ c: *mut Context, _ values: *Void, _ count: GLsizei, _ each: Int) -> *Void {
+    return if count < 1 { nil } else { raw.cast_const<u8, Void>(map_source(c, values, count, each)) }
+}
+
+unsafe func set_map(_ c: *mut Context, _ map: GLenum, _ count: GLsizei, _ values: *Void, _ type_: GLenum) {
+    let m = old_state(c)
+    if m == nil { return }
+    let which = map_of(map)
+    if which < 0 { record_error(c, GL_INVALID_ENUM); return }
+    // (Tables read by an index are masked by their size, so it is a power of two.)
+    if count < 1 || Int(count) > map_most || (which < map_r_to_r && count & (count - 1) != 0) { record_error(c, GL_INVALID_VALUE); return }
+    let each = if type_ == GL_UNSIGNED_SHORT { 2 } else { 4 }
+    let from = map_source(c, values, count, each)
+    if from == nil { return }
+    let t = &m.pointee.transfer
+    while t.pointee.maps.count() < map_count * map_most { if case .err(_) = t.pointee.maps.try_append(0) { t.pointee.maps.clear(); record_error(c, GL_OUT_OF_MEMORY); return } }
+    for k in 0..<Int(count) {
+        let bits = u32(truncating: load_bytes(raw.offset_const(from, by: k * each), each))
+        // Indices as they are; components of integers normalized.
+        var x = if type_ == GL_FLOAT { core.f32_from_bits(bits) } else if which <= map_s_to_s { f32(bits) }
+            else { f32(f64(bits) / (if each == 2 { 65535.0 } else { 4294967295.0 })) }
+        if which > map_s_to_s { x = clamp01(x) }
+        t.pointee.maps.mutable_span()[which * map_most + k] = x
+    }
+    t.pointee.sizes[which] = count
+}
+
+public unsafe func pixel_mapfv(_ c: *mut Context, _ map: GLenum, _ count: GLsizei, _ values: *GLfloat) { set_map(c, map, count, raw.cast_const<GLfloat, Void>(values), GL_FLOAT) }
+public unsafe func pixel_mapuiv(_ c: *mut Context, _ map: GLenum, _ count: GLsizei, _ values: *GLuint) { set_map(c, map, count, raw.cast_const<GLuint, Void>(values), GL_UNSIGNED_INT) }
+public unsafe func pixel_mapusv(_ c: *mut Context, _ map: GLenum, _ count: GLsizei, _ values: *GLushort) {
+    set_map(c, map, count, raw.cast_const<GLushort, Void>(values), GL_UNSIGNED_SHORT)
+}
+
+// glGetPixelMap*, within `size` bytes (-1 for no bound), into client memory or the pack buffer.
+unsafe func get_map(_ c: *mut Context, _ map: GLenum, _ size: GLsizei, _ values: *mut Void, _ type_: GLenum) {
+    let m = old_state(c)
+    if m == nil { return }
+    let which = map_of(map)
+    if which < 0 { record_error(c, GL_INVALID_ENUM); return }
+    let each = if type_ == GL_UNSIGNED_SHORT { 2 } else { 4 }
+    let count = Int(m.pointee.transfer.sizes[which])
+    if size >= 0 && Int(size) < count * each { record_error(c, GL_INVALID_OPERATION); return }
+    var out: *mut u8 = nil
+    let layout = PackLayout(pixel: each, stride: count * each, image_stride: count * each, skip: 0, span: u64(count * each), tight: true)
+    let error = pack_target(c, values, layout, type_, &out)
+    if error != 0 { record_error(c, error); return }
+    if out == nil { return }
+    for k in 0..<count {
+        let x = map_value(m, which, k)
+        let bits: u64 = if type_ == GL_FLOAT { u64(core.bit_pattern32(x)) } else if which <= map_s_to_s { u64(core.min(core.max(f64(x), 0), 4294967295.0)) }
+            else { u64(f64(clamp01(x)) * (if each == 2 { 65535.0 } else { 4294967295.0 }) + 0.5) }
+        store_bytes(raw.offset(out, by: k * each), each, bits)
+    }
+}
+
+public unsafe func get_pixel_mapfv(_ c: *mut Context, _ map: GLenum, _ values: *mut GLfloat) { get_map(c, map, -1, raw.cast<GLfloat, Void>(values), GL_FLOAT) }
+public unsafe func get_pixel_mapuiv(_ c: *mut Context, _ map: GLenum, _ values: *mut GLuint) { get_map(c, map, -1, raw.cast<GLuint, Void>(values), GL_UNSIGNED_INT) }
+public unsafe func get_pixel_mapusv(_ c: *mut Context, _ map: GLenum, _ values: *mut GLushort) { get_map(c, map, -1, raw.cast<GLushort, Void>(values), GL_UNSIGNED_SHORT) }
+public unsafe func getn_pixel_mapfv(_ c: *mut Context, _ map: GLenum, _ size: GLsizei, _ values: *mut GLfloat) {
+    get_map(c, map, core.max(size, 0), raw.cast<GLfloat, Void>(values), GL_FLOAT)
+}
+public unsafe func getn_pixel_mapuiv(_ c: *mut Context, _ map: GLenum, _ size: GLsizei, _ values: *mut GLuint) {
+    get_map(c, map, core.max(size, 0), raw.cast<GLuint, Void>(values), GL_UNSIGNED_INT)
+}
+public unsafe func getn_pixel_mapusv(_ c: *mut Context, _ map: GLenum, _ size: GLsizei, _ values: *mut GLushort) {
+    get_map(c, map, core.max(size, 0), raw.cast<GLushort, Void>(values), GL_UNSIGNED_SHORT)
+}
+
+// Applying them
+
+// A color through the scales and biases, then the maps.
+unsafe func transferred(_ m: *mut CompatState, _ color: [f32; 4]) -> [f32; 4] {
+    let t = &m.pointee.transfer
+    var out = color
+    if t.pointee.active & transfer_scales != 0 { for k in 0..<4 { out[k] = color[k] * t.pointee.values.scale[k] + t.pointee.values.bias[k] } }
+    if t.pointee.active & transfer_maps != 0 {
+        for k in 0..<4 { out[k] = map_value(m, map_r_to_r + k, Int(clamp01(out[k]) * f32(t.pointee.sizes[map_r_to_r + k] - 1) + 0.5)) }
+    }
+    return out
+}
+
+unsafe func transferred_index(_ m: *mut CompatState, _ index: i32) -> i32 {
+    let v = &m.pointee.transfer.values
+    let shifted = if v.pointee.shift >= 32 || v.pointee.shift <= -32 { i32(0) } else if v.pointee.shift >= 0 { i32(truncating: i64(index) << i64(v.pointee.shift)) } else { index >> -v.pointee.shift }
+    return shifted &+ v.pointee.offset
+}
+
+// A color index as the color its tables give.
+unsafe func indexed_color(_ m: *mut CompatState, _ index: i32) -> [f32; 4] {
+    let at = transferred_index(m, index)
+    var out: [f32; 4] = [0; 4]
+    for k in 0..<4 { out[k] = map_value(m, map_i_to_r + k, Int(at & (m.pointee.transfer.sizes[map_i_to_r + k] - 1))) }
+    return out
+}
+
+unsafe func transferred_stencil(_ m: *mut CompatState, _ index: i32) -> u32 {
+    let at = transferred_index(m, index)
+    let v = &m.pointee.transfer
+    return if v.pointee.values.map_stencil == 0 { u32(truncating: at) } else { u32(map_value(m, map_s_to_s, Int(at & (v.pointee.sizes[map_s_to_s] - 1)))) }
+}
+
+unsafe func transferred_depth(_ m: *mut CompatState, _ depth: f32) -> f32 {
+    let v = &m.pointee.transfer.values
+    return clamp01(depth * v.pointee.depth_scale + v.pointee.depth_bias)
+}
+
+// A client pixel's components (decode_pixel's) as a color: luminance in red, green and blue, alpha in its own place.
+func color_of(_ format: GLenum, _ f: [f32; 4]) -> [f32; 4] {
+    return if format == GL_LUMINANCE { [f[0], f[0], f[0], 1] } else if format == GL_LUMINANCE_ALPHA { [f[0], f[0], f[0], f[1]] }
+        else if format == GL_ALPHA { [0, 0, 0, f[0]] } else { f }
+}
+
+// An upload's pixels as they are transferred, where some transfer applies to their format: they are then floats, `format` GL_RGBA
+// (or the depth's own). Integer formats pass as they are. 0, or GL_OUT_OF_MEMORY.
+@inline(.always)
+unsafe func transfer_source(_ c: *mut Context, _ source: *mut UnpackSource, _ width: u32, _ height: u32, _ depth: u32, _ format: *mut GLenum, _ type_: *mut GLenum) -> GLenum {
+    let m = c.pointee.compat
+    if m == nil || m.pointee.transfer.active == 0 { return 0 }
+    return transfer_pixels(c, m, source, width, height, depth, format, type_)
+}
+
+@inline(.never)
+unsafe func transfer_pixels(_ c: *mut Context, _ m: *mut CompatState, _ source: *mut UnpackSource, _ width: u32, _ height: u32, _ depth: u32, _ format: *mut GLenum,
+    _ type_: *mut GLenum) -> GLenum {
+    let f = format.pointee
+    let t = type_.pointee
+    let depths = f == GL_DEPTH_COMPONENT
+    let active = m.pointee.transfer.active
+    if source.pointee.pixels == nil || is_integer_format(f) || f == GL_DEPTH_STENCIL || f == GL_STENCIL_INDEX { return 0 }
+    if active & (if depths { transfer_depth } else { transfer_colors }) == 0 { return 0 }
+    let each = if depths { 1 } else { 4 }
+    let out = &m.pointee.transfer.scratch
+    let row = Int(width) * each
+    let total = row * Int(height) * Int(depth)
+    out.pointee.clear()
+    if !out.pointee.try_reserve(capacity: total) { return GL_OUT_OF_MEMORY }
+    let pixel = pixel_bytes(f, t)
+    var floats: [f32; 4] = [0; 4]
+    var ints: [u32; 4] = [0; 4]
+    for slice in 0..<Int(depth) {
+        for y in 0..<Int(height) {
+            let from = raw.offset_const(source.pointee.pixels, by: slice * source.pointee.image_stride + y * source.pointee.stride)
+            for x in 0..<Int(width) {
+                decode_pixel(raw.offset_const(from, by: x * pixel), f, t, &floats, &ints)
+                if depths { out.pointee.append(transferred_depth(m, floats[0])); continue }
+                let color = transferred(m, color_of(f, floats))
+                for k in 0..<4 { out.pointee.append(color[k]) }
+            }
+        }
+    }
+    if total == 0 { return 0 }
+    source.pointee = UnpackSource(pixels: raw.cast_const<f32, u8>(&out.pointee.span()[0]), stride: 4 * row, image_stride: 4 * row * Int(height))
+    format.pointee = if depths { f } else { GL_RGBA }
+    type_.pointee = GL_FLOAT
+    return 0
+}
+
+// Whether glReadPixels of `format` changes what it reads: by a transfer, or to luminance, which is the sum of red, green and blue.
+unsafe func read_transfers(_ m: *mut CompatState, _ integer: Bool, _ format: GLenum) -> Bool {
+    let active = m.pointee.transfer.active
+    if integer || format == GL_DEPTH_STENCIL { return false }
+    if format == GL_DEPTH_COMPONENT { return active & transfer_depth != 0 }
+    if format == GL_STENCIL_INDEX { return active & transfer_index != 0 }
+    return active & transfer_colors != 0 || format == GL_LUMINANCE || format == GL_LUMINANCE_ALPHA
+}
+
+// read_into for those.
+@inline(.never)
+unsafe func read_transferred(_ c: *mut Context, _ source: ReadSource, _ rect: [u32; 4], _ out: *mut u8, _ stride: Int, _ format: GLenum, _ type_: GLenum, _ clamp: Bool) -> GLenum {
+    let m = c.pointee.compat
+    let one = format == GL_DEPTH_COMPONENT || format == GL_STENCIL_INDEX
+    let each = if one { 1 } else { 4 }
+    let width = Int(rect[2])
+    let n = width * Int(rect[3])
+    guard var pixels = core.try_buffer<f32>(capacity: each * n, allocator: core.system_allocator()) else { return GL_OUT_OF_MEMORY }
+    for _ in 0..<(each * n) { pixels.append(0) }
+    let error = read_into(c, source, rect, raw.cast<f32, u8>(&pixels.mutable_span()[0]), 4 * each * width, if one { format } else { GL_RGBA }, GL_FLOAT, clamp: clamp)
+    if error != 0 { return error }
+    let from = pixels.span()
+    let pixel = pixel_bytes(format, type_)
+    var ints: [u32; 4] = [0; 4]
+    for k in 0..<n {
+        let to = raw.offset(out, by: k / width * stride + k % width * pixel)
+        if format == GL_DEPTH_COMPONENT { encode_pixel(to, format, type_, [transferred_depth(m, from[k]), 0, 0, 1], ints, false, false); continue }
+        if format == GL_STENCIL_INDEX { ints[1] = transferred_stencil(m, i32(from[k])); encode_pixel(to, format, type_, [0, 0, 0, 1], ints, false, false); continue }
+        var color = transferred(m, [from[4 * k], from[4 * k + 1], from[4 * k + 2], from[4 * k + 3]])
+        if format == GL_LUMINANCE || format == GL_LUMINANCE_ALPHA { color[0] = color[0] + color[1] + color[2] }
+        encode_pixel(to, format, type_, if clamp { clamped4(color) } else { color }, ints, false, false)
+    }
+    return 0
+}
+
+// glGet*'s values of it: .none for a name that is none of it.
+unsafe func transfer_values(_ m: *mut CompatState, _ pname: GLenum) -> Optional<GlValues> {
+    let t = &m.pointee.transfer
+    let x = &t.pointee.values
+    var v = GlValues(values: [0; 40], count: 1, kind: 3)
+    if pname >= GL_PIXEL_MAP_I_TO_I_SIZE && pname <= GL_PIXEL_MAP_A_TO_A_SIZE { v.values[0] = f64(t.pointee.sizes[Int(pname - GL_PIXEL_MAP_I_TO_I_SIZE)]); v.kind = 0; return .some(v) }
+    let (component, bias) = transfer_component(pname)
+    if component >= 0 { v.values[0] = f64(if bias { x.pointee.bias[component] } else { x.pointee.scale[component] }); return .some(v) }
+    switch pname {
+        case GL_ZOOM_X: v.values[0] = f64(x.pointee.zoom[0])
+        case GL_ZOOM_Y: v.values[0] = f64(x.pointee.zoom[1])
+        case GL_DEPTH_SCALE: v.values[0] = f64(x.pointee.depth_scale)
+        case GL_DEPTH_BIAS: v.values[0] = f64(x.pointee.depth_bias)
+        case GL_MAP_COLOR: { v.values[0] = f64(x.pointee.map_color); v.kind = 2 }
+        case GL_MAP_STENCIL: { v.values[0] = f64(x.pointee.map_stencil); v.kind = 2 }
+        case GL_INDEX_SHIFT: { v.values[0] = f64(x.pointee.shift); v.kind = 0 }
+        case GL_INDEX_OFFSET: { v.values[0] = f64(x.pointee.offset); v.kind = 0 }
+        case GL_MAX_PIXEL_MAP_TABLE: { v.values[0] = f64(map_most); v.kind = 0 }
+        default: return .none
+    }
+    return .some(v)
+}

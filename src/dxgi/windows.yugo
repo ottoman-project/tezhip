@@ -1,0 +1,197 @@
+import conversion.target
+import dxgi_api as dx
+import raw
+import sync
+
+// Windows for DXGI. macOS has no HWND: an embedder registers a CAMetalLayer and gets an HWND that
+// is a token, naming a slot of this process-wide table and the slot's generation. A forged,
+// released or stale HWND is refused before anything is made from it, so a bad handle is never
+// dereferenced. The table retains each layer until its window is released, which waits for every
+// swap chain on it to go first.
+//
+// Where the system has HWNDs of its own (native.windows.yugo), one a swap chain is made for takes a
+// slot by itself, with a layer over the window, until its last swap chain goes.
+
+const window_slots = 64
+// Tokens carry this tag above their generation and slot, so few forged values look like one.
+let window_tag: u64 = 0x4b57_0000_0000_0000
+// HRESULT_FROM_WIN32(ERROR_BUSY): releasing a window a swap chain still uses.
+let window_busy: i32 = i32(truncating: u32(0x800700aa))
+
+struct WindowSlot {
+    var layer: *mut Void
+    var generation: u32
+    var users: u32
+    var native: u64                // the system's own HWND; 0 for a registered layer
+}
+
+static var windows: [WindowSlot; window_slots] = [WindowSlot(layer: nil, generation: 0, users: 0, native: 0); window_slots]
+static let window_lock: sync.Atomic<u32> = zeroed
+
+func lock_windows() {
+    while true {
+        if case .ok(_) = window_lock.compare_exchange(expected: 0, desired: 1, ordering: .acquiring, failure_ordering: .relaxed) { return }
+    }
+}
+
+func unlock_windows() { window_lock.store(0, ordering: .releasing) }
+
+// (A 32-bit program's have 32 bits: the tag's lowest byte, and 16 of the generation.)
+func window_token(_ slot: Int, _ generation: u32) -> u64 {
+    if target.below() { return 0x4b00_0000 | (u64(generation & 0xffff) << 8) | u64(slot) }
+    return window_tag | (u64(generation) << 8) | u64(slot)
+}
+
+// An HWND's value, and the HWND of a value (tokens are never dereferenced).
+unsafe func hwnd_bits(_ window: *mut dx.HWND__) -> u64 {
+    return u64(raw.distance(raw.as_const(raw.cast<dx.HWND__, u8>(window)), from: nil))
+}
+unsafe func hwnd_of(_ bits: u64) -> *mut dx.HWND__ {
+    var anchor: u8 = 0
+    return raw.cast<u8, dx.HWND__>(raw.with_address(&anchor, UInt(bits)))
+}
+
+// The slot an HWND names, while its window is registered; -1 otherwise. Call with the lock held.
+unsafe func window_slot(_ window: *mut dx.HWND__) -> Int {
+    let token = hwnd_bits(window)
+    if (if target.below() { token >> 24 != 0x4b } else { token & 0xffff_0000_0000_0000 != window_tag }) {
+        for s in 0..<window_slots { if windows[s].layer != nil && windows[s].native == token && token != 0 { return s } }
+        return -1
+    }
+    let slot = Int(token & 0xff)
+    if slot >= window_slots { return -1 }
+    let entry = windows[slot]
+    if entry.layer == nil || window_token(slot, entry.generation) != token { return -1 }
+    return slot
+}
+
+// Registers `layer` (a CAMetalLayer) as a window. E_POINTER without `output`; E_INVALIDARG when
+// the object is not a CAMetalLayer; E_OUTOFMEMORY when every slot is taken.
+@export("C", name: "tezhip_dxgi_window_from_layer")
+unsafe func window_from_layer(_ layer: *mut Void, _ output: *mut *mut dx.HWND__) -> i32 {
+    if output == nil { return dx.E_POINTER }
+    output.pointee = nil
+    var width: u32 = 0
+    var height: u32 = 0
+    if layer == nil || !target.layer_extent(raw.as_const(layer), &width, &height) { return dx.E_INVALIDARG }
+    lock_windows()
+    var free = -1
+    for s in 0..<window_slots { if windows[s].layer == nil { free = s; break } }
+    if free < 0 || !target.retain_layer(raw.as_const(layer)) {
+        unlock_windows()
+        return dx.E_OUTOFMEMORY
+    }
+    windows[free].layer = layer
+    windows[free].users = 0
+    output.pointee = hwnd_of(window_token(free, windows[free].generation))
+    unlock_windows()
+    return 0
+}
+
+// Releases a window and its layer: DXGI_ERROR_INVALID_CALL for an HWND not registered (forged,
+// released or stale); ERROR_BUSY while a swap chain uses it.
+@export("C", name: "tezhip_dxgi_window_release")
+unsafe func window_release(_ window: *mut dx.HWND__) -> i32 {
+    lock_windows()
+    let slot = window_slot(window)
+    if slot < 0 { unlock_windows(); return dx.DXGI_ERROR_INVALID_CALL }
+    if windows[slot].users != 0 { unlock_windows(); return window_busy }
+    let layer = windows[slot].layer
+    windows[slot].layer = nil
+    windows[slot].generation &+= 1
+    unlock_windows()
+    target.release_layer(raw.as_const(layer))
+    return 0
+}
+
+// The layer a registered window holds, counted as used by a swap chain until window_unuse; nil for
+// an HWND not registered.
+unsafe func window_use(_ window: *mut dx.HWND__) -> *mut Void {
+    lock_windows()
+    var slot = window_slot(window)
+    var layer: *mut Void = nil
+    if slot < 0 && native_window(window) {
+        for s in 0..<window_slots { if windows[s].layer == nil { slot = s; break } }
+        if slot >= 0 {
+            windows[slot].layer = native_open(window)
+            windows[slot].users = 0
+            windows[slot].native = hwnd_bits(window)
+        }
+    }
+    if slot >= 0 && windows[slot].layer != nil {
+        windows[slot].users += 1
+        layer = windows[slot].layer
+    }
+    unlock_windows()
+    return layer
+}
+
+unsafe func window_unuse(_ window: *mut dx.HWND__) {
+    lock_windows()
+    let slot = window_slot(window)
+    if slot >= 0 && windows[slot].users > 0 { windows[slot].users -= 1 }
+    var layer: *mut Void = nil
+    if slot >= 0 && windows[slot].users == 0 && windows[slot].native != 0 {
+        layer = windows[slot].layer
+        windows[slot].layer = nil
+        windows[slot].native = 0
+        windows[slot].generation &+= 1
+    }
+    unlock_windows()
+    if layer != nil { native_close(layer) }
+}
+
+// The size swap chains take from their window: a system window's client area, or the layer's.
+unsafe func window_extent(_ window: *mut dx.HWND__, _ layer: *mut Void, _ width: *mut u32, _ height: *mut u32) -> Bool {
+    if native_window(window) { return native_extent(window, width, height) }
+    return target.layer_extent(raw.as_const(layer), width, height)
+}
+
+// Before a present, the layer of a system window goes where the window is.
+unsafe func window_follow(_ window: *mut dx.HWND__) {
+    if !native_window(window) { return }
+    lock_windows()
+    let slot = window_slot(window)
+    var layer: *mut Void = nil
+    if slot >= 0 { layer = windows[slot].layer }
+    unlock_windows()
+    // The swap chain's use of the window keeps its layer.
+    if layer != nil { native_place(window, layer) }
+}
+
+// window_use and window_unuse for Tezhip's other Direct3D libraries (libtezhip_d3d9), whose
+// devices and swap chains present to HWNDs without DXGI: the layer counts as used until released, so its
+// window cannot be released under them.
+@export("C", name: "tezhip_dxgi_window_use")
+unsafe func export_window_use(_ window: *mut dx.HWND__) -> *mut Void { return window_use(window) }
+@export("C", name: "tezhip_dxgi_window_unuse")
+unsafe func export_window_unuse(_ window: *mut dx.HWND__) { window_unuse(window) }
+
+// The size a swap chain takes from `window`, whose layer is `layer` (window_extent), and the layer brought to where the
+// window now is, before each present.
+@export("C", name: "tezhip_dxgi_window_size")
+unsafe func export_window_size(_ window: *mut dx.HWND__, _ layer: *mut Void, _ width: *mut u32, _ height: *mut u32) -> i32 {
+    return if window_extent(window, layer, width, height) { 1 } else { 0 }
+}
+@export("C", name: "tezhip_dxgi_window_follow")
+unsafe func export_window_follow(_ window: *mut dx.HWND__) { window_follow(window) }
+// Whether `window` was one of the system's when its swap chain was made and has been destroyed since.
+@export("C", name: "tezhip_dxgi_window_gone")
+unsafe func window_gone(_ window: *mut dx.HWND__) -> i32 {
+    lock_windows()
+    let slot = window_slot(window)
+    let native = slot >= 0 && windows[slot].native != 0
+    unlock_windows()
+    return if native && !native_window(window) { 1 } else { 0 }
+}
+// The system's monitors and modes read again.
+@export("C", name: "tezhip_dxgi_outputs_refresh")
+unsafe func export_outputs_refresh() { native_outputs() }
+
+// Whether `window` is registered.
+unsafe func window_known(_ window: *mut dx.HWND__) -> Bool {
+    lock_windows()
+    let known = window_slot(window) >= 0
+    unlock_windows()
+    return known || native_window(window)
+}

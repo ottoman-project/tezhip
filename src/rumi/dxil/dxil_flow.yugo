@@ -1,0 +1,254 @@
+import core
+import dxil
+import rumi.kir
+
+// kir_structurize's tree as KIR's control flow, in the shapes the DXBC front end builds: an if per
+// two-way branch, a loop as `loop { if (true) { body } }` with an empty continue list, a scope as
+// `switch (0) { default: body }`, and a switch's cases with their literals. A phi is loaded at its
+// block's start and stored along each edge into its block.
+
+// A new block after the construct just added to (`parent`, `list`), as the current block.
+func dx_after(_ d: inout Dx, _ parent: Int, _ list: Int) -> Result<(), kir.ShaderError> {
+    d.block = kir.kir_list_block(&d.s, parent, list, 0)?
+    d.parent = parent; d.list = list
+    return .ok(())
+}
+
+func dx_jump(_ d: inout Dx, _ jump: kir.KirJump, _ target: Int) -> Result<(), kir.ShaderError> {
+    let none: [kir.KirRef; 0] = []
+    let at = kir.kir_append(&d.s, d.block, .jump(jump), -1, core.read_span(none), d.word, 0)?
+    d.s.instructions.mutable_span()[at].aux = target
+    return .ok(())
+}
+
+// An if node in the current list; its then list current.
+func dx_open_if(_ d: inout Dx, _ condition: kir.KirRef) -> Result<Int, kir.ShaderError> {
+    let node = kir.kir_add_node(&d.s, .if_, d.kir_function, 0)?
+    d.s.nodes.mutable_span()[node].condition = condition
+    kir.kir_list_append(&d.s, d.parent, d.list, node)
+    d.block = kir.kir_list_block(&d.s, node, 0, 0)?
+    d.parent = node; d.list = 0
+    return .ok(node)
+}
+
+// `if (condition) { jump }`, then a block after it.
+func dx_conditional_jump(_ d: inout Dx, _ condition: kir.KirRef, _ jump: kir.KirJump) -> Result<(), kir.ShaderError> {
+    let parent = d.parent
+    let list = d.list
+    let node = dx_open_if(&d, condition)?
+    dx_jump(&d, jump, -1)?
+    _ = kir.kir_list_block(&d.s, node, 1, 0)?
+    return dx_after(&d, parent, list)
+}
+
+// if (condition) demote: the lane goes on as a helper, writing nothing.
+func dx_conditional_demote(_ d: inout Dx, _ condition: kir.KirRef) -> Result<(), kir.ShaderError> {
+    let parent = d.parent
+    let list = d.list
+    let node = dx_open_if(&d, condition)?
+    dx_capability(&d, 5379)   // DemoteToHelperInvocation
+    d.s.demotes = true
+    d.s.ext_demote = true
+    let none: [kir.KirRef; 0] = []
+    _ = kir.kir_append(&d.s, d.block, .intrinsic(.demote), -1, core.read_span(none), d.word, 0)?
+    _ = kir.kir_list_block(&d.s, node, 1, 0)?
+    return dx_after(&d, parent, list)
+}
+
+// Whether discarded lanes demote rather than end: where the program reads across its quads (QuadReadLaneAt 122, QuadOp 123), and on
+// host Vulkan where it has wave operations, whose lanes must be told live (dx_group; NVIDIA's keep killed ones in their subgroup).
+func dx_demotes(_ d: borrowing Dx, _ m: borrowing dxil.IrModule) -> Bool {
+    let f = m.functions.span()[d.function]
+    for k in f.instructions..<f.instructions + f.instruction_count {
+        let i = m.instructions.span()[k]
+        if i.op != .call { continue }
+        let a = m.operand_span(i)
+        if a.count < 2 { continue }
+        guard let op = m.constant_integer(d.function, a[1]) else { continue }
+        if (op == 122 || op == 123) && a.count >= 3 { return true }
+        if !d.windows && (op == 110 || (op >= 113 && op <= 121) || op == 135 || op == 136 || (op >= 165 && op <= 167)) { return true }
+    }
+    return false
+}
+
+// A block's code: its phis loaded, then each instruction but its terminator.
+func dx_code(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ node: Int) -> Result<(), kir.ShaderError> {
+    let f = m.functions.span()[d.function]
+    let block = m.blocks.span()[f.blocks + node]
+    for k in block.first..<block.first + block.count {
+        d.word = k - f.instructions
+        let i = m.instructions.span()[k]
+        if i.op == .phi {
+            if m.types.span()[i.type_].kind == .vector {
+                let lanes_at = d.phis.span()[i.value - m.values.count()]
+                dx_vector_load(&d, m, i, lanes_at)?
+                continue
+            }
+            let type_ = dx_scalar_type(d, m, i.type_)?
+            let variable = d.phis.span()[i.value - m.values.count()]
+            let produced = kir.kir_make_load(&d.s, d.block, type_, variable)?
+            dx_set(&d, m, i.value, .ref(produced))
+            continue
+        }
+        dx_instruction(&d, m, i)?
+    }
+    return .ok(())
+}
+
+// The branch from `from` to `to`: the values `to`'s phis take along it.
+func dx_edge(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ from: Int, _ to: Int) -> Result<(), kir.ShaderError> {
+    let f = m.functions.span()[d.function]
+    let block = m.blocks.span()[f.blocks + to]
+    for k in block.first..<block.first + block.count {
+        let i = m.instructions.span()[k]
+        if i.op != .phi { break }
+        d.word = k - f.instructions
+        let o = m.operand_span(i)
+        var c = 0
+        var found = false
+        while c < o.count {
+            if o[c + 1] == from {
+                found = true
+                let v = m.value(d.function, o[c])
+                let undefined = v.kind == .constant && m.constants.span()[v.index].kind == .undef
+                if !undefined && m.types.span()[i.type_].kind == .vector {
+                    let lanes_at = d.phis.span()[i.value - m.values.count()]
+                    dx_vector_store(&d, m, o[c], lanes_at)?
+                } else if !undefined {
+                    let value = dx_ref(&d, m, o[c])?
+                    kir.kir_make_store(&d.s, d.block, d.phis.span()[i.value - m.values.count()], value)?
+                }
+                break
+            }
+            c += 2
+        }
+        if !found { return .err(dx_malformed(d)) }
+    }
+    return .ok(())
+}
+
+// The terminator of block `node`: its operands.
+func dx_terminator(_ d: borrowing Dx, _ m: borrowing dxil.IrModule, _ node: Int) -> dxil.IrInst {
+    let f = m.functions.span()[d.function]
+    let block = m.blocks.span()[f.blocks + node]
+    return m.instructions.span()[block.first + block.count - 1]
+}
+
+func dx_list(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ f: borrowing kir.KirFlow, _ first: Int, _ depth: Int) -> Result<(), kir.ShaderError> {
+    if depth > kir.kir_max_depth { return .err(kir.spv_error(.budget, .control_flow)) }
+    var s = first
+    while s >= 0 {
+        let st = f.stmts.span()[s]
+        switch st.kind {
+            case .code: dx_code(&d, m, st.node)?
+            case .edge: if st.node >= 0 { dx_edge(&d, m, st.node, st.target)? }
+            case .if_:
+                let term = dx_terminator(d, m, st.node)
+                let o = m.operand_span(term)
+                if term.op != .br || o.count != 3 { return .err(dx_malformed(d)) }
+                let condition = dx_ref(&d, m, o[2])?
+                let parent = d.parent
+                let list = d.list
+                let node = dx_open_if(&d, condition)?
+                dx_list(&d, m, f, st.first, depth + 1)?
+                d.block = kir.kir_list_block(&d.s, node, 1, 0)?
+                d.parent = node; d.list = 1
+                dx_list(&d, m, f, st.second, depth + 1)?
+                dx_after(&d, parent, list)?
+            case .switch_, .scope:
+                let parent = d.parent
+                let list = d.list
+                var selector = kir.kir_none()
+                if st.kind == .switch_ {
+                    let term = dx_terminator(d, m, st.node)
+                    if term.op != .switch_ { return .err(dx_malformed(d)) }
+                    let o = m.operand_span(term)
+                    let selector_type = dx_scalar_type(d, m, m.value(d.function, o[0]).type_)?
+                    if selector_type != d.uint_ && selector_type != d.uint64_ { return .err(dx_unsupported(d)) }
+                    selector = dx_ref(&d, m, o[0])?
+                    // A 64-bit condition: the ordinal of the case it matches (the CFG's literals),
+                    // or one past them for the default.
+                    if selector_type == d.uint64_ {
+                        let cases = (o.count - 2) / 2
+                        var ordinal = dx_uint(&d, u32(cases))?
+                        var k = cases - 1
+                        while k >= 0 {
+                            guard let value = m.constant_integer(d.function, o[2 + 2 * k]) else { return .err(dx_malformed(d)) }
+                            let wide_value = dx_wide(&d, value)?
+                            let hit = dx_make(&d, .alu(.ieq), d.bool_, core.read_span([selector, wide_value]))?
+                            let at = dx_uint(&d, u32(k))?
+                            ordinal = dx_make(&d, .alu(.select), d.uint_, core.read_span([hit, at, ordinal]))?
+                            k -= 1
+                        }
+                        selector = ordinal
+                    }
+                } else { selector = dx_uint(&d, 0)? }
+                let node = kir.kir_add_node(&d.s, .switch_, d.kir_function, 0)?
+                d.s.nodes.mutable_span()[node].condition = selector
+                kir.kir_list_append(&d.s, parent, list, node)
+                d.flow_nodes.mutable_span()[s] = node
+                if st.kind == .scope {
+                    let no_literals: [u32; 0] = []
+                    let case_node = dx_case(&d, node, core.read_span(no_literals), true)?
+                    d.block = kir.kir_list_block(&d.s, case_node, 0, 0)?
+                    d.parent = case_node; d.list = 0
+                    dx_list(&d, m, f, st.first, depth + 1)?
+                } else {
+                    var c = st.first
+                    while c >= 0 {
+                        let cs = f.stmts.span()[c]
+                        let lits = f.literals.span()
+                        let case_node = dx_case(&d, node, lits[cs.literals..<cs.literals + cs.count], cs.default_)?
+                        d.block = kir.kir_list_block(&d.s, case_node, 0, 0)?
+                        d.parent = case_node; d.list = 0
+                        dx_list(&d, m, f, cs.first, depth + 1)?
+                        c = cs.next
+                    }
+                }
+                dx_after(&d, parent, list)?
+            case .loop:
+                let parent = d.parent
+                let list = d.list
+                let node = kir.kir_add_node(&d.s, .loop, d.kir_function, 0)?
+                kir.kir_list_append(&d.s, parent, list, node)
+                d.flow_nodes.mutable_span()[s] = node
+                _ = kir.kir_list_block(&d.s, node, 0, 0)?
+                let truth = dx_bool(&d, true)?
+                let body = kir.kir_add_node(&d.s, .if_, d.kir_function, 0)?
+                d.s.nodes.mutable_span()[body].condition = truth
+                kir.kir_list_append(&d.s, node, 0, body)
+                let first_block = kir.kir_list_block(&d.s, body, 0, 0)?
+                _ = kir.kir_list_block(&d.s, body, 1, 0)?
+                _ = kir.kir_list_block(&d.s, node, 0, 0)?
+                _ = kir.kir_list_block(&d.s, node, 1, 0)?
+                d.block = first_block; d.parent = body; d.list = 0
+                dx_list(&d, m, f, st.first, depth + 1)?
+                dx_after(&d, parent, list)?
+            case .break_: dx_jump(&d, .break_, d.flow_nodes.span()[st.target])?
+            case .continue_: dx_jump(&d, .continue_, d.flow_nodes.span()[st.target])?
+            // An any-hit program's IgnoreHit or AcceptHitAndEndSearch ended the block already.
+            case .return_, .unreachable: if !kir.kir_block_has_jump(d.s, d.block) { dx_jump(&d, .return_, -1)? }
+            case .case_: return .err(dx_malformed(d))
+        }
+        s = st.next
+    }
+    return .ok(())
+}
+
+// A case of switch `node` with `literals`, the default where `default_`.
+func dx_case(_ d: inout Dx, _ node: Int, _ literals: ReadSpan<u32>, _ default_: Bool) -> Result<Int, kir.ShaderError> {
+    let case_node = kir.kir_add_node(&d.s, .case_, d.kir_function, 0)?
+    kir.kir_list_append(&d.s, node, 0, case_node)
+    let first = d.s.words.count()
+    for l in literals { d.s.words.append(l) }
+    d.s.nodes.mutable_span()[case_node].literals = first
+    d.s.nodes.mutable_span()[case_node].literal_count = literals.count
+    d.s.nodes.mutable_span()[case_node].default_ = default_
+    d.s.nodes.mutable_span()[case_node].fallthrough = false
+    return .ok(case_node)
+}
+
+func dx_flow(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ f: borrowing kir.KirFlow) -> Result<(), kir.ShaderError> {
+    for _ in 0..<f.stmts.count() { d.flow_nodes.append(-1) }
+    return dx_list(&d, m, f, f.root, 0)
+}

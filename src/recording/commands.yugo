@@ -1,0 +1,305 @@
+import core
+import raw
+
+@repr("C") public struct Viewport {
+    public let x: f32
+    public let y: f32
+    public let width: f32
+    public let height: f32
+    public let min_depth: f32
+    public let max_depth: f32
+
+    public func valid() -> Bool {
+        return core.is_finite(self.x) && core.is_finite(self.y) &&
+            self.width >= 0 && self.width <= 16384 && self.height >= 0 && self.height <= 16384 &&
+            self.min_depth >= 0 && self.max_depth <= 1 && self.min_depth <= self.max_depth
+    }
+
+    // Vulkan's: as valid, but the depths may come in either order (minDepth above maxDepth
+    // inverts the range, which Metal's viewports and host Vulkan's take as given), and with
+    // `flips` (VK_KHR_maintenance1, or Vulkan 1.1) the height may be negative.
+    public func vulkan_valid(_ flips: Bool) -> Bool {
+        return core.is_finite(self.x) && core.is_finite(self.y) &&
+            self.width >= 0 && self.width <= 16384 && self.height >= (if flips { -16384.0 } else { 0.0 }) && self.height <= 16384 &&
+            self.min_depth >= 0 && self.min_depth <= 1 && self.max_depth >= 0 && self.max_depth <= 1
+    }
+
+    public func words() -> [u32; 8] {
+        return [core.bit_pattern32(self.x), core.bit_pattern32(self.y), core.bit_pattern32(self.width),
+            core.bit_pattern32(self.height), core.bit_pattern32(self.min_depth), core.bit_pattern32(self.max_depth), 0, 0]
+    }
+}
+
+public func scissor_words(_ left: i32, _ top: i32, _ right: i32, _ bottom: i32) -> [u32; 8] {
+    let x = core.max(i64(0), i64(left))
+    let y = core.max(i64(0), i64(top))
+    return [u32(x), u32(y), u32(core.max(i64(0), i64(right) - x)), u32(core.max(i64(0), i64(bottom) - y)),
+        0, 0, 0, 0]
+}
+
+public func draw_fits(_ first: u32, _ count: u32, _ stride: u32, _ offset: u64, _ capacity: u64) -> Bool {
+    return stride != 0 && offset <= capacity && u64(first) + u64(count) <= (capacity - offset) / u64(stride)
+}
+
+public func index_stride(_ format: u32) -> u32 {
+    // DXGI_FORMAT_R16_UINT and DXGI_FORMAT_R32_UINT.
+    return if format == 57 { 2 } else if format == 42 { 4 } else { 0 }
+}
+
+public unsafe func begin_pass(_ stream: *mut Stream, _ image: *mut Void, _ clear: *f32) {
+    var values: [u32; 8] = [0, 0, 0, 0, 1, 1, 0, 0]
+    if clear != nil {
+        for i in 0..<4 { values[i] = core.bit_pattern32(raw.offset_const(clear, by: i).pointee) }
+        values[4] = load_clear
+    }
+    stream.pointee.push(Packet(op: Opcode.begin_pass.raw_value(), repeats: 1, first: image, second: nil,
+        offset: 0, length: 0, values: values))
+}
+
+extension Stream {
+    public mutating func end_pass() {
+        self.push(Packet(op: Opcode.end_pass.raw_value(), repeats: 1,
+            first: nil, second: nil, offset: 0, length: 0, values: [0; 8]))
+    }
+
+    // The per-packet paths below write a packet's fields straight into its slot, so no
+    // packet is built and copied, and need no stack frame: when the buffer is full they
+    // finish in a cold function that grows it and starts again.
+    @inline(.never)
+    public mutating func bind(_ op: Opcode, _ resource: *mut Void, _ slot: u32, _ offset: u64) {
+        if !self.accepts_in_pass() { return }
+        if !self.has_slot() {
+            self.bind_after_growing(op, resource, slot, offset)
+            return
+        }
+        self.write_slot(op, resource, offset, 0, [slot, 0, 0, 0, 0, 0, 0, 0])
+    }
+
+    // A vertex bind with its binding's stride (vkCmdBindVertexBuffers2EXT): values[1] the
+    // stride, values[2] 1.
+    public mutating func bind_strided(_ resource: *mut Void, _ slot: u32, _ offset: u64, _ stride: u32) {
+        self.push(Packet(op: Opcode.vertex.raw_value(), repeats: 1, first: resource, second: nil, offset: offset, length: 0,
+            values: [slot, stride, 1, 0, 0, 0, 0, 0]))
+    }
+
+    // A vertex bind with its binding's stride (`strided` 1; values[1], values[2]) and its
+    // binding's size in bytes from the offset (`length`; 0 for the buffer's rest), both from
+    // vkCmdBindVertexBuffers2EXT.
+    public mutating func bind_vertex_range(_ resource: *mut Void, _ slot: u32, _ offset: u64, _ stride: u32, _ strided: u32,
+        _ size: u32) {
+        self.push(Packet(op: Opcode.vertex.raw_value(), repeats: 1, first: resource, second: nil, offset: offset, length: u64(size),
+            values: [slot, stride, strided, 0, 0, 0, 0, 0]))
+    }
+
+    // A bind_set (in passes) or compute_set (outside them) of a set whose dynamic buffers
+    // share it with other bindings: `words` holds the slot, then the buffers' dynamic
+    // offsets in binding order, `count` (1 to 7) of them, which `length` carries. A
+    // bind_set takes bind's direct path.
+    // A set's bind packet whose offsets go past its values: those past them in a dynamic_more
+    // packet right before it. `words` holds the slot, then the offsets.
+    @cold
+    @inline(.never)
+    public mutating func bind_more_offsets(_ op: Opcode, _ resource: *mut Void, _ words: [u32; 13], _ count: u32) {
+        let more = count - bind_packet_offsets
+        self.push(Packet(op: Opcode.dynamic_more.raw_value(), repeats: 1, first: nil, second: nil, offset: 0, length: u64(more),
+            values: [words[8], words[9], words[10], words[11], words[12], 0, 0, 0]))
+        self.bind_offsets(op, resource, [words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]], count)
+    }
+
+    public mutating func bind_offsets(_ op: Opcode, _ resource: *mut Void, _ words: [u32; 8], _ count: u32) {
+        if op != .bind_set {
+            self.push(Packet(op: op.raw_value(), repeats: 1, first: resource, second: nil, offset: 0, length: u64(count), values: words))
+            return
+        }
+        if !self.accepts_in_pass() { return }
+        if !self.has_slot() {
+            if !self.grow() { self.fail(-1); return }
+        }
+        self.write_slot(op, resource, 0, u64(count), words)
+    }
+
+    @cold
+    @inline(.never)
+    mutating func bind_after_growing(_ op: Opcode, _ resource: *mut Void, _ slot: u32, _ offset: u64) {
+        if !self.grow() { self.fail(-1); return }
+        self.bind(op, resource, slot, offset)
+    }
+
+    public mutating func set_viewport(_ view: Viewport) { self.set_state(.viewport, view.words()) }
+
+    public mutating func set_scissor(_ left: i32, _ top: i32, _ right: i32, _ bottom: i32) {
+        self.set_state(.scissor, scissor_words(left, top, right, bottom))
+    }
+
+    // `count` words of push constants (at most 8) at byte `offset`.
+    @inline(.never)
+    public mutating func push_words(_ offset: u32, _ count: u32, _ words: [u32; 8]) {
+        if !self.accepts_in_pass() { return }
+        if !self.has_slot() {
+            self.push_words_after_growing(offset, count, words)
+            return
+        }
+        self.write_slot(.push_constants, nil, u64(offset), u64(count) * 4, words)
+    }
+
+    @cold
+    @inline(.never)
+    mutating func push_words_after_growing(_ offset: u32, _ count: u32, _ words: [u32; 8]) {
+        if !self.grow() { self.fail(-1); return }
+        self.push_words(offset, count, words)
+    }
+
+    // Dynamic vertex input's words from location (vertex_layout) or binding (vertex_strides) `first`.
+    @cold
+    public mutating func vertex_layout(_ op: Opcode, _ first: u32, _ values: [u32; 8]) {
+        if !self.accepts_in_pass() { return }
+        if !self.has_slot() && !self.grow() { self.fail(-1); return }
+        self.write_slot(op, nil, u64(first), 0, values)
+    }
+
+    // A viewport or scissor packet with its words already formed.
+    @inline(.never)
+    public mutating func set_state(_ op: Opcode, _ values: [u32; 8]) {
+        if !self.accepts_in_pass() { return }
+        if !self.has_slot() {
+            self.set_state_after_growing(op, values)
+            return
+        }
+        self.write_slot(op, nil, 0, 0, values)
+    }
+
+    @cold
+    @inline(.never)
+    mutating func set_state_after_growing(_ op: Opcode, _ values: [u32; 8]) {
+        if !self.grow() { self.fail(-1); return }
+        self.set_state(op, values)
+    }
+
+    // An indexed or non-indexed draw from its first five words, extending the previous
+    // packet's run when it is the same draw, as append_draw does.
+    @inline(.never)
+    mutating func append_draw_words(_ op: Opcode, _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32) {
+        if !self.accepts_in_pass() { return }
+        let code = op.raw_value()
+        if self.used > 0 {
+            let previous = self.commands.at_mut(self.used - 1)
+            if previous.pointee.op == code && previous.pointee.repeats < u32.max_value &&
+                previous.pointee.values[0] == a && previous.pointee.values[1] == b && previous.pointee.values[2] == c &&
+                previous.pointee.values[3] == d && previous.pointee.values[4] == e {
+                previous.pointee.repeats += 1
+                return
+            }
+        }
+        if !self.has_slot() {
+            self.draw_after_growing(op, a, b, c, d, e)
+            return
+        }
+        self.write_slot(op, nil, 0, 0, [a, b, c, d, e, 0, 0, 0])
+    }
+
+    @cold
+    @inline(.never)
+    mutating func draw_after_growing(_ op: Opcode, _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32) {
+        if !self.grow() { self.fail(-1); return }
+        self.append_draw_words(op, a, b, c, d, e)
+    }
+
+    // Compute state and dispatches, which belong outside passes (Stream.push checks).
+    public mutating func compute(_ op: Opcode, _ resource: *mut Void, _ slot: u32, _ offset: u64) {
+        self.push(Packet(op: op.raw_value(), repeats: 1, first: resource, second: nil, offset: offset, length: 0,
+            values: [slot, 0, 0, 0, 0, 0, 0, 0]))
+    }
+
+    public mutating func compute_words(_ offset: u32, _ count: u32, _ words: [u32; 8]) {
+        self.push(Packet(op: Opcode.compute_push.raw_value(), repeats: 1, first: nil, second: nil, offset: u64(offset),
+            length: u64(count) * 4, values: words))
+    }
+
+    public mutating func dispatch(_ x: u32, _ y: u32, _ z: u32) {
+        self.push(Packet(op: Opcode.dispatch.raw_value(), repeats: 1, first: nil, second: nil, offset: 0, length: 0,
+            values: [x, y, z, 0, 0, 0, 0, 0]))
+    }
+
+    // A dispatch of x by y by z workgroups from base workgroup (bx, by, bz), in values[3..5]
+    // (vkCmdDispatchBase; zero for every other dispatch).
+    public mutating func dispatch_base(_ x: u32, _ y: u32, _ z: u32, _ bx: u32, _ by: u32, _ bz: u32) {
+        self.push(Packet(op: Opcode.dispatch.raw_value(), repeats: 1, first: nil, second: nil, offset: 0, length: 0,
+            values: [x, y, z, bx, by, bz, 0, 0]))
+    }
+
+    // A ray tracing launch (Opcode.trace_rays): its RumiLaunch bytes.
+    public mutating func trace_rays(_ launch: *mut Void, _ stack: u32 = 0) {
+        self.push(Packet(op: Opcode.trace_rays.raw_value(), repeats: 1, first: launch, second: nil, offset: 0, length: 0, values: [stack, 0, 0, 0, 0, 0, 0, 0]))
+    }
+
+    // Acceleration structure work (Opcode.build_acceleration and the others).
+    // `joined`: the build need not wait for the one before it.
+    public mutating func build_acceleration(_ build: *mut Void, joined: Bool = false) {
+        self.push(Packet(op: Opcode.build_acceleration.raw_value(), repeats: 1, first: build, second: nil, offset: 0, length: 0,
+            values: [if joined { 1 } else { 0 }, 0, 0, 0, 0, 0, 0, 0]))
+    }
+    public mutating func copy_acceleration(_ destination: *mut Void, _ source: *mut Void, _ mode: u32, _ address: u64 = 0) {
+        self.push(Packet(op: Opcode.copy_acceleration.raw_value(), repeats: 1, first: destination, second: source, offset: 0, length: 0,
+            values: [mode, u32(truncating: address), u32(truncating: address >> 32), 0, 0, 0, 0, 0]))
+    }
+    public mutating func acceleration_size(_ structure: *mut Void, _ pool: *mut Void, _ query: u32, _ kind: u32) {
+        self.push(Packet(op: Opcode.acceleration_size.raw_value(), repeats: 1, first: structure, second: pool, offset: 0, length: 0,
+            values: [query, kind, 0, 0, 0, 0, 0, 0]))
+    }
+
+    // acceleration_size's into the 64-bit word at byte `offset` of `buffer`.
+    public unsafe mutating func acceleration_size_to(_ structure: *mut Void, _ pool: *mut Void, _ query: u32, _ kind: u32, _ buffer: *mut Void, _ offset: u64) {
+        self.push(Packet(op: Opcode.acceleration_size.raw_value(), repeats: 1, first: structure, second: pool, offset: offset,
+            length: u64(raw.address(raw.as_const(raw.from_void<u8>(buffer)))), values: [query, kind, 0, 0, 0, 0, 0, 0]))
+    }
+
+    // An indirect draw or dispatch (Opcode.draw_indirect and the rest): `count` commands
+    // `stride` bytes apart from byte `offset` of `buffer`.
+    public mutating func indirect(_ op: Opcode, _ buffer: *mut Void, _ offset: u64, _ count: u32, _ stride: u32) {
+        self.push(Packet(op: op.raw_value(), repeats: 1, first: buffer, second: nil, offset: offset, length: 0,
+            values: [count, stride, 0, 0, 0, 0, 0, 0]))
+    }
+
+    // A transform feedback packet (Opcode.transform_feedback): `kind`, its slot, and its buffer, offset and length.
+    public mutating func transform_feedback(_ kind: u32, _ slot: u32, _ buffer: *mut Void, _ offset: u64, _ length: u64) {
+        self.push(Packet(op: Opcode.transform_feedback.raw_value(), repeats: 1, first: buffer, second: nil, offset: offset, length: length,
+            values: [kind, slot, 0, 0, 0, 0, 0, 0]))
+    }
+
+    // Indirect draws whose count buffer `counts` holds at `count_offset` (draw_indirect_count).
+    public mutating func indirect_count(_ buffer: *mut Void, _ offset: u64, _ counts: *mut Void, _ count_offset: u64, _ most: u32,
+        _ stride: u32, _ kind: u32) {
+        self.push(Packet(op: Opcode.draw_indirect_count.raw_value(), repeats: 1, first: buffer, second: counts, offset: offset,
+            length: count_offset, values: [most, stride, kind, 0, 0, 0, 0, 0]))
+    }
+
+    // A draw from a transform feedback counter (draw_indirect_count's counted_byte_count): `instances` instances
+    // from `first_instance`, its vertex count (the 32-bit value `counter` holds at `counter_offset` less `bias`) over
+    // `stride`.
+    public mutating func draw_from_counter(_ counter: *mut Void, _ counter_offset: u64, _ instances: u32, _ first_instance: u32, _ bias: u32,
+        _ stride: u32) {
+        self.push(Packet(op: Opcode.draw_indirect_count.raw_value(), repeats: 1, first: nil, second: counter, offset: 0,
+            length: counter_offset, values: [1, stride, counted_byte_count, instances, first_instance, bias, 0, 0]))
+    }
+
+    // A non-indexed draw: vertex count, instance count, first vertex and first instance.
+    public mutating func draw_vertices(_ vertices: u32, _ instances: u32, _ first_vertex: u32, _ first_instance: u32) {
+        self.append_draw_words(.draw, vertices, instances, first_vertex, first_instance, 0)
+    }
+
+    // The draw index the next draws read (set_draw_index).
+    public mutating func set_draw_index(_ index: u32) {
+        self.push(Packet(op: Opcode.set_draw_index.raw_value(), repeats: 1, first: nil, second: nil, offset: 0, length: 0,
+            values: [index, 0, 0, 0, 0, 0, 0, 0]))
+    }
+
+    // A mesh shading pipeline's draw of x by y by z workgroups (draw_mesh_tasks).
+    public mutating func draw_mesh_tasks(_ x: u32, _ y: u32, _ z: u32) {
+        self.append_draw_words(.draw_mesh_tasks, x, y, z, 0, 0)
+    }
+
+    public mutating func draw_indexed(_ draw: Draw) {
+        self.append_draw_words(.draw_indexed, draw.indices, draw.instances, draw.first_index,
+            u32(truncating: draw.base_vertex), draw.first_instance)
+    }
+}

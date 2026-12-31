@@ -1,0 +1,169 @@
+import conversion.sharing
+import conversion.target
+import core
+import io
+import raw
+import recording
+import sync
+
+// A D3D9 device's submissions: D3D11's immediate queue (src/d3d11/queue.yugo) without command lists.
+// Every packet's resources are held in the next submission's owners, each once a serial (its handle's
+// last_use), and released when that submission retires.
+
+let device_removed: i32 = i32(truncating: u32(0x88760870))
+// D3DERR_DEVICELOST and D3DERR_DEVICENOTRESET: a refused Reset's state (DeviceState's not_reset).
+let device_lost: i32 = i32(truncating: u32(0x88760868))
+let device_not_reset: i32 = i32(truncating: u32(0x88760869))
+let pending_work: i32 = i32(truncating: u32(0x8876021c))
+let submission_failed: i32 = i32(truncating: u32(0x80004005))
+let queue_allocation_failed: i32 = i32(truncating: u32(0x8007000e))
+
+struct Flight {
+    var job: *mut target.Submission
+    var serial: u64
+    var owners: core.Buffer<target.ResourceHandle>
+
+    deinit { unsafe { target.drop_box(self.job) } }
+}
+
+public struct Queue {
+    var owners: core.Buffer<target.ResourceHandle>
+    // A retired flight's emptied owner list, so steady frames do not regrow one.
+    var spare: core.Buffer<target.ResourceHandle>
+    var flights: core.Deque<Flight>
+    // The serial the next submission takes, and the last retired.
+    public var serial: u64 = 1
+    var retired: u64 = 0
+    public var lost: Bool = false
+    var sealed: Bool = false
+    // Recorded work no resource marks (none yet), which still makes the stream worth submitting.
+    public var pending: Bool = false
+    // The shared resources this device made or opened (sharing.yugo), whose order its submissions keep.
+    var shares: core.Buffer<u64>
+    var trace: *mut SyncTrace
+
+    public func retired_serial() -> u64 { return self.retired }
+    func idle() -> Bool { return self.owners.count() == 0 && !self.pending }
+
+    // Holds `resource` until the next submission retires: inline when it already does (most calls a draw makes),
+    // appended to the owners otherwise.
+    @inline(.always)
+    public unsafe mutating func keep(_ resource: *mut target.ResourceHandle) -> Bool {
+        if resource.pointee.last_use == self.serial { return true }
+        return self.keep_new(resource)
+    }
+
+    @inline(.never)
+    unsafe mutating func keep_new(_ resource: *mut target.ResourceHandle) -> Bool {
+        if case .err(_) = self.owners.try_append(resource.pointee) { return false }
+        resource.pointee.last_use = self.serial
+        return true
+    }
+
+    // Retires submissions through `through`, waiting for them when `wait`; pending_work when one
+    // has not finished and `wait` is false.
+    public unsafe mutating func retire(_ through: u64, _ wait: Bool) -> i32 {
+        while self.retired < through {
+            guard let flight = self.flights.front_mut() else { break }
+            let start = if self.trace != nil && wait { sync.monotonic_nanoseconds() } else { 0 }
+            let status = flight.pointee.job.pointee.poll(wait)
+            if self.trace != nil {
+                if wait {
+                    self.trace.pointee.counts.waits += 1
+                    self.trace.pointee.counts.wait_ns += sync.monotonic_nanoseconds() - start
+                } else { self.trace.pointee.counts.polls += 1 }
+            }
+            if status == 0 { return pending_work }
+            if status == 2 { self.lost = true }
+            self.retired = flight.pointee.serial
+            flight.pointee.owners.truncate(count: 0)
+            if flight.pointee.owners.capacity() > self.spare.capacity() { core.swap(&flight.pointee.owners, &self.spare) }
+            let _ = self.flights.pop_front()
+        }
+        return if self.lost { device_removed } else { 0 }
+    }
+
+    // A shared resource this device made or opened (sharing.yugo).
+    mutating func add_share(_ token: u64) -> Bool {
+        for k in 0..<self.shares.count() { if self.shares.span()[k] == token { return true } }
+        return if case .ok(_) = self.shares.try_append(token) { true } else { false }
+    }
+
+    // Submits a batch of a device holding shared resources, as D3D11's queue does (src/d3d11/queue.yugo): it waits
+    // for the last other device's submission that used each (libtezhip_dxgi's registry) and signals its serial on
+    // its own timeline, which the registry records. Tokens no longer live are dropped. Kept out of flush's path.
+    @inline(.never)
+    unsafe mutating func submit_shared(_ device: *target.Device, _ batch: *recording.Batch) -> *mut target.Submission {
+        var events = core.buffer<*mut Void>(capacity: self.shares.count())
+        var values = core.buffer<u64>(capacity: self.shares.count())
+        var k = 0
+        while k < self.shares.count() {
+            var waited: *mut Void = nil
+            var value: u64 = 0
+            if sharing.dxgi_share_order(self.shares.span()[k], device.pointee.timeline_retained(), self.serial, &waited, &value) == 0 {
+                let last = self.shares.count() - 1
+                if k != last { let moved = self.shares.span()[last]; self.shares.mutable_span()[k] = moved }
+                let _ = self.shares.pop()
+                continue
+            }
+            if waited != nil { events.append(waited); values.append(value) }
+            k += 1
+        }
+        let count = events.count()
+        let job = if count == 0 { device.pointee.submit_signaled(batch, self.serial) }
+            else { device.pointee.submit_after(batch, self.serial, raw.as_const(&events.mutable_span()[0]), raw.as_const(&values.mutable_span()[0]),
+                u32(count)) }
+        for e in events.span() { target.release_shared(e) }
+        return job
+    }
+
+    // Submits the stream's packets as one native submission, then begins the stream again.
+    public unsafe mutating func flush(_ device: *target.Device, _ stream: *mut recording.Stream) -> i32 {
+        if self.lost { return device_removed }
+        if self.idle() { return 0 }
+        if !self.sealed && stream.pointee.end() != 0 { return queue_allocation_failed }
+        self.sealed = true
+        if !stream.pointee.ready() { return submission_failed }
+        let packets = stream.pointee.packets()
+        guard let empty = core.try_buffer<target.ResourceHandle>(capacity: 0, allocator: core.system_allocator()) else {
+            return queue_allocation_failed
+        }
+        if case .err(_) = self.flights.try_push_back(Flight(job: nil, serial: self.serial, owners: consume empty)) {
+            return queue_allocation_failed
+        }
+        if recording.tracing(recording.trace_packets) {
+            if packets.count != 0 { recording.report_packets(packets) }
+            io.eprint_line("tezhip_owners retained=\(self.owners.count())")
+        }
+        let start: *recording.Packet = if packets.count == 0 { nil } else { &packets[0] }
+        let span = recording.PacketSpan(start: start, count: packets.count)
+        let batch = recording.Batch(spans: &span, count: 1)
+        let begin = if self.trace != nil { thread_stamp() } else { ThreadStamp() }
+        let job = if self.shares.count() != 0 { self.submit_shared(device, &batch) } else { device.pointee.submit(&batch) }
+        if self.trace != nil { self.trace.pointee.submitted(begin, self.serial, packets.count, job != nil) }
+        if job == nil {
+            let _ = self.flights.pop_back()
+            return submission_failed
+        }
+        if let flight = self.flights.back_mut() {
+            flight.pointee.job = job
+            core.swap(&flight.pointee.owners, &self.owners)
+            core.swap(&self.owners, &self.spare)
+        }
+        self.serial += 1
+        self.pending = false
+        let _ = stream.pointee.begin()
+        self.sealed = false
+        let status = self.retire(u64.max_value, false)
+        return if status == pending_work { 0 } else { status }
+    }
+}
+
+public unsafe func create_queue() -> *mut Queue {
+    let allocator = core.system_allocator()
+    guard let owners = core.try_buffer<target.ResourceHandle>(capacity: 0, allocator: allocator),
+        let spare = core.try_buffer<target.ResourceHandle>(capacity: 0, allocator: allocator),
+        let flights = core.try_deque<Flight>(capacity: 0, allocator: allocator),
+        let shares = core.try_buffer<u64>(capacity: 0, allocator: allocator) else { return nil }
+    return target.box(Queue(owners: consume owners, spare: consume spare, flights: consume flights, shares: consume shares, trace: nil))
+}

@@ -1,0 +1,211 @@
+import core
+import dxil
+import rumi.dxbc
+import rumi.dxil as dxil_front
+import rumi.kir
+import rumi.msl
+
+// Direct3D 12's geometry, hull and domain stages on Metal: a pipeline's vertex,
+// hull, domain and geometry stages as one module, as D3D11's side draws make them
+// (msl.kir_to_msl_mesh, kir_to_msl_tess, kir_to_msl_tess_mesh, kir_to_msl_tess_points,
+// kir_to_msl_adjacency), each stage laid out for the root signature as d3d12_layout_stage lays
+// stages out, so every stage reads the heaps and the root block (KirMsl.heap). The vertex stage
+// pulls the attributes `fetch` names. Only the stage feeding the rasterizer makes its position
+// Vulkan's: the geometry stage, else the domain stage, else the vertex stage.
+//
+// `adjacency` (1 lines, 2 triangles, 0 none) draws a vertex stage alone for adjacency topologies;
+// `control_points` is a patch list's (tessellation only; 0 for the hull stage's declared count, as
+// a pipeline is made before its draws give one). Reports the stage as spirv_mesh_stage
+// and spirv_tess_stage do (spirv_mesh, spirv_tessellation or spirv_tess_mesh, with their
+// local_size), its resources the heaps' bindings the stages read and its push bytes the root
+// block's words the stages read.
+// With `grow`: a vertex stage alone drawing plain triangles (`adjacency` 5) grown for conservative
+// rasterization or a forced sample count (msl.kir_msl_grow_mesh): bits 0-7 the push block's word plus 1 where the
+// viewport lies (past the root block), bits 32-63 the pixel stage's flat input locations.
+public func d3d12_side_stage(_ vertex: ReadSpan<u8>, _ hull: ReadSpan<u8>, _ domain: ReadSpan<u8>, _ geometry: ReadSpan<u8>,
+    _ adjacency: u32, _ control_points: u32, _ root: ReadSpan<u8>, _ statics: ReadSpan<u32>, _ fetch: [SpirvFetch; 16],
+    _ allocator: borrowing Allocator, grow: u64 = 0) -> Result<SpirvStage, kir.ShaderError> {
+    let tessellated = hull.count != 0
+    let geometric = geometry.count != 0
+    let grown = grow & 0xff != 0
+    let declared = if tessellated && control_points == 0 { d3d12_hull_points(hull) } else { control_points }
+    if grown && (tessellated || geometric || adjacency != 5 || grow & 0xff > 61) { return .err(kir.ShaderError(kind: .malformed, detail: .entry_point, word: 0, id: 0)) }
+    if tessellated != (domain.count != 0) || (!tessellated && !geometric && adjacency == 0) || (adjacency > 2 && !grown) ||
+        (tessellated && (declared < 1 || declared > 32)) {
+        return .err(kir.ShaderError(kind: .malformed, detail: .entry_point, word: 0, id: 0))
+    }
+    let part = d3d12_root_part(root)?
+    let signature_root = d3d12_root(part, allocator)?
+    var signature = dxbc.dxbc_empty_signature()
+    guard let resource_storage = core.try_buffer<SpirvResource>(capacity: 8, allocator: allocator),
+        let input_storage = core.try_buffer<SpirvInput>(capacity: 8, allocator: allocator),
+        let entry_storage = core.try_buffer<u8>(capacity: 8, allocator: allocator)
+    else { return .err(kir.spv_error(.out_of_memory, .allocation)) }
+    var resources = consume resource_storage
+    var inputs = consume input_storage
+    var entry = consume entry_storage
+    // D3D12_SHADER_VISIBILITY: VERTEX 1, HULL 2, DOMAIN 3, GEOMETRY 4.
+    let (vs, vertex_words) = d3d12_layout_ir(vertex, 1, true, signature_root, statics, 1, tessellated || geometric, &signature, allocator)?
+    var reads = vertex_words
+    var push = d3d12_collect(vs, 1, vertex_words, &resources, &inputs)?
+    d3d12_entry_name(vs, &entry)
+    var pulled: [msl.KirMslFetch; 16] = [msl.KirMslFetch(binding: 0, offset: 0, format: 0, stride: 0, step: 0); 16]
+    for k in 0..<16 {
+        let f = fetch[k]
+        pulled[k] = msl.KirMslFetch(binding: f.binding, offset: f.offset, format: f.format, stride: f.stride, step: f.step)
+    }
+    var unused = core.buffer<SpirvInput>(capacity: 0)
+    if tessellated {
+        let (tcs, control_words) = d3d12_layout_ir(hull, spirv_tess_control, true, signature_root, statics, 2, true, &signature, allocator)?
+        let (tes, evaluation_words) = d3d12_layout_ir(domain, spirv_tess_evaluation, true, signature_root, statics, 3, geometric, &signature,
+            allocator)?
+        reads |= control_words | evaluation_words
+        push = core.max(push, d3d12_collect(tcs, spirv_tess_control, control_words, &resources, &unused)?)
+        push = core.max(push, d3d12_collect(tes, spirv_tess_evaluation, evaluation_words, &resources, &unused)?)
+        if geometric {
+            let (gs, geometry_words) = d3d12_layout_ir(geometry, spirv_geometry, true, signature_root, statics, 4, false, &signature, allocator)?
+            reads |= geometry_words
+            push = core.max(push, d3d12_collect(gs, spirv_geometry, geometry_words, &resources, &unused)?)
+            let (code, shape, group) = msl.kir_to_msl_tess_mesh(vs, tcs, tes, gs, Int(declared), 0, 0, 0, true, pulled, allocator,
+                robust_images: true, nulls: true, heap: true)?
+            let mesh = shape[0] | (u32(group) << 8) | (u32(core.max(gs.entry.invocations, 1)) << 16) |
+                (u32(msl.kir_msl_input_vertex_count(gs)) << 24) | ((gs.entry.geometry_output - 27) << 28)
+            return .ok(SpirvStage(code: consume code, resources: consume resources, inputs: consume inputs, entry: consume entry,
+                stage: spirv_tess_mesh, push_bytes: u32(push), direct_sets: 0, dynamic_bindings: reads, dynamic_starts: 0,
+                local_size: [mesh, shape[1], shape[2]], varyings: spirv_varyings(gs, spirv_geometry), outputs: 0))
+        }
+        // Isolines and points, which Metal's tessellator does not draw: Tezhip's tessellator and a
+        // pass-through mesh function, as spirv_tess_stage's.
+        if msl.kir_msl_tess_draws_by_mesh(tcs, tes) {
+            let (code, shape) = msl.kir_to_msl_tess_points(vs, tcs, tes, Int(declared), 0, 0, 0, true, pulled, allocator,
+                robust_images: true, nulls: true, heap: true)?
+            let points = shape[3] != 0
+            let mesh = shape[0] | (u32(msl.kir_msl_passthrough_group(tes, if points { 1 } else { 2 })) << 8) | (u32(1) << 16) |
+                ((if points { u32(1) } else { 2 }) << 24) | ((if points { u32(0) } else { 1 }) << 28)
+            return .ok(SpirvStage(code: consume code, resources: consume resources, inputs: consume inputs, entry: consume entry,
+                stage: spirv_tess_mesh, push_bytes: u32(push), direct_sets: 0, dynamic_bindings: reads, dynamic_starts: 0,
+                local_size: [mesh, shape[1], shape[2]], varyings: spirv_varyings(tes, spirv_tess_evaluation), outputs: 0))
+        }
+        let (code, shape) = msl.kir_to_msl_tess(vs, tcs, tes, Int(declared), 0, 0, 0, true, pulled, allocator,
+            robust_images: true, nulls: true, heap: true)?
+        return .ok(SpirvStage(code: consume code, resources: consume resources, inputs: consume inputs, entry: consume entry,
+            stage: spirv_tessellation, push_bytes: u32(push), direct_sets: 0, dynamic_bindings: reads, dynamic_starts: 0,
+            local_size: [shape[0], shape[1], shape[2]], varyings: spirv_varyings(tes, spirv_tess_evaluation), outputs: 0))
+    }
+    if geometric {
+        let (gs, geometry_words) = d3d12_layout_ir(geometry, spirv_geometry, true, signature_root, statics, 4, false, &signature, allocator)?
+        reads |= geometry_words
+        push = core.max(push, d3d12_collect(gs, spirv_geometry, geometry_words, &resources, &unused)?)
+        let (code, group) = msl.kir_to_msl_mesh(vs, gs, 0, 0, 0, true, pulled, allocator, robust_images: true, nulls: true, heap: true)?
+        // The input primitive's vertices, and the output's kind in bits 8-15 (0 points, 1 lines, 2 triangles).
+        let local_size: [u32; 3] = [u32(group), u32(core.max(gs.entry.invocations, 1)),
+            u32(msl.kir_msl_input_vertex_count(gs)) | ((gs.entry.geometry_output - 27) << 8)]
+        return .ok(SpirvStage(code: consume code, resources: consume resources, inputs: consume inputs, entry: consume entry,
+            stage: spirv_mesh, push_bytes: u32(push), direct_sets: 0, dynamic_bindings: reads, dynamic_starts: 0, local_size: local_size,
+            varyings: spirv_varyings(gs, spirv_geometry), outputs: 0))
+    }
+    let word = Int(grow & 0xff) - 1
+    let code = msl.kir_to_msl_adjacency(vs, Int(adjacency), 0, 0, 0, true, pulled, allocator, robust_images: true, nulls: true, heap: true,
+        grow_word: word, grow_flat: u32(truncating: grow >> 32))?
+    // Grown plain triangles: three vertices a primitive (spirv_adjacency_stage's adjacency 5); their push block reaches
+    // the viewport's words.
+    let local_size: [u32; 3] = if grown { [u32(msl.kir_msl_passthrough_group(vs, 3)), 1, 3 | (u32(2) << 8)] }
+        else { [u32(msl.kir_msl_passthrough_group(vs, if adjacency == 1 { 2 } else { 3 })), 1, (if adjacency == 1 { u32(4) } else { 6 }) | (adjacency << 8)] }
+    let pushed = if grown { core.max(Int(push), 4 * (word + 4)) } else { Int(push) }
+    return .ok(SpirvStage(code: consume code, resources: consume resources, inputs: consume inputs, entry: consume entry,
+        stage: spirv_mesh, push_bytes: u32(pushed), direct_sets: 0, dynamic_bindings: reads, dynamic_starts: 0, local_size: local_size,
+        varyings: spirv_varyings(vs, 1), outputs: 0))
+}
+
+// A D3D12 pipeline's stream output capture kernel for Metal: its vertex stage, with hull and domain stages (patches
+// of `control_points`, 0 for the hull stage's declared count) and a geometry stage where it has them, the last of them
+// declaring `stream_output` (its capture outputs, kir_from_dxbc's), each laid out for the root signature `root` over the
+// heaps as d3d12_side_stage's are, the vertex stage pulling the attributes `fetch` names. Reports stage spirv_capture,
+// its shape as spirv_capture_stage's and spirv_tess_capture_stage's (the capture emitters' heap forms).
+public func d3d12_capture_stage(_ vertex: ReadSpan<u8>, _ hull: ReadSpan<u8>, _ domain: ReadSpan<u8>, _ geometry: ReadSpan<u8>,
+    _ stream_output: dxbc.DxbcStreamOutput, _ control_points: u32, _ root: ReadSpan<u8>, _ statics: ReadSpan<u32>, _ fetch: [SpirvFetch; 16],
+    _ allocator: borrowing Allocator) -> Result<SpirvStage, kir.ShaderError> {
+    let tessellated = hull.count != 0
+    let geometric = geometry.count != 0
+    let declared = if tessellated && control_points == 0 { d3d12_hull_points(hull) } else { control_points }
+    if tessellated != (domain.count != 0) || (tessellated && (declared < 1 || declared > 32)) || stream_output.count <= 0 ||
+        stream_output.count > 64 {
+        return .err(kir.ShaderError(kind: .malformed, detail: .entry_point, word: 0, id: 0))
+    }
+    let part = d3d12_root_part(root)?
+    let signature_root = d3d12_root(part, allocator)?
+    var signature = dxbc.dxbc_empty_signature()
+    guard let resource_storage = core.try_buffer<SpirvResource>(capacity: 8, allocator: allocator),
+        let input_storage = core.try_buffer<SpirvInput>(capacity: 8, allocator: allocator),
+        let entry_storage = core.try_buffer<u8>(capacity: 8, allocator: allocator)
+    else { return .err(kir.spv_error(.out_of_memory, .allocation)) }
+    var resources = consume resource_storage
+    var inputs = consume input_storage
+    var entry = consume entry_storage
+    let vertex_declares: dxbc.DxbcStreamOutput? = if tessellated || geometric { .none } else { .some(stream_output) }
+    let (vs, vertex_words) = d3d12_layout_ir(vertex, 1, true, signature_root, statics, 1, tessellated || geometric, &signature, allocator,
+        stream_output: vertex_declares)?
+    var push = d3d12_collect(vs, 1, vertex_words, &resources, &inputs)?
+    d3d12_entry_name(vs, &entry)
+    var pulled: [msl.KirMslFetch; 16] = [msl.KirMslFetch(binding: 0, offset: 0, format: 0, stride: 0, step: 0); 16]
+    for k in 0..<16 {
+        let f = fetch[k]
+        pulled[k] = msl.KirMslFetch(binding: f.binding, offset: f.offset, format: f.format, stride: f.stride, step: f.step)
+    }
+    var unused = core.buffer<SpirvInput>(capacity: 0)
+    if tessellated {
+        let (tcs, control_words) = d3d12_layout_ir(hull, spirv_tess_control, true, signature_root, statics, 2, true, &signature, allocator)?
+        let domain_declares: dxbc.DxbcStreamOutput? = if geometric { .none } else { .some(stream_output) }
+        let (tes, evaluation_words) = d3d12_layout_ir(domain, spirv_tess_evaluation, true, signature_root, statics, 3, geometric, &signature,
+            allocator, stream_output: domain_declares)?
+        push = core.max(push, d3d12_collect(tcs, spirv_tess_control, control_words, &resources, &unused)?)
+        push = core.max(push, d3d12_collect(tes, spirv_tess_evaluation, evaluation_words, &resources, &unused)?)
+        if geometric {
+            let (gs, geometry_words) = d3d12_layout_ir(geometry, spirv_geometry, true, signature_root, statics, 4, false, &signature, allocator,
+                stream_output: .some(stream_output))?
+            push = core.max(push, d3d12_collect(gs, spirv_geometry, geometry_words, &resources, &unused)?)
+            let (code, shape, streams) = msl.kir_to_msl_tess_geometry_capture(vs, tcs, tes, gs, Int(declared), 0, 0, 0, true, pulled, allocator,
+                robust_images: true, nulls: true, heap: true)?
+            let corners: u32 = if gs.entry.geometry_output == 27 { 1 } else if gs.entry.geometry_output == 28 { 2 } else { 3 }
+            let local_size: [u32; 3] = [shape.strides[0] | (shape.strides[1] << 16), shape.strides[2] | (shape.strides[3] << 16),
+                shape.buffers | 0x900 | (corners << 9) | (u32(streams - 1) << 12) | (shape.streams << 16)]
+            return .ok(SpirvStage(code: consume code, resources: consume resources, inputs: consume inputs, entry: consume entry,
+                stage: spirv_capture, push_bytes: u32(push), direct_sets: 0, dynamic_bindings: 0, dynamic_starts: 0, local_size: local_size,
+                varyings: 0, outputs: 0))
+        }
+        let (code, shape, corners) = msl.kir_to_msl_tess_capture(vs, tcs, tes, Int(declared), 0, 0, 0, true, pulled, allocator,
+            robust_images: true, nulls: true, heap: true)?
+        let local_size: [u32; 3] = [shape.strides[0] | (shape.strides[1] << 16), shape.strides[2] | (shape.strides[3] << 16),
+            shape.buffers | 0x800 | (u32(corners) << 9)]
+        return .ok(SpirvStage(code: consume code, resources: consume resources, inputs: consume inputs, entry: consume entry,
+            stage: spirv_capture, push_bytes: u32(push), direct_sets: 0, dynamic_bindings: 0, dynamic_starts: 0, local_size: local_size,
+            varyings: 0, outputs: 0))
+    }
+    if geometric {
+        let (gs, geometry_words) = d3d12_layout_ir(geometry, spirv_geometry, true, signature_root, statics, 4, false, &signature, allocator,
+            stream_output: .some(stream_output))?
+        push = core.max(push, d3d12_collect(gs, spirv_geometry, geometry_words, &resources, &unused)?)
+        let (code, shape, streams) = msl.kir_to_msl_geometry_capture(vs, gs, 0, 0, 0, true, pulled, allocator, robust_images: true, nulls: true,
+            heap: true)?
+        let corners: u32 = if gs.entry.geometry_output == 27 { 1 } else if gs.entry.geometry_output == 28 { 2 } else { 3 }
+        let local_size: [u32; 3] = [shape.strides[0] | (shape.strides[1] << 16), shape.strides[2] | (shape.strides[3] << 16),
+            shape.buffers | 0x100 | (corners << 9) | (u32(streams - 1) << 12) | (shape.streams << 16)]
+        return .ok(SpirvStage(code: consume code, resources: consume resources, inputs: consume inputs, entry: consume entry,
+            stage: spirv_capture, push_bytes: u32(push), direct_sets: 0, dynamic_bindings: 0, dynamic_starts: 0, local_size: local_size,
+            varyings: 0, outputs: 0))
+    }
+    let (code, shape) = msl.kir_to_msl_capture(vs, 0, 0, 0, true, pulled, allocator, robust_images: true, nulls: true, heap: true)?
+    let local_size: [u32; 3] = [shape.strides[0] | (shape.strides[1] << 16), shape.strides[2] | (shape.strides[3] << 16), shape.buffers]
+    return .ok(SpirvStage(code: consume code, resources: consume resources, inputs: consume inputs, entry: consume entry,
+        stage: spirv_capture, push_bytes: u32(push), direct_sets: 0, dynamic_bindings: 0, dynamic_starts: 0, local_size: local_size,
+        varyings: 0, outputs: 0))
+}
+
+// A DXBC hull program's input control points (its dcl_input_control_point_count); 0 when it
+// declares none, or is no DXBC program.
+public func d3d12_hull_points(_ bytes: ReadSpan<u8>) -> u32 {
+    if case .ok(_) = dxil.find_part(bytes, 0x4c49_5844) { return dxil_front.dx_hull_input_points(bytes) }   // DXIL: HSState's
+    guard case .ok(let container) = dxbc.dxbc_parse(bytes), case .ok(let program) = dxbc.dxbc_decode(bytes, container) else { return 0 }
+    for i in program.instructions.span() { if i.opcode == dxbc.dxbc_op_dcl_input_control_points { return i.controls & 0x3f } }
+    return 0
+}

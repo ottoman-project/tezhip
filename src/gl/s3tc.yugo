@@ -1,0 +1,159 @@
+import core
+import raw
+
+// GL_EXT_texture_compression_s3tc and its sRGB twins (GL_EXT_texture_sRGB): BC1 to BC3 blocks (VkFormat 131 to 138), which both
+// targets sample. Every desktop driver has them, though no version of GL took them. Uncompressed data is compressed here, on the CPU,
+// as RGTC's is (rgtc.yugo): each block's colors along the line through their mean that they spread most along, between its two ends.
+
+func is_s3tc(_ ifmt: GLenum) -> Bool {
+    return (ifmt >= GL_COMPRESSED_RGB_S3TC_DXT1_EXT && ifmt <= GL_COMPRESSED_RGBA_S3TC_DXT5_EXT) ||
+        (ifmt >= GL_COMPRESSED_SRGB_S3TC_DXT1_EXT && ifmt <= GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT)
+}
+
+// Which of the four: 0 DXT1 without alpha, 1 DXT1 with, 2 DXT3, 3 DXT5.
+func s3tc_kind(_ ifmt: GLenum) -> u32 {
+    return if ifmt >= GL_COMPRESSED_SRGB_S3TC_DXT1_EXT { ifmt - GL_COMPRESSED_SRGB_S3TC_DXT1_EXT } else { ifmt - GL_COMPRESSED_RGB_S3TC_DXT1_EXT }
+}
+
+func s3tc_block_bytes(_ ifmt: GLenum) -> Int { return if s3tc_kind(ifmt) < 2 { 8 } else { 16 } }
+
+// `height` rows of `width` client pixels (rows `stride` bytes apart) as S3TC blocks at `to` (rows of blocks `pitch` apart).
+unsafe func compress_s3tc(_ to: *mut u8, _ pitch: Int, _ from: *u8, _ stride: Int, _ width: u32, _ height: u32, _ ifmt: GLenum, _ format: GLenum,
+    _ type_: GLenum) {
+    let kind = s3tc_kind(ifmt)
+    let each = s3tc_block_bytes(ifmt)
+    let source = pixel_bytes(format, type_)
+    var ints: [u32; 4] = [0; 4]
+    for by in 0..<Int((height + 3) / 4) {
+        for bx in 0..<Int((width + 3) / 4) {
+            // The block's texels, a byte a component (edge blocks repeat their last texel).
+            var colors: [f32; 48] = [0; 48]
+            var alphas: [i32; 16] = [255; 16]
+            for k in 0..<16 {
+                let x = core.min(bx * 4 + k % 4, Int(width) - 1)
+                let y = core.min(by * 4 + k / 4, Int(height) - 1)
+                var floats: [f32; 4] = [0, 0, 0, 1]
+                decode_pixel(raw.offset_const(from, by: y * stride + x * source), format, type_, &floats, &ints)
+                floats = color_of(format, floats)
+                for channel in 0..<3 { colors[3 * k + channel] = clamp01(floats[channel]) * 255 }
+                if kind != 0 { alphas[k] = i32(clamp01(floats[3]) * 255 + 0.5) }
+            }
+            let out = raw.offset(to, by: by * pitch + bx * each)
+            if kind == 2 {
+                for k in 0..<8 { raw.offset(out, by: k).pointee = u8(truncating: (alphas[2 * k] * 15 + 127) / 255 | (((alphas[2 * k + 1] * 15 + 127) / 255) << 4)) }
+            } else if kind == 3 { encode_bc4(out, alphas, false) }
+            encode_bc1(raw.offset(out, by: each - 8), &colors, &alphas, kind == 1)
+        }
+    }
+}
+
+func packed_565(_ r: f32, _ g: f32, _ b: f32) -> u32 {
+    let x = u32(core.min(core.max(r, 0), 255) * 31 / 255 + 0.5)
+    let y = u32(core.min(core.max(g, 0), 255) * 63 / 255 + 0.5)
+    let z = u32(core.min(core.max(b, 0), 255) * 31 / 255 + 0.5)
+    return (x << 11) | (y << 5) | z
+}
+
+// The four colors of a BC1 block's endpoints, components of bytes (a three-color block's last is transparent black).
+func bc1_palette(_ c0: u32, _ c1: u32, _ four_colors: Bool) -> [i32; 12] {
+    var p: [i32; 12] = [0; 12]
+    for k in 0..<2 {
+        let c = if k == 0 { c0 } else { c1 }
+        let r = i32(c >> 11); let g = i32((c >> 5) & 63); let b = i32(c & 31)
+        p[3 * k] = (r << 3) | (r >> 2)
+        p[3 * k + 1] = (g << 2) | (g >> 4)
+        p[3 * k + 2] = (b << 3) | (b >> 2)
+    }
+    for j in 0..<3 {
+        p[6 + j] = if four_colors { (2 * p[j] + p[3 + j]) / 3 } else { (p[j] + p[3 + j]) / 2 }
+        p[9 + j] = if four_colors { (p[j] + 2 * p[3 + j]) / 3 } else { 0 }
+    }
+    return p
+}
+
+// A BC1 block of 16 colors. `cut`: texels of less than half alpha are the three-color mode's transparent one.
+unsafe func encode_bc1(_ out: *mut u8, _ colors: *mut [f32; 48], _ alphas: *mut [i32; 16], _ cut: Bool) {
+    var mean: [f32; 3] = [0; 3]
+    var count: f32 = 0
+    for k in 0..<16 {
+        if cut && alphas.pointee[k] < 128 { continue }
+        for j in 0..<3 { mean[j] += colors.pointee[3 * k + j] }
+        count += 1
+    }
+    var c0: u32 = 0
+    var c1: u32 = 0
+    if count > 0 {
+        for j in 0..<3 { mean[j] /= count }
+        // The axis of the greatest spread, by a few rounds of the power method on the colors' covariance.
+        var spread: [f32; 6] = [0; 6]
+        for k in 0..<16 {
+            if cut && alphas.pointee[k] < 128 { continue }
+            let r = colors.pointee[3 * k] - mean[0]; let g = colors.pointee[3 * k + 1] - mean[1]; let b = colors.pointee[3 * k + 2] - mean[2]
+            spread[0] += r * r; spread[1] += r * g; spread[2] += r * b; spread[3] += g * g; spread[4] += g * b; spread[5] += b * b
+        }
+        // (From the component that varies most: what the others do along with it.)
+        var axis: [f32; 3] = [spread[0], spread[1], spread[2]]
+        if spread[3] > spread[0] && spread[3] >= spread[5] { axis = [spread[1], spread[3], spread[4]] }
+        else if spread[5] > spread[0] { axis = [spread[2], spread[4], spread[5]] }
+        if axis[0] == 0 && axis[1] == 0 && axis[2] == 0 { axis = [1, 1, 1] }
+        for _ in 0..<6 {
+            let r = spread[0] * axis[0] + spread[1] * axis[1] + spread[2] * axis[2]
+            let g = spread[1] * axis[0] + spread[3] * axis[1] + spread[4] * axis[2]
+            let b = spread[2] * axis[0] + spread[4] * axis[1] + spread[5] * axis[2]
+            let most = core.max(core.max(if r < 0 { -r } else { r }, if g < 0 { -g } else { g }), if b < 0 { -b } else { b })
+            if most <= 0 { break }
+            axis = [r / most, g / most, b / most]
+        }
+        let square = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]
+        var low: f32 = 0
+        var high: f32 = 0
+        for k in 0..<16 {
+            if cut && alphas.pointee[k] < 128 { continue }
+            let at = ((colors.pointee[3 * k] - mean[0]) * axis[0] + (colors.pointee[3 * k + 1] - mean[1]) * axis[1] + (colors.pointee[3 * k + 2] - mean[2]) * axis[2]) / square
+            low = core.min(low, at)
+            high = core.max(high, at)
+        }
+        c0 = packed_565(mean[0] + high * axis[0], mean[1] + high * axis[1], mean[2] + high * axis[2])
+        c1 = packed_565(mean[0] + low * axis[0], mean[1] + low * axis[1], mean[2] + low * axis[2])
+    }
+    let holed = cut && count < 16
+    // Endpoint 0 above endpoint 1 is the four-color mode, else the three-color one.
+    if holed == (c0 > c1) { let c = c0; c0 = c1; c1 = c }
+    let palette = bc1_palette(c0, c1, c0 > c1)
+    var bits: u32 = 0
+    for k in 0..<16 {
+        var best: u32 = 3
+        if !(cut && alphas.pointee[k] < 128) {
+            var distance: f32 = 1e30
+            // (Equal endpoints: all alike but the three-color mode's last.)
+            for p in 0..<(if c0 > c1 { 4 } else { 3 }) {
+                var d: f32 = 0
+                for j in 0..<3 { let x = colors.pointee[3 * k + j] - f32(palette[3 * p + j]); d += x * x }
+                if d < distance { distance = d; best = u32(p) }
+            }
+        }
+        bits |= best << u32(2 * k)
+    }
+    let ends = c0 | (c1 << 16)
+    for k in 0..<4 {
+        raw.offset(out, by: k).pointee = u8(truncating: ends >> u32(8 * k))
+        raw.offset(out, by: 4 + k).pointee = u8(truncating: bits >> u32(8 * k))
+    }
+}
+
+// Texel (x, y) of the block at `at` of format `ifmt`, normalized (an sRGB format's as they are encoded).
+func s3tc_texel(_ blocks: ReadSpan<u8>, _ at: Int, _ x: Int, _ y: Int, _ ifmt: GLenum) -> [f32; 4] {
+    let kind = s3tc_kind(ifmt)
+    let color = at + s3tc_block_bytes(ifmt) - 8
+    let c0 = u32(blocks[color]) | (u32(blocks[color + 1]) << 8)
+    let c1 = u32(blocks[color + 2]) | (u32(blocks[color + 3]) << 8)
+    let place = 4 * y + x
+    let index = Int((blocks[color + 4 + y] >> u8(2 * x)) & 3)
+    let four_colors = kind >= 2 || c0 > c1
+    let palette = bc1_palette(c0, c1, four_colors)
+    var alpha: f32 = 1
+    if kind == 1 && !four_colors && index == 3 { alpha = 0 }
+    if kind == 2 { alpha = f32((blocks[at + place / 2] >> u8(4 * (place % 2))) & 15) / 15 }
+    if kind == 3 { alpha = bc4_texel(blocks, at, x, y, false) }
+    return [f32(palette[3 * index]) / 255, f32(palette[3 * index + 1]) / 255, f32(palette[3 * index + 2]) / 255, alpha]
+}

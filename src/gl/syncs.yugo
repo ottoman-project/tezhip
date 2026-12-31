@@ -1,0 +1,185 @@
+import conversion.target
+import core
+import raw
+import sync
+
+// Fence syncs (GL ES 3.0 and GL 3.3, 5.2). A fence signals once the commands its context recorded
+// before it complete: it takes the serial of the submission they go in, which the context's next flush gives
+// (flush_context and finish_context stamp the fences waiting on it), so making one submits nothing. It is signaled
+// while its serial has retired on the display's queue. Syncs are the share group's: their handles are their
+// objects' addresses, which the group keeps to tell live ones (`ShareGroup.syncs`).
+
+public struct GlSync {
+    var refs: u32                // the group's (until deleted) and a context's while it waits to be stamped
+    var serial: u64              // the submission its commands go in, once stamped
+    var stamped: Bool
+    var context: *mut Context    // the context whose next flush stamps it (nil once stamped)
+    var label: core.Buffer<u8>   // glObjectPtrLabel's (debug.yugo)
+}
+
+unsafe func release_sync(_ s: *mut GlSync) {
+    s.pointee.refs -= 1
+    if s.pointee.refs == 0 { target.drop_box(s) }
+}
+
+// The live sync `handle` names in `g`, nil for none. Share lock held.
+unsafe func sync_named(_ g: *mut ShareGroup, _ handle: GLsync) -> *mut GlSync {
+    if handle == nil { return nil }
+    if let found = g.pointee.syncs.get(u64(raw.address(raw.as_const(raw.cast<Void, u8>(handle))))) { return found.pointee }
+    return nil
+}
+
+// The fences waiting on `c`'s flush stamped with its last submission (after a flush: the one their commands went in).
+unsafe func stamp_fences(_ c: *mut Context) {
+    if c.pointee.fences.count() == 0 { return }
+    let g = c.pointee.share
+    lock_share(g)
+    for s in c.pointee.fences.span() {
+        s.pointee.serial = c.pointee.recorder.submitted
+        s.pointee.stamped = true
+        s.pointee.context = nil
+        release_sync(s)
+    }
+    c.pointee.fences.clear()
+    unlock_share(g)
+}
+
+// Whether `s`'s commands have completed (a stamped fence whose submission retired). Share lock held.
+unsafe func sync_signaled(_ c: *mut Context, _ s: *mut GlSync) -> Bool {
+    if !s.pointee.stamped { return false }
+    let q = queue_of(c)
+    if q.pointee.retired.load(ordering: .acquiring) >= s.pointee.serial { return true }
+    // Retire what has completed, without waiting.
+    lock_queue(q)
+    retire_locked(q, s.pointee.serial, false)
+    unlock_queue(q)
+    return q.pointee.retired.load(ordering: .acquiring) >= s.pointee.serial
+}
+
+public unsafe func fence_sync(_ c: *mut Context, _ condition: GLenum, _ flags: GLbitfield) -> GLsync {
+    if !newer_api(c) { return nil }
+    if condition != GL_SYNC_GPU_COMMANDS_COMPLETE { record_error(c, GL_INVALID_ENUM); return nil }
+    if flags != 0 { record_error(c, GL_INVALID_VALUE); return nil }
+    let s = target.box(GlSync(refs: 1, serial: 0, stamped: false, context: nil, label: core.buffer<u8>(capacity: 0)))
+    if s == nil { record_error(c, GL_OUT_OF_MEMORY); return nil }
+    // A pass recording ends: its commands go before the fence.
+    end_pass(c)
+    let g = c.pointee.share
+    lock_share(g)
+    // Nothing recorded since the last submission: the fence follows it.
+    if c.pointee.recorder.idle() {
+        s.pointee.serial = c.pointee.recorder.submitted
+        s.pointee.stamped = true
+    } else {
+        s.pointee.context = c
+        s.pointee.refs += 1
+        if case .err(_) = c.pointee.fences.try_append(s) { unlock_share(g); target.drop_box(s); record_error(c, GL_OUT_OF_MEMORY); return nil }
+    }
+    if case .err(_) = g.pointee.syncs.try_insert(u64(raw.address(raw.as_const(raw.cast<GlSync, u8>(s)))), s) {
+        if s.pointee.context != nil { _ = c.pointee.fences.pop(); s.pointee.refs -= 1 }
+        unlock_share(g)
+        target.drop_box(s)
+        record_error(c, GL_OUT_OF_MEMORY)
+        return nil
+    }
+    unlock_share(g)
+    return raw.erase(s)
+}
+
+public unsafe func is_sync(_ c: *mut Context, _ handle: GLsync) -> GLboolean {
+    let g = c.pointee.share
+    lock_share(g)
+    let found = sync_named(g, handle) != nil
+    unlock_share(g)
+    return if found { 1 } else { 0 }
+}
+
+public unsafe func delete_sync(_ c: *mut Context, _ handle: GLsync) {
+    if handle == nil { return }
+    let g = c.pointee.share
+    lock_share(g)
+    let s = sync_named(g, handle)
+    if s == nil { unlock_share(g); record_error(c, GL_INVALID_VALUE); return }
+    _ = g.pointee.syncs.remove(u64(raw.address(raw.as_const(raw.cast<GlSync, u8>(s)))))
+    release_sync(s)
+    unlock_share(g)
+}
+
+// glClientWaitSync: waits up to `timeout` nanoseconds for the fence (flushing its context first with
+// GL_SYNC_FLUSH_COMMANDS_BIT when that is this one).
+public unsafe func client_wait_sync(_ c: *mut Context, _ handle: GLsync, _ flags: GLbitfield, _ timeout: GLuint64) -> GLenum {
+    if !newer_api(c) { return GL_WAIT_FAILED }
+    let g = c.pointee.share
+    lock_share(g)
+    let s = sync_named(g, handle)
+    if s == nil { unlock_share(g); record_error(c, GL_INVALID_VALUE); return GL_WAIT_FAILED }
+    if flags & ~GL_SYNC_FLUSH_COMMANDS_BIT != 0 { unlock_share(g); record_error(c, GL_INVALID_VALUE); return GL_WAIT_FAILED }
+    if sync_signaled(c, s) { unlock_share(g); return GL_ALREADY_SIGNALED }
+    // Held while waiting: a deletion meanwhile leaves it to the last reference.
+    s.pointee.refs += 1
+    let flush = flags & GL_SYNC_FLUSH_COMMANDS_BIT != 0 && s.pointee.context == c
+    unlock_share(g)
+    if flush {
+        let status = flush_context(c)
+        if status != 0 { record_error(c, status) }
+    }
+    let deadline = sync.monotonic_nanoseconds() + (if timeout > u64(i64.max_value / 2) { i64.max_value / 2 } else { i64(timeout) })
+    var result = GL_TIMEOUT_EXPIRED
+    let rest = sync.atomic(u32(0))
+    while true {
+        lock_share(g)
+        let done = sync_signaled(c, s)
+        let stamped = s.pointee.stamped
+        let serial = s.pointee.serial
+        unlock_share(g)
+        if done { result = GL_CONDITION_SATISFIED; break }
+        let now = sync.monotonic_nanoseconds()
+        if now >= deadline { break }
+        // A stamped fence waits on its submission for the rest of a long timeout; otherwise a short sleep and look again.
+        if stamped && deadline - now > 1_000_000_000 {
+            let q = queue_of(c)
+            lock_queue(q)
+            retire_locked(q, serial, true)
+            unlock_queue(q)
+            continue
+        }
+        _ = sync.wait(rest, expected: 0, timeout_nanoseconds: Int(core.min(deadline - now, 50_000)))
+    }
+    lock_share(g)
+    release_sync(s)
+    unlock_share(g)
+    return result
+}
+
+// glWaitSync: the server waits for the fence before later commands. The display's one queue runs submissions in order,
+// so a fence of an earlier submission has nothing to hold back; the checks alone.
+public unsafe func wait_sync(_ c: *mut Context, _ handle: GLsync, _ flags: GLbitfield, _ timeout: GLuint64) {
+    if !newer_api(c) { return }
+    let g = c.pointee.share
+    lock_share(g)
+    let s = sync_named(g, handle)
+    unlock_share(g)
+    if s == nil { record_error(c, GL_INVALID_VALUE); return }
+    if flags != 0 || timeout != GL_TIMEOUT_IGNORED { record_error(c, GL_INVALID_VALUE); return }
+}
+
+// glGetSynciv: its type, status, condition and flags.
+public unsafe func get_synciv(_ c: *mut Context, _ handle: GLsync, _ pname: GLenum, _ count: GLsizei, _ length: *mut GLsizei, _ values: *mut GLint) {
+    if !newer_api(c) { return }
+    let g = c.pointee.share
+    lock_share(g)
+    let s = sync_named(g, handle)
+    if s == nil { unlock_share(g); record_error(c, GL_INVALID_VALUE); return }
+    var value: GLint = 0
+    switch pname {
+        case GL_OBJECT_TYPE: value = GLint(GL_SYNC_FENCE)
+        case GL_SYNC_STATUS: value = GLint(if sync_signaled(c, s) { GL_SIGNALED } else { GL_UNSIGNALED })
+        case GL_SYNC_CONDITION: value = GLint(GL_SYNC_GPU_COMMANDS_COMPLETE)
+        case GL_SYNC_FLAGS: value = 0
+        default: { unlock_share(g); record_error(c, GL_INVALID_ENUM); return }
+    }
+    unlock_share(g)
+    if count < 0 { record_error(c, GL_INVALID_VALUE); return }
+    if count > 0 && values != nil { values.pointee = value }
+    if length != nil { length.pointee = if count > 0 { 1 } else { 0 } }
+}

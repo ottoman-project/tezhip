@@ -1,0 +1,1151 @@
+import core
+import rumi.kir
+
+// SPIR-V → KIR, as Mesa's spirv_to_nir: a validated SPIR-V 1.0
+// module becomes a KirShader. Pass 1 declares types, constants, variables, functions and
+// each function's blocks; pass 2 turns each function's structured control flow into
+// KIR's tree (kir_from_spirv_cfg.yugo), translating instructions as it visits blocks
+// (kir_from_spirv_ops.yugo). Every operand is checked, so malformed input is an error,
+// never a trap; what KIR cannot represent exactly is refused as unsupported.
+let kir_id_none: Int = 0
+
+let kir_id_type: Int = 1
+
+let kir_id_constant: Int = 2
+
+let kir_id_variable: Int = 3
+
+let kir_id_value: Int = 4       // an instruction result, parameter or alias: `ref`
+
+let kir_id_function: Int = 5
+
+let kir_id_label: Int = 6
+
+let kir_id_import: Int = 7
+
+// A non-semantic instruction set's import (SPV_KHR_non_semantic_info: "NonSemantic.*"), whose
+// instructions change nothing and are dropped.
+let kir_id_non_semantic: Int = 8
+
+struct KirSpvId {
+    var kind: Int
+    var index: Int          // KIR type, constant, variable or function; label: block in `blocks`
+    var ref: kir.KirRef         // values
+    var word: Int
+    // Decorations, applied when the id is declared.
+    var set: Int; var binding: Int; var location: Int; var builtin: Int; var interpolation: Int
+    var block: Bool; var buffer_block: Bool; var array_stride: Int; var exact: Bool
+    // The Index decoration (0 or 1), a fragment output's source for dual-source blending.
+    var source_index: Int = 0
+    // FPRoundingMode (RTE 0, RTZ 1) plus one, on a conversion's result; 0 without one.
+    var rounding: Int = 0
+    // A physical pointer type OpTypeForwardPointer declared, whose OpTypePointer has yet to give
+    // its pointee.
+    var forward: Bool = false
+    // NonUniform: the value's instruction gets kir_flag_nonuniform.
+    var nonuniform: Bool = false
+}
+
+func kir_spv_empty_id() -> KirSpvId {
+    return KirSpvId(kind: kir_id_none, index: -1, ref: kir.kir_none(), word: 0, set: -1, binding: -1, location: -1, builtin: -1,
+        interpolation: 0, block: false, buffer_block: false, array_stride: 0, exact: false)
+}
+
+// A function's block: where it starts and ends, its merge instruction and terminator.
+struct KirSpvBlock {
+    let label: Int; let start: Int; let function: Int
+    var terminator: Int     // word of the terminator
+    var merge: Int          // merge block label (OpSelectionMerge or OpLoopMerge), or 0
+    var continue_: Int      // OpLoopMerge's continue target, or 0
+    var loop: Bool
+    var predecessors: Int   // distinct predecessor blocks
+    var last: Int           // the last predecessor counted
+    var visited: Bool
+    var kir: Int            // the KIR block its instructions went into
+}
+
+struct KirSpvPendingMember { let structure: Int; let member: Int; let decoration: u32; let value: u32 }
+
+struct KirSpvPassthrough { let id: Int; let member: Int; let decoration: u32; let value: u32 }
+
+// An edge of the module's CFG and the KIR block that stands for its source.
+struct KirSpvEdge { let from: Int; let to: Int; let block: Int }
+
+// A phi source waiting for its function's edges.
+struct KirSpvPhi { let instruction: Int; let value: Int; let parent: Int; let target: Int; let word: Int }
+
+// The constructs enclosing the list being built: kind 1 if, 2 loop body, 3 loop continue,
+// 4 switch case.
+struct KirSpvConstruct { let kind: Int; let node: Int; let merge: Int; let continue_: Int; let header: Int; let next_case: Int; let case_node: Int }
+
+struct KirSpv {
+    var words: core.Array<u32>
+    var ids: core.Buffer<KirSpvId>
+    var blocks: core.Buffer<KirSpvBlock>
+    var members: core.Buffer<KirSpvPendingMember>
+    var passthrough: core.Buffer<KirSpvPassthrough>
+    var edges: core.Buffer<KirSpvEdge>
+    var phis: core.Buffer<KirSpvPhi>
+    var constructs: core.Buffer<KirSpvConstruct>
+    var function: Int       // the KIR function being translated
+    var aliases: Int        // pointer OpCopyObject results that became their source
+    var depth: Int
+    // An output at Location 0 with Index 1 seen (colour 0's second source), and an output at
+    // Location 1 seen, which together are unsupported (kir_spv_variable).
+    var second_source: Bool = false; var output_one: Bool = false
+    // LocalSizeId's x, y and z ids (OpExecutionModeId, VK_KHR_maintenance4), 0 without it: constants
+    // declared after the execution modes, resolved with WorkgroupSize (kir_spv_workgroup_size).
+    var local_size_ids: [u32; 3] = [0, 0, 0]
+}
+
+func kir_spv_word(_ fe: borrowing KirSpv, _ at: Int) -> Result<u32, kir.ShaderError> {
+    if at < 0 || at >= fe.words.count() { return .err(kir.spv_error(.malformed, .instruction, at)) }
+    return .ok(fe.words[at])
+}
+
+// An id operand, checked against the bound.
+func kir_spv_ref(_ fe: borrowing KirSpv, _ at: Int) -> Result<Int, kir.ShaderError> {
+    let value = Int(kir_spv_word(fe, at)?)
+    if value <= 0 || value >= fe.ids.count() { return .err(kir.spv_error(.malformed, .definition, at, value)) }
+    return .ok(value)
+}
+
+// The KIR type of a type operand.
+func kir_spv_type_of(_ fe: borrowing KirSpv, _ at: Int) -> Result<Int, kir.ShaderError> {
+    let id = kir_spv_ref(fe, at)?
+    let entry = fe.ids.span()[id]
+    if entry.kind != kir_id_type { return .err(kir.spv_error(.malformed, .type_info, at, id)) }
+    return .ok(entry.index)
+}
+
+// A value operand: a constant, variable, instruction result, parameter or function.
+func kir_spv_value_of(_ fe: borrowing KirSpv, _ at: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    let id = kir_spv_ref(fe, at)?
+    let entry = fe.ids.span()[id]
+    if entry.kind == kir_id_constant { return .ok(kir.kir_constant_ref(entry.index)) }
+    if entry.kind == kir_id_variable { return .ok(kir.KirRef(kind: .variable, index: entry.index)) }
+    if entry.kind == kir_id_value { return .ok(entry.ref) }
+    if entry.kind == kir_id_function { return .ok(kir.KirRef(kind: .function, index: entry.index)) }
+    return .err(kir.spv_error(.malformed, .definition, at, id))
+}
+
+func kir_spv_label_of(_ fe: borrowing KirSpv, _ at: Int) -> Result<Int, kir.ShaderError> {
+    let id = kir_spv_ref(fe, at)?
+    if fe.ids.span()[id].kind != kir_id_label { return .err(kir.spv_error(.malformed, .control_flow, at, id)) }
+    return .ok(id)
+}
+
+func kir_spv_block_of(_ fe: borrowing KirSpv, _ label: Int) -> Int { return fe.ids.span()[label].index }
+
+// Pass 1.
+func kir_spv_declare(_ fe: inout KirSpv, _ s: inout kir.KirShader) -> Result<(), kir.ShaderError> {
+    s.version = kir_spv_word(fe, 1)?   // checked (1.0 to 1.3) by spv_words
+    var at = 5
+    var function = -1
+    var entry_point = -1
+    var block = -1
+    while at < fe.words.count() {
+        let head = fe.words[at]
+        let count = Int(head >> 16); let op = Int(head & 0xffff)
+        if count < 1 || at + count > fe.words.count() { return .err(kir.spv_error(.malformed, .instruction, at)) }
+        switch op {
+            case 17: // OpCapability: Matrix, Shader, ImageQuery, DerivativeControl, Sampled1D, SampledCubeArray, StencilExportEXT,
+                     // for storage images Image1D and ImageCubeArray, for texel buffers
+                     // SampledBuffer and ImageBuffer, for input attachments InputAttachment, and
+                     // for storage formats StorageImageExtendedFormats and the storage reads and
+                     // writes without a format, SampleRateShading for SampleId,
+                     // ImageGatherExtended for a gather's runtime Offset, and
+                     // InterpolationFunction for pull-model interpolation, and the four
+                     // *ArrayDynamicIndexing capabilities, their indices made selections (kir_dynamic.yugo),
+                     // and Int64 and Int16
+                let declared = kir_spv_word(fe, at + 1)?
+                // SPIR-V 1.5's ShaderLayer and ShaderViewportIndex (69, 70; Vulkan 1.2's shaderOutputLayer and
+                // shaderOutputViewportIndex) are SPV_EXT_shader_viewport_index_layer's capability without the
+                // extension: read as it, so a re-emitted module (SPIR-V 1.3 at most) names the extension.
+                let capability = if declared == 69 || declared == 70 { u32(5254) } else { declared }
+                if declared == 69 || declared == 70 { s.viewport_layer = true }
+                if capability != 0 && capability != 1 && capability != 50 && capability != 51 && capability != 43 && capability != 45 &&
+                    capability != 5013 && capability != 44 && capability != 34 && capability != 46 && capability != 47 && capability != 40 &&
+                    capability != 49 && capability != 55 && capability != 56 && capability != 2 && capability != 54 && capability != 3 && capability != 35 && capability != 25 && capability != 52 &&
+                    capability != 57 && capability != 5254 && capability != 32 && capability != 33 &&
+                    (capability < 28 || capability > 31) &&   // the four ArrayDynamicIndexing capabilities
+                    capability != 11 && capability != 22 &&   // Int64, Int16
+                    capability != 23 && capability != 24 &&   // TessellationPointSize, GeometryPointSize
+                    capability != 53 &&   // TransformFeedback (the Xfb mode and its decorations, KirEntry.xfb)
+                    capability != 4437 &&   // DeviceGroup, until DeviceIndex is made 0 (kir_device_index)
+                    capability != 4439 &&   // MultiView, for ViewIndex
+                    capability != 4427 &&   // DrawParameters, until the vertex capture reads them (kir_vx_retype)
+                    (capability < 61 || capability > 68) &&   // GroupNonUniform, Vote, Arithmetic, Ballot, Shuffle, ShuffleRelative, Clustered, Quad
+                    capability != 5347 &&   // PhysicalStorageBufferAddresses (buffer device addresses)
+                    (capability < 4433 || capability > 4435) &&   // StorageBuffer16BitAccess, UniformAndStorageBuffer16BitAccess, StoragePushConstant16
+                    capability != 39 && (capability < 4448 || capability > 4450) &&   // Int8, and 8-bit storage's three as 16-bit storage's
+                    capability != 9 &&   // Float16: arithmetic on 16-bit floats (MSL half)
+                    capability != 5345 && capability != 5346 &&   // VulkanMemoryModel, VulkanMemoryModelDeviceScope
+                    capability != 6033 &&   // AtomicFloat32AddEXT
+                    capability != 5379 &&   // DemoteToHelperInvocation
+                    capability != 5629 && capability != 6026 &&   // ExpectAssumeKHR, GroupNonUniformRotateKHR
+                    (capability < 6016 || capability > 6019) &&   // DotProductInputAll, ...4x8Bit, ...4x8BitPacked, DotProduct
+                    capability != 5283 &&   // MeshShadingEXT
+                    capability != 4472 && capability != 4478 && capability != 4479 &&   // RayQueryKHR, RayTraversalPrimitiveCullingKHR, RayTracingKHR
+                    capability != 6020 &&   // RayCullMaskKHR (SPV_KHR_ray_cull_mask: CullMaskKHR, the trace's cull mask)
+                    capability != 5336 && capability != 5391 &&   // RayTracingPositionFetchKHR, RayQueryPositionFetchKHR
+                    // OpenGL's (KirShader.gl): Float64, AtomicStorage, StorageImageMultisample, ImageRect, SampledRect, ImageMSArray.
+                    !(s.gl && (capability == 10 || capability == 21 || capability == 27 || capability == 36 || capability == 37 || capability == 48)) &&
+                    (capability < 5301 || capability > 5312) {   // descriptor indexing: ShaderNonUniform to StorageTexelBufferArrayNonUniformIndexing
+                    return .err(kir.spv_error(.unsupported, .header, at))
+                }
+                if capability >= 5301 && capability <= 5312 { s.descriptor_indexing = true }
+                if capability == 5379 { s.demotes = true }
+                // Expect and assume leave nothing behind them (OpExpectKHR is a copy), so neither
+                // does their capability.
+                var known = capability == 5629
+                for c in s.capabilities.span() { if c == capability { known = true } }
+                if !known { s.capabilities.append(capability) }
+            case 10: // OpExtension: only "SPV_EXT_shader_stencil_export", "SPV_EXT_shader_viewport_index_layer",
+                     // "SPV_KHR_device_group", until its one builtin is made 0 (kir_device_index), and
+                     // "SPV_KHR_shader_draw_parameters", until the vertex capture reads its builtins (kir_vx_retype),
+                     // and "SPV_KHR_storage_buffer_storage_class", whose StorageBuffer class Rumi reads as Vulkan 1.1's
+                // Each name compared whole, so names of one length do not shadow each other.
+                if kir_spv_string_is(fe, at + 1, count - 1, "SPV_KHR_16bit_storage") || kir_spv_string_is(fe, at + 1, count - 1, "SPV_KHR_8bit_storage") {
+                    // 8- and 16-bit values in blocks (KirShader.storage16, set by the variables holding them).
+                    if kir_spv_string_is(fe, at + 1, count - 1, "SPV_KHR_16bit_storage") { s.ext_storage16 = true } else { s.ext_storage8 = true }
+                } else if kir_spv_string_is(fe, at + 1, count - 1, "SPV_KHR_device_group") {
+                    s.device_group = true
+                } else if kir_spv_string_is(fe, at + 1, count - 1, "SPV_KHR_multiview") {
+                    s.multiview = true
+                } else if kir_spv_string_is(fe, at + 1, count - 1, "SPV_KHR_storage_buffer_storage_class") {
+                    // StorageBuffer, read as Vulkan 1.1's.
+                } else if kir_spv_string_is(fe, at + 1, count - 1, "SPV_EXT_shader_viewport_index_layer") {
+                    s.viewport_layer = true
+                } else if kir_spv_string_is(fe, at + 1, count - 1, "SPV_EXT_shader_stencil_export") {
+                    s.stencil_export = true
+                } else if kir_spv_string_is(fe, at + 1, count - 1, "SPV_KHR_shader_draw_parameters") {
+                    s.draw_parameters = true
+                } else if kir_spv_string_is(fe, at + 1, count - 1, "SPV_KHR_physical_storage_buffer") ||
+                    kir_spv_string_is(fe, at + 1, count - 1, "SPV_EXT_physical_storage_buffer") {
+                    s.physical_buffers = true
+                } else if kir_spv_string_is(fe, at + 1, count - 1, "SPV_EXT_demote_to_helper_invocation") {
+                    s.ext_demote = true
+                } else if kir_spv_string_is(fe, at + 1, count - 1, "SPV_KHR_integer_dot_product") {
+                    s.ext_dot = true
+                } else if kir_spv_string_is(fe, at + 1, count - 1, "SPV_KHR_expect_assume") ||
+                    kir_spv_string_is(fe, at + 1, count - 1, "SPV_KHR_relaxed_extended_instruction") ||
+                    kir_spv_string_is(fe, at + 1, count - 1, "SPV_KHR_subgroup_rotate") ||
+                    kir_spv_string_is(fe, at + 1, count - 1, "SPV_KHR_subgroup_uniform_control_flow") ||
+                    kir_spv_string_is(fe, at + 1, count - 1, "SPV_KHR_maximal_reconvergence") {
+                    // Expect and assume, dropped or copied; forward references of non-semantic
+                    // instructions, dropped; rotations (Metal's alone, as other group operations
+                    // beyond votes).
+                } else if kir_spv_string_is(fe, at + 1, count - 1, "SPV_KHR_terminate_invocation") {
+                    // OpTerminateInvocation, read as OpKill.
+                } else if kir_spv_string_is(fe, at + 1, count - 1, "SPV_EXT_mesh_shader") {
+                    // Mesh and task stages (KirStage.mesh, .task).
+                } else if kir_spv_string_is(fe, at + 1, count - 1, "SPV_KHR_ray_query") || kir_spv_string_is(fe, at + 1, count - 1, "SPV_KHR_ray_tracing") ||
+                    kir_spv_string_is(fe, at + 1, count - 1, "SPV_KHR_ray_cull_mask") ||
+                    kir_spv_string_is(fe, at + 1, count - 1, "SPV_KHR_ray_tracing_position_fetch") {
+                    // Ray queries (KirRay), and acceleration structures (KirTypeKind.acceleration).
+                } else if kir_spv_string_is(fe, at + 1, count - 1, "SPV_EXT_shader_atomic_float_add") {
+                    s.float_atomics = true
+                    s.ext_float_add = true
+                } else if kir_spv_string_is(fe, at + 1, count - 1, "SPV_KHR_vulkan_memory_model") {
+                    s.vulkan_memory_model = true
+                } else if kir_spv_string_is(fe, at + 1, count - 1, "SPV_EXT_descriptor_indexing") {
+                    s.descriptor_indexing = true
+                } else if kir_spv_string_is(fe, at + 1, count - 1, "SPV_KHR_non_semantic_info") {
+                    // Non-semantic instruction sets, whose instructions are dropped.
+                } else if kir_spv_string_is(fe, at + 1, count - 1, "SPV_GOOGLE_hlsl_functionality1") ||
+                    kir_spv_string_is(fe, at + 1, count - 1, "SPV_GOOGLE_user_type") ||
+                    kir_spv_string_is(fe, at + 1, count - 1, "SPV_GOOGLE_decorate_string") {
+                    // HLSL semantics and user types as string decorations, which Tezhip ignores.
+                } else {
+                    return .err(kir.spv_error(.unsupported, .header, at))
+                }
+            case 11: // OpExtInstImport: "GLSL.std.450", and non-semantic sets (dropped)
+                let id = kir_spv_ref(fe, at + 1)?
+                if kir_spv_string_prefix(fe, at + 2, count - 2, "NonSemantic.") {
+                    fe.ids.mutable_span()[id].kind = kir_id_non_semantic
+                } else {
+                    if count != 6 || fe.words[at + 2] != 0x4c534c47 || fe.words[at + 3] != 0x6474732e || fe.words[at + 4] != 0x3035342e || fe.words[at + 5] != 0 {
+                        return .err(kir.spv_error(.unsupported, .header, at))
+                    }
+                    fe.ids.mutable_span()[id].kind = kir_id_import; s.glsl = true
+                }
+            case 14:
+                // OpMemoryModel: logical addressing, or PhysicalStorageBuffer64 (buffer device
+                // addresses); GLSL450.
+                let addressing = kir_spv_word(fe, at + 1)?
+                // GLSL450 (1), or the Vulkan memory model (3, KirShader.vulkan_memory_model).
+                let model = kir_spv_word(fe, at + 2)?
+                if (addressing != 0 && addressing != 5348) || (model != 1 && model != 3) { return .err(kir.spv_error(.unsupported, .header, at)) }
+                if addressing == 5348 { s.physical_buffers = true }
+                if model == 3 { s.vulkan_memory_model = true }
+            case 39:
+                // OpTypeForwardPointer: a physical storage buffer pointer named (by struct members)
+                // before its pointee is declared. Its type is made now, its pointee left unset until
+                // its OpTypePointer gives it (kir_spv_declare_type), so what names it before
+                // takes this type.
+                if count != 3 || kir_spv_word(fe, at + 2)? != 5349 { return .err(kir.spv_error(.unsupported, .type_info, at)) }
+                let id = kir_spv_ref(fe, at + 1)?
+                if fe.ids.span()[id].kind != kir_id_none { return .err(kir.spv_error(.malformed, .type_info, at, id)) }
+                var forward = kir.kir_empty_type(.pointer)
+                forward.storage = 5349
+                forward.element = -1
+                let index = kir.kir_add_type(&s, forward)?
+                var entry = fe.ids.span()[id]; entry.kind = kir_id_type; entry.index = index; entry.word = at; entry.forward = true
+                fe.ids.mutable_span()[id] = entry
+            case 15: // OpEntryPoint: exactly one, vertex, fragment, GLCompute or Geometry
+                if entry_point >= 0 || count < 4 { return .err(kir.spv_error(.unsupported, .entry_point, at)) }
+                let model = kir_spv_word(fe, at + 1)?
+                if model == 0 { s.entry.stage = .vertex } else if model == 4 { s.entry.stage = .fragment } else if model == 5 { s.entry.stage = .compute }
+                else if model == 3 { s.entry.stage = .geometry }
+                else if model == 1 { s.entry.stage = .tessellation_control }
+                else if model == 2 { s.entry.stage = .tessellation_evaluation }
+                else if model == 5365 { s.entry.stage = .mesh }   // MeshEXT
+                else if model == 5364 { s.entry.stage = .task }   // TaskEXT
+                // The ray tracing stages (RayGenerationKHR to CallableKHR).
+                else if model == 5313 { s.entry.stage = .ray_generation } else if model == 5314 { s.entry.stage = .intersection }
+                else if model == 5315 { s.entry.stage = .any_hit } else if model == 5316 { s.entry.stage = .closest_hit }
+                else if model == 5317 { s.entry.stage = .miss } else if model == 5318 { s.entry.stage = .callable }
+                else { return .err(kir.spv_error(.unsupported, .entry_point, at)) }
+                entry_point = kir_spv_ref(fe, at + 2)?
+                // The name: a nul-terminated string in whole words.
+                var end = at + 3
+                while end < at + count && fe.words[end] & 0xff000000 != 0 { end += 1 }
+                if end >= at + count { return .err(kir.spv_error(.malformed, .entry_point, at)) }
+                s.entry.name = s.words.count(); s.entry.name_words = end + 1 - (at + 3)
+                for k in (at + 3)..<(end + 1) { s.words.append(fe.words[k]) }
+            case 331: // OpExecutionModeId: LocalSizeId (38) x, y, z, constant ids (VK_KHR_maintenance4)
+                if count != 6 || kir_spv_word(fe, at + 2)? != 38 { return .err(kir.spv_error(.unsupported, .entry_point, at)) }
+                for k in 0..<3 { fe.local_size_ids[k] = u32(kir_spv_ref(fe, at + 3 + k)?) }
+            case 16: // OpExecutionMode
+                if count < 3 { return .err(kir.spv_error(.malformed, .entry_point, at)) }
+                let mode = kir_spv_word(fe, at + 2)?
+                if mode == 7 { s.entry.origin_upper_left = true }
+                else if mode == 9 { s.entry.early_fragment_tests = true }
+                else if mode == 12 { s.entry.depth_replacing = true }
+                else if mode == 14 { s.entry.depth_greater = true }
+                else if mode == 15 { s.entry.depth_less = true }
+                else if mode == 16 { s.entry.depth_unchanged = true }
+                else if mode == 5027 {   // StencilRefReplacingEXT
+                    var capable = false
+                    for c in s.capabilities.span() { if c == 5013 { capable = true } }
+                    if count != 3 || !s.stencil_export || s.entry.stage != .fragment || !capable {
+                        return .err(kir.spv_error(.malformed, .entry_point, at))
+                    }
+                    s.entry.stencil_replacing = true
+                }
+                else if mode == 17 {
+                    // LocalSize x, y, z; a WorkgroupSize constant replaces it.
+                    if count != 6 { return .err(kir.spv_error(.malformed, .entry_point, at)) }
+                    for k in 0..<3 { s.entry.local_size[k] = Int(kir_spv_word(fe, at + 3 + k)?) }
+                }
+                // Geometry: Invocations, the input primitive, OutputVertices and the output.
+                else if mode == 0 || mode == 26 {
+                    if count != 4 { return .err(kir.spv_error(.malformed, .entry_point, at)) }
+                    let n = Int(kir_spv_word(fe, at + 3)?)
+                    if mode == 0 { s.entry.invocations = n } else { s.entry.output_vertices = n }
+                }
+                // Tessellation: the domain, the spacing, the winding and point mode.
+                else if (s.entry.stage == .tessellation_control || s.entry.stage == .tessellation_evaluation) && (mode == 22 || mode == 24 || mode == 25) {
+                    s.entry.tess_domain = mode
+                }
+                else if (s.entry.stage == .tessellation_control || s.entry.stage == .tessellation_evaluation) && mode >= 1 && mode <= 3 { s.entry.tess_spacing = mode }
+                else if (s.entry.stage == .tessellation_control || s.entry.stage == .tessellation_evaluation) && (mode == 4 || mode == 5) { s.entry.tess_order = mode }
+                else if (s.entry.stage == .tessellation_control || s.entry.stage == .tessellation_evaluation) && mode == 10 { s.entry.point_mode = true }
+                // A mesh stage's output: OutputPrimitivesEXT, and points, lines or triangles.
+                else if s.entry.stage == .mesh && mode == 5270 {
+                    if count != 4 { return .err(kir.spv_error(.malformed, .entry_point, at)) }
+                    s.entry.output_primitives = Int(kir_spv_word(fe, at + 3)?)
+                }
+                else if s.entry.stage == .mesh && (mode == 27 || mode == 5269 || mode == 5298) { s.entry.mesh_output = mode }
+                else if mode >= 19 && mode <= 23 { s.entry.geometry_input = mode }
+                else if mode >= 27 && mode <= 29 { s.entry.geometry_output = mode }
+                // SubgroupUniformControlFlowKHR: control flow uniform for the subgroup keeps its
+                // lanes together, which Metal's SIMD groups do (the CTS reconvergence groups); a
+                // guarantee, not an instruction.
+                else if mode == 4421 || mode == 6023 {}
+                // Xfb: the stage's decorated outputs are captured while transform feedback is active.
+                else if mode == 11 { s.entry.xfb = true }
+                // OpenGL's: PixelCenterInteger, and OriginLowerLeft, its default.
+                else if s.gl && mode == 6 { s.entry.pixel_center_integer = true }
+                else if s.gl && mode == 8 {}
+                else { return .err(kir.spv_error(.unsupported, .entry_point, at)) }
+            case 71: kir_spv_decorate(&fe, at, count)?
+            case 72: // OpMemberDecorate, applied once the struct type exists
+                if count < 4 { return .err(kir.spv_error(.malformed, .decoration, at)) }
+                let id = kir_spv_ref(fe, at + 1)?
+                fe.members.append(KirSpvPendingMember(structure: id, member: Int(kir_spv_word(fe, at + 2)?), decoration: kir_spv_word(fe, at + 3)?,
+                    value: if count > 4 { kir_spv_word(fe, at + 4)? } else { 0 }))
+            case 73, 74, 75: return .err(kir.spv_error(.unsupported, .decoration, at))
+            case 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 32, 33, 5341, 4472: kir_spv_declare_type(&fe, &s, at, op, count)?
+            case 41, 42, 43, 44, 46, 48, 49, 50, 51:
+                if function >= 0 { return .err(kir.spv_error(.malformed, .definition, at)) }
+                kir_spv_declare_constant(&fe, &s, at, op, count)?
+            case 1: kir_spv_declare_constant(&fe, &s, at, op, count)?   // OpUndef: a typed zero
+            case 59: kir_spv_declare_variable(&fe, &s, at, count, function)?
+            case 54: // OpFunction
+                if function >= 0 || count != 5 { return .err(kir.spv_error(.malformed, .definition, at)) }
+                if s.functions.count() >= kir.kir_max_functions { return .err(kir.spv_error(.budget, .definition, at)) }
+                let id = kir_spv_ref(fe, at + 2)?
+                if fe.ids.span()[id].kind != kir_id_none { return .err(kir.spv_error(.malformed, .definition, at, id)) }
+                let result = kir_spv_type_of(fe, at + 1)?
+                let type_ = kir_spv_type_of(fe, at + 4)?
+                let t = s.types.span()[type_]
+                if t.kind != .function || t.element != result { return .err(kir.spv_error(.malformed, .definition, at, id)) }
+                function = s.functions.count()
+                s.functions.append(kir.KirFunction(type_: type_, result: result, first: s.parameters.count(), count: 0,
+                    control: kir_spv_word(fe, at + 3)?, root: -1))
+                let root = kir.kir_add_node(&s, .root, function, at)?
+                s.functions.mutable_span()[function].root = root
+                var entry = fe.ids.span()[id]; entry.kind = kir_id_function; entry.index = function; entry.word = at
+                fe.ids.mutable_span()[id] = entry
+            case 55: // OpFunctionParameter
+                if function < 0 || count != 3 || block >= 0 && fe.blocks.span()[block].function == function { return .err(kir.spv_error(.malformed, .definition, at)) }
+                let type_ = kir_spv_type_of(fe, at + 1)?; let id = kir_spv_ref(fe, at + 2)?
+                if fe.ids.span()[id].kind != kir_id_none { return .err(kir.spv_error(.malformed, .definition, at, id)) }
+                let f = s.functions.span()[function]
+                if f.count >= kir.kir_max_parameters { return .err(kir.spv_error(.unsupported, .definition, at)) }
+                let declared = s.types.span()[f.type_]
+                if f.count >= declared.count || s.type_lists.span()[declared.first + f.count] != type_ { return .err(kir.spv_error(.malformed, .definition, at, id)) }
+                s.parameters.append(kir.KirParameter(type_: type_, function: function))
+                s.functions.mutable_span()[function] = kir.KirFunction(type_: f.type_, result: f.result, first: f.first, count: f.count + 1,
+                    control: f.control, root: f.root)
+                var entry = fe.ids.span()[id]; entry.kind = kir_id_value; entry.ref = kir.KirRef(kind: .parameter, index: s.parameters.count() - 1); entry.word = at
+                fe.ids.mutable_span()[id] = entry
+            case 56:
+                if function < 0 { return .err(kir.spv_error(.malformed, .definition, at)) }
+                if s.functions.span()[function].count != s.types.span()[s.functions.span()[function].type_].count { return .err(kir.spv_error(.malformed, .definition, at)) }
+                function = -1
+            case 248: // OpLabel
+                if function < 0 || count != 2 { return .err(kir.spv_error(.malformed, .control_flow, at)) }
+                let id = kir_spv_ref(fe, at + 1)?
+                if fe.ids.span()[id].kind != kir_id_none { return .err(kir.spv_error(.malformed, .control_flow, at, id)) }
+                if fe.blocks.count() >= kir.rumi_max_blocks { return .err(kir.spv_error(.budget, .control_flow, at)) }
+                fe.blocks.append(KirSpvBlock(label: id, start: at, function: function, terminator: -1, merge: 0, continue_: 0, loop: false,
+                    predecessors: 0, last: -1, visited: false, kir: -1))
+                block = fe.blocks.count() - 1
+                var entry = fe.ids.span()[id]; entry.kind = kir_id_label; entry.index = block; entry.word = at
+                fe.ids.mutable_span()[id] = entry
+            case 246, 247: // merge instructions, recorded on their block
+                if block < 0 || fe.blocks.span()[block].terminator >= 0 { return .err(kir.spv_error(.malformed, .control_flow, at)) }
+                if (op == 246 && count < 4) || (op == 247 && count != 3) { return .err(kir.spv_error(.malformed, .control_flow, at)) }
+                fe.blocks.mutable_span()[block].merge = Int(kir_spv_word(fe, at + 1)?)
+                if op == 246 { fe.blocks.mutable_span()[block].continue_ = Int(kir_spv_word(fe, at + 2)?); fe.blocks.mutable_span()[block].loop = true }
+            // 4416: OpTerminateInvocation; 5294: OpEmitMeshTasksEXT; 4448, 4449: OpIgnoreIntersectionKHR, OpTerminateRayKHR
+            case 249, 250, 251, 252, 253, 254, 255, 4416, 5294, 4448, 4449:
+                if block < 0 || fe.blocks.span()[block].terminator >= 0 { return .err(kir.spv_error(.malformed, .control_flow, at)) }
+                fe.blocks.mutable_span()[block].terminator = at
+            case 2, 3, 4, 5, 6, 7, 8, 317, 330, 0, 12, 4433: {} // debug instructions; extended instructions are translated in pass 2
+            // OpDecorateId (SPIR-V 1.2), whose decorations a Vulkan module may take (with the extensions the import
+            // refuses, or Kernel's) are hints Tezhip ignores, as it ignores the ones it does not interpret.
+            case 332: {}
+            // OpDecorateString and OpMemberDecorateString (SPIR-V 1.4; SPV_GOOGLE_hlsl_functionality1's
+            // HLSL semantics and user types): names Tezhip ignores.
+            case 5632, 5633: {}
+            default:
+                if function < 0 { return .err(kir.spv_error(.unsupported, .instruction, at)) }
+        }
+        at += count
+    }
+    if function >= 0 || entry_point < 0 { return .err(kir.spv_error(.malformed, .entry_point)) }
+    let entry = fe.ids.span()[entry_point]
+    if entry.kind != kir_id_function { return .err(kir.spv_error(.malformed, .entry_point)) }
+    s.entry.function = entry.index
+    if s.entry.stage == .fragment && !s.entry.origin_upper_left && !s.gl { return .err(kir.spv_error(.unsupported, .entry_point)) }
+    kir_spv_workgroup_size(fe, &s)?
+    // Every block ends with a terminator; merges name blocks of the same function.
+    for b in 0..<fe.blocks.count() {
+        let k = fe.blocks.span()[b]
+        if k.terminator < 0 { return .err(kir.spv_error(.malformed, .control_flow, k.start)) }
+        if k.merge != 0 { kir_spv_check_label(fe, k.merge, k.function, k.start)? }
+        if k.continue_ != 0 { kir_spv_check_label(fe, k.continue_, k.function, k.start)? }
+    }
+    kir_spv_count_predecessors(&fe, s)?
+    return kir_spv_finish_decorations(&fe, &s)
+}
+
+// The workgroup size of a compute module: LocalSize, unless a constant decorated
+// WorkgroupSize gives it (that constant takes precedence), each dimension at least 1. Tezhip
+// never specializes, so a specialization constant's default value is its value. Other
+// stages declare neither, nor workgroup variables, and fragment execution modes stay
+// with fragments.
+func kir_spv_workgroup_size(_ fe: borrowing KirSpv, _ s: inout kir.KirShader) -> Result<(), kir.ShaderError> {
+    // Mesh and task stages run workgroups too.
+    let compute = s.entry.stage == .compute || s.entry.stage == .mesh || s.entry.stage == .task
+    // LocalSizeId: each id a 32-bit unsigned integer constant (a specialization constant's value
+    // frozen before), which WorkgroupSize still overrides.
+    if fe.local_size_ids[0] != 0 {
+        if !compute { return .err(kir.spv_error(.malformed, .entry_point)) }
+        for k in 0..<3 {
+            let id = fe.ids.span()[Int(fe.local_size_ids[k])]
+            if id.kind != kir_id_constant { return .err(kir.spv_error(.malformed, .entry_point)) }
+            let c = s.constants.span()[id.index]
+            let t = s.types.span()[c.type_]
+            if c.kind != .scalar || t.kind != .int_ || t.bits != 32 { return .err(kir.spv_error(.malformed, .entry_point)) }
+            s.entry.local_size[k] = Int(s.words.span()[c.first])
+        }
+    }
+    for id in fe.ids.span() {
+        if id.builtin != 25 { continue }
+        if !compute || id.kind != kir_id_constant { return .err(kir.spv_error(.malformed, .entry_point)) }
+        let c = s.constants.span()[id.index]
+        let t = s.types.span()[c.type_]
+        if c.kind != .composite || t.kind != .vector || t.count != 3 { return .err(kir.spv_error(.malformed, .entry_point)) }
+        for k in 0..<3 {
+            let part = s.constants.span()[Int(s.words.span()[c.first + k])]
+            let pt = s.types.span()[part.type_]
+            if part.kind != .scalar || pt.kind != .int_ || pt.signed { return .err(kir.spv_error(.malformed, .entry_point)) }
+            s.entry.local_size[k] = Int(s.words.span()[part.first])
+        }
+    }
+    if !compute {
+        for k in 0..<3 { if s.entry.local_size[k] != 0 { return .err(kir.spv_error(.malformed, .entry_point)) } }
+        // Workgroup memory is compute's.
+        for v in s.variables.span() { if v.storage == 4 { return .err(kir.spv_error(.malformed, .definition)) } }
+        return .ok(())
+    }
+    if s.entry.origin_upper_left || s.entry.early_fragment_tests || s.entry.depth_replacing || s.entry.depth_greater || s.entry.depth_less ||
+        s.entry.depth_unchanged {
+        return .err(kir.spv_error(.malformed, .entry_point))
+    }
+    for k in 0..<3 { if s.entry.local_size[k] < 1 { return .err(kir.spv_error(.malformed, .entry_point)) } }
+    return .ok(())
+}
+
+func kir_spv_check_label(_ fe: borrowing KirSpv, _ label: Int, _ function: Int, _ at: Int) -> Result<(), kir.ShaderError> {
+    if label <= 0 || label >= fe.ids.count() || fe.ids.span()[label].kind != kir_id_label { return .err(kir.spv_error(.malformed, .control_flow, at, label)) }
+    if fe.blocks.span()[fe.ids.span()[label].index].function != function { return .err(kir.spv_error(.malformed, .control_flow, at, label)) }
+    return .ok(())
+}
+
+// Whether block `b`'s OpSwitch (at `at`) takes a 64-bit selector, whose case literals take two
+// words each. Before pass 2 a function's values have no types yet: a constant's or parameter's is
+// known, and another value's is its defining instruction's IdResultType (in a function, an
+// instruction whose first operand is a type has its result next), found from the function's
+// first block (its blocks are contiguous, and a definition precedes the blocks it dominates).
+// Only a module declaring a 64-bit integer type is searched (kir_spv_count_predecessors).
+func kir_spv_wide_switch(_ fe: borrowing KirSpv, _ s: borrowing kir.KirShader, _ b: Int, _ at: Int) -> Bool {
+    let selector = Int(fe.words[at + 1])
+    if selector <= 0 || selector >= fe.ids.count() { return false }
+    let id = fe.ids.span()[selector]
+    var type_ = -1
+    if id.kind == kir_id_constant { type_ = s.constants.span()[id.index].type_ }
+    else if id.kind == kir_id_value && id.ref.kind == .parameter { type_ = s.parameters.span()[id.ref.index].type_ }
+    else {
+        var first = b
+        while first > 0 && fe.blocks.span()[first - 1].function == fe.blocks.span()[b].function { first -= 1 }
+        var w = fe.blocks.span()[first].start
+        while w < at {
+            let n = Int(fe.words[w] >> 16)
+            if n == 0 { break }
+            if n >= 3 && Int(fe.words[w + 2]) == selector {
+                let t = Int(fe.words[w + 1])
+                if t > 0 && t < fe.ids.count() && fe.ids.span()[t].kind == kir_id_type { type_ = fe.ids.span()[t].index; break }
+            }
+            w += n
+        }
+    }
+    if type_ < 0 { return false }
+    let t = s.types.span()[type_]
+    return t.kind == .int_ && t.bits == 64
+}
+
+// Distinct predecessor blocks per block, from the terminators.
+func kir_spv_count_predecessors(_ fe: inout KirSpv, _ s: borrowing kir.KirShader) -> Result<(), kir.ShaderError> {
+    var wide_ints = false
+    for t in s.types.span() { if t.kind == .int_ && t.bits == 64 { wide_ints = true } }
+    for b in 0..<fe.blocks.count() {
+        let k = fe.blocks.span()[b]
+        let at = k.terminator
+        let count = Int(fe.words[at] >> 16); let op = Int(fe.words[at] & 0xffff)
+        var targets: [Int; 2] = [0, 0]
+        if op == 249 { if count != 2 { return .err(kir.spv_error(.malformed, .control_flow, at)) }; targets[0] = kir_spv_label_of(fe, at + 1)? }
+        else if op == 250 {
+            if count < 4 { return .err(kir.spv_error(.malformed, .control_flow, at)) }
+            targets = [kir_spv_label_of(fe, at + 2)?, kir_spv_label_of(fe, at + 3)?]
+        } else if op == 251 {
+            // Each (literal, label) entry: a 64-bit selector's literal takes two words.
+            let stride = if wide_ints && kir_spv_wide_switch(fe, s, b, at) { 3 } else { 2 }
+            if count < 3 || (count - 3) % stride != 0 { return .err(kir.spv_error(.malformed, .control_flow, at)) }
+            let fallback = kir_spv_label_of(fe, at + 2)?
+            kir_spv_count_edge(&fe, b, fallback, k.function, at)?
+            var c = 3
+            while c < count { let target = kir_spv_label_of(fe, at + c + stride - 1)?; kir_spv_count_edge(&fe, b, target, k.function, at)?; c += stride }
+        }
+        for t in targets { if t != 0 { kir_spv_count_edge(&fe, b, t, k.function, at)? } }
+    }
+    return .ok(())
+}
+
+func kir_spv_count_edge(_ fe: inout KirSpv, _ from: Int, _ label: Int, _ function: Int, _ at: Int) -> Result<(), kir.ShaderError> {
+    kir_spv_check_label(fe, label, function, at)?
+    let target = fe.ids.span()[label].index
+    if fe.blocks.span()[target].last != from {
+        fe.blocks.mutable_span()[target].last = from
+        fe.blocks.mutable_span()[target].predecessors += 1
+    }
+    return .ok(())
+}
+
+// Decorations. Tezhip interprets set, binding, location, builtin, interpolation, Block,
+// BufferBlock, ArrayStride and NoContraction; it keeps the qualifiers it passes through,
+// Centroid (16) and Sample (17) among them, which the backends read from the kept list.
+// Whether `words` words at `at` hold `name`, nul-terminated and nul-padded to whole words.
+func kir_spv_string_is(_ fe: borrowing KirSpv, _ at: Int, _ words: Int, _ name: StaticString) -> Bool {
+    let bytes = core.string_bytes(name)
+    if words != bytes.count / 4 + 1 || at + words > fe.words.count() { return false }
+    for k in 0..<(words * 4) {
+        let byte = u8(truncating: fe.words[at + k / 4] >> u32(8 * (k % 4)))
+        if byte != (if k < bytes.count { bytes[k] } else { 0 }) { return false }
+    }
+    return true
+}
+
+// Whether the string of `words` words at `at` starts with `prefix`.
+func kir_spv_string_prefix(_ fe: borrowing KirSpv, _ at: Int, _ words: Int, _ prefix: StaticString) -> Bool {
+    let bytes = core.string_bytes(prefix)
+    if words < 1 || at + words > fe.words.count() || bytes.count > words * 4 { return false }
+    for k in 0..<bytes.count {
+        if u8(truncating: fe.words[at + k / 4] >> u32(8 * (k % 4))) != bytes[k] { return false }
+    }
+    return true
+}
+
+func kir_spv_passthrough_decoration(_ decoration: u32) -> Bool {
+    return decoration == 0 || decoration == 16 || decoration == 18 || decoration == 19 || decoration == 20 || decoration == 21 || decoration == 23 ||
+        decoration == 24 || decoration == 25 || decoration == 43 ||   // InputAttachmentIndex
+        decoration == 29 ||   // Stream, a geometry program's output stream
+        decoration == 35 || decoration == 36 || decoration == 37 ||   // Offset, XfbBuffer, XfbStride of captured outputs
+        decoration == 15 ||   // Patch, a tessellation stage's per-patch variable
+        decoration == 17 ||   // Sample, a fragment input interpolated at each sample
+        decoration == 31 ||   // Component, a variable's first component at its location (kir_msl_packed)
+        decoration == 5271    // PerPrimitiveEXT, a mesh stage's per-primitive output, a fragment stage's input of it
+}
+
+func kir_spv_decorate(_ fe: inout KirSpv, _ at: Int, _ count: Int) -> Result<(), kir.ShaderError> {
+    if count < 3 { return .err(kir.spv_error(.malformed, .decoration, at)) }
+    let id = kir_spv_ref(fe, at + 1)?; let decoration = kir_spv_word(fe, at + 2)?
+    let value = if count > 3 { Int(kir_spv_word(fe, at + 3)?) } else { 0 }
+    switch decoration {
+        case 2: fe.ids.mutable_span()[id].block = true
+        case 3: fe.ids.mutable_span()[id].buffer_block = true
+        case 6: fe.ids.mutable_span()[id].array_stride = value
+        case 11: fe.ids.mutable_span()[id].builtin = value
+        case 13: fe.ids.mutable_span()[id].interpolation = kir.rumi_no_perspective
+        case 14: fe.ids.mutable_span()[id].interpolation = kir.rumi_flat
+        case 30: fe.ids.mutable_span()[id].location = value
+        case 32:
+            // Index, 0 or 1 (Vulkan's dual-source blending).
+            if value > 1 { return .err(kir.spv_error(.malformed, .decoration, at, id)) }
+            fe.ids.mutable_span()[id].source_index = value
+        case 33: fe.ids.mutable_span()[id].binding = value
+        case 34: fe.ids.mutable_span()[id].set = value
+        case 42: fe.ids.mutable_span()[id].exact = true
+        // FPRoundingMode on a conversion to a 16-bit float (16-bit storage): to nearest even, as
+        // Metal converts, or toward zero (KirAlu.fconvert_rtz); toward either infinity unsupported.
+        case 39:
+            if value > 1 { return .err(kir.spv_error(.unsupported, .decoration, at, id)) }
+            fe.ids.mutable_span()[id].rounding = value + 1
+        // NoSignedWrap and NoUnsignedWrap (SPIR-V 1.4): optimization hints, dropped (Rumi's
+        // own SPIR-V is 1.3, which has no such decorations).
+        case 4469, 4470: {}
+        // RestrictPointer and AliasedPointer: aliasing hints on physical pointers, which Rumi's
+        // MSL does not use.
+        case 5355, 5356: {}
+        // NonUniform: an index or handle that may differ between invocations, kept as
+        // kir_flag_nonuniform on its value's instruction, which Rumi's SPIR-V decorates again.
+        // Metal's argument buffers (tier 2, which Tezhip requires) index descriptors non-uniformly
+        // as they are, so the MSL needs nothing.
+        case 5300: fe.ids.mutable_span()[id].nonuniform = true
+        default:
+            if !kir_spv_passthrough_decoration(decoration) { return .err(kir.spv_error(.unsupported, .decoration, at, id)) }
+            fe.passthrough.append(KirSpvPassthrough(id: id, member: -1, decoration: decoration, value: u32(value)))
+    }
+    return .ok(())
+}
+
+// Pass-through decorations of types and variables, once both exist. Decorations of
+// values (RelaxedPrecision on results) have no effect in KIR and are dropped.
+func kir_spv_finish_decorations(_ fe: inout KirSpv, _ s: inout kir.KirShader) -> Result<(), kir.ShaderError> {
+    for d in fe.passthrough.span() {
+        let entry = fe.ids.span()[d.id]
+        if entry.kind == kir_id_type {
+            s.decorations.append(kir.KirDecoration(target: if d.member >= 0 { .member } else { .type_ }, index: entry.index, member: d.member,
+                decoration: d.decoration, value: d.value))
+        } else if entry.kind == kir_id_variable {
+            if d.member >= 0 { return .err(kir.spv_error(.malformed, .decoration, 0, d.id)) }
+            s.decorations.append(kir.KirDecoration(target: .variable, index: entry.index, member: -1, decoration: d.decoration, value: d.value))
+        } else if entry.kind == kir_id_none && d.decoration != 0 { return .err(kir.spv_error(.malformed, .decoration, 0, d.id)) }
+        // RelaxedPrecision on a function's result, which pass 2 defines (glslang's on loads of the mediump
+        // subgroup builtins), is dropped as any value's is; an id never defined then has nothing it could change.
+    }
+    // Every forward-declared physical pointer was given its pointee.
+    for t in s.types.span() { if t.kind == .pointer && t.element < 0 { return .err(kir.spv_error(.malformed, .type_info)) } }
+    // A block whose members alone carry locations (Vulkan then gives each one) takes its first
+    // member's as its own; the others are the members' own (kir_to_msl's slots). So does an arrayed
+    // interface's array of them, a vertex's each (a geometry or tessellation stage's per-vertex
+    // inputs, a control stage's per-vertex outputs, a mesh stage's outputs; not a patch's).
+    let stage = s.entry.stage
+    for v in 0..<s.variables.count() {
+        let variable = s.variables.span()[v]
+        if variable.location >= 0 || (variable.storage != 1 && variable.storage != 3) || variable.builtin >= 0 || variable.function >= 0 { continue }
+        var pointee = s.types.span()[variable.type_].element
+        let arrayed = (variable.storage == 1 && (stage == .geometry || stage == .tessellation_control || stage == .tessellation_evaluation)) ||
+            (variable.storage == 3 && (stage == .tessellation_control || stage == .mesh))
+        if arrayed && s.types.span()[pointee].kind == .array && !kir.kir_variable_decorated(s, v, 15) { pointee = s.types.span()[pointee].element }
+        if s.types.span()[pointee].kind != .struct_ { continue }
+        for d in s.decorations.span() {
+            if d.target == .member && d.index == pointee && d.member == 0 && d.decoration == 30 { s.variables.mutable_span()[v].location = Int(d.value) }
+        }
+    }
+    return .ok(())
+}
+
+func kir_spv_declare_type(_ fe: inout KirSpv, _ s: inout kir.KirShader, _ at: Int, _ op: Int, _ count: Int) -> Result<(), kir.ShaderError> {
+    let id = kir_spv_ref(fe, at + 1)?
+    // A forward-declared physical pointer (OpTypeForwardPointer): its type gets its pointee.
+    if op == 32 && fe.ids.span()[id].forward {
+        let index = fe.ids.span()[id].index
+        if count != 4 || kir_spv_word(fe, at + 2)? != 5349 { return .err(kir.spv_error(.malformed, .type_info, at, id)) }
+        s.types.mutable_span()[index].element = kir_spv_type_of(fe, at + 3)?
+        s.types.mutable_span()[index].stride = fe.ids.span()[id].array_stride
+        fe.ids.mutable_span()[id].forward = false
+        return .ok(())
+    }
+    if fe.ids.span()[id].kind != kir_id_none { return .err(kir.spv_error(.malformed, .type_info, at, id)) }
+    var t = kir.kir_empty_type(.void_)
+    var interned = true
+    switch op {
+        case 19: if count != 2 { return .err(kir.spv_error(.malformed, .type_info, at, id)) }
+        case 20: if count != 2 { return .err(kir.spv_error(.malformed, .type_info, at, id)) }; t.kind = .bool_
+        case 21:
+            // 16- and 64-bit integers too (Int16, Int64), where kir_spv_wide_storage lets them be.
+            let width = kir_spv_word(fe, at + 2)?
+            // 8-bit ones too (Int8), likewise.
+            if count != 4 || (width != 32 && width != 16 && width != 64 && width != 8) { return .err(kir.spv_error(.unsupported, .type_info, at, id)) }
+            t.kind = .int_; t.bits = Int(width); t.signed = kir_spv_word(fe, at + 3)? == 1
+        case 22:
+            // 16-bit floats where 16-bit storage lets them be (kir_spv_holds_short).
+            let width = kir_spv_word(fe, at + 2)?
+            if count != 3 || (width != 32 && width != 16 && !(s.gl && width == 64)) { return .err(kir.spv_error(.unsupported, .type_info, at, id)) }
+            t.kind = .float_; t.bits = Int(width)
+        case 23, 24:
+            if count != 4 { return .err(kir.spv_error(.malformed, .type_info, at, id)) }
+            let element = kir_spv_type_of(fe, at + 2)?
+            let n = Int(kir_spv_word(fe, at + 3)?)
+            if n < 2 || n > 4 { return .err(kir.spv_error(.unsupported, .type_info, at, id)) }
+            let e = s.types.span()[element]
+            if op == 23 && e.kind != .bool_ && e.kind != .int_ && e.kind != .float_ { return .err(kir.spv_error(.unsupported, .type_info, at, id)) }
+            if op == 24 && (e.kind != .vector || s.types.span()[e.element].kind != .float_) { return .err(kir.spv_error(.unsupported, .type_info, at, id)) }
+            t.kind = if op == 23 { kir.KirTypeKind.vector } else { kir.KirTypeKind.matrix }; t.element = element; t.count = n
+        case 25:
+            if count != 9 && count != 10 { return .err(kir.spv_error(.unsupported, .type_info, at, id)) }
+            t.kind = .image; t.element = kir_spv_type_of(fe, at + 2)?
+            let sampled = s.types.span()[t.element]
+            if sampled.kind != .int_ && sampled.kind != .float_ { return .err(kir.spv_error(.unsupported, .type_info, at, id)) }
+            t.dim = Int(kir_spv_word(fe, at + 3)?); t.depth = Int(kir_spv_word(fe, at + 4)?); t.arrayed = Int(kir_spv_word(fe, at + 5)?)
+            t.multisampled = Int(kir_spv_word(fe, at + 6)?); t.sampled = Int(kir_spv_word(fe, at + 7)?); t.format = Int(kir_spv_word(fe, at + 8)?)
+            // Multisampled images are 2D or subpass data. Buffer images (Dim 5)
+            // are texel buffers: never arrayed or multisampled. Subpass images (Dim 6)
+            // are input attachments: Sampled 2, format Unknown, not arrayed. Vulkan ignores the
+            // Depth operand (kir_spv_depth_by_use decides it from the comparisons).
+            // (Dim 4: OpenGL's rectangles.)
+            if count == 10 || (t.dim > 3 && t.dim != 5 && t.dim != 6 && !(s.gl && t.dim == 4)) || t.depth > 2 || t.arrayed > 1 || t.multisampled > 1 ||
+                (t.multisampled == 1 && t.dim != 1 && t.dim != 6) || (t.dim == 5 && (t.arrayed != 0 || t.multisampled != 0)) ||
+                (t.dim == 6 && (t.sampled != 2 || t.format != 0 || t.arrayed != 0)) {
+                return .err(kir.spv_error(.unsupported, .type_info, at, id))
+            }
+            // Storage images: Sampled 2, one sample, not a 3D array, in a format
+            // kir_storage_format admits with its numeric type, or without a format (Unknown), which its view gives.
+            // Sampled images may name a format, which their reads
+            // ignore (the view's format is read).
+            if t.dim == 6 {}
+            else if t.sampled == 2 {
+                if (t.multisampled != 0 && !s.gl) || (t.dim == 2 && t.arrayed == 1) ||
+                    (t.format != 0 && (kir.kir_storage_format(t.format) < 0 || kir.kir_storage_format(t.format) != kir.kir_image_kind(s, t.element))) {
+                    return .err(kir.spv_error(.unsupported, .type_info, at, id))
+                }
+            } else if t.sampled != 1 { return .err(kir.spv_error(.unsupported, .type_info, at, id)) }
+        case 26: if count != 2 { return .err(kir.spv_error(.malformed, .type_info, at, id)) }; t.kind = .sampler
+        case 27:
+            if count != 3 { return .err(kir.spv_error(.malformed, .type_info, at, id)) }
+            t.kind = .sampled_image; t.element = kir_spv_type_of(fe, at + 2)?
+            if s.types.span()[t.element].kind != .image { return .err(kir.spv_error(.malformed, .type_info, at, id)) }
+        case 28, 29:
+            t.kind = if op == 28 { kir.KirTypeKind.array } else { kir.KirTypeKind.runtime_array }
+            t.element = kir_spv_type_of(fe, at + 2)?
+            let e = s.types.span()[t.element].kind
+            if e == .void_ || e == .function || e == .runtime_array { return .err(kir.spv_error(.unsupported, .type_info, at, id)) }
+            t.stride = fe.ids.span()[id].array_stride
+            interned = false
+            if op == 28 {
+                if count != 4 { return .err(kir.spv_error(.malformed, .type_info, at, id)) }
+                let length_id = kir_spv_ref(fe, at + 3)?
+                let length = fe.ids.span()[length_id]
+                if length.kind != kir_id_constant { return .err(kir.spv_error(.unsupported, .type_info, at, id)) }
+                let c = s.constants.span()[length.index]
+                if c.kind != .scalar || c.spec || s.types.span()[c.type_].kind != .int_ { return .err(kir.spv_error(.unsupported, .type_info, at, id)) }
+                t.count = Int(s.words.span()[c.first]); t.length = length.index
+                if t.count < 1 || t.count > 65536 { return .err(kir.spv_error(.budget, .type_info, at, id)) }
+            } else if count != 3 { return .err(kir.spv_error(.malformed, .type_info, at, id)) }
+        case 30:
+            // SPIR-V's universal limit on a structure's members (its specification, 2.17).
+            if count - 2 > 16383 { return .err(kir.spv_error(.budget, .type_info, at, id)) }
+            t.kind = .struct_; t.first = s.members.count(); t.count = count - 2
+            t.block = fe.ids.span()[id].block; t.buffer_block = fe.ids.span()[id].buffer_block
+            interned = false
+            for m in 0..<(count - 2) {
+                let member = kir_spv_type_of(fe, at + 2 + m)?
+                let k = s.types.span()[member].kind
+                if k == .void_ || k == .function || (k == .runtime_array && m != count - 3) { return .err(kir.spv_error(.malformed, .type_info, at, id)) }
+                s.members.append(kir.KirMember(type_: member, offset: -1, matrix_stride: 0, major: 0, builtin: -1))
+            }
+            kir_spv_apply_members(&fe, &s, id, t.first, t.count)?
+        case 32:
+            if count != 4 { return .err(kir.spv_error(.malformed, .type_info, at, id)) }
+            t.kind = .pointer; t.storage = Int(kir_spv_word(fe, at + 2)?); t.element = kir_spv_type_of(fe, at + 3)?
+            // A physical pointer's ArrayStride: how far OpPtrAccessChain steps it.
+            if t.storage == 5349 { t.stride = fe.ids.span()[id].array_stride }
+            // Input, Output, Private, Function, Uniform, PushConstant, StorageBuffer, UniformConstant,
+            // Workgroup (compute only), Image, which only a texel pointer has,
+            // PhysicalStorageBuffer (buffer device addresses), and TaskPayloadWorkgroupEXT (a task
+            // stage's payload, which its mesh stage reads)
+            // RayPayloadKHR, HitAttributeKHR and IncomingRayPayloadKHR (a ray tracing stage's payloads
+            // and hit attributes, msl.kir_to_msl_raypipe), CallableDataKHR and IncomingCallableDataKHR.
+            if t.storage != 0 && t.storage != 1 && t.storage != 2 && t.storage != 3 && t.storage != 6 && t.storage != 7 && t.storage != 9 && t.storage != 12 &&
+                t.storage != 4 && t.storage != 11 && t.storage != 5349 && t.storage != 5402 && t.storage != 5338 && t.storage != 5339 && t.storage != 5342 &&
+                t.storage != 5328 && t.storage != 5329 && t.storage != 5343 && !(s.gl && t.storage == 10) {   // ShaderRecordBufferKHR: a block, read-only
+                return .err(kir.spv_error(.unsupported, .type_info, at, id))
+            }
+        // OpTypeAccelerationStructureKHR and OpTypeRayQueryKHR (SPV_KHR_ray_query).
+        case 5341, 4472:
+            if count != 2 { return .err(kir.spv_error(.malformed, .type_info, at, id)) }
+            t.kind = if op == 5341 { kir.KirTypeKind.acceleration } else { kir.KirTypeKind.ray_query }
+        case 33:
+            if count < 3 { return .err(kir.spv_error(.malformed, .type_info, at, id)) }
+            let result = kir_spv_type_of(fe, at + 2)?
+            var parameters = core.buffer<Int>(capacity: count - 3)
+            for k in 3..<count { parameters.append(kir_spv_type_of(fe, at + k)?) }
+            let index = kir.kir_function_type(&s, result, parameters.span())?
+            var entry = fe.ids.span()[id]; entry.kind = kir_id_type; entry.index = index; entry.word = at
+            fe.ids.mutable_span()[id] = entry
+            return .ok(())
+        default: return .err(kir.spv_error(.unsupported, .type_info, at, id))
+    }
+    let index = if interned { kir.kir_intern_type(&s, t)? } else { kir.kir_add_type(&s, t)? }
+    var entry = fe.ids.span()[id]; entry.kind = kir_id_type; entry.index = index; entry.word = at
+    fe.ids.mutable_span()[id] = entry
+    return .ok(())
+}
+
+// Member decorations of one struct, as it is declared; annotations precede types.
+func kir_spv_apply_members(_ fe: inout KirSpv, _ s: inout kir.KirShader, _ structure: Int, _ first: Int, _ count: Int) -> Result<(), kir.ShaderError> {
+    for p in fe.members.span() {
+        if p.structure != structure { continue }
+        if p.member < 0 || p.member >= count { return .err(kir.spv_error(.malformed, .decoration, 0, p.structure)) }
+        var member = s.members.span()[first + p.member]
+        switch p.decoration {
+            case 35: member.offset = Int(p.value)
+            case 7: member.matrix_stride = Int(p.value)
+            case 5: member.major = 1
+            case 4: member.major = 2
+            case 11: member.builtin = Int(p.value)
+            default:
+                // Interface block members' interpolation (13, 14) and locations (30), which
+                // kir_to_msl's slots read.
+                if !kir_spv_passthrough_decoration(p.decoration) && p.decoration != 13 && p.decoration != 14 && p.decoration != 30 {
+                    return .err(kir.spv_error(.unsupported, .decoration, 0, p.structure))
+                }
+                fe.passthrough.append(KirSpvPassthrough(id: structure, member: p.member, decoration: p.decoration, value: p.value))
+        }
+        s.members.mutable_span()[first + p.member] = member
+    }
+    return .ok(())
+}
+
+func kir_spv_declare_constant(_ fe: inout KirSpv, _ s: inout kir.KirShader, _ at: Int, _ op: Int, _ count: Int) -> Result<(), kir.ShaderError> {
+    if count < 3 { return .err(kir.spv_error(.malformed, .definition, at)) }
+    let type_ = kir_spv_type_of(fe, at + 1)?; let id = kir_spv_ref(fe, at + 2)?
+    if fe.ids.span()[id].kind != kir_id_none { return .err(kir.spv_error(.malformed, .definition, at, id)) }
+    let kind = s.types.span()[type_].kind
+    // An undefined pointer or runtime array has no value Rumi can make; nothing reads one
+    // meaningfully, so it stays undeclared (a use of it is refused as an unknown id).
+    if op == 1 && count == 3 && (kind == .pointer || kind == .runtime_array) { return .ok(()) }
+    if kind == .void_ || kind == .function || kind == .pointer || kind == .runtime_array { return .err(kir.spv_error(.unsupported, .definition, at, id)) }
+    let spec = op >= 48
+    var index = 0
+    switch op {
+        case 41, 42, 48, 49:
+            if count != 3 || kind != .bool_ { return .err(kir.spv_error(.malformed, .definition, at, id)) }
+            let c: kir.KirConstKind = if op == 41 || op == 48 { .true_ } else { .false_ }
+            index = if spec { kir.kir_add_constant(&s, kir.KirConst(kind: c, type_: type_, first: 0, count: 0, spec: true))? } else { kir.kir_simple_constant(&s, c, type_)? }
+        case 43, 50:
+            // A 64-bit integer's two words, low first; a 16-bit one's word kept as its 32-bit
+            // extension (zero for unsigned, sign for signed), as SPIR-V's high bits must give it.
+            // (And OpenGL's doubles, KirShader.gl.)
+            let wide = s.types.span()[type_].bits == 64
+            if count != (if wide { 5 } else { 4 }) || (kind != .int_ && kind != .float_) { return .err(kir.spv_error(.malformed, .definition, at, id)) }
+            var bits = fe.words[at + 3]
+            // A 16-bit float's bits are the word's low half.
+            if kind == .float_ && s.types.span()[type_].bits == 16 { bits = bits & 0xffff }
+            if kind == .int_ && s.types.span()[type_].bits == 16 {
+                bits = if s.types.span()[type_].signed && (bits & 0x8000) != 0 { bits | 0xffff0000 } else if s.types.span()[type_].signed { bits & 0xffff } else { bits & 0xffff }
+            }
+            if kind == .int_ && s.types.span()[type_].bits == 8 {
+                bits = if s.types.span()[type_].signed && (bits & 0x80) != 0 { bits | 0xffffff00 } else { bits & 0xff }
+            }
+            let high: u32 = if wide { fe.words[at + 4] } else { 0 }
+            if spec {
+                s.words.append(bits)
+                if wide { s.words.append(high) }
+                let first = s.words.count() - (if wide { 2 } else { 1 })
+                index = kir.kir_add_constant(&s, kir.KirConst(kind: .scalar, type_: type_, first: first, count: if wide { 2 } else { 1 }, spec: true))?
+            } else if wide { index = kir.kir_wide_constant(&s, type_, bits, high)? } else { index = kir.kir_scalar_constant(&s, type_, bits)? }
+        case 44, 51:
+            var parts = core.buffer<Int>(capacity: count - 3)
+            for k in 3..<count {
+                let part = kir_spv_ref(fe, at + k)?
+                if fe.ids.span()[part].kind != kir_id_constant { return .err(kir.spv_error(.malformed, .definition, at, id)) }
+                parts.append(fe.ids.span()[part].index)
+            }
+            kir_spv_check_composite(s, type_, parts.span(), at)?
+            index = kir.kir_composite_constant(&s, type_, parts.span(), spec)?
+        case 46: if count != 3 { return .err(kir.spv_error(.malformed, .definition, at, id)) }; index = kir.kir_simple_constant(&s, .null, type_)?
+        case 1: if count != 3 { return .err(kir.spv_error(.malformed, .definition, at, id)) }; index = kir.kir_simple_constant(&s, .undef, type_)?
+        default: return .err(kir.spv_error(.unsupported, .definition, at, id))
+    }
+    var entry = fe.ids.span()[id]; entry.kind = kir_id_constant; entry.index = index; entry.word = at
+    fe.ids.mutable_span()[id] = entry
+    return .ok(())
+}
+
+// A composite's parts match its type's members, elements or components.
+func kir_spv_check_composite(_ s: borrowing kir.KirShader, _ type_: Int, _ parts: ReadSpan<Int>, _ at: Int) -> Result<(), kir.ShaderError> {
+    let t = s.types.span()[type_]
+    if (t.kind != .vector && t.kind != .matrix && t.kind != .array && t.kind != .struct_) || parts.count != t.count {
+        return .err(kir.spv_error(.malformed, .definition, at))
+    }
+    for k in 0..<parts.count {
+        let expected = if t.kind == .struct_ { s.members.span()[t.first + k].type_ } else { t.element }
+        if s.constants.span()[parts[k]].type_ != expected { return .err(kir.spv_error(.malformed, .definition, at)) }
+    }
+    return .ok(())
+}
+
+func kir_spv_declare_variable(_ fe: inout KirSpv, _ s: inout kir.KirShader, _ at: Int, _ count: Int, _ function: Int) -> Result<(), kir.ShaderError> {
+    if count < 4 || count > 5 { return .err(kir.spv_error(.malformed, .definition, at)) }
+    let type_ = kir_spv_type_of(fe, at + 1)?; let id = kir_spv_ref(fe, at + 2)?
+    if fe.ids.span()[id].kind != kir_id_none { return .err(kir.spv_error(.malformed, .definition, at, id)) }
+    let pointer = s.types.span()[type_]
+    let storage = Int(kir_spv_word(fe, at + 3)?)
+    if pointer.kind != .pointer || pointer.storage != storage || (function >= 0) != (storage == 7) { return .err(kir.spv_error(.malformed, .definition, at, id)) }
+    // 16- and 64-bit integers in function, private and workgroup memory; 64-bit ones in
+    // uniform, storage and push-constant blocks too, as two words each; 16-bit integers and floats
+    // there with 16-bit storage (KirShader.storage16). Stage interfaces of 16-bit types are
+    // unsupported; 64-bit integers pass between stages as 32-bit words, two a component (Metal
+    // takes no 64-bit varyings): in tessellation records (msl.kir_msl_word_slots), elsewhere as word
+    // varyings (msl.kir_msl_wide_members). Not a vertex stage's inputs (Tezhip offers no 64-bit
+    // vertex formats) nor a fragment stage's outputs (nor 64-bit attachments).
+    // A task payload (TaskPayloadWorkgroupEXT, Metal's object data) holds them as workgroup memory does.
+    let blocks = storage == 2 || storage == 12 || storage == 9 || storage == 5343
+    let records = (storage == 1 && s.entry.stage != .vertex) || (storage == 3 && s.entry.stage != .fragment)
+    let rays = storage == 5338 || storage == 5339 || storage == 5342 || storage == 5328 || storage == 5329
+    if storage != 7 && storage != 6 && storage != 4 && storage != 5402 && !rays && !blocks &&
+        (kir_spv_holds_short(s, pointer.element) || (kir_spv_holds_wide(s, pointer.element) && !records)) {
+        return .err(kir.spv_error(.unsupported, .interface, at, id))
+    }
+    if blocks && kir_spv_holds_short(s, pointer.element) { s.storage16 = true }
+    var initializer = -1
+    if count == 5 {
+        let value = kir_spv_ref(fe, at + 4)?
+        let entry = fe.ids.span()[value]
+        if entry.kind != kir_id_constant || s.constants.span()[entry.index].type_ != pointer.element { return .err(kir.spv_error(.malformed, .definition, at, id)) }
+        // A workgroup variable's initializer is OpConstantNull (VK_KHR_zero_initialize_workgroup_memory);
+        // Rumi's MSL zeroes the variable, and its SPIR-V keeps the initializer.
+        if storage == 4 && s.constants.span()[entry.index].kind != .null { return .err(kir.spv_error(.malformed, .definition, at, id)) }
+        initializer = entry.index
+    }
+    let d = fe.ids.span()[id]
+    // dualSrcBlend: an output at Location 0 with Index 1 is colour 0's second source, which
+    // the core takes as output 1 (D3D11's SV_Target1 written as colour 0's index 1, the
+    // dual-source draw's MSL, kir_to_msl_masked). Index 1 elsewhere is malformed (Vulkan's
+    // VUID-StandaloneSpirv-Location-04915 family), and a module also writing Location 1 is
+    // unsupported: the core has one output 1.
+    var location = d.location
+    if s.gl {
+        // OpenGL's keeps its Index (32) as it is.
+        if d.source_index == 1 { fe.passthrough.append(KirSpvPassthrough(id: id, member: -1, decoration: 32, value: 1)) }
+    } else if d.source_index == 1 {
+        if storage != 3 || d.location != 0 { return .err(kir.spv_error(.malformed, .decoration, at, id)) }
+        if fe.output_one { return .err(kir.spv_error(.unsupported, .decoration, at, id)) }
+        location = 1; fe.second_source = true
+    } else if storage == 3 && d.location == 1 {
+        if fe.second_source { return .err(kir.spv_error(.unsupported, .decoration, at, id)) }
+        fe.output_one = true
+    }
+    let index = kir.kir_add_variable(&s, kir.KirVar(type_: type_, storage: storage, initializer: initializer, function: function, set: d.set,
+        binding: d.binding, location: location, builtin: d.builtin, interpolation: d.interpolation))?
+    var entry = d; entry.kind = kir_id_variable; entry.index = index; entry.word = at
+    fe.ids.mutable_span()[id] = entry
+    return .ok(())
+}
+
+// Translates a validated module. The words are framed by shader_words first.
+// Vulkan ignores OpTypeImage's Depth operand: an image is read as a depth image where a
+// comparison (Dref) reads it. Each image type becomes a depth image exactly when some comparison
+// reads an image of it, so the MSL texture type (depth2d, which binds only depth formats, for
+// comparisons; texture2d otherwise) takes whatever format the view has.
+func kir_spv_depth_by_use(_ s: inout kir.KirShader) {
+    for t in 0..<s.types.count() {
+        if s.types.span()[t].kind == .image { s.types.mutable_span()[t].depth = 0 }
+    }
+    for at in 0..<s.instructions.count() {
+        let i = s.instructions.span()[at]
+        guard case .tex(let tex) = i.op else { continue }
+        let compare = switch tex {
+            case .sample_dref, .sample_dref_lod, .sample_proj_dref, .sample_proj_dref_lod, .gather_dref: true
+            default: false
+        }
+        if !compare || i.count == 0 { continue }
+        var t = kir.kir_ref_type(s, s.operands.span()[i.first])
+        if t >= 0 && s.types.span()[t].kind == .pointer { t = s.types.span()[t].element }
+        if t >= 0 && s.types.span()[t].kind == .array { t = s.types.span()[t].element }
+        if t >= 0 && s.types.span()[t].kind == .sampled_image { t = s.types.span()[t].element }
+        if t >= 0 && s.types.span()[t].kind == .image { s.types.mutable_span()[t].depth = 1 }
+    }
+}
+
+public func kir_from_spirv(_ bytes: ReadSpan<u8>, allocator: Allocator, gl: Bool = false) -> Result<kir.KirShader, kir.ShaderError> {
+    let words = kir_spv_expand_groups(kir.shader_words(bytes, allocator: allocator)?, allocator)?
+    let bound = Int(words[3])
+    guard var ids = core.try_buffer<KirSpvId>(capacity: bound, allocator: allocator) else { return .err(kir.spv_error(.out_of_memory, .allocation)) }
+    for _ in 0..<bound { ids.append(kir_spv_empty_id()) }
+    // Room for about a third of the words as instructions, at most KIR's budget (a module may be
+    // mostly its source text: kir.shader_max_code_words).
+    var s = kir.kir_shader(allocator, core.min(words.count() / 3, kir.kir_max_instructions))?
+    s.gl = gl
+    var fe = KirSpv(words: words, ids: consume ids, blocks: core.buffer<KirSpvBlock>(capacity: 32), members: core.buffer<KirSpvPendingMember>(capacity: 32),
+        passthrough: core.buffer<KirSpvPassthrough>(capacity: 8), edges: core.buffer<KirSpvEdge>(capacity: 64), phis: core.buffer<KirSpvPhi>(capacity: 16),
+        constructs: core.buffer<KirSpvConstruct>(capacity: 16), function: -1, aliases: 0, depth: 0)
+    kir_spv_declare(&fe, &s)?
+    for f in 0..<s.functions.count() { kir_spv_function(&fe, &s, f)? }
+    // (OpenGL's samplers are what their declarations say.)
+    if !gl { kir_spv_depth_by_use(&s) }
+    kir_spv_declare_lane(&s)?
+    s.aliases = fe.aliases
+    // What the frontend returns always validates: the checks it leaves to the validator
+    // (types of memory operations, dominance) make malformed input an error here.
+    kir.kir_validate(s, allocator: allocator)?
+    return .ok(consume s)
+}
+
+func kir_spv_grouped(_ groups: ReadSpan<u32>, _ id: u32) -> Bool {
+    for g in groups { if g == id { return true } }
+    return false
+}
+
+// Decoration groups (OpDecorationGroup), expanded before the module is read: each
+// OpGroupDecorate becomes an OpDecorate of each target with each decoration the group holds,
+// each OpGroupMemberDecorate an OpMemberDecorate of each (struct, member) pair; the groups and
+// their own OpDecorate instructions go. A module without groups is returned as it is.
+func kir_spv_expand_groups(_ words: core.Array<u32>, _ allocator: borrowing Allocator) -> Result<core.Array<u32>, kir.ShaderError> {
+    let view = words.span()
+    var groups = core.buffer<u32>(capacity: 0)
+    var at = 5
+    while at < view.count {
+        let count = Int(view[at] >> 16)
+        if view[at] & 0xffff == 73 && count == 2 { groups.append(view[at + 1]) }
+        at += count
+    }
+    if groups.count() == 0 { return .ok(words) }
+    // Each group's decorations: the OpDecorate instructions naming it, by their first word.
+    var held = core.buffer<Int>(capacity: 0)
+    at = 5
+    while at < view.count {
+        let count = Int(view[at] >> 16)
+        if view[at] & 0xffff == 71 && count >= 3 && kir_spv_grouped(groups.span(), view[at + 1]) { held.append(at) }
+        at += count
+    }
+    guard var out = core.try_buffer<u32>(capacity: view.count, allocator: allocator) else { return .err(kir.spv_error(.out_of_memory, .allocation)) }
+    for k in 0..<5 { out.append(view[k]) }
+    at = 5
+    while at < view.count {
+        let count = Int(view[at] >> 16)
+        let op = view[at] & 0xffff
+        if op == 73 || (op == 71 && count >= 3 && kir_spv_grouped(groups.span(), view[at + 1])) {
+            at += count
+            continue
+        }
+        if (op == 74 || op == 75) && count >= 2 {
+            let group = view[at + 1]
+            let step = if op == 74 { 1 } else { 2 }
+            if (count - 2) % step != 0 { return .err(kir.spv_error(.malformed, .decoration, at)) }
+            var target = at + 2
+            while target < at + count {
+                for d in held.span() {
+                    if view[d + 1] != group { continue }
+                    let decoration = Int(view[d] >> 16) - 2   // the decoration and its literals
+                    let size = decoration + 1 + step
+                    if size > 0xffff { return .err(kir.spv_error(.malformed, .decoration, at)) }
+                    out.append((u32(size) << 16) | (if op == 74 { u32(71) } else { u32(72) }))
+                    out.append(view[target])
+                    if op == 75 { out.append(view[target + 1]) }
+                    for k in 0..<decoration { out.append(view[d + 2 + k]) }
+                }
+                target += step
+            }
+            at += count
+            continue
+        }
+        for k in 0..<count { out.append(view[at + k]) }
+        at += count
+    }
+    return kir.spv_freeze(consume out)
+}
+
+// Whether a type holds a 16- or 64-bit integer anywhere.
+func kir_spv_holds_wide(_ s: borrowing kir.KirShader, _ type_: Int) -> Bool {
+    if type_ < 0 { return false }
+    let t = s.types.span()[type_]
+    switch t.kind {
+        case .int_: return t.bits != 32
+        case .vector, .matrix, .array, .runtime_array: return kir_spv_holds_wide(s, t.element)
+        case .struct_:
+            for k in 0..<t.count { if kir_spv_holds_wide(s, s.members.span()[t.first + k].type_) { return true } }
+            return false
+        default: return false
+    }
+}
+
+// A compute or fragment module's SubgroupLocalInvocationId input, declared when a group operation needs each
+// invocation's lane (KirShader.needs_lane) or a subgroup mask built-in (SubgroupEqMask to
+// SubgroupLtMask, 4416 to 4420) is read and the module declares none: Rumi's MSL reads the lane
+// through it in every function.
+func kir_spv_declare_lane(_ s: inout kir.KirShader) -> Result<(), kir.ShaderError> {
+    var needed = s.needs_lane
+    for v in s.variables.span() {
+        if v.function >= 0 || v.storage != 1 { continue }
+        if v.builtin == 41 { return .ok(()) }
+        if v.builtin >= 4416 && v.builtin <= 4420 { needed = true }
+    }
+    if !needed { return .ok(()) }
+    let uint_type = kir.kir_scalar_type(&s, .int_, false)?
+    let pointer = kir.kir_pointer_type(&s, 1, uint_type)?
+    _ = kir.kir_make_variable(&s, pointer, builtin: 41)?
+    s.needs_lane = true
+    return .ok(())
+}
+
+// Whether a type holds an 8- or 16-bit integer or a 16-bit float anywhere.
+func kir_spv_holds_short(_ s: borrowing kir.KirShader, _ type_: Int) -> Bool {
+    if type_ < 0 { return false }
+    let t = s.types.span()[type_]
+    switch t.kind {
+        case .int_, .float_: return t.bits == 16 || t.bits == 8
+        case .vector, .matrix, .array, .runtime_array: return kir_spv_holds_short(s, t.element)
+        case .struct_:
+            for k in 0..<t.count { if kir_spv_holds_short(s, s.members.span()[t.first + k].type_) { return true } }
+            return false
+        default: return false
+    }
+}

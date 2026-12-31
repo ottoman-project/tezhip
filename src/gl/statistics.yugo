@@ -1,0 +1,236 @@
+import conversion.target
+import core
+import raw
+
+// GL 4.6's pipeline statistics and transform feedback overflow queries.
+//
+// The frontend counts what a draw or dispatch gives the stages: vertices, primitives and invocations, from the call's own
+// counts (an indirect call's are read, waited for when the GPU still writes them). What a geometry program emits is the
+// GPU's count: such a query holds hidden queries, its parts, of the primitive count rings (queries.yugo's count segments),
+// which it sums. An overflow query's parts count the primitives transform feedback had no room for.
+//
+// Two targets have no counter (GL_QUERY_COUNTER_BITS 0, which GL allows): fragment shader invocations, which Metal tells no
+// one, and evaluation shader invocations, which its tessellator decides. A geometry stage's invocations are its input
+// primitives' alone: those a tessellator makes are not counted.
+
+// The indices of these targets' active queries, past queries.yugo's: ten statistics in their enums' order from
+// GL_VERTICES_SUBMITTED, the geometry stage's invocations (an older enum), then any stream's overflow, and each stream's.
+let query_statistics: Int = 14
+let query_geometry_invocations: Int = 24
+let query_overflow: Int = 25
+let query_overflow_streams: Int = 26
+
+// Context.gathered's bits: the count rings the active queries' parts take (count_bit), and that any such query is active.
+let gathered_generated: u32 = 0x55
+let gathered_any: u32 = 0x8000_0000
+
+// The index of `target_` on stream 0, -1 for none of these.
+func statistics_target(_ target_: GLenum) -> Int {
+    if target_ >= GL_VERTICES_SUBMITTED && target_ <= GL_CLIPPING_OUTPUT_PRIMITIVES { return query_statistics + Int(target_ - GL_VERTICES_SUBMITTED) }
+    if target_ == GL_GEOMETRY_SHADER_INVOCATIONS { return query_geometry_invocations }
+    if target_ == GL_TRANSFORM_FEEDBACK_OVERFLOW { return query_overflow }
+    if target_ == GL_TRANSFORM_FEEDBACK_STREAM_OVERFLOW { return query_overflow_streams }
+    return -1
+}
+
+func overflow_kind(_ kind: GLenum) -> Bool { return kind == GL_TRANSFORM_FEEDBACK_OVERFLOW || kind == GL_TRANSFORM_FEEDBACK_STREAM_OVERFLOW }
+
+func gathered_kind(_ kind: GLenum) -> Bool { return statistics_target(kind) >= 0 }
+
+// GL_QUERY_COUNTER_BITS of these targets.
+func gathered_bits(_ kind: GLenum) -> GLint {
+    if overflow_kind(kind) { return 1 }
+    return if kind == GL_FRAGMENT_SHADER_INVOCATIONS || kind == GL_TESS_EVALUATION_SHADER_INVOCATIONS { 0 } else { 64 }
+}
+
+// The count ring's index of part `k` of a query of `kind` on `stream`, -1 past its last.
+func part_index(_ kind: GLenum, _ stream: u32, _ k: Int) -> Int {
+    if kind == GL_GEOMETRY_SHADER_PRIMITIVES_EMITTED { return counted_index(query_generated, u32(k)) }
+    if kind == GL_TRANSFORM_FEEDBACK_OVERFLOW { return counted_index(query_written, u32(k)) }
+    if k > 0 { return -1 }
+    if kind == GL_CLIPPING_INPUT_PRIMITIVES || kind == GL_CLIPPING_OUTPUT_PRIMITIVES { return query_generated }
+    return if kind == GL_TRANSFORM_FEEDBACK_STREAM_OVERFLOW { counted_index(query_written, stream) } else { -1 }
+}
+
+// The rings the active queries' parts count in, and draw_checks' bit.
+unsafe func refresh_gathered(_ c: *mut Context) {
+    var bits: u32 = 0
+    for index in query_statistics..<query_targets {
+        let query = c.pointee.active_queries[index]
+        if query == nil { continue }
+        bits |= gathered_any
+        for k in 0..<4 {
+            let part = part_index(query.pointee.kind, query.pointee.stream, k)
+            if part >= 0 { bits |= count_bit(part) }
+        }
+    }
+    // Geometry pipelines count with their capture kernels while anything counts what they generate (draw.yugo's pipeline_key).
+    if (bits ^ c.pointee.gathered) & gathered_generated != 0 { mark_draw(c, dirty_pipeline) }
+    c.pointee.gathered = bits
+    refresh_feedback_checks(c)
+}
+
+// A query of these targets begun, its state new (restart_query).
+unsafe func begin_gathered(_ c: *mut Context, _ index: Int, _ query: *mut GlQuery, _ stream: u32) {
+    query.pointee.stream = stream
+    // Its parts count from their rings' next segments: an open one ends here.
+    if c.pointee.counting_open != 0 { count_close(c) }
+    for k in 0..<4 {
+        let at = part_index(query.pointee.kind, stream, k)
+        if at < 0 { break }
+        if query.pointee.parts[k] == nil { query.pointee.parts[k] = target.box(blank_query(0)) }
+        let part = query.pointee.parts[k]
+        let ring = count_ring_made(c, at)
+        if part == nil || ring == nil { record_error(c, GL_OUT_OF_MEMORY); return }
+        part.pointee.kind = if counts_written(at) { GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN } else { GL_PRIMITIVES_GENERATED }
+        part.pointee.stream = counted_stream(at)
+        part.pointee.excess = counts_written(at)
+        part.pointee.value = 0
+        part.pointee.first = ring.pointee.next
+        part.pointee.last = ring.pointee.next
+        if !ring_track(ring, part) { record_error(c, GL_OUT_OF_MEMORY); return }
+        part.pointee.active = true
+    }
+    query.pointee.active = true
+    c.pointee.active_queries[index] = query
+    refresh_gathered(c)
+}
+
+unsafe func end_gathered(_ c: *mut Context, _ query: *mut GlQuery) {
+    if c.pointee.counting_open != 0 { count_close(c) }
+    for k in 0..<4 {
+        let part = query.pointee.parts[k]
+        if part == nil || !part.pointee.active { continue }
+        part.pointee.last = count_ring(c, counted_index_of(part)).pointee.next
+        part.pointee.active = false
+    }
+    query.pointee.active = false
+    for k in query_statistics..<query_targets { if c.pointee.active_queries[k] == query { c.pointee.active_queries[k] = nil } }
+    refresh_gathered(c)
+    await_stamp(c, query)
+}
+
+// The query's result, its work retired: the frontend's count and its parts'.
+unsafe func sum_gathered(_ c: *mut Context, _ query: *mut GlQuery) {
+    for k in 0..<4 {
+        let part = query.pointee.parts[k]
+        if part == nil || part.pointee.tracked < 0 { continue }
+        let index = counted_index_of(part)
+        let ring = count_ring(c, index)
+        query.pointee.value = query.pointee.value &+ part.pointee.value &+ count_sum(ring, counts_written(index), part.pointee.first, part.pointee.last, part.pointee.excess)
+        ring_untrack(ring, part)
+    }
+    if overflow_kind(query.pointee.kind) { query.pointee.value = if query.pointee.value != 0 { 1 } else { 0 } }
+    query.pointee.resolved = true
+}
+
+// Its parts off their rings (its last run let go), and freed with it.
+unsafe func untrack_parts(_ c: *mut Context, _ query: *mut GlQuery) {
+    for k in 0..<4 {
+        let part = query.pointee.parts[k]
+        if part != nil { ring_untrack(count_ring(c, counted_index_of(part)), part); part.pointee.active = false }
+    }
+}
+
+unsafe func drop_parts(_ query: *mut GlQuery) {
+    for k in 0..<4 { target.drop_box(query.pointee.parts[k]); query.pointee.parts[k] = nil }
+}
+
+unsafe func gather(_ c: *mut Context, _ index: Int, _ count: u64, _ back: Bool) {
+    let query = c.pointee.active_queries[index]
+    if query != nil { query.pointee.value = if back { query.pointee.value &- count } else { query.pointee.value &+ count } }
+}
+
+// The primitives `count` vertices of `mode` give a draw's first primitive stage: primitive_count's, adjacency's and patches'.
+unsafe func input_primitives(_ c: *mut Context, _ mode: GLenum, _ count: u32) -> u64 {
+    let n = u64(count)
+    switch mode {
+        case GL_LINES_ADJACENCY: return n / 4
+        case GL_LINE_STRIP_ADJACENCY: return if n > 3 { n - 3 } else { 0 }
+        case GL_TRIANGLES_ADJACENCY: return n / 6
+        case GL_TRIANGLE_STRIP_ADJACENCY: return if n > 5 { (n - 4) / 2 } else { 0 }
+        case GL_PATCHES: return n / u64(core.max(c.pointee.core_state.patch_vertices, 1))
+        default: return primitive_count(mode, count)
+    }
+}
+
+// A draw's primitives an instance, for the queries and transform feedback that count them: with primitive restart, those
+// between its restarts (`type_` 0 for a draw of arrays), found in its indices, which `vertices` then leaves out.
+@inline(.never)
+unsafe func drawn_primitives(_ c: *mut Context, _ mode: GLenum, _ vertices: *mut u32, _ type_: GLenum, _ indices: *Void) -> u64 {
+    let count = vertices.pointee
+    if type_ == 0 || c.pointee.draw_checks & draw_check_restart == 0 || mode == GL_PATCHES || mode == GL_POINTS && c.pointee.gathered == 0 {
+        return input_primitives(c, mode, count)
+    }
+    var from = raw.cast_const<Void, u8>(indices)
+    let size = Int(index_bytes(type_))
+    let b = c.pointee.element_buffer
+    if b != nil {
+        let offset = u64(raw.distance(from, from: nil))
+        if b.pointee.storage == nil || b.pointee.size < offset || b.pointee.size - offset < u64(count) * u64(size) { return input_primitives(c, mode, count) }
+        let g = c.pointee.share
+        lock_share(g)
+        let settled = settle_captured(c, b)
+        from = raw.offset_const(raw.as_const(b.pointee.storage.pointee.mapping), by: Int(offset))
+        unlock_share(g)
+        if !settled { return input_primitives(c, mode, count) }
+    }
+    if from == nil { return 0 }
+    let stop = restart_value(c, type_)
+    var total: u64 = 0
+    var run: u32 = 0
+    for k in 0..<Int(count) {
+        let at = raw.offset_const(from, by: k * size)
+        let index = if size == 1 { u64(at.pointee) } else if size == 2 { u64(raw.cast_const<u8, u16>(at).pointee) } else { u64(raw.cast_const<u8, u32>(at).pointee) }
+        if index != stop { run += 1; continue }
+        vertices.pointee -= 1
+        total += input_primitives(c, mode, run)
+        run = 0
+    }
+    return total + input_primitives(c, mode, run)
+}
+
+// A draw counted by the active statistics queries (feedback_drawn), or, `back`, taken back.
+@inline(.never)
+unsafe func gather_draw(_ c: *mut Context, _ mode: GLenum, _ count: u32, _ instances: u32, _ each: u64, _ back: Bool) {
+    c.pointee.gathered_each = each
+    c.pointee.gathered_draw = [mode, count, instances]
+    let p = c.pointee.program
+    let vertices = u64(count) * u64(instances)
+    let primitives = each * u64(instances)
+    gather(c, statistics_target(GL_VERTICES_SUBMITTED), vertices, back)
+    gather(c, statistics_target(GL_PRIMITIVES_SUBMITTED), primitives, back)
+    gather(c, statistics_target(GL_VERTEX_SHADER_INVOCATIONS), vertices, back)
+    if p.pointee.tessellation.vertices > 0 { gather(c, statistics_target(GL_TESS_CONTROL_SHADER_PATCHES), primitives, back) }
+    if mode != GL_PATCHES { gather(c, query_geometry_invocations, primitives * u64(core.max(p.pointee.geometry_invocations, 0)), back) }
+    if p.pointee.between.count() > 0 { return }
+    // (Clipping makes a primitive one or more, or none: one each, GL 4.6's least.)
+    gather(c, statistics_target(GL_CLIPPING_INPUT_PRIMITIVES), primitives, back)
+    gather(c, statistics_target(GL_CLIPPING_OUTPUT_PRIMITIVES), primitives, back)
+}
+
+// Primitives a draw without a geometry program had no room to capture (feedback_drawn), or, `back`, taken back.
+@inline(.never)
+unsafe func gather_overflow(_ c: *mut Context, _ lost: u64, _ back: Bool) {
+    gather(c, query_overflow, lost, back)
+    gather(c, query_overflow_streams, lost, back)
+}
+
+// A dispatch of `groups` workgroups of `p` counted.
+@inline(.never)
+unsafe func gather_dispatch(_ c: *mut Context, _ p: *mut GlCode, _ groups: [u32; 3]) {
+    var invocations: u64 = 1
+    for k in 0..<3 { invocations = invocations &* u64(groups[k]) &* u64(core.max(p.pointee.local_size[k], 1)) }
+    gather(c, statistics_target(GL_COMPUTE_SHADER_INVOCATIONS), invocations, false)
+}
+
+// An indirect dispatch's: its groups read at `offset` of `b`, once nothing writes them. Share lock held, outside passes'
+// encoding (the dispatch ends the pass after).
+@inline(.never)
+unsafe func gather_indirect_dispatch(_ c: *mut Context, _ p: *mut GlCode, _ b: *mut GlBuffer, _ offset: u64) -> Bool {
+    if c.pointee.active_queries[statistics_target(GL_COMPUTE_SHADER_INVOCATIONS)] == nil { return true }
+    if !settle_captured(c, b) { return false }
+    let words = raw.cast_const<u8, u32>(raw.offset_const(raw.as_const(b.pointee.storage.pointee.mapping), by: Int(offset)))
+    gather_dispatch(c, p, [words.pointee, raw.offset_const(words, by: 1).pointee, raw.offset_const(words, by: 2).pointee])
+    return true
+}

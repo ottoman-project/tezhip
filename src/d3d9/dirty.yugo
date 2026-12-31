@@ -1,0 +1,238 @@
+import conversion.d3d as d3d
+import conversion.target
+import core
+import d3d9_api as dx
+import raw
+
+// Dirty regions: SYSTEMMEM and MANAGED textures track what changed, a box a layer (each cube
+// face; one for 2D and volume textures) in level 0's coordinates. Textures start dirty everywhere. A lock without
+// READONLY or NO_DIRTY_UPDATE adds its rectangle (scaled from its level), as AddDirtyRect and AddDirtyBox do.
+// UpdateTexture copies only a SYSTEMMEM source's dirty region, at each level, and cleans it (a clean source copies
+// nothing). A MANAGED texture's unlocks upload what they wrote (NO_DIRTY_UPDATE and READONLY ones nothing); its
+// dirty region (AddDirtyRect's) uploads from its levels' buffers at once, and the levels its unlocks have not
+// uploaded whole since its creation (dirty at creation, as Direct3D 9's are) upload when it is set: an eager
+// form of Direct3D 9's upload at first use that leaves textures filled by plain locks nothing to do mid-frame.
+
+extension TextureObject {
+    // Adds `box` (left, top, front, right, bottom, back) of level `level`, or all of the layer for nil, to `layer`'s
+    // dirty region.
+    mutating func add_dirty(_ layer: u32, _ level: u32, _ box: [u32; 6]?) {
+        var b: [u32; 6] = [0, 0, 0, self.width, self.height, self.depth]
+        if let given = box {
+            b = [given[0] << level, given[1] << level, given[2] << level, core.min(given[3] << level, self.width),
+                core.min(given[4] << level, self.height), core.min(given[5] << level, self.depth)]
+        }
+        let bit = u32(1) << layer
+        if self.dirty & bit == 0 {
+            self.dirty_boxes[Int(layer)] = b
+            self.dirty |= bit
+            return
+        }
+        var d = self.dirty_boxes[Int(layer)]
+        for c in 0..<3 {
+            d[c] = core.min(d[c], b[c])
+            d[c + 3] = core.max(d[c + 3], b[c + 3])
+        }
+        self.dirty_boxes[Int(layer)] = d
+    }
+
+    // Everything dirty (a new texture's state).
+    mutating func all_dirty() {
+        for layer in 0..<self.faces() { self.add_dirty(layer, 0, .none) }
+    }
+
+    // `layer`'s dirty box at level `shift` (`w` by `h` by `d`), widened to whole blocks of `block`.
+    func level_box(_ layer: u32, _ shift: u32, _ w: u32, _ h: u32, _ d: u32, _ block: u32) -> [u32; 6] {
+        let b = self.dirty_boxes[Int(layer)]
+        let round = (u32(1) << shift) - 1
+        var left = b[0] >> shift
+        var top = b[1] >> shift
+        var right = core.min((b[3] + round) >> shift, w)
+        var bottom = core.min((b[4] + round) >> shift, h)
+        let front = core.min(b[2] >> shift, d - 1)
+        let back = core.max(core.min((b[5] + round) >> shift, d), front + 1)
+        left = core.min(left / block * block, w - 1)
+        top = core.min(top / block * block, h - 1)
+        right = core.max(core.min((right + block - 1) / block * block, w), left + 1)
+        bottom = core.max(core.min((bottom + block - 1) / block * block, h), top + 1)
+        return [left, top, front, right, bottom, back]
+    }
+}
+
+// The texture whose dirty region a surface's locks add to: a SYSTEMMEM texture's level; nil otherwise (MANAGED
+// levels upload as they unlock).
+unsafe func dirty_owner(_ surface: *mut SurfaceObject) -> *mut TextureObject {
+    if surface.pointee.container == nil || surface.pointee.desc.Pool != dx.D3DPOOL_SYSTEMMEM { return nil }
+    return raw.from_void<TextureObject>(surface.pointee.container)
+}
+
+// Whether a lock with `flags` adds a dirty rectangle.
+func marks_dirty(_ flags: u32) -> Bool { return flags & (dx.D3DLOCK_READONLY | dx.D3DLOCK_NO_DIRTY_UPDATE) == 0 }
+
+extension DeviceState {
+    // A MANAGED texture's dirty region uploaded from its levels' buffers (those locked at least once), then
+    // cleaned.
+    unsafe mutating func upload_dirty(_ texture: *mut TextureObject) -> i32 {
+        let t = texture
+        var status = ok
+        for layer in 0..<t.pointee.faces() {
+            if t.pointee.dirty & (u32(1) << layer) == 0 { continue }
+            for level in 0..<t.pointee.levels {
+                if t.pointee.kind == volume_kind {
+                    let volume = t.pointee.volumes[Int(level)]
+                    if volume.pointee.memory() == nil || volume.pointee.image == nil { continue }
+                    let d = volume.pointee.desc
+                    let b = t.pointee.level_box(layer, level, d.Width, d.Height, d.Depth, volume.pointee.format.block)
+                    for z in b[2]..<b[5] {
+                        let slice = raw.offset_const(raw.as_const(volume.pointee.memory()), by: Int(z) * Int(volume.pointee.slice_pitch))
+                        let made = self.upload_region(slice, volume.pointee.pitch, volume.pointee.format,
+                            dx.RECT(left: i32(b[0]), top: i32(b[1]), right: i32(b[3]), bottom: i32(b[4])), volume.pointee.image, level, z, b[0], b[1])
+                        if made != ok { status = made }
+                    }
+                    continue
+                }
+                let surface = t.pointee.surface(layer, level)
+                if surface.pointee.memory() == nil || !surface.pointee.gpu() { continue }
+                let d = surface.pointee.desc
+                let b = t.pointee.level_box(layer, level, d.Width, d.Height, 1, surface.pointee.format.block)
+                let made = self.upload_from(raw.as_const(surface.pointee.memory()), surface.pointee.pitch, surface.pointee.format,
+                    dx.RECT(left: i32(b[0]), top: i32(b[1]), right: i32(b[3]), bottom: i32(b[4])), surface, b[0], b[1])
+                if made != ok { status = made }
+            }
+        }
+        t.pointee.dirty = 0
+        return status
+    }
+}
+
+extension TextureObject {
+    func has_unsynced() -> Bool {
+        for layer in 0..<6 { if self.unsynced[layer] != 0 { return true } }
+        return false
+    }
+}
+
+// A MANAGED texture's level 0 written through a lock: its face's other levels are dirty too (Direct3D 9's dirty
+// regions are the top level's, sublevels dirtied with it; programs write every level through the first's lock,
+// visual.c's test_mipmap_upload), uploaded whole at the texture's next SetTexture, or now if it is bound.
+unsafe func dirty_sublevels(_ surface: *mut SurfaceObject) {
+    let container = surface.pointee.container
+    if container == nil || header_of(container).pointee.destroy != destroy_texture { return }
+    let texture = raw.from_void<TextureObject>(container)
+    if texture.pointee.levels < 2 || texture.pointee.kind == volume_kind { return }
+    texture.pointee.unsynced[Int(surface.pointee.layer)] |= u16(((u32(1) << texture.pointee.levels) - 1) & ~u32(1))
+    let device = surface.pointee.device
+    let state = enter_device(device)
+    for slot in 0..<20 {
+        if state.pointee.textures[slot] == texture {
+            let _ = state.pointee.upload_unsynced(texture)
+            break
+        }
+    }
+    leave_device(device)
+}
+
+// Clears `level`'s unsynced bit when an unlock uploaded all of it.
+unsafe func synced(_ container: *mut Void, _ layer: u32, _ level: u32) {
+    if container == nil { return }
+    let texture = raw.from_void<TextureObject>(container)
+    texture.pointee.unsynced[Int(layer)] &= ~u16(u32(1) << level)
+}
+
+extension DeviceState {
+    // A MANAGED texture's unsynced levels uploaded whole from their buffers (a level never locked holds zeros, as
+    // its new image does).
+    unsafe mutating func upload_unsynced(_ texture: *mut TextureObject) -> i32 {
+        let t = texture
+        var status = ok
+        for layer in 0..<t.pointee.faces() {
+            let bits = t.pointee.unsynced[Int(layer)]
+            t.pointee.unsynced[Int(layer)] = 0
+            for level in 0..<t.pointee.levels {
+                if bits & u16(u32(1) << level) == 0 { continue }
+                if t.pointee.kind == volume_kind {
+                    let volume = t.pointee.volumes[Int(level)]
+                    if volume.pointee.memory() == nil || volume.pointee.image == nil { continue }
+                    let d = volume.pointee.desc
+                    for z in 0..<d.Depth {
+                        let slice = raw.offset_const(raw.as_const(volume.pointee.memory()), by: Int(z) * Int(volume.pointee.slice_pitch))
+                        let made = self.upload_region(slice, volume.pointee.pitch, volume.pointee.format,
+                            dx.RECT(left: 0, top: 0, right: i32(d.Width), bottom: i32(d.Height)), volume.pointee.image, level, z, 0, 0)
+                        if made != ok { status = made }
+                    }
+                    continue
+                }
+                let surface = t.pointee.surface(layer, level)
+                if surface.pointee.memory() == nil || !surface.pointee.gpu() { continue }
+                let d = surface.pointee.desc
+                let made = self.upload_from(raw.as_const(surface.pointee.memory()), surface.pointee.pitch, surface.pointee.format,
+                    dx.RECT(left: 0, top: 0, right: i32(d.Width), bottom: i32(d.Height)), surface, 0, 0)
+                if made != ok { status = made }
+            }
+        }
+        return status
+    }
+}
+
+extension DeviceState {
+    // A MANAGED texture's unsynced levels uploaded, all of them if an eviction came since its last upload.
+    @inline(.never)
+    unsafe mutating func resync(_ texture: *mut TextureObject) {
+        if texture.pointee.epoch != self.managed_epoch {
+            texture.pointee.epoch = self.managed_epoch
+            for layer in 0..<texture.pointee.faces() { texture.pointee.unsynced[Int(layer)] = u16((u32(1) << texture.pointee.levels) - 1) }
+        }
+        let _ = self.upload_unsynced(texture)
+    }
+
+    // EvictManagedResources: every MANAGED texture uploads again from its buffers, the bound ones at once.
+    unsafe mutating func evict_managed() {
+        self.managed_epoch &+= 1
+        for slot in 0..<20 {
+            let texture = self.textures[slot]
+            if texture != nil && texture.pointee.pool == dx.D3DPOOL_MANAGED && texture.pointee.epoch != self.managed_epoch { self.resync(texture) }
+        }
+    }
+}
+
+unsafe func evict_managed_resources<I, const Locked: Int>(_ this: *mut I) -> i32 {
+    let state = enter<I, Locked>(this)
+    state.pointee.evict_managed()
+    leave<I, Locked>(this)
+    return ok
+}
+
+// AddDirtyRect (2D and cube textures) and AddDirtyBox: refused outside the texture; ignored by DEFAULT textures.
+unsafe func mark_dirty(_ texture: *mut TextureObject, _ layer: u32, _ box: [u32; 6]?) -> i32 {
+    if let b = box {
+        if b[0] >= b[3] || b[1] >= b[4] || b[2] >= b[5] || b[3] > texture.pointee.width || b[4] > texture.pointee.height ||
+            b[5] > texture.pointee.depth { return invalid_call }
+    }
+    let pool = texture.pointee.pool
+    if pool != dx.D3DPOOL_SYSTEMMEM && pool != dx.D3DPOOL_MANAGED { return ok }
+    texture.pointee.add_dirty(layer, 0, box)
+    if pool != dx.D3DPOOL_MANAGED { return ok }
+    let device = texture.pointee.device
+    let state = enter_device(device)
+    let status = state.pointee.upload_dirty(texture)
+    leave_device(device)
+    return status
+}
+
+unsafe func rect_box(_ rect: *dx.RECT) -> [u32; 6]? {
+    if rect == nil { return .none }
+    let r = rect.pointee
+    if r.left < 0 || r.top < 0 || r.right < 0 || r.bottom < 0 { return .some([1, 1, 1, 0, 0, 0]) }
+    return .some([u32(r.left), u32(r.top), 0, u32(r.right), u32(r.bottom), 1])
+}
+
+unsafe func texture_dirty_rect<I>(_ this: *mut I, _ rect: *dx.RECT) -> i32 { return mark_dirty(texture_of(this), 0, rect_box(rect)) }
+unsafe func cube_dirty_rect<I>(_ this: *mut I, _ face: u32, _ rect: *dx.RECT) -> i32 {
+    if face >= 6 { return invalid_call }
+    return mark_dirty(texture_of(this), face, rect_box(rect))
+}
+unsafe func volume_dirty_box<I>(_ this: *mut I, _ box: *dx._D3DBOX) -> i32 {
+    if box == nil { return mark_dirty(texture_of(this), 0, .none) }
+    let b = box.pointee
+    return mark_dirty(texture_of(this), 0, .some([b.Left, b.Top, b.Front, b.Right, b.Bottom, b.Back]))
+}

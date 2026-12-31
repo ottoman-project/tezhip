@@ -1,0 +1,159 @@
+import core
+import raw
+import sync
+
+// EGL tracks the current context and last error per thread. Use POSIX thread-specific keys
+// because Yugo lacks thread-local storage. Read the context only once per GL call.
+
+// pthread_key_t is an unsigned long on macOS.
+@extern("C") unsafe func pthread_key_create(_ key: *mut UInt, _ destructor: *mut Void) -> i32
+@extern("C") unsafe func pthread_getspecific(_ key: UInt) -> *mut Void
+@extern("C") unsafe func pthread_setspecific(_ key: UInt, _ value: *Void) -> i32
+
+static var context_key: UInt = 0
+// The thread's context whether or not it is hidden (hide_context): what eglMakeCurrent made current.
+static var bound_key: UInt = 0
+// ... and while it compiles a display list, which hides it from both (lists.yugo).
+static var thread_key: UInt = 0
+static var error_key: UInt = 0
+static var api_key: UInt = 0
+// The keys' state: 0 not made, 1 being made, 2 made, 3 refused by the system.
+static let key_state: sync.Atomic<u32> = zeroed
+let keys_made: u32 = 2
+let keys_refused: u32 = 3
+
+// Makes the keys once; false when the system refused them (every thread then sees no context
+// and EGL reports EGL_BAD_ALLOC where it can).
+unsafe func make_keys() -> Bool {
+    let state = key_state.load(ordering: .acquiring)
+    if state == keys_made { return true }
+    if state == keys_refused { return false }
+    if case .ok(_) = key_state.compare_exchange(expected: 0, desired: 1, ordering: .acquiring, failure_ordering: .acquiring) {
+        var context: UInt = 0
+        var error: UInt = 0
+        var api: UInt = 0
+        var bound: UInt = 0
+        var thread: UInt = 0
+        let made = pthread_key_create(&thread, nil) == 0 && pthread_key_create(&bound, nil) == 0 && pthread_key_create(&context, nil) == 0 && pthread_key_create(&error, nil) == 0 && pthread_key_create(&api, nil) == 0
+        context_key = context
+        bound_key = bound
+        thread_key = thread
+        error_key = error
+        api_key = api
+        key_state.store(if made { keys_made } else { keys_refused }, ordering: .releasing)
+        return made
+    }
+    // Another thread is making them; it finishes in a few calls.
+    while true {
+        let now = key_state.load(ordering: .acquiring)
+        if now >= keys_made { return now == keys_made }
+    }
+}
+
+// The calling thread's current GL context, nil when it has none.
+@inline(.always)
+public unsafe func current() -> *mut Context {
+    if key_state.load(ordering: .acquiring) != keys_made { return nil }
+    return raw.cast<Void, Context>(pthread_getspecific(context_key))
+}
+
+// Makes `context` (or nil) the calling thread's current GL context.
+unsafe func set_current(_ context: *mut Context) -> Bool {
+    if !make_keys() { return false }
+    let compat = if context != nil { context.pointee.compat } else { nil }
+    let listing = compat != nil && compat.pointee.list.open
+    let hidden = listing || (compat != nil && compat.pointee.immediate.active)
+    let value = raw.as_const(raw.cast<Context, Void>(context))
+    return pthread_setspecific(thread_key, value) == 0 && pthread_setspecific(bound_key, if listing { nil } else { value }) == 0 &&
+        pthread_setspecific(context_key, if hidden { nil } else { value }) == 0
+}
+
+// The calling thread's context whatever hides it.
+public unsafe func thread_context() -> *mut Context {
+    if key_state.load(ordering: .acquiring) != keys_made { return nil }
+    return raw.cast<Void, Context>(pthread_getspecific(thread_key))
+}
+
+// The compatibility profile's glBegin (immediate.yugo) hides the thread's context from `current` until glEnd: the commands GL
+// refuses between them then find none, and say so (listing, unlisted), at no cost to them elsewhere. Those it takes there ask for
+// bound_context.
+@inline(.always)
+public unsafe func bound_context() -> *mut Context {
+    if key_state.load(ordering: .acquiring) != keys_made { return nil }
+    return raw.cast<Void, Context>(pthread_getspecific(bound_key))
+}
+
+unsafe func hide_context() { pthread_setspecific(context_key, nil) }
+unsafe func show_context(_ c: *mut Context) {
+    if !c.pointee.compat.pointee.list.open { pthread_setspecific(context_key, raw.as_const(raw.cast<Context, Void>(c))) }
+}
+
+// A GL command found no context (abi/gl.yugo). While a display list is compiled that is the list's to have, and this gives the context
+// it is compiled in. Else nil: the thread has none, or is between glBegin and glEnd, where the command is GL_INVALID_OPERATION.
+@cold
+@inline(.never)
+public unsafe func listing() -> *mut Context {
+    let c = thread_context()
+    if c == nil { return nil }
+    if c.pointee.compat.pointee.list.open { return c }
+    record_error(c, GL_INVALID_OPERATION)
+    return nil
+}
+
+// The same for a command display lists do not hold, which is executed while one is compiled.
+@cold
+@inline(.never)
+public unsafe func unlisted() -> *mut Context {
+    let c = listing()
+    if c == nil || !c.pointee.compat.pointee.immediate.active { return c }
+    record_error(c, GL_INVALID_OPERATION)
+    return nil
+}
+
+public let egl_success: i32 = 0x3000
+
+// Records the outcome of the calling thread's EGL call. The key holds the error less
+// EGL_SUCCESS, so a thread that never failed reads its initial nil as EGL_SUCCESS.
+unsafe func set_egl_error(_ error: i32) {
+    if !make_keys() { return }
+    var anchor: u8 = 0
+    // EGL's errors run from EGL_SUCCESS up, so the difference is never negative.
+    let bits = UInt(error - egl_success)
+    pthread_setspecific(error_key, raw.as_const(raw.cast<u8, Void>(raw.with_address(&anchor, bits))))
+}
+
+// eglGetError: the calling thread's last EGL error, which reading resets to EGL_SUCCESS.
+public unsafe func egl_get_error() -> i32 {
+    if key_state.load(ordering: .acquiring) != keys_made { return egl_success }
+    let stored = pthread_getspecific(error_key)
+    if stored == nil { return egl_success }
+    let error = egl_success + i32(truncating: raw.distance(raw.as_const(raw.cast<Void, u8>(stored)), from: nil))
+    set_egl_error(egl_success)
+    return error
+}
+
+// Whether the NUL-terminated `name` is `expected`.
+public unsafe func named(_ name: *i8, _ expected: StaticString) -> Bool {
+    if name == nil { return false }
+    let bytes = core.string_bytes(expected)
+    for i in 0..<bytes.count {
+        if u8(truncating: raw.offset_const(name, by: i).pointee) != bytes[i] { return false }
+    }
+    return raw.offset_const(name, by: bytes.count).pointee == 0
+}
+
+// eglBindAPI's API for the calling thread; OpenGL ES (EGL_OPENGL_ES_API) until it binds another.
+// The key holds the API less EGL_OPENGL_ES_API, so a thread that never bound one reads nil.
+unsafe func bound_api() -> u32 {
+    if key_state.load(ordering: .acquiring) != keys_made { return u32(EGL_OPENGL_ES_API) }
+    let stored = pthread_getspecific(api_key)
+    if stored == nil { return u32(EGL_OPENGL_ES_API) }
+    return u32(EGL_OPENGL_ES_API) + u32(truncating: raw.distance(raw.as_const(raw.cast<Void, u8>(stored)), from: nil))
+}
+
+unsafe func bind_api(_ api: u32) {
+    if !make_keys() { return }
+    var anchor: u8 = 0
+    let bits = UInt(api - u32(EGL_OPENGL_ES_API))
+    pthread_setspecific(api_key, raw.as_const(raw.cast<u8, Void>(raw.with_address(&anchor, bits))))
+}

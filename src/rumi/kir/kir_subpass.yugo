@@ -1,0 +1,209 @@
+import core
+
+package let kir_input_attachment_index: u32 = 43
+
+// A fragment input that is a color attachment's current value at the fragment (Metal's
+// framebuffer fetch): builtin kir_fetch_builtin + its color slot.
+package let kir_fetch_builtin: Int = 1 << 20
+// In kir_subpass's `fetched`: a read of a fetched multisampled attachment at a sample other than
+// the fragment's own reads its texture instead of being refused (dynamic rendering's local
+// reads, whose renderings Tezhip splits so the texture holds earlier draws' samples); nibbles
+// then cover indices 0-14.
+package let kir_fetch_sampled: u64 = u64(1) << 63
+
+// Input attachments as ordinary images. Tezhip renders each subpass as a pass of its
+// own, so an input attachment is an image earlier passes stored, which the fragment reads at
+// its own position. Each SubpassData image type gives way to a 2D image of its sampled type
+// and sample count (sampled, so OpImageFetch reads it), every variable of one becomes an
+// input attachment (s.input_attachments, which reflection reports as such and SPIR-V emits
+// without InputAttachmentIndex), and each OpImageRead of one becomes an OpImageFetch at
+// ivec2(FragCoord.xy) plus the read's offset: at level 0, or at the read's sample. The
+// SubpassData types stay in the module unused. A shader without input attachments is
+// unchanged; another stage with one is refused, as Vulkan allows them only in fragments.
+//
+// `fetched` names the input attachments the subpass also renders to as color (a feedback loop):
+// nibble i for InputAttachmentIndex i, its color slot plus 1, or 0. A read of one is the pixel's
+// own color in that slot as the fragment begins (kir_fetch_builtin + slot, Metal's framebuffer
+// fetch), so earlier draws' writes in the pass are seen; a multisampled one only at the
+// fragment's own sample (SampleId). Other reads are refused for them (but see kir_fetch_sampled),
+// as are arrays of them.
+package func kir_subpass(_ s: inout KirShader, _ fetched: u64 = 0) -> Result<(), ShaderError> {
+    var subpass_types = core.buffer<Int>(capacity: 2)
+    for t in 0..<s.types.count() {
+        let found = s.types.span()[t]
+        if found.kind == .image && found.dim == 6 { subpass_types.append(t) }
+    }
+    if subpass_types.count() == 0 { return .ok(()) }
+    if s.entry.stage != .fragment { return .err(spv_error(.unsupported, .type_info)) }
+
+    // Variables of those types, or arrays of them, are the input attachments, and reads of them
+    // are rewritten.
+    for v in 0..<s.variables.count() {
+        let pointer = s.types.span()[s.variables.span()[v].type_]
+        if pointer.kind != .pointer { continue }
+        let pointee = s.types.span()[pointer.element]
+        let element = if kir_any_array(pointee) { pointee.element } else { pointer.element }
+        if kir_subpass_listed(subpass_types.span(), element) { s.input_attachments.append(v) }
+    }
+    var reads = core.buffer<Int>(capacity: 4)
+    for i in 0..<s.instructions.count() {
+        let instruction = s.instructions.span()[i]
+        if instruction.block < 0 { continue }
+        guard case .tex(let tex) = instruction.op else { continue }
+        if !kir_subpass_listed(subpass_types.span(), kir_ref_type(s, s.operands.span()[instruction.first])) { continue }
+        guard case .read = tex else { return .err(spv_error(.unsupported, .instruction, instruction.word)) }
+        reads.append(i)
+    }
+    // Each type becomes its 2D image in place, so SPIR-V still declares it before what names
+    // it. Where the module already has that image, the earlier of the two holds it, the later
+    // keeps the unused SubpassData type (two identical image types are invalid SPIR-V), and
+    // everything naming the later one names the earlier.
+    for k in 0..<subpass_types.count() {
+        let o = subpass_types.span()[k]
+        let original = s.types.span()[o]
+        var plain = original
+        plain.dim = 1
+        plain.sampled = 1
+        var existing = -1
+        for t in 0..<s.types.count() { if t != o && kir_same_type(s.types.span()[t], plain) { existing = t } }
+        if existing < 0 {
+            s.types.mutable_span()[o] = plain
+            continue
+        }
+        let keep = if existing < o { existing } else { o }
+        let drop = if existing < o { o } else { existing }
+        s.types.mutable_span()[keep] = plain
+        s.types.mutable_span()[drop] = original
+        kir_subpass_redirect(&s, drop, keep)?
+    }
+
+    // The fragment's position, declared when the shader does not read it.
+    let float_type = kir_scalar_type(&s, .float_, false)?
+    let vec4 = kir_vector_type(&s, float_type, 4)?
+    var position = kir_none()
+    for v in 0..<s.variables.count() {
+        let variable = s.variables.span()[v]
+        if variable.function < 0 && variable.storage == 1 && variable.builtin == 15 { position = KirRef(kind: .variable, index: v) }
+    }
+    if position.kind == .none {
+        let pointer = kir_pointer_type(&s, 1, vec4)?
+        position = kir_make_variable(&s, pointer, builtin: 15)?
+    }
+    let vec2 = kir_vector_type(&s, float_type, 2)?
+    let int_type = kir_scalar_type(&s, .int_, true)?
+    let ivec2 = kir_vector_type(&s, int_type, 2)?
+    let zero = kir_make_constant(&s, int_type, 0)?
+    for i in reads.span() {
+        let read = s.instructions.span()[i]
+        let image = s.operands.span()[read.first]
+        let offset = s.operands.span()[read.first + 1]
+        let multisampled = s.types.span()[kir_ref_type(s, image)].multisampled == 1
+        let slot = kir_subpass_fetch_slot(s, image, fetched)
+        // A fetched read is at the fragment itself (a constant zero offset), and of a
+        // multisampled attachment at its own sample; at another, it reads the texture below
+        // where `fetched` allows (kir_fetch_sampled).
+        let own = !multisampled || (read.count == 3 && kir_subpass_sample_id(s, s.operands.span()[read.first + 2]))
+        if slot >= 0 && (!kir_subpass_zero(s, offset) || (!own && fetched & kir_fetch_sampled == 0) || (!multisampled && read.aux > 0)) {
+            return .err(spv_error(.unsupported, .instruction, read.word))
+        }
+        if slot >= 0 && own {
+            var color = kir_none()
+            for v in 0..<s.variables.count() {
+                if s.variables.span()[v].builtin == kir_fetch_builtin + slot && s.variables.span()[v].storage == 1 { color = KirRef(kind: .variable, index: v) }
+            }
+            if color.kind == .none {
+                let pointer = kir_pointer_type(&s, 1, read.type_)?
+                color = kir_make_variable(&s, pointer, builtin: kir_fetch_builtin + slot)?
+            }
+            let loaded = kir_emit(&s, read.block, i, .intrinsic(.load), read.type_, core.read_span([color]), read.word)?
+            s.instructions.mutable_span()[i].op = .alu(.copy)
+            s.instructions.mutable_span()[i].aux = 0
+            s.instructions.mutable_span()[i].count = 1
+            s.operands.mutable_span()[read.first] = loaded
+            continue
+        }
+        // A read names its offset as an ivec2 and, of a multisampled attachment, its sample
+        // alone.
+        if kir_ref_type(s, offset) != ivec2 || (multisampled && (read.aux != 0x40 || read.count != 3)) ||
+            (!multisampled && read.aux > 0) {
+            return .err(spv_error(.unsupported, .instruction, read.word))
+        }
+        let block = read.block
+        let coordinate = kir_emit(&s, block, i, .intrinsic(.load), vec4, core.read_span([position]), read.word)?
+        let pixel = kir_emit(&s, block, i, .alu(.shuffle), vec2, core.read_span([coordinate, coordinate, kir_literal(0), kir_literal(1)]),
+            read.word)?
+        let whole = kir_emit(&s, block, i, .alu(.f2s), ivec2, core.read_span([pixel]), read.word)?
+        let at = kir_emit(&s, block, i, .alu(.iadd), ivec2, core.read_span([whole, offset]), read.word)?
+        let level_or_sample = if multisampled { s.operands.span()[read.first + 2] } else { zero }
+        let fetch = kir_emit(&s, block, i, .tex(.fetch), read.type_, core.read_span([image, at, level_or_sample]), read.word)?
+        s.instructions.mutable_span()[fetch.index].aux = if multisampled { 0x40 } else { 2 }
+        // The read becomes a copy of the fetch, keeping its uses.
+        s.instructions.mutable_span()[i].op = .alu(.copy)
+        s.instructions.mutable_span()[i].aux = 0
+        s.instructions.mutable_span()[i].count = 1
+        s.operands.mutable_span()[read.first] = fetch
+    }
+    return .ok(())
+}
+
+// The color slot `fetched` gives the input attachment an image value was loaded from, or -1 (none,
+// or an array element). -2 where `fetched` names it but the image is not one variable's.
+func kir_subpass_fetch_slot(_ s: borrowing KirShader, _ image: KirRef, _ fetched: u64) -> Int {
+    if fetched == 0 || image.kind != .instruction { return -1 }
+    let load = s.instructions.span()[image.index]
+    guard case .intrinsic(.load) = load.op else { return -1 }
+    let variable = s.operands.span()[load.first]
+    if variable.kind != .variable { return -1 }
+    for d in s.decorations.span() {
+        if d.target != .variable || d.index != variable.index || d.decoration != kir_input_attachment_index { continue }
+        if d.value >= (if fetched & kir_fetch_sampled != 0 { u32(15) } else { u32(16) }) { return -1 }
+        let nibble = Int((fetched >> u64(4 * d.value)) & 0xf)
+        return nibble - 1
+    }
+    return -1
+}
+
+// Whether `r` is a constant of zeros: a null constant, a zero scalar, or a composite of them.
+func kir_subpass_zero(_ s: borrowing KirShader, _ r: KirRef) -> Bool {
+    if r.kind != .constant { return false }
+    let c = s.constants.span()[r.index]
+    switch c.kind {
+        case .null: return true
+        case .scalar: return kir_constant_bits(s, r.index) == .some(u32(0))
+        case .composite:
+            for k in 0..<c.count {
+                if !kir_subpass_zero(s, KirRef(kind: .constant, index: Int(s.words.span()[c.first + k]))) { return false }
+            }
+            return true
+        default: return false
+    }
+}
+
+// Whether `r` is a load of the SampleId builtin.
+func kir_subpass_sample_id(_ s: borrowing KirShader, _ r: KirRef) -> Bool {
+    if r.kind != .instruction { return false }
+    let load = s.instructions.span()[r.index]
+    guard case .intrinsic(.load) = load.op else { return false }
+    let variable = s.operands.span()[load.first]
+    return variable.kind == .variable && s.variables.span()[variable.index].builtin == 18
+}
+
+func kir_subpass_listed(_ types: ReadSpan<Int>, _ type_: Int) -> Bool {
+    for t in types { if t == type_ { return true } }
+    return false
+}
+
+// Makes everything that names image type `from` name `to`: pointers to it, sampled images and
+// arrays of it (a shader's array of textures of the type an input attachment becomes: SPIR-V
+// allows two identical array types, as it does not two identical images), function parameter
+// lists and instruction results. Images are never struct members in Vulkan's shaders.
+func kir_subpass_redirect(_ s: inout KirShader, _ from: Int, _ to: Int) -> Result<(), ShaderError> {
+    for t in 0..<s.types.count() {
+        let found = s.types.span()[t]
+        if found.element != from || (found.kind != .pointer && found.kind != .sampled_image && !kir_any_array(found)) { continue }
+        s.types.mutable_span()[t].element = to
+    }
+    for k in 0..<s.type_lists.count() { if s.type_lists.span()[k] == from { s.type_lists.mutable_span()[k] = to } }
+    for i in 0..<s.instructions.count() { if s.instructions.span()[i].type_ == from { s.instructions.mutable_span()[i].type_ = to } }
+    return .ok(())
+}

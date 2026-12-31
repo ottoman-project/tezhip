@@ -1,0 +1,964 @@
+import conversion.neutral
+import conversion.target
+import core
+import raw
+import recording
+import rumi
+import sync
+
+// glBitmap, glDrawPixels and glCopyPixels (GL 4.6's compatibility profile, 14.8, 18.1 and 18.3): the fragments they
+// make are a draw's, so that everything after rasterization is what any draw has.
+//
+// - Positions are the window's: the vertex stage takes them under a viewport of 16384 by 16384 from the origin, whatever is drawn
+//   to, which a power of two divides exactly.
+// - What a vertex would have given (colors, coordinates, the fog's distance) is one value for all of a command's fragments: the raster
+//   position's (raster.yugo), which fixed function's fragment stage reads as uniform rows. A fragment shader of the application's is
+//   linked with a vertex stage that passes them (as halves.yugo does).
+// - A bitmap's set bits are rectangles, its rows' runs joined over rows alike. Bitmaps one after another, as text is drawn, are one
+//   draw: the last packet grows while nothing else was recorded or changed.
+// - Pixels are texels of a buffer the fragment stage finds by where it is; glCopyPixels' colors, of an image copied on the GPU. For a
+//   shader of the application's, whose gl_Color is a varying, each pixel is a quadrilateral instead.
+// - Stencil values, which no fragment stage here writes, are drawn a bit at a time through the write mask.
+
+// What a pixel program draws, in its key's three bits from fixed_pixels.
+let pixels_bitmap: u64 = 1
+let pixels_color: u64 = 2                 // of the texel buffer
+let pixels_image: u64 = 3                 // of the copied image
+let pixels_depth: u64 = 4
+let pixels_stencil: u64 = 5
+
+let pixel_unit: Int = 95                  // the texture unit lent to a draw's pixels
+let pixel_chunk: Int = 32768              // bytes of rectangles' corners taken from the ring at once
+let rectangle_bytes: Int = 32             // four corners of two floats
+let pixel_stores: Int = 3                 // texel buffers used in turn, so that a frame's do not wait for the last one's
+let pixel_store_least: Int = 4 * 1024 * 1024
+let pixel_layouts: u64 = 1 << 61          // Immediate.layout's numbers of these vertices, apart from glBegin's and lists'
+
+public struct PixelState {
+    var stale: Bool                       // the state a program is chosen by may have changed
+    var epoch: u64                        // image_epoch as the program was chosen
+    var wanted: u64                       // what it draws (pixel_word), and for which program object
+    var user: u64
+    var program: *mut GlCode              // held by fixed function's programs or the program object's pairs
+    var fixed: Bool
+    var word: u32                         // Context.old_stage for it
+    // The rectangles' bytes: held for the recording before submission `submitted`.
+    var storage: *mut target.ResourceHandle
+    var mapping: *mut u8
+    var base: u64
+    var submitted: u64
+    var layout: u64
+    var count: Int                        // rectangles written
+    var first: Int                        // and drawn
+    // The last bitmaps' draw, which may take more: the stream's position after it, and the program's values then.
+    var lent: Bool                        // the draw state is that draw's, not the context's
+    var run: Int
+    var run_version: u64
+    var stores: [*mut Allocation; 3]
+    var store: Int
+    var used: Int
+    var buffer: *mut GlBuffer             // names the current store
+    var textures: [*mut GlTexture; 3]     // of its texels as GL_RGBA8, GL_RGBA32F and GL_R32F
+    var image: *mut GlTexture             // glCopyPixels' colors
+    // Item values (old_state.yugo): the origin and zoom; the size and the first texel, in two parts a float holds exactly; the stencil bit.
+    var place: [f32; 4]
+    var size: [f32; 4]
+    var bit: f32
+}
+
+func no_pixels() -> PixelState {
+    return PixelState(stale: true, epoch: 0, wanted: 0, user: 0, program: nil, fixed: true, word: 0, storage: nil, mapping: nil, base: 0, submitted: 0, layout: pixel_layouts, count: 0,
+        first: 0, lent: false, run: -1, run_version: 0, stores: [nil; 3], store: 0, used: 0, buffer: nil, textures: [nil; 3], image: nil, place: [0; 4], size: [0; 4], bit: 0)
+}
+
+// Share lock held.
+unsafe func free_pixels(_ m: *mut CompatState) {
+    let x = &m.pointee.pixels
+    for k in 0..<3 { if x.pointee.textures[k] != nil { release_texture(x.pointee.textures[k]) } }
+    if x.pointee.buffer != nil { x.pointee.buffer.pointee.storage = nil; release_buffer(x.pointee.buffer) }
+    for k in 0..<pixel_stores { storage_release(x.pointee.stores[k]) }
+    if x.pointee.image != nil { release_texture(x.pointee.image) }
+}
+
+// The key of the program for `word`'s pixels: the state fixed function's fragment stage depends on, or (`user`) what the vertex stage
+// before a fragment shader gives it.
+unsafe func pixel_key(_ c: *mut Context, _ m: *mut CompatState, _ word: u64, _ user: *mut GlCode) -> FixedKey {
+    var key = FixedKey(words: [0; 12])
+    let none = u64(7) << fixed_alpha
+    if user != nil {
+        let reads = user.pointee.reads_old
+        key.words[0] = word | none | fixed_half_vertex | (if reads & reads_old_secondary != 0 { fixed_wants_secondary } else { 0 }) |
+            (if reads & reads_old_fog != 0 { fixed_wants_fog } else { 0 })
+        for k in 0..<old_units { if reads & (u32(1) << (reads_old_coordinates + u32(k))) != 0 { key.words[2 + k] = unit_on } }
+        return key
+    }
+    if (word >> fixed_pixels) & 7 == pixels_stencil { key.words[0] = word | none; return key }
+    key = fixed_key(c, m, false)
+    let sum = m.pointee.caps & old_color_sum != 0 || (m.pointee.caps & old_lighting != 0 && m.pointee.separate_specular)
+    key.words[0] = word | (key.words[0] & ((u64(3) << fixed_fog) | (u64(7) << fixed_alpha))) | (if sum { fixed_sum } else { 0 })
+    var lights = key.words[1] & (u64(0xffff) << light_alpha_scales)
+    for k in 0..<old_units { if key.words[2 + k] != 0 && m.pointee.raster.coordinates[k][3] != 1 { lights |= u64(1) << (light_projects + u64(k)) } }
+    key.words[1] = lights
+    key.words[10] = 0
+    key.words[11] = 0
+    return key
+}
+
+// The program object whose fragment shader pixels go through: nil for fixed function's. (A program pipeline's is not run: a deviation.)
+unsafe func pixel_shader(_ c: *mut Context, _ m: *mut CompatState) -> *mut GlCode {
+    if c.pointee.draw_checks & draw_check_pipeline != 0 { return nil }
+    let user = if m.pointee.half.user != nil { m.pointee.half.user } else { c.pointee.program }
+    if (user == nil || user == m.pointee.fixed.program) && assembles(m, 1) {
+        let p = m.pointee.assembly.bound[1]
+        return if p == nil { nil } else { p.pointee.code }
+    }
+    if user == nil || user == m.pointee.fixed.program || user.pointee.lacks & lacks_fragment != 0 || !user.pointee.linked { return nil }
+    return user
+}
+
+// The program for `word`'s pixels, chosen again where the state changed: false without memory.
+@inline(.always)
+unsafe func pixel_program(_ c: *mut Context, _ m: *mut CompatState, _ word: u64) -> Bool {
+    let x = &m.pointee.pixels
+    let user = if (word >> fixed_pixels) & 7 != pixels_stencil { pixel_shader(c, m) } else { nil }
+    let id = if user == nil { u64(0) } else { user.pointee.executable_id }
+    if !x.pointee.stale && x.pointee.wanted == word && x.pointee.user == id && x.pointee.epoch == image_epoch.load(ordering: .relaxed) && user == nil { return true }
+    return choose_pixel_program(c, m, word, user)
+}
+
+@inline(.never)
+unsafe func choose_pixel_program(_ c: *mut Context, _ m: *mut CompatState, _ word: u64, _ user: *mut GlCode) -> Bool {
+    let x = &m.pointee.pixels
+    let programs = &m.pointee.fixed.programs
+    x.pointee.stale = true
+    x.pointee.program = nil
+    if user != nil && user_pixel_program(c, m, word, user) { return true }
+    // (Per-pixel quadrilaterals are for shaders alone.)
+    let key = pixel_key(c, m, word, nil)
+    if let found = programs.pointee.get(key) { x.pointee.program = found.pointee } else {
+        let p = make_fixed(c, key)
+        if p == nil { return false }
+        if case .err(_) = programs.pointee.try_insert(key, p) { drop_stages(p); target.drop_box(p); return false }
+        x.pointee.program = p
+    }
+    x.pointee.fixed = true
+    x.pointee.word = 0
+    x.pointee.stale = false
+    x.pointee.wanted = word
+    x.pointee.user = 0
+    x.pointee.epoch = image_epoch.load(ordering: .relaxed)
+    return true
+}
+
+// The pair of `user`'s fragment shader and a vertex stage giving it the raster position's values, with the uniform values `user` has
+// now: false where they do not link (the shader reads varyings of its own vertex shader's), which fixed function then draws.
+unsafe func user_pixel_program(_ c: *mut Context, _ m: *mut CompatState, _ word: u64, _ user: *mut GlCode) -> Bool {
+    let x = &m.pointee.pixels
+    let programs = &m.pointee.fixed.programs
+    let kind = (word >> fixed_pixels) & 7
+    let key = pixel_key(c, m, if kind == pixels_bitmap { word } else { word | fixed_pixel_each }, user)
+    let g = c.pointee.share
+    follow_assembly(c, m)
+    lock_share(g)
+    var half: *mut GlCode = nil
+    if let found = programs.pointee.get(key) { half = found.pointee } else {
+        half = make_half(key)
+        if half != nil { if case .err(_) = programs.pointee.try_insert(key, half) { release_code(g, half); half = nil } }
+    }
+    var p: *mut GlCode = nil
+    if half != nil {
+        var stages: [*mut GlCode; 6] = [nil; 6]
+        stages[0] = half
+        stages[1] = user
+        p = pair_of(c, stages, keeper: 1)
+        if p != nil && !p.pointee.linked { p = nil }
+    }
+    if p != nil {
+        if !p.pointee.adopted { adopt_half(p, half, 0); if user.pointee.assembled { adopt_half(p, user, 1) } }
+        if !user.pointee.assembled && p.pointee.part_versions[1] != user.pointee.uniform_version {
+            var parts = PipelineParts(codes: [nil; 5])
+            parts.codes[1] = user
+            p.pointee.part_versions[0] = 0
+            copy_parts(p, parts)
+        }
+    }
+    unlock_share(g)
+    if p == nil { return false }
+    var stage = old_stage_word(m, p, false) & ~rumi.gl_old_two_sides
+    if stage & old_stage_alpha != 0 && !alpha_drawable(c, p) { stage &= ~old_stage_alpha }
+    x.pointee.program = p
+    x.pointee.fixed = false
+    x.pointee.word = stage
+    x.pointee.wanted = word
+    x.pointee.user = user.pointee.executable_id
+    return true
+}
+
+// The programs' text (fixed.yugo's)
+
+func pixel_kind(_ key: FixedKey) -> u64 { return (key.words[0] >> fixed_pixels) & 7 }
+
+// `pt` the texel of pixel (i.x, i.y).
+func put_pixel_texel(_ t: inout FixedText, _ kind: u64) {
+    if kind == pixels_image { put(&t, "    vec4 pt = texelFetch(px, i, 0);\n"); return }
+    let size = row_of(&t, item_pixel_size, 0, 1)
+    put_with(&t, "    vec4 pt = texelFetch(px, int(f[#].z) * 4096 + int(f[", size)
+    put_count(&t, size)
+    put_with(&t, "].w) + i.y * int(f[#].x) + i.x);\n", size)
+}
+
+// `c0` the color of a texel.
+func put_pixel_color(_ t: inout FixedText, _ word: u64) {
+    put(&t, if word & fixed_pixel_open != 0 { "c0 = " } else { "c0 = clamp(" })
+    if word & fixed_pixel_scaled != 0 { put(&t, "pt * "); put_row(&t, item_pixel_scale, 0); put(&t, " + "); put_row(&t, item_pixel_bias, 0) } else { put(&t, "pt") }
+    put(&t, if word & fixed_pixel_open != 0 { ";\n" } else { ", 0.0, 1.0);\n" })
+}
+
+func put_pixel_vertex(_ t: inout FixedText, _ key: FixedKey) {
+    let word = key.words[0]
+    let kind = pixel_kind(key)
+    put(&t, "void main() {\n")
+    if word & fixed_pixel_each != 0 {
+        let size = row_of(&t, item_pixel_size, 0, 1)
+        let place = row_of(&t, item_pixel_place, 0, 1)
+        put_with(&t, "    int n = gl_VertexID / 6, k = gl_VertexID % 6, w = int(f[#].x);\n    ivec2 i = ivec2(n % w, n / w);\n", size)
+        put_pixel_texel(&t, kind)
+        // The fragments whose centers are within the pixel's rectangle: from the first such to the first past it.
+        put_with(&t, "    vec2 a = ceil(f[#].xy + vec2(i) * f[", place)
+        put_count(&t, place)
+        put_with(&t, "].zw - 0.5), b = ceil(f[#].xy + vec2(i + 1) * f[", place)
+        put_count(&t, place)
+        put(&t, "].zw - 0.5);\n    vec2 v = vec2(k == 1 || k == 2 || k == 4 ? max(a.x, b.x) : min(a.x, b.x), k == 2 || k == 4 || k == 5 ? max(a.y, b.y) : min(a.y, b.y));\n")
+    } else { put(&t, "    vec2 v = gl_Vertex.xy;\n") }
+    put(&t, "    gl_Position = vec4(v * (1.0 / 8192.0) - 1.0, ")
+    if word & fixed_pixel_each != 0 && kind == pixels_depth { put(&t, "pt.x") } else { put_row(&t, item_raster_depth, 0); put(&t, ".x") }
+    put(&t, " * 2.0 - 1.0, 1.0);\n")
+    if word & fixed_half_vertex == 0 { put(&t, "}\n"); return }
+    if kind == pixels_color || kind == pixels_image { put(&t, "    "); put_pixel_color(&t, word) } else { put(&t, "    c0 = "); put_row(&t, item_raster_color, 0); put(&t, ";\n") }
+    if word & fixed_wants_secondary != 0 { put(&t, "    e0 = "); put_row(&t, item_raster_secondary, 0); put(&t, ".rgb;\n") }
+    if word & fixed_wants_fog != 0 { put(&t, "    fz = "); put_row(&t, item_raster_secondary, 0); put(&t, ".w;\n") }
+    for k in 0..<old_units { if key.words[2 + k] != 0 { put_with(&t, "    t# = ", k); put_row(&t, item_raster_coordinate, k); put(&t, ";\n") } }
+    put(&t, "}\n")
+}
+
+// The start of fixed function's fragment stage for pixels: what its varyings are for primitives. True for one that is whole.
+func put_pixel_inputs(_ t: inout FixedText, _ key: FixedKey) -> Bool {
+    let word = key.words[0]
+    let kind = pixel_kind(key)
+    put(&t, "void main() {\n")
+    if kind != pixels_bitmap {
+        let size = row_of(&t, item_pixel_size, 0, 1)
+        let place = row_of(&t, item_pixel_place, 0, 1)
+        // The pixel here. A pixel has its lower and left sides: with a negative zoom, those of the end. (What is added keeps a quotient
+        // the division rounds down from the pixel before.)
+        put_with(&t, "    vec2 g = (gl_FragCoord.xy - f[#].xy) / f[", place)
+        put_count(&t, place)
+        put_with(&t, "].zw;\n    ivec2 i = clamp(ivec2(mix(ceil(g - 1e-4) - 1.0, floor(g + 1e-4), greaterThan(f[#].zw, vec2(0.0)))), ivec2(0), ivec2(f[", place)
+        put_count(&t, size)
+        put(&t, "].xy) - 1);\n")
+        put_pixel_texel(&t, kind)
+    }
+    if kind == pixels_stencil {
+        put(&t, "    int b = int(")
+        put_row(&t, item_pixel_bit, 0)
+        put(&t, ".x);\n    if (b != 0 && (int(pt.x + 0.5) & b) == 0) discard;\n    o = vec4(0.0);\n}\n")
+        return true
+    }
+    if kind == pixels_color || kind == pixels_image { put(&t, "    vec4 "); put_pixel_color(&t, word) } else { put(&t, "    vec4 c0 = "); put_row(&t, item_raster_color, 0); put(&t, ";\n") }
+    if kind == pixels_depth { put(&t, "    gl_FragDepth = pt.x;\n") }
+    if word & fixed_sum != 0 { put(&t, "    vec3 e0 = "); put_row(&t, item_raster_secondary, 0); put(&t, ".rgb;\n") }
+    if (word >> fixed_fog) & 3 != 0 { put(&t, "    float fz = "); put_row(&t, item_raster_secondary, 0); put(&t, ".w;\n") }
+    for k in 0..<old_units { if key.words[2 + k] != 0 { put_with(&t, "    vec4 t# = ", k); put_row(&t, item_raster_coordinate, k); put(&t, ";\n") } }
+    return false
+}
+
+// The draws
+
+// A draw of the pixel program: the rectangles from PixelState.first on, or (`each`) that many pixels' quadrilaterals. What is not the
+// fragments' own is set aside for it. `stencil`: the value stencil bits `stencil_mask` take, with nothing else written, -1 for no such
+// draw; `replaces`: depths are written whatever the depth test and what is around it says, and no color.
+// 0, or the GL error. Share lock held.
+@inline(.never)
+unsafe func record_pixels(_ c: *mut Context, _ m: *mut CompatState, each: u32 = 0, stencil: i32 = -1, stencil_mask: u32 = 0, replaces: Bool = false) -> GLenum {
+    if c.pointee.counting_open != 0 { count_close(c) }
+    let x = &m.pointee.pixels
+    let p = x.pointee.program
+    let saved = c.pointee.state
+    let saved_core = c.pointee.core_state
+    let saved_extras = c.pointee.stage_extras
+    let saved_old = c.pointee.old_stage
+    let saved_program = c.pointee.program
+    let saved_client = c.pointee.client_mask
+    let s = &c.pointee.state
+    s.pointee.viewport = [0, 0, 16384, 16384]
+    s.pointee.depth_range = [0, 1]
+    s.pointee.caps &= ~(cap_cull_face | cap_polygon_offset_fill | cap_polygon_offset_line | cap_polygon_offset_point | cap_primitive_restart | cap_primitive_restart_fixed |
+        cap_clip_distances | cap_depth_clamp)
+    let r = &c.pointee.core_state
+    r.pointee.polygon_mode = GL_FILL
+    r.pointee.clip_upper = false
+    r.pointee.clip_zero_one = false
+    if stencil >= 0 || replaces {
+        s.pointee.caps &= cap_scissor_test
+        s.pointee.color_mask = [false; 4]
+        r.pointee.color_masks = [0; 8]
+        r.pointee.masks_split = false
+        r.pointee.blend_enables = 0
+        if stencil >= 0 {
+            s.pointee.depth_mask = false
+            s.pointee.caps |= cap_stencil_test
+            s.pointee.stencil_func = [GL_ALWAYS, GL_ALWAYS]
+            s.pointee.stencil_ref = [stencil, stencil]
+            s.pointee.stencil_ops = [GL_KEEP, GL_KEEP, GL_REPLACE, GL_KEEP, GL_KEEP, GL_REPLACE]
+            s.pointee.stencil_mask = [saved.stencil_mask[0] & stencil_mask, saved.stencil_mask[0] & stencil_mask]
+        } else { s.pointee.caps |= cap_depth_test; s.pointee.depth_func = GL_ALWAYS }
+    }
+    c.pointee.old_stage = x.pointee.word
+    c.pointee.stage_extras = (saved_extras & (stage_extra_samples | stage_extra_blend | stage_extra_logic | stage_extra_unclamped)) | (if x.pointee.word != 0 { stage_extra_old } else { 0 })
+    if stencil >= 0 || replaces { c.pointee.stage_extras &= ~(stage_extra_blend | stage_extra_logic) }
+    c.pointee.program = p
+    // The rectangles as glBegin's vertices are drawn, positions alone.
+    let i = &m.pointee.immediate
+    let held = GivenVertices(kept: i.pointee.kept, materials: i.pointee.materials, sizes: i.pointee.sizes, offsets: i.pointee.offsets, stride: i.pointee.stride,
+        storage: i.pointee.storage, base: i.pointee.base, layout: i.pointee.layout)
+    var sizes: [u8; 32] = [0; 32]
+    sizes[0] = 2
+    give_vertices(i, GivenVertices(kept: 1, materials: false, sizes: sizes, offsets: [0; 32], stride: 2, storage: x.pointee.storage, base: x.pointee.base, layout: x.pointee.layout))
+    i.pointee.drawing = true
+    mark_draw(c, dirty_all)
+    if p.pointee.state_items.count() != 0 && p.pointee.state_version != m.pointee.version { write_state(m, p) }
+    map_inputs(c, m, p)
+    var error: GLenum = GL_OUT_OF_MEMORY
+    if each != 0 { error = record_draw(c, GL_TRIANGLES, 0, 6 * each, nil, 0, false, 0, 6 * each - 1) } else {
+        let pattern = old_pattern(c, GL_QUADS, 0, u32(4 * (pixel_chunk / rectangle_bytes)))
+        let n = u32(x.pointee.count - x.pointee.first)
+        if pattern != nil && c.pointee.recorder.keep_allocation(pattern) {
+            let from = u32(4 * x.pointee.first)
+            error = record_draw(c, GL_TRIANGLES, 0, 6 * n, pattern.pointee.handle, 0, true, from, from + 4 * n - 1, base: i32(from))
+        }
+        x.pointee.first = x.pointee.count
+    }
+    i.pointee.drawing = false
+    give_vertices(i, held)
+    c.pointee.state = saved
+    c.pointee.core_state = saved_core
+    c.pointee.stage_extras = saved_extras
+    c.pointee.old_stage = saved_old
+    c.pointee.program = saved_program
+    c.pointee.client_mask = saved_client
+    x.pointee.run = -1
+    // The context's own state again at its next draw (compat_drawable), which bitmaps that go on with this one do not wait for.
+    x.pointee.lent = true
+    return error
+}
+
+// Whether a rectangle has room in the ring's bytes, taken where it has not.
+@inline(.always)
+unsafe func rectangle_room(_ c: *mut Context, _ x: *mut PixelState) -> Bool {
+    if x.pointee.mapping != nil && x.pointee.submitted == c.pointee.recorder.submitted && x.pointee.count < pixel_chunk / rectangle_bytes { return true }
+    return take_rectangles(c, x)
+}
+
+@inline(.never)
+unsafe func take_rectangles(_ c: *mut Context, _ x: *mut PixelState) -> Bool {
+    x.pointee.mapping = nil
+    guard let slice = ring_slice(c, u64(pixel_chunk)) else { return false }
+    x.pointee.storage = slice.storage
+    x.pointee.mapping = slice.mapping
+    x.pointee.base = slice.base
+    x.pointee.submitted = c.pointee.recorder.submitted
+    x.pointee.layout += 1
+    x.pointee.count = 0
+    x.pointee.first = 0
+    return true
+}
+
+@inline(.always)
+unsafe func put_rectangle(_ x: *mut PixelState, _ x0: f32, _ y0: f32, _ x1: f32, _ y1: f32) {
+    let out = raw.cast<u8, f32>(raw.offset(x.pointee.mapping, by: x.pointee.count * rectangle_bytes))
+    out.pointee = x0
+    raw.offset(out, by: 1).pointee = y0
+    raw.offset(out, by: 2).pointee = x1
+    raw.offset(out, by: 3).pointee = y0
+    raw.offset(out, by: 4).pointee = x1
+    raw.offset(out, by: 5).pointee = y1
+    raw.offset(out, by: 6).pointee = x0
+    raw.offset(out, by: 7).pointee = y1
+    x.pointee.count += 1
+}
+
+// Whether pixels are drawn at all: a valid raster position, and nothing holding draws back. (Its errors, the framebuffer's, come first.)
+unsafe func pixels_drawn(_ c: *mut Context, _ m: *mut CompatState) -> Bool {
+    let g = c.pointee.share
+    lock_share(g)
+    var t = no_destination()
+    let error = destination(c, false, &t)
+    unlock_share(g)
+    if error != 0 { record_error(c, error); return false }
+    return m.pointee.raster.valid && c.pointee.draw_checks & draw_check_skip == 0 && c.pointee.state.caps & cap_rasterizer_discard == 0
+}
+
+// Bitmaps
+
+// A bitmap's rows as bytes from its first bit, the leftmost in a byte's highest bit, from client memory or the unpack buffer under the
+// pixel store state. 0, or the GL error; no pixels where none were given.
+unsafe func bitmap_rows(_ c: *mut Context, _ m: *mut CompatState, _ data: *Void, _ width: u32, _ height: u32, _ out: *mut UnpackSource) -> GLenum {
+    let s = &c.pointee.state
+    let row = (Int(width) + 7) / 8
+    let bits = if s.pointee.unpack_row_length > 0 { Int(s.pointee.unpack_row_length) } else { Int(width) }
+    let alignment = Int(s.pointee.unpack_alignment)
+    let stride = ((bits + 7) / 8 + alignment - 1) / alignment * alignment
+    let skip = Int(s.pointee.unpack_skip_pixels)
+    let from = Int(s.pointee.unpack_skip_rows) * stride + skip / 8
+    let shift = u32(skip % 8)
+    let read = (Int(shift) + Int(width) + 7) / 8
+    out.pointee = UnpackSource(pixels: nil, stride: stride, image_stride: 0)
+    let b = c.pointee.pixel_unpack_buffer
+    if b == nil { if data != nil { out.pointee.pixels = raw.offset_const(raw.cast_const<Void, u8>(data), by: from) } } else {
+        let offset = Int(raw.distance(raw.cast_const<Void, u8>(data), from: nil))
+        if b.pointee.mapped { return GL_INVALID_OPERATION }
+        if width == 0 || height == 0 { return 0 }
+        if b.pointee.storage == nil || u64(offset + from + Int(height - 1) * stride + read) > b.pointee.size { return GL_INVALID_OPERATION }
+        if !settle_captured(c, b) { return GL_OUT_OF_MEMORY }
+        out.pointee.pixels = raw.offset_const(raw.as_const(b.pointee.storage.pointee.mapping), by: offset + from)
+    }
+    let first = c.pointee.core_state.unpack_lsb
+    if out.pointee.pixels == nil || width == 0 || height == 0 || (shift == 0 && !first) { return 0 }
+    let to = &m.pointee.transfer.bits
+    to.pointee.clear()
+    if !to.pointee.try_reserve(capacity: row * Int(height)) { return GL_OUT_OF_MEMORY }
+    for y in 0..<Int(height) {
+        let line = raw.offset_const(out.pointee.pixels, by: y * stride)
+        for k in 0..<row {
+            var a = u32(raw.offset_const(line, by: k).pointee)
+            var next = if k + 1 < read && shift != 0 { u32(raw.offset_const(line, by: k + 1).pointee) } else { 0 }
+            if first { a = reversed_byte(a); next = reversed_byte(next) }
+            to.pointee.append(u8(truncating: ((a << 8) | next) >> (8 - shift)))
+        }
+    }
+    out.pointee = UnpackSource(pixels: &to.pointee.span()[0], stride: row, image_stride: 0)
+    return 0
+}
+
+func reversed_byte(_ b: u32) -> u32 {
+    let pairs = ((b & 0x55) << 1) | ((b >> 1) & 0x55)
+    let fours = ((pairs & 0x33) << 2) | ((pairs >> 2) & 0x33)
+    return ((fours & 15) << 4) | (fours >> 4)
+}
+
+let runs_most: Int = 32                   // a row's runs joined with the row's before; the rest are rectangles of one row
+
+// Added to a bitmap's corner before its fraction is dropped: programs give text whole coordinates, which the matrices' arithmetic makes
+// a little less than whole (39.999996 for 40 in a window of 100); two units in the last place at 8,192.
+let bitmap_bias: f32 = 0.002
+
+public unsafe func bitmap(_ c: *mut Context, _ width: GLsizei, _ height: GLsizei, _ xorig: GLfloat, _ yorig: GLfloat, _ xmove: GLfloat, _ ymove: GLfloat, _ bits: *GLubyte) {
+    let m = old_state(c)
+    if m == nil { return }
+    if width < 0 || height < 0 { record_error(c, GL_INVALID_VALUE); return }
+    let r = &m.pointee.raster
+    if c.pointee.draw_checks & draw_check_select != 0 { feed_pixels(m, GL_BITMAP_TOKEN) } else if width > 0 && height > 0 && (bits != nil || c.pointee.pixel_unpack_buffer != nil) {
+        var source = no_source()
+        let error = bitmap_rows(c, m, raw.cast_const<GLubyte, Void>(bits), u32(width), u32(height), &source)
+        if error != 0 { record_error(c, error); return }
+        if source.pixels != nil && !draw_bitmap(c, m, source, Int(width), Int(height), core.floor(r.pointee.position[0] - xorig + bitmap_bias), core.floor(r.pointee.position[1] - yorig + bitmap_bias)) { return }
+    }
+    if r.pointee.valid {
+        r.pointee.position[0] += xmove
+        r.pointee.position[1] += ymove
+    }
+}
+
+// Whether the last draw is bitmaps' and may take more: nothing was recorded, and no state it depends on changed, since.
+@inline(.always)
+unsafe func bitmaps_go_on(_ c: *mut Context, _ m: *mut CompatState) -> Bool {
+    let x = &m.pointee.pixels
+    if x.pointee.run < 0 || c.pointee.draw_state.dirty != 0 || !x.pointee.lent || c.pointee.pass == nil || c.pointee.recorder.stream.pointee.position() != x.pointee.run ||
+        x.pointee.stale || x.pointee.epoch != image_epoch.load(ordering: .relaxed) || x.pointee.submitted != c.pointee.recorder.submitted ||
+        c.pointee.pass_framebuffer != c.pointee.framebuffer || c.pointee.draw_checks & draw_check_skip != 0 { return false }
+    if c.pointee.framebuffer == nil { if c.pointee.pass_surface != c.pointee.draw { return false } } else if c.pointee.framebuffer.pointee.dirty { return false }
+    if pixel_shader(c, m) != nil || !m.pointee.raster.valid { return false }
+    let p = x.pointee.program
+    if p.pointee.state_version != m.pointee.version { write_state(m, p) }
+    return p.pointee.uniform_version == x.pointee.run_version
+}
+
+unsafe func draw_bitmap(_ c: *mut Context, _ m: *mut CompatState, _ source: UnpackSource, _ width: Int, _ height: Int, _ left: f32, _ bottom: f32) -> Bool {
+    let x = &m.pointee.pixels
+    if !bitmaps_go_on(c, m) {
+        x.pointee.run = -1
+        if !pixels_drawn(c, m) { return true }
+        // The recording submitted first where it is full, before the rectangles are written for it.
+        if !full_recording(c) { return false }
+        if !pixel_program(c, m, pixels_bitmap << fixed_pixels) { record_error(c, GL_OUT_OF_MEMORY); return false }
+    }
+    // Runs [from, to) with the row they began at, in order: the row before's from `o`, this row's from `w`, which take turns.
+    var runs: [i32; 192] = [0; 192]
+    var o = 0
+    var w = 3 * runs_most
+    var open = 0
+    for y in 0..<height {
+        let line = raw.offset_const(source.pixels, by: y * source.stride)
+        var count = 0
+        var old = 0
+        var at = 0
+        while at < width {
+            // The next set bit, a byte at a time over clear ones; then the next clear one.
+            let byte = u32(raw.offset_const(line, by: at >> 3).pointee)
+            let rest = (byte << u32(at & 7)) & 0xff
+            if rest == 0 { at = (at | 7) + 1; continue }
+            at += Int(core.leading_zeros(rest)) - 24
+            if at >= width { break }
+            let from = i32(at)
+            while at < width {
+                let clear = (~u32(raw.offset_const(line, by: at >> 3).pointee) << u32(at & 7)) & 0xff
+                if clear == 0 { at = (at | 7) + 1; continue }
+                at += Int(core.leading_zeros(clear)) - 24
+                break
+            }
+            let to = i32(core.min(at, width))
+            if count == runs_most { if !bitmap_rectangle(c, m, left, bottom, from, to, y, y + 1) { return false }; continue }
+            while old < open && runs[o + 3 * old] < from { if !bitmap_rectangle(c, m, left, bottom, runs[o + 3 * old], runs[o + 3 * old + 1], Int(runs[o + 3 * old + 2]), y) { return false }; old += 1 }
+            var begun = i32(y)
+            if old < open && runs[o + 3 * old] == from {
+                if runs[o + 3 * old + 1] == to { begun = runs[o + 3 * old + 2] }
+                else if !bitmap_rectangle(c, m, left, bottom, from, runs[o + 3 * old + 1], Int(runs[o + 3 * old + 2]), y) { return false }
+                old += 1
+            }
+            runs[w + 3 * count] = from
+            runs[w + 3 * count + 1] = to
+            runs[w + 3 * count + 2] = begun
+            count += 1
+        }
+        while old < open { if !bitmap_rectangle(c, m, left, bottom, runs[o + 3 * old], runs[o + 3 * old + 1], Int(runs[o + 3 * old + 2]), y) { return false }; old += 1 }
+        let turn = o
+        o = w
+        w = turn
+        open = count
+    }
+    for k in 0..<open { if !bitmap_rectangle(c, m, left, bottom, runs[o + 3 * k], runs[o + 3 * k + 1], Int(runs[o + 3 * k + 2]), height) { return false } }
+    return bitmaps_recorded(c, m)
+}
+
+@inline(.always)
+unsafe func bitmap_rectangle(_ c: *mut Context, _ m: *mut CompatState, _ left: f32, _ bottom: f32, _ x0: i32, _ x1: i32, _ y0: Int, _ y1: Int) -> Bool {
+    let x = &m.pointee.pixels
+    if x.pointee.mapping == nil || x.pointee.submitted != c.pointee.recorder.submitted || x.pointee.count == pixel_chunk / rectangle_bytes {
+        // Those written drawn first, their bytes being others than the next ones'.
+        if !bitmaps_recorded(c, m) { return false }
+        x.pointee.run = -1
+        if !take_rectangles(c, x) { record_error(c, GL_OUT_OF_MEMORY); return false }
+    }
+    put_rectangle(x, left + f32(x0), bottom + f32(y0), left + f32(x1), bottom + f32(y1))
+    return true
+}
+
+// The rectangles written since the last draw drawn: with it, or by another. False with the error recorded.
+unsafe func bitmaps_recorded(_ c: *mut Context, _ m: *mut CompatState) -> Bool {
+    let x = &m.pointee.pixels
+    if x.pointee.count == x.pointee.first { return true }
+    let stream = c.pointee.recorder.stream
+    if x.pointee.run >= 0 && stream.pointee.extend_draw(x.pointee.run, u32(6 * (x.pointee.count - x.pointee.first))) { x.pointee.first = x.pointee.count; return true }
+    let g = c.pointee.share
+    lock_share(g)
+    let error = record_pixels(c, m)
+    unlock_share(g)
+    if error != 0 { x.pointee.first = x.pointee.count; record_error(c, error); return false }
+    if x.pointee.fixed && x.pointee.program.pointee.units.count() == 0 {
+        x.pointee.run = stream.pointee.position()
+        x.pointee.run_version = x.pointee.program.pointee.uniform_version
+    }
+    return true
+}
+
+// Room for `bytes` of texels no submission reads, `at` their offset in the current store. nil without memory.
+unsafe func texel_room(_ c: *mut Context, _ m: *mut CompatState, _ bytes: Int, _ at: *mut Int) -> *mut u8 {
+    let x = &m.pointee.pixels
+    let size = (bytes + 15) & ~15
+    var s = x.pointee.stores[x.pointee.store]
+    if s == nil || x.pointee.used + size > Int(s.pointee.bytes) {
+        let q = queue_of(c)
+        var found = -1
+        for k in 1...pixel_stores {
+            let j = (x.pointee.store + k) % pixel_stores
+            let other = x.pointee.stores[j]
+            if other != nil && Int(other.pointee.bytes) >= size && !storage_busy(other, q) { found = j; break }
+        }
+        if found < 0 {
+            found = (x.pointee.store + 1) % pixel_stores
+            for k in 0..<pixel_stores { if x.pointee.stores[k] == nil { found = k } }
+            let made = buffer_memory(device_of(c), u64(core.max(size, pixel_store_least)))
+            if made == nil { return nil }
+            storage_release(x.pointee.stores[found])
+            x.pointee.stores[found] = made
+        }
+        x.pointee.store = found
+        x.pointee.used = 0
+        s = x.pointee.stores[found]
+        if x.pointee.buffer == nil && !make_texel_textures(x, s) { return nil }
+        x.pointee.buffer.pointee.storage = s
+        x.pointee.buffer.pointee.size = s.pointee.bytes
+        buffers_changed()
+    }
+    at.pointee = x.pointee.used
+    x.pointee.used += size
+    return raw.offset(s.pointee.mapping, by: at.pointee)
+}
+
+unsafe func make_texel_textures(_ x: *mut PixelState, _ s: *mut Allocation) -> Bool {
+    let b = target.box(GlBuffer(refs: 1, named: sync.atomic(u32(0)), name: 0, size: s.pointee.bytes, usage_hint: GL_STREAM_DRAW, storage: s, spares: [nil, nil], restart: 0, version: 0,
+        valid_lo: 0, valid_hi: s.pointee.bytes, conversions: [no_conversion(); 4], next_conversion: 0, turned: nil, resident: nil))
+    if b == nil { return false }
+    x.pointee.buffer = b
+    let formats: [GLenum; 3] = [GL_RGBA8, GL_RGBA32F, GL_R32F]
+    for k in 0..<3 {
+        let t = target.box(blank_texture(0, false))
+        if t == nil { return false }
+        t.pointee.kind = texture_kind_buffer
+        t.pointee.buffer_format = formats[k]
+        t.pointee.buffer = b
+        b.pointee.refs += 1
+        x.pointee.textures[k] = t
+    }
+    return true
+}
+
+// The pixels from `source`, `width` by `height` in `format` and `type_`, drawn from (`px`, `py`) by the zoom.
+unsafe func draw_source(_ c: *mut Context, _ m: *mut CompatState, _ source: UnpackSource, _ width: u32, _ height: u32, _ format: GLenum, _ type_: GLenum, _ px: f32, _ py: f32) {
+    let depths = format == GL_DEPTH_COMPONENT || format == GL_DEPTH_STENCIL
+    let stencils = format == GL_STENCIL_INDEX || format == GL_DEPTH_STENCIL
+    let n = Int(width) * Int(height)
+    let at = pixel_place(m, width, height, px, py)
+    if depths {
+        var first = 0
+        let out = raw.cast<u8, f32>(texel_room(c, m, 4 * n, &first))
+        if out == nil { record_error(c, GL_OUT_OF_MEMORY); return }
+        put_depths(m, out, source, Int(width), Int(height), format, type_)
+        set_texels(m, 2, first / 4)
+        draw_texels(c, m, pixels_depth, n, at, replaces: stencils)
+    }
+    if stencils {
+        var first = 0
+        let out = raw.cast<u8, f32>(texel_room(c, m, 4 * n, &first))
+        if out == nil { record_error(c, GL_OUT_OF_MEMORY); return }
+        let (any, all) = put_stencils(m, out, source, Int(width), Int(height), format, type_)
+        set_texels(m, 2, first / 4)
+        // The bits every value has and those none has at once; then each of the others where it is set.
+        set_pixel_bit(m, 0)
+        draw_texels(c, m, pixels_stencil, n, at, stencil: i32(all), stencil_mask: 0xff)
+        for k in 0..<8 {
+            let bit = u32(1) << u32(k)
+            if (any & ~all) & bit == 0 { continue }
+            set_pixel_bit(m, bit)
+            draw_texels(c, m, pixels_stencil, n, at, stencil: i32(bit), stencil_mask: bit)
+        }
+    }
+    if depths || stencils { return }
+    // Colors: bytes stay bytes. A map is applied here; scales and biases by the program.
+    let mapped = m.pointee.transfer.active & transfer_maps != 0 || format == GL_COLOR_INDEX
+    let bytes = !mapped && byte_colors(format, type_)
+    var first = 0
+    let out = texel_room(c, m, (if bytes { 4 } else { 16 }) * n, &first)
+    if out == nil { record_error(c, GL_OUT_OF_MEMORY); return }
+    if bytes { put_bytes(raw.cast<u8, u32>(out), source, Int(width), Int(height), format, type_) }
+    else { put_colors(m, raw.cast<u8, f32>(out), source, Int(width), Int(height), format, type_, mapped) }
+    set_texels(m, if bytes { 0 } else { 1 }, first / (if bytes { 4 } else { 16 }))
+    draw_texels(c, m, pixels_color, n, at, scaled: !mapped)
+}
+
+// The origin and zoom set, and the fragments covered: those whose centers are within the pixels' rectangle or on its lower or left side.
+unsafe func pixel_place(_ m: *mut CompatState, _ width: u32, _ height: u32, _ px: f32, _ py: f32) -> [f32; 4] {
+    let x = &m.pointee.pixels
+    let zoom = m.pointee.transfer.values.zoom
+    x.pointee.place = [px, py, zoom[0], zoom[1]]
+    x.pointee.size[0] = f32(width)
+    x.pointee.size[1] = f32(height)
+    old_changed(m, group_pixels)
+    let to_x = px + zoom[0] * f32(width)
+    let to_y = py + zoom[1] * f32(height)
+    return [bounded(core.ceil(core.min(px, to_x) - 0.5)), bounded(core.ceil(core.min(py, to_y) - 0.5)), bounded(core.ceil(core.max(px, to_x) - 0.5)), bounded(core.ceil(core.max(py, to_y) - 0.5))]
+}
+
+// (Within what the rasterizer takes: nothing drawn to reaches past 16384.)
+func bounded(_ v: f32) -> f32 { return core.min(core.max(v, 0), 16384) }
+
+unsafe func set_texels(_ m: *mut CompatState, _ texture: Int, _ first: Int) {
+    let x = &m.pointee.pixels
+    x.pointee.size[2] = f32(first / 4096)
+    x.pointee.size[3] = f32(first % 4096)
+    x.pointee.bit = 0
+    m.pointee.pixel_texture = x.pointee.textures[texture]
+    old_changed(m, group_pixels)
+}
+
+unsafe func set_pixel_bit(_ m: *mut CompatState, _ bit: u32) { m.pointee.pixels.bit = f32(bit); old_changed(m, group_pixels) }
+
+// The texels (or the copied image's) drawn over the fragments `at` spans, errors recorded.
+unsafe func draw_texels(_ c: *mut Context, _ m: *mut CompatState, _ kind: u64, _ n: Int, _ at: [f32; 4], stencil: i32 = -1, stencil_mask: u32 = 0, replaces: Bool = false,
+    scaled: Bool = false) {
+    if at[0] >= at[2] || at[1] >= at[3] { return }
+    let x = &m.pointee.pixels
+    var word = kind << fixed_pixels
+    if scaled && m.pointee.transfer.active & transfer_scales != 0 { word |= fixed_pixel_scaled }
+    if (kind == pixels_color || kind == pixels_image) && open_colors(c) { word |= fixed_pixel_open }
+    if !full_recording(c) { return }
+    if !pixel_program(c, m, word) { record_error(c, GL_OUT_OF_MEMORY); return }
+    let each = !x.pointee.fixed
+    if !each {
+        if !rectangle_room(c, x) { record_error(c, GL_OUT_OF_MEMORY); return }
+        x.pointee.first = x.pointee.count
+        put_rectangle(x, at[0], at[1], at[2], at[3])
+    }
+    let slot = Int(if kind == pixels_image { texture_kind_2d } else { texture_kind_buffer }) - 1
+    let held = c.pointee.units[slot][pixel_unit]
+    let sampler = c.pointee.sampler_units[pixel_unit]
+    c.pointee.units[slot][pixel_unit] = m.pointee.pixel_texture
+    c.pointee.sampler_units[pixel_unit] = nil
+    let g = c.pointee.share
+    lock_share(g)
+    let error = record_pixels(c, m, each: if each { u32(n) } else { 0 }, stencil: stencil, stencil_mask: stencil_mask, replaces: replaces)
+    unlock_share(g)
+    c.pointee.units[slot][pixel_unit] = held
+    c.pointee.sampler_units[pixel_unit] = sampler
+    if error != 0 { record_error(c, error) }
+}
+
+// Whether colors are drawn as they are, not clamped to [0, 1]: to floats, unless GL_CLAMP_FRAGMENT_COLOR says otherwise.
+unsafe func open_colors(_ c: *mut Context) -> Bool {
+    let mode = c.pointee.core_state.clamp_fragment
+    if mode == GL_TRUE { return false }
+    if mode == GL_FALSE { return true }
+    let g = c.pointee.share
+    lock_share(g)
+    var t = no_destination()
+    let error = destination(c, false, &t)
+    unlock_share(g)
+    var bits: [i32; 6] = [0; 6]
+    var kind = GL_NONE
+    if error == 0 { storage_bits(t.color_format, &bits, &kind) }
+    return kind == GL_FLOAT
+}
+
+// Whether pixels of `format` and `type_` are colors of bytes put_bytes takes.
+func byte_colors(_ format: GLenum, _ type_: GLenum) -> Bool {
+    if type_ == GL_UNSIGNED_INT_8_8_8_8_REV { return format == GL_RGBA || format == GL_BGRA }
+    return type_ == GL_UNSIGNED_BYTE && !is_integer_format(format)
+}
+
+// A row of three or four bytes a pixel, red and blue changing places where `turned`.
+@inline(.always)
+unsafe func put_byte_row(_ to: *mut u32, _ from: *u8, _ width: Int, _ pixel: Int, _ turned: Bool) {
+    let red: u32 = if turned { 16 } else { 0 }
+    for k in 0..<width {
+        let p = raw.offset_const(from, by: k * pixel)
+        let alpha = if pixel == 4 { u32(raw.offset_const(p, by: 3).pointee) } else { 255 }
+        raw.offset(to, by: k).pointee = (u32(p.pointee) << red) | (u32(raw.offset_const(p, by: 1).pointee) << 8) | (u32(raw.offset_const(p, by: 2).pointee) << (16 - red)) | (alpha << 24)
+    }
+}
+
+unsafe func put_bytes(_ out: *mut u32, _ source: UnpackSource, _ width: Int, _ height: Int, _ format: GLenum, _ type_: GLenum) {
+    let pixel = pixel_bytes(format, type_)
+    for y in 0..<height {
+        let from = raw.offset_const(source.pixels, by: y * source.stride)
+        let to = raw.offset(out, by: y * width)
+        if format == GL_RGBA { raw.copy_bytes(raw.cast<u32, u8>(to), from: from, count: 4 * width); continue }
+        if pixel == 3 { if format == GL_BGR { put_byte_row(to, from, width, 3, true) } else { put_byte_row(to, from, width, 3, false) }; continue }
+        if pixel == 4 { put_byte_row(to, from, width, 4, true); continue }
+        for k in 0..<width {
+            let p = raw.offset_const(from, by: k * pixel)
+            let a = u32(p.pointee)
+            var word: u32 = 0xff00_0000
+            if pixel == 1 {
+                word = if format == GL_LUMINANCE { word | (a * 0x01_0101) } else if format == GL_ALPHA { a << 24 } else if format == GL_GREEN { word | (a << 8) }
+                    else if format == GL_BLUE { word | (a << 16) } else { word | a }
+            } else {
+                let b = u32(raw.offset_const(p, by: 1).pointee)
+                word = if format == GL_LUMINANCE_ALPHA { (a * 0x01_0101) | (b << 24) } else { word | a | (b << 8) }
+            }
+            raw.offset(to, by: k).pointee = word
+        }
+    }
+}
+
+// An index of client pixels of `type_` (GL_BITMAP: bit `k` of the row at `row`).
+unsafe func client_index(_ row: *u8, _ k: Int, _ type_: GLenum) -> i32 {
+    switch type_ {
+        case GL_BITMAP: return i32((raw.offset_const(row, by: k >> 3).pointee >> u8(7 - (k & 7))) & 1)
+        case GL_UNSIGNED_BYTE: return i32(raw.offset_const(row, by: k).pointee)
+        case GL_BYTE: return i32(i8(truncating: raw.offset_const(row, by: k).pointee))
+        case GL_UNSIGNED_SHORT: return i32(load_bytes(raw.offset_const(row, by: 2 * k), 2))
+        case GL_SHORT: return i32(i16(truncating: load_bytes(raw.offset_const(row, by: 2 * k), 2)))
+        case GL_HALF_FLOAT: return whole_index(half_to_float(u32(load_bytes(raw.offset_const(row, by: 2 * k), 2))))
+        case GL_FLOAT: return whole_index(core.f32_from_bits(u32(load_bytes(raw.offset_const(row, by: 4 * k), 4))))
+        default: return i32(truncating: load_bytes(raw.offset_const(row, by: 4 * k), 4))
+    }
+}
+
+func whole_index(_ x: f32) -> i32 { return if x == x { i32(core.min(core.max(x, -2147483648.0), 2147483520.0)) } else { 0 } }
+
+unsafe func put_colors(_ m: *mut CompatState, _ out: *mut f32, _ source: UnpackSource, _ width: Int, _ height: Int, _ format: GLenum, _ type_: GLenum, _ mapped: Bool) {
+    let index = format == GL_COLOR_INDEX
+    let pixel = if index { 0 } else { pixel_bytes(format, type_) }
+    var floats: [f32; 4] = [0; 4]
+    var ints: [u32; 4] = [0; 4]
+    for y in 0..<height {
+        let from = raw.offset_const(source.pixels, by: y * source.stride)
+        let to = raw.offset(out, by: 4 * y * width)
+        if format == GL_RGBA && type_ == GL_FLOAT && !mapped { raw.copy_bytes(raw.cast<f32, u8>(to), from: from, count: 16 * width); continue }
+        for k in 0..<width {
+            var color: [f32; 4] = [0; 4]
+            if index { color = indexed_color(m, client_index(from, k, type_)) } else {
+                decode_pixel(raw.offset_const(from, by: k * pixel), format, type_, &floats, &ints)
+                color = color_of(format, floats)
+                if mapped { color = transferred(m, color) }
+            }
+            for j in 0..<4 { raw.offset(to, by: 4 * k + j).pointee = color[j] }
+        }
+    }
+}
+
+unsafe func put_depths(_ m: *mut CompatState, _ out: *mut f32, _ source: UnpackSource, _ width: Int, _ height: Int, _ format: GLenum, _ type_: GLenum) {
+    let pixel = pixel_bytes(format, type_)
+    var floats: [f32; 4] = [0; 4]
+    var ints: [u32; 4] = [0; 4]
+    for y in 0..<height {
+        let from = raw.offset_const(source.pixels, by: y * source.stride)
+        for k in 0..<width {
+            decode_pixel(raw.offset_const(from, by: k * pixel), format, type_, &floats, &ints)
+            raw.offset(out, by: y * width + k).pointee = transferred_depth(m, floats[0])
+        }
+    }
+}
+
+// Stencil values as floats, the bits any and those all of them have.
+unsafe func put_stencils(_ m: *mut CompatState, _ out: *mut f32, _ source: UnpackSource, _ width: Int, _ height: Int, _ format: GLenum, _ type_: GLenum) -> (u32, u32) {
+    var any: u32 = 0
+    var all: u32 = 0xff
+    let pixel = if format == GL_DEPTH_STENCIL { pixel_bytes(format, type_) } else { 0 }
+    var floats: [f32; 4] = [0; 4]
+    var ints: [u32; 4] = [0; 4]
+    for y in 0..<height {
+        let from = raw.offset_const(source.pixels, by: y * source.stride)
+        for k in 0..<width {
+            var index: i32 = 0
+            if pixel != 0 { decode_pixel(raw.offset_const(from, by: k * pixel), format, type_, &floats, &ints); index = i32(ints[1]) } else { index = client_index(from, k, type_) }
+            let value = transferred_stencil(m, index) & 0xff
+            any |= value
+            all &= value
+            raw.offset(out, by: y * width + k).pointee = f32(value)
+        }
+    }
+    return (any, all)
+}
+
+// The error of drawing pixels of `format` to the framebuffer: GL_INVALID_OPERATION without the depth or stencil buffer they are for.
+unsafe func pixels_error(_ c: *mut Context, _ depth: Bool, _ stencil: Bool) -> GLenum {
+    let g = c.pointee.share
+    lock_share(g)
+    var t = no_destination()
+    let error = destination(c, false, &t)
+    unlock_share(g)
+    if error != 0 { return error }
+    return if (depth && t.bits[4] == 0) || (stencil && t.bits[5] == 0) { GL_INVALID_OPERATION } else { 0 }
+}
+
+public unsafe func draw_pixels(_ c: *mut Context, _ width: GLsizei, _ height: GLsizei, _ format: GLenum, _ type_: GLenum, _ data: *Void) {
+    let m = old_state(c)
+    if m == nil { return }
+    let index = format == GL_COLOR_INDEX || format == GL_STENCIL_INDEX
+    if !(index || client_format_known(format, api_core)) || !(client_type_known(type_, api_core) || type_ == GL_BITMAP) || (type_ == GL_BITMAP && !index) ||
+        (format == GL_DEPTH_STENCIL && type_ != GL_UNSIGNED_INT_24_8 && type_ != GL_FLOAT_32_UNSIGNED_INT_24_8_REV) { record_error(c, GL_INVALID_ENUM); return }
+    if width < 0 || height < 0 { record_error(c, GL_INVALID_VALUE); return }
+    // (An index is one component, as a stencil value.)
+    let shape = if format == GL_COLOR_INDEX { GL_STENCIL_INDEX } else { format }
+    if is_integer_format(format) || (type_ != GL_BITMAP && !pack_type_fits(shape, type_)) { record_error(c, GL_INVALID_OPERATION); return }
+    let depth = format == GL_DEPTH_COMPONENT || format == GL_DEPTH_STENCIL
+    var error = pixels_error(c, depth, format == GL_STENCIL_INDEX || format == GL_DEPTH_STENCIL)
+    if error != 0 { record_error(c, error); return }
+    let held = unpack_memory(c)
+    defer { storage_release(held) }
+    var source = no_source()
+    error = if type_ == GL_BITMAP { bitmap_rows(c, m, data, u32(width), u32(height), &source) } else { unpack_source(c, data, u32(width), u32(height), 1, false, shape, type_, &source) }
+    if error != 0 { record_error(c, error); return }
+    if c.pointee.draw_checks & draw_check_select != 0 { feed_pixels(m, GL_DRAW_PIXEL_TOKEN); return }
+    if source.pixels == nil || width == 0 || height == 0 || !pixels_drawn(c, m) { return }
+    draw_source(c, m, source, u32(width), u32(height), format, type_, m.pointee.raster.position[0], m.pointee.raster.position[1])
+}
+
+public unsafe func copy_pixels(_ c: *mut Context, _ x: GLint, _ y: GLint, _ width: GLsizei, _ height: GLsizei, _ kind: GLenum) {
+    let m = old_state(c)
+    if m == nil { return }
+    if kind != GL_COLOR && kind != GL_DEPTH && kind != GL_STENCIL && kind != GL_DEPTH_STENCIL { record_error(c, GL_INVALID_ENUM); return }
+    if width < 0 || height < 0 { record_error(c, GL_INVALID_VALUE); return }
+    let depth = kind == GL_DEPTH || kind == GL_DEPTH_STENCIL
+    let stencil = kind == GL_STENCIL || kind == GL_DEPTH_STENCIL
+    var error = pixels_error(c, depth, stencil)
+    if error != 0 { record_error(c, error); return }
+    let g = c.pointee.share
+    lock_share(g)
+    var t = no_destination()
+    error = destination(c, true, &t)
+    var source = ReadSource(image: nil, allocation: nil, mip: 0, layer: 0, storage: 0, base: 0, integer: false, signed: false)
+    if error == 0 && ((t.framebuffer != nil && t.samples > 1) || !read_source(c, t, depth || stencil, &source) || source.integer) { error = GL_INVALID_OPERATION }
+    if error == 0 && ((depth && !neutral.has_depth(source.storage)) || (stencil && !neutral.has_stencil(source.storage))) { error = GL_INVALID_OPERATION }
+    unlock_share(g)
+    if error != 0 { record_error(c, error); return }
+    if c.pointee.draw_checks & draw_check_select != 0 { feed_pixels(m, GL_COPY_PIXEL_TOKEN); return }
+    // What of the rectangle the framebuffer has: the rest, which GL leaves undefined, is not drawn.
+    let rect = clip_to([x, y, width, height], t.width, t.height)
+    if rect[2] <= 0 || rect[3] <= 0 || !pixels_drawn(c, m) { return }
+    let zoom = m.pointee.transfer.values.zoom
+    let px = m.pointee.raster.position[0] + f32(rect[0] - x) * zoom[0]
+    let py = m.pointee.raster.position[1] + f32(rect[1] - y) * zoom[1]
+    let w = u32(rect[2])
+    let h = u32(rect[3])
+    if kind == GL_COLOR && m.pointee.transfer.active & transfer_maps == 0 {
+        let k = pixel_image(c, m, t, rect)
+        if k != 0 { record_error(c, k); return }
+        let at = pixel_place(m, w, h, px, py)
+        draw_texels(c, m, pixels_image, Int(w) * Int(h), at, scaled: true)
+        return
+    }
+    // Read back, and drawn as given.
+    let format = if kind == GL_COLOR { GL_RGBA } else if kind == GL_DEPTH { GL_DEPTH_COMPONENT } else if kind == GL_STENCIL { GL_STENCIL_INDEX } else { GL_DEPTH_STENCIL }
+    let type_ = if kind == GL_STENCIL { GL_UNSIGNED_BYTE } else if kind == GL_DEPTH_STENCIL { GL_FLOAT_32_UNSIGNED_INT_24_8_REV } else { GL_FLOAT }
+    let row = Int(w) * pixel_bytes(format, type_)
+    guard var pixels = core.try_buffer<u8>(capacity: row * Int(h), allocator: core.system_allocator()) else { record_error(c, GL_OUT_OF_MEMORY); return }
+    for _ in 0..<(row * Int(h)) { pixels.append(0) }
+    lock_share(g)
+    error = if keep_destination(c, t) { read_into(c, source, [u32(rect[0]), u32(rect[1]), w, h], &pixels.mutable_span()[0], row, format, type_) } else { GL_OUT_OF_MEMORY }
+    unlock_share(g)
+    if error != 0 { record_error(c, error); return }
+    draw_source(c, m, UnpackSource(pixels: &pixels.span()[0], stride: row, image_stride: 0), w, h, format, type_, px, py)
+}
+
+// The read framebuffer's colors `rect` copied to the image glCopyPixels draws. 0, or the GL error.
+unsafe func pixel_image(_ c: *mut Context, _ m: *mut CompatState, _ source: Destination, _ rect: [i32; 4]) -> GLenum {
+    let x = &m.pointee.pixels
+    let g = c.pointee.share
+    lock_share(g)
+    defer { unlock_share(g) }
+    if x.pointee.image == nil {
+        let t = target.box(blank_texture(0, false))
+        if t == nil { return GL_OUT_OF_MEMORY }
+        t.pointee.kind = texture_kind_2d
+        t.pointee.params.min_filter = GL_NEAREST
+        t.pointee.params.mag_filter = GL_NEAREST
+        x.pointee.image = t
+    }
+    let t = x.pointee.image
+    var bits: [i32; 6] = [0; 6]
+    var kind = GL_NONE
+    storage_bits(source.color_format, &bits, &kind)
+    let format = if kind == GL_UNSIGNED_NORMALIZED && bits[0] <= 8 { GL_RGBA8 } else { GL_RGBA16F }
+    let l = t.pointee.levels[0]
+    if l.format != format || l.width < u32(rect[2]) || l.height < u32(rect[3]) {
+        let error = define_level(c, t, 0, 0, core.max(l.width, u32(rect[2])), core.max(l.height, u32(rect[3])), 1, format, nil)
+        if error != 0 { return error }
+        images_changed()
+    }
+    let placed = place_level(c, t, 0, 0)
+    if placed != 0 { return placed }
+    m.pointee.pixel_texture = t
+    return copy_region(c, t, 0, 0, 0, 0, 0, rect[0], rect[1], rect[2], rect[3], source)
+}

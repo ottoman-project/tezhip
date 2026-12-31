@@ -1,0 +1,162 @@
+import conversion.target
+import core
+
+// Native pipelines a device reuses: D3D11's cache (src/d3d11/pipelines.yugo)
+// keyed by Direct3D 9's state. Each entry keeps a compiled pipeline alive; a miss compiles, so the cache
+// holds far more than a frame draws with before evicting. The device's lock (or its one thread) serializes every
+// use; the device borrows the pipeline it binds, and only `insert` evicts.
+const pipeline_capacity = 2048
+
+// Everything a pipeline is built from, as words: the shaders' stage ids (shared by identical bytecode) and
+// the declaration's id, which are never reused; the vertex strides and steps and the bound targets'
+// formats, each interned by the cache; the blend state (blend_word), the depth and stencil state
+// (depth_word), and the raster state (topology, culling and fill mode).
+struct PipelineKey: core.Hashable {
+    let vertex: u64
+    let pixel: u64
+    let declaration: u64
+    let blend: u64
+    let depth: u64
+    let strides: u32
+    let targets: u32
+    let raster: u32
+
+    func hash_into(_ hasher: inout core.Hasher) {
+        hasher.combine_uint(UInt(self.vertex) ^ (UInt(self.raster) << 40))
+        hasher.combine_uint(UInt(self.pixel) ^ (UInt(self.targets) << 48))
+        hasher.combine_uint(UInt(self.declaration) ^ (UInt(self.strides) << 40))
+        hasher.combine_uint(UInt(self.blend) ^ (UInt(self.depth) &* 0x9E37_79B9_7F4A_7C15))
+    }
+
+    func equals(_ other: borrowing Self) -> Bool {
+        return self.vertex == other.vertex && self.pixel == other.pixel && self.declaration == other.declaration &&
+            self.blend == other.blend && self.depth == other.depth && self.strides == other.strides && self.targets == other.targets &&
+            self.raster == other.raster
+    }
+}
+
+let no_pipeline_key: PipelineKey = PipelineKey(vertex: 0, pixel: 0, declaration: 0, blend: 0, depth: 0, strides: 0, targets: 0, raster: 0)
+
+// The strides and steps (neutral.VertexBinding.per_instance) of the streams a declaration reads, 0 for the rest.
+struct StridesKey: core.Hashable {
+    var strides: [u32; 16]
+    var steps: [u32; 16]
+
+    func hash_into(_ hasher: inout core.Hasher) {
+        var word: UInt = 0
+        for i in 0..<16 { word = (word ^ UInt(self.strides[i]) ^ (UInt(self.steps[i]) << 32)) &* 0xD6E8_FEB8_6659_FD93 }
+        hasher.combine_uint(word)
+    }
+
+    func equals(_ other: borrowing Self) -> Bool {
+        for i in 0..<16 { if self.strides[i] != other.strides[i] || self.steps[i] != other.steps[i] { return false } }
+        return true
+    }
+}
+
+// The bound targets' formats (neutral), the color targets without alpha (blending reads their alpha as 1),
+// and their samples.
+struct FormatsKey: core.Hashable {
+    var colors: [u32; 4]
+    var depth: u32
+    var opaque: u32
+    var samples: u32
+
+    func hash_into(_ hasher: inout core.Hasher) {
+        hasher.combine_uint(UInt(self.colors[0]) ^ (UInt(self.colors[1]) << 16) ^ (UInt(self.colors[2]) << 32) ^ (UInt(self.colors[3]) << 48))
+        hasher.combine_uint(UInt(self.depth) ^ (UInt(self.opaque) << 32) ^ (UInt(self.samples) << 40))
+    }
+
+    func equals(_ other: borrowing Self) -> Bool {
+        return self.colors[0] == other.colors[0] && self.colors[1] == other.colors[1] && self.colors[2] == other.colors[2] &&
+            self.colors[3] == other.colors[3] && self.depth == other.depth && self.opaque == other.opaque && self.samples == other.samples
+    }
+}
+
+struct CachedPipeline {
+    let handle: *mut target.ResourceHandle
+    var used: u64
+
+    deinit { unsafe { target.drop_box(self.handle) } }
+}
+
+struct PipelineCache {
+    var entries: core.HashMap<PipelineKey, CachedPipeline>
+    var clock: u64 = 0
+    // The last two pipelines found, checked before the map, so draws alternating between two find them
+    // without hashing. `insert` forgets them, since it may evict either.
+    var recent_keys: [PipelineKey; 2]
+    var recent: [*mut target.ResourceHandle; 2]
+    var recent_used: [u64; 2] = [0, 0]
+    var recent_next: Int = 0
+    // Each set of strides and each set of formats a key has named, by id. Devices meet few; the tables only grow.
+    var strides: core.HashMap<StridesKey, u32>
+    var formats: core.HashMap<FormatsKey, u32>
+
+    // The id of `key`, interned on first sight; 0 when the table cannot grow.
+    mutating func strides_id(_ key: borrowing StridesKey) -> u32 {
+        if let id = self.strides.get(key) { return id.pointee }
+        let id = u32(self.strides.count()) + 1
+        return if case .ok(_) = self.strides.try_insert(key, id) { id } else { 0 }
+    }
+
+    mutating func formats_id(_ key: borrowing FormatsKey) -> u32 {
+        if let id = self.formats.get(key) { return id.pointee }
+        let id = u32(self.formats.count()) + 1
+        return if case .ok(_) = self.formats.try_insert(key, id) { id } else { 0 }
+    }
+
+    @inline(.always)
+    unsafe mutating func find(_ key: borrowing PipelineKey) -> *mut target.ResourceHandle {
+        self.clock += 1
+        for i in 0..<2 {
+            if self.recent[i] != nil && self.recent_keys[i].equals(key) {
+                self.recent_used[i] = self.clock
+                return self.recent[i]
+            }
+        }
+        guard let entry = self.entries.get_mut(key) else { return nil }
+        entry.pointee.used = self.clock
+        let handle = entry.pointee.handle
+        let slot = self.recent_next
+        self.recent_keys[slot] = key
+        self.recent[slot] = handle
+        self.recent_used[slot] = self.clock
+        self.recent_next = 1 - slot
+        return handle
+    }
+
+    // Takes ownership of `handle` and returns it, or nil (with `handle` released) without memory.
+    unsafe mutating func insert(_ key: PipelineKey, _ handle: *mut target.ResourceHandle) -> *mut target.ResourceHandle {
+        for i in 0..<2 {
+            if self.recent[i] == nil { continue }
+            if let entry = self.entries.get_mut(self.recent_keys[i]) { entry.pointee.used = core.max(entry.pointee.used, self.recent_used[i]) }
+            self.recent[i] = nil
+        }
+        if self.entries.count() >= pipeline_capacity { self.evict() }
+        let entry = CachedPipeline(handle: handle, used: self.clock)
+        return if case .ok(_) = self.entries.try_insert(key, consume entry) { handle } else { nil }
+    }
+
+    // Evicts the least recently found entry: only on a miss with a full cache, so the scan stays off steady frames.
+    @cold
+    mutating func evict() {
+        var oldest: PipelineKey? = .none
+        var used = u64.max_value
+        for entry in borrow self.entries {
+            if entry.pointee.1.used < used {
+                used = entry.pointee.1.used
+                oldest = .some(entry.pointee.0)
+            }
+        }
+        if let key = oldest { let _ = self.entries.remove(key) }
+    }
+}
+
+unsafe func create_pipeline_cache() -> *mut PipelineCache {
+    guard let entries = core.try_hash_map<PipelineKey, CachedPipeline>(capacity: 0, allocator: core.system_allocator()),
+        let strides = core.try_hash_map<StridesKey, u32>(capacity: 0, allocator: core.system_allocator()),
+        let formats = core.try_hash_map<FormatsKey, u32>(capacity: 0, allocator: core.system_allocator()) else { return nil }
+    return target.box(PipelineCache(entries: consume entries, recent_keys: [no_pipeline_key, no_pipeline_key], recent: [nil, nil],
+        strides: consume strides, formats: consume formats))
+}

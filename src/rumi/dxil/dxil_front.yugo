@@ -1,0 +1,1017 @@
+import core
+import dxil
+import rumi.d3d
+import rumi.kir
+
+// Rumi's DXIL front end: a DXIL program's LLVM IR (dxil.read_ir) as a KIR
+// module, in the form the DXBC front end gives it, so that the D3D12 layout and both backends take
+// either alike:
+// - inputs and outputs are a variable per signature register, at the register's location, its
+//   type the register's widest element's; system values are KIR's built-ins, a pixel program's
+//   SV_Position and SV_IsFrontFace and a vertex program's IDs through copies main makes first;
+// - resources are variables per range, their set the D3D class (0 constant buffers, 1 shader
+//   resources, 2 samplers, 3 UAVs) and binding the range's first register, each range recorded in
+//   `KirShader.d3d_ranges` (space and registers);
+// - control flow is kir_structurize's tree of the entry function's blocks; a phi is a function
+//   variable, stored along each edge into its block and loaded at its start;
+// - values are SSA: 32-bit integers KIR's unsigned, made signed where an operation reads them so;
+//   i1 KIR's bool; structs (dx.op results) their members; pointers (allocas, groupshared and
+//   constant arrays) KIR pointers.
+// An instruction's error names its index in the function (`word`).
+enum DxVal {
+    case none
+    case ref(kir.KirRef)
+    case parts(Int, Int)              // a struct's members, in `Dx.parts`
+    case handle(Int, kir.KirRef)      // a resource range and the element's index in it (none: the first)
+    case heap(kir.KirRef, Bool)       // createHandleFromHeap's heap index (sampler heap: true), until annotated
+    case pointer(kir.KirRef)
+}
+
+struct DxResource {
+    let class_: u32
+    let id: u64                       // the range's ID in its class
+    let variable: Int
+    let lower: u32
+    let count: Int                    // registers; 0 unbounded
+    let kind: u32                     // DXIL's ResourceKind
+    let element: Int                  // rumi_kind_* of the texels, -1 for raw and structured buffers
+    let stride: u32                   // structured buffers
+    let image: Int                    // the image or sampler type, -1 for buffers
+    let vectors: Int                  // constant buffers' rows
+    let compared: Bool                // samplers: comparison
+    let counter: Int                  // a structured UAV's counter variable, -1
+}
+
+// A register of a signature: its variable, kind and lanes; `builtin` its built-in, -1 for none.
+struct DxRegister { var variable: kir.KirRef; var kind: Int; var lanes: Int; var builtin: Int }
+
+// A module global of a library: the resource range it names (its class and ID; `bound` false for
+// none), and whether the function translated uses it.
+struct DxLibraryGlobal { let class_: u32; let range: u64; let bound: Bool; var used: Bool; var resource: Int }
+
+func dx_no_register() -> DxRegister { return DxRegister(variable: kir.kir_none(), kind: 0, lanes: 0, builtin: -1) }
+
+// A signature element: its registers (first and count), first column, columns, semantic kind and
+// index, and component type.
+struct DxElement { let id: Int; let row: Int; let rows: Int; let column: Int; let columns: Int; let semantic: Int; let index: Int; let type_: Int; let interpolation: Int }
+
+struct Dx {
+    var s: kir.KirShader
+    var function: Int                 // the IR function being translated (the entry's, or a hull program's patch function)
+    var kir_function: Int
+    var block: Int
+    var parent: Int
+    var list: Int
+    var float_: Int; var uint_: Int; var int_: Int; var bool_: Int; var void_: Int
+    var vectors: [Int; 15]            // rumi_kind_* * 5 + lanes
+    var vals: core.Buffer<DxVal>      // the entry function's locals
+    var parts: core.Buffer<kir.KirRef>
+    var phis: core.Buffer<kir.KirRef> // a phi's variable, by local
+    var cbuffer_scratch: kir.KirRef = kir.KirRef(kind: .none, index: -1)
+    var globals: core.Buffer<kir.KirRef>
+    var resources: core.Buffer<DxResource>
+    // The immutable { uint words[]; } type shared by raw and structured views.
+    var words_block: Int = -1
+    // Value numbers are local to a function. A hull shader's patch function
+    // must not reuse the entry's handle properties or residency reads.
+    var uses_function: Int = -1
+    var resource_uses: core.Buffer<DxUse>
+    var local_uses: core.Buffer<u8>
+    var inputs: core.Buffer<DxElement>; var outputs: core.Buffer<DxElement>
+    var patches: core.Buffer<DxElement>   // a hull or domain program's patch constants
+    var input_registers: [DxRegister; 32]; var output_registers: [DxRegister; 32]
+    var patch_registers: [DxRegister; 32]  // the patch constants' rows, Patch variables at their locations
+    var depth: kir.KirRef; var mask_in: kir.KirRef; var mask_out: kir.KirRef
+    var ids: [kir.KirRef; 4]          // compute: GlobalInvocationId, WorkgroupId, LocalInvocationId, LocalInvocationIndex
+    var quad_ids: [kir.KirRef; 3]     // SM 6.6 compute: logical local x, y and flattened index, if reordered
+    let flip_y: Bool; let id_bases: Bool; let id_builtins: Bool
+    var bases: kir.KirRef
+    var flow_nodes: core.Buffer<Int>  // a flow statement's KIR node
+    var word: Int
+    var systems: core.Buffer<DxSystem>
+    var reason: Int                   // what an error refuses: a dx.op's opcode, or 1000 + an IR operation's
+    // Native 16-bit types (the shader flag UseNativeLowPrecision): halves rounded (dxil_narrow.yugo).
+    var native16: Bool = false
+    // The pipeline's sample count, which RenderTargetGetSampleCount and RenderTargetGetSamplePosition
+    // answer (D3D12LayoutPolicy.raster_samples); 0 unknown, when they are refused.
+    var raster_samples: u32 = 0
+    // For Metal: its robust modules' loads and stores of raw and structured buffers as windows (kir_flag_window), and none of what host
+    // Vulkan's drivers need.
+    var windows: Bool = false
+    // Whether the GPU bounds raw and structured buffers itself: reads past the end are zero, writes dropped.
+    var bounded: Bool = false
+    // Every 64-bit atomic on buffers and shared memory (else Metal's few).
+    var wide_atomics: Bool = false
+    // A D3D12 pixel stage with raster order groups or fragment interlock.
+    var ordered_heaps: Bool = false
+    var image_atomics: Bool = false
+    // 64-bit floats (shaderFloat64 on Vulkan; Metal has none).
+    var doubles: Bool = false
+    // A compute program, or a pixel program that writes no depth: its fast-math operations may be fused (kir_flag_fuse), and so
+    // may its FMad and Dot, which are calls, precise by an attachment: none of them where any call of the module has one.
+    var fuse: Bool = false
+    var fuse_calls: Bool = false
+    // For host Vulkan: FMad's and Dot's multiplies and adds are always one operation (dx_multiply_add).
+    var fused: Bool = false
+    // A mesh pipeline's pixel program: its plain inputs at the mesh outputs `links` gives
+    // (rumi.d3d12_mesh_links), and the locations of primitive outputs among them, flat.
+    var linked: Bool = false
+    var links: [u8; 128] = [0; 128]
+    var primitive_inputs: u32 = 0
+    // A pixel program's rows read at the primitive's vertices (dx_vertex_reads), a bit each.
+    var vertex_inputs: u32 = 0
+    // A vertex program's ClipDistance and CullDistance arrays (dx_distances), made at their first
+    // element.
+    // 64-bit integers, where the module has them: uint64_ the canonical type
+    // as uint_ is, int64_ for signed operations; -1 otherwise.
+    var uint64_: Int = -1
+    // A geometry program's input primitive's vertices (GSState), or a hull or domain program's input
+    // control points (HSState, DSState): each per-vertex input an array of them.
+    var vertices: Int = 0
+    // A hull program's output control points (each output an array of them) and patch constant
+    // function (an IR function, -1 none).
+    var points_out: Int = 0
+    // A mesh program's index built-in (EmitIndices), the payload a mesh or amplification program
+    // shares (GetMeshPayload; an amplification program's groupshared global DispatchMesh names),
+    // and the rows its vertex outputs take (its primitive outputs' locations follow them).
+    var indices: kir.KirRef = kir.KirRef(kind: .none, index: -1)
+    var payload: kir.KirRef = kir.KirRef(kind: .none, index: -1)
+    var payload_global: Int = -1
+    var vertex_rows: Int = 0
+    // A mesh program's per-primitive built-ins: PrimitiveId, Layer, ViewportIndex, CullPrimitiveEXT.
+    var primitive_builtins: [kir.KirRef; 4] = [kir.KirRef(kind: .none, index: -1); 4]
+    // A raw or structured UAV's 64-bit view (dx_wide_view), by resource: its variable, -1 none.
+    var wide_views: [Int; 32] = [-1; 32]
+    var patch_function: Int = -1
+    var int64_: Int = -1
+    var double_: Int = -1
+    var clip: kir.KirRef = kir.KirRef(kind: .none, index: -1)
+    var cull: kir.KirRef = kir.KirRef(kind: .none, index: -1)
+    // A library's entry point (dxil_ray.yugo): each module global's resource, and the KIR memory type of each IR type.
+    var library: Bool = false
+    var library_globals: core.Buffer<DxLibraryGlobal>
+    var ray_types: core.Buffer<(Int, Int)>
+    // Inline ray queries (allocateRayQuery's): each one's variable and constant ray flags.
+    var ray_queries: core.Buffer<(Int, kir.KirRef)>
+}
+
+package func dx_bad() -> kir.ShaderError { return kir.spv_error(.malformed, .instruction) }
+
+func dx_missing() -> kir.ShaderError { return kir.spv_error(.unsupported, .instruction) }
+
+func dx_unsupported(_ d: borrowing Dx) -> kir.ShaderError { return kir.spv_error(.unsupported, .instruction, d.word, d.reason) }
+
+func dx_malformed(_ d: borrowing Dx) -> kir.ShaderError { return kir.spv_error(.malformed, .instruction, d.word) }
+
+// Where rumi.d3d's numeric operations emit: the current block, one lane.
+func dx_lanes(_ d: borrowing Dx) -> d3d.D3dLanes {
+    return d3d.D3dLanes(block: d.block, lanes: 1, uint_: d.uint_, int_: d.int_, float_: d.float_, bool_: d.bool_, uint_scalar: d.uint_,
+        float_scalar: d.float_)
+}
+
+func dx_make(_ d: inout Dx, _ op: kir.KirOp, _ type_: Int, _ operands: ReadSpan<kir.KirRef>) -> Result<kir.KirRef, kir.ShaderError> {
+    return kir.kir_make(&d.s, d.block, op, type_, operands)
+}
+
+func dx_exact(_ d: inout Dx, _ op: kir.KirOp, _ type_: Int, _ operands: ReadSpan<kir.KirRef>) -> Result<kir.KirRef, kir.ShaderError> {
+    return kir.kir_make_exact(&d.s, d.block, op, type_, operands)
+}
+
+// FMad's and Dot's multiplies and adds: exact, and fused on Metal where the program allows it.
+func dx_arithmetic(_ d: inout Dx, _ op: kir.KirOp, _ type_: Int, _ operands: ReadSpan<kir.KirRef>) -> Result<kir.KirRef, kir.ShaderError> {
+    let made = dx_exact(&d, op, type_, operands)?
+    if d.fuse_calls { kir.kir_mark_fuse(&d.s, made) }
+    return .ok(made)
+}
+
+// a * b + c of one FMad or Dot: on host Vulkan rounded once in every program, as dxbc_kir_multiply_add's.
+func dx_multiply_add(_ d: inout Dx, _ a: kir.KirRef, _ b: kir.KirRef, _ c: kir.KirRef, _ type_: Int = -1) -> Result<kir.KirRef, kir.ShaderError> {
+    let result = if type_ >= 0 { type_ } else { d.float_ }
+    if d.fused { return dx_exact(&d, .glsl(.fma), result, core.read_span([a, b, c])) }
+    let product = dx_arithmetic(&d, .alu(.fmul), result, core.read_span([a, b]))?
+    return dx_arithmetic(&d, .alu(.fadd), result, core.read_span([c, product]))
+}
+
+func dx_uint(_ d: inout Dx, _ bits: u32) -> Result<kir.KirRef, kir.ShaderError> { return kir.kir_make_constant(&d.s, d.uint_, bits) }
+
+func dx_float(_ d: inout Dx, _ bits: u32) -> Result<kir.KirRef, kir.ShaderError> { return kir.kir_make_constant(&d.s, d.float_, bits) }
+
+func dx_signed(_ d: inout Dx, _ bits: u32) -> Result<kir.KirRef, kir.ShaderError> { return kir.kir_make_constant(&d.s, d.int_, bits) }
+
+func dx_bool(_ d: inout Dx, _ value: Bool) -> Result<kir.KirRef, kir.ShaderError> {
+    return .ok(kir.kir_constant_ref(kir.kir_simple_constant(&d.s, if value { .true_ } else { .false_ }, d.bool_)?))
+}
+
+func dx_capability(_ d: inout Dx, _ capability: u32) {
+    for c in d.s.capabilities.span() { if c == capability { return } }
+    d.s.capabilities.append(capability)
+}
+
+// A function-scope variable of `type_`, in main.
+func dx_local(_ d: inout Dx, _ type_: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    let pointer = kir.kir_pointer_type(&d.s, 7, type_)?
+    let index = kir.kir_add_variable(&d.s, kir.KirVar(type_: pointer, storage: 7, initializer: -1, function: d.kir_function, set: -1, binding: -1,
+        location: -1, builtin: -1, interpolation: kir.rumi_smooth))?
+    return .ok(kir.KirRef(kind: .variable, index: index))
+}
+
+func dx_interface(_ d: inout Dx, _ storage: Int, _ kind: Int, _ lanes: Int, _ location: Int, _ builtin: Int, _ interpolation: Int,
+    corners: Int = 0)
+    -> Result<kir.KirRef, kir.ShaderError> {
+    var value_type = d.vectors[kind * 5 + lanes]
+    // A geometry program's per-vertex input (a location's, or Position's): an array of its input
+    // primitive's vertices, as the DXBC front end declares them.
+    // A hull or domain program's control points likewise, and a hull program's output ones.
+    let stage = d.s.entry.stage
+    let tess = stage == .tessellation_control || stage == .tessellation_evaluation
+    let per_vertex = location >= 0 || builtin == 0
+    // `corners`: a pixel program's input of that many vertices.
+    var points = corners
+    if (stage == .geometry || tess) && storage == kir.kir_input && per_vertex { points = d.vertices }
+    if stage == .tessellation_control && storage == kir.kir_output && per_vertex { points = d.points_out }
+    if stage == .mesh && storage == kir.kir_output && per_vertex { points = core.max(d.s.entry.output_vertices, 1) }
+    if corners != 0 || (stage == .geometry || tess || stage == .mesh) && per_vertex && (storage == kir.kir_input || stage == .tessellation_control || stage == .mesh) {
+        if points < 1 { return .err(dx_bad()) }
+        let length = kir.kir_scalar_constant(&d.s, d.uint_, u32(points))?
+        var array = kir.kir_empty_type(.array); array.element = value_type; array.count = points; array.length = length
+        value_type = kir.kir_add_type(&d.s, array)?
+    }
+    let pointer = kir.kir_pointer_type(&d.s, storage, value_type)?
+    let index = kir.kir_add_variable(&d.s, kir.KirVar(type_: pointer, storage: storage, initializer: -1, function: -1, set: -1, binding: -1,
+        location: location, builtin: builtin, interpolation: interpolation))?
+    return .ok(kir.KirRef(kind: .variable, index: index))
+}
+
+// The KIR type of a scalar IR type: i1 bool, i32 and i16 unsigned, float and half float (i16 and
+// half on 32-bit values: dxil_narrow.yugo); others are unsupported.
+func dx_scalar_type(_ d: borrowing Dx, _ m: borrowing dxil.IrModule, _ type_: Int) -> Result<Int, kir.ShaderError> {
+    let t = m.types.span()[type_]
+    if t.kind == .integer && t.width == 1 { return .ok(d.bool_) }
+    if t.kind == .integer && (t.width == 32 || t.width == 16) { return .ok(d.uint_) }
+    if t.kind == .integer && t.width == 64 && d.uint64_ >= 0 { return .ok(d.uint64_) }
+    if t.kind == .double_ && d.double_ >= 0 { return .ok(d.double_) }
+    if t.kind == .float_ || t.kind == .half { return .ok(d.float_) }
+    return .err(dx_unsupported(d))
+}
+
+// A 64-bit integer constant (uint64_).
+func dx_wide(_ d: inout Dx, _ bits: u64) -> Result<kir.KirRef, kir.ShaderError> {
+    if d.uint64_ < 0 { return .err(dx_unsupported(d)) }
+    return .ok(kir.kir_constant_ref(kir.kir_wide_constant(&d.s, d.uint64_, u32(bits & 0xffff_ffff), u32(bits >> 32))?))
+}
+
+// A 64-bit floating-point constant (double_).
+func dx_double(_ d: inout Dx, _ bits: u64) -> Result<kir.KirRef, kir.ShaderError> {
+    if d.double_ < 0 { return .err(dx_unsupported(d)) }
+    return .ok(kir.kir_constant_ref(kir.kir_wide_constant(&d.s, d.double_, u32(bits & 0xffff_ffff), u32(bits >> 32))?))
+}
+
+
+func dx_md_node(_ m: borrowing dxil.IrModule, _ id: Int) -> Result<ReadSpan<Int>, kir.ShaderError> from m {
+    if id < 0 || id >= m.metadata.count() || m.metadata.span()[id].kind != .node { return .err(dx_bad()) }
+    return .ok(m.md_node(id))
+}
+
+// A metadata integer constant's value.
+func dx_md_int(_ m: borrowing dxil.IrModule, _ id: Int) -> Result<u64, kir.ShaderError> {
+    if id < 0 || id >= m.metadata.count() { return .err(dx_bad()) }
+    let md = m.metadata.span()[id]
+    if md.kind != .value || md.value < 0 || md.value >= m.values.count() { return .err(dx_bad()) }
+    let v = m.values.span()[md.value]
+    if v.kind != .constant { return .err(dx_bad()) }
+    let c = m.constants.span()[v.index]
+    if c.kind == .integer { return .ok(c.bits) }
+    if c.kind == .null { return .ok(0) }
+    return .err(dx_bad())
+}
+
+func dx_md_is_null(_ id: Int) -> Bool { return id < 0 }
+
+
+// An IR constant as KIR: integers (bool, 32-bit), floats, undef as a typed zero.
+func dx_constant(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ c: dxil.IrConst) -> Result<DxVal, kir.ShaderError> {
+    let t = m.types.span()[c.type_]
+    if t.kind == .vector { return dx_vector_constant(&d, m, c) }
+    switch c.kind {
+        case .integer, .null, .undef:
+            if t.kind == .integer && t.width == 1 { return .ok(.ref(dx_bool(&d, c.kind == .integer && c.bits != 0)?)) }
+            if t.kind == .integer && (t.width == 32 || t.width == 8 || t.width == 16) { return .ok(.ref(dx_uint(&d, dx_constant_bits(m, c.type_, c.bits))?)) }
+            if t.kind == .integer && t.width == 64 { return .ok(.ref(dx_wide(&d, if c.kind == .integer { c.bits } else { 0 })?)) }
+            if t.kind == .double_ { return .ok(.ref(dx_double(&d, 0)?)) }
+            if t.kind == .float_ || t.kind == .half { return .ok(.ref(dx_float(&d, if c.kind == .integer { 0 } else { 0 })?)) }
+            if c.kind != .integer && (t.kind == .struct_ || t.kind == .array) { return .ok(.none) }
+            return .err(dx_unsupported(d))
+        case .float_:
+            if t.kind == .double_ { return .ok(.ref(dx_double(&d, c.bits)?)) }
+            if t.kind != .float_ && t.kind != .half { return .err(dx_unsupported(d)) }
+            return .ok(.ref(dx_float(&d, dx_constant_bits(m, c.type_, c.bits))?))
+        case .binop:   // a constant expression's binop (DXC folds most), computed where it is used
+            if c.count != 2 { return .err(dx_unsupported(d)) }
+            let words = m.words.span()
+            let r = dx_binop_values(&d, m, c.type_, u32(c.code), c.flags, Int(words[c.first]), Int(words[c.first + 1]))?
+            return .ok(.ref(r))
+        case .cast:
+            // A bitcast of a pointer (to another 32-bit type's): the pointer itself; loads and
+            // stores through it take the bits (dx_instruction).
+            if c.code != 11 || c.count != 1 || t.kind != .pointer { return .err(dx_unsupported(d)) }
+            let value = dx_value(&d, m, Int(m.words.span()[c.first]))?
+            if case .handle(let resource, let element) = value { return .ok(.handle(resource, element)) }
+            guard case .pointer(let p) = value else { return .err(dx_unsupported(d)) }
+            return .ok(.pointer(p))
+        case .gep:
+            // A GEP of a global (DXC's `dx.break.cond`, constant arrays' elements, groupshared
+            // arrays' elements): its chain where it is used, past its first index (0). Its operands
+            // are module values or, in a function's constants, the function's.
+            let words = m.words.span()
+            let count = u64(m.value_count(d.function))
+            if c.count < 2 || words[c.first] >= count { return .err(dx_unsupported(d)) }
+            let base = m.value(d.function, Int(words[c.first]))
+            if base.kind != .global { return .err(dx_unsupported(d)) }
+            let variable = d.globals.span()[base.index]
+            let named = dx_library_handle(&d, base.index)
+            var in_library = false
+            if case .handle(_, _) = named { in_library = true }
+            if variable.kind == .none && !in_library { return .err(dx_unsupported(d)) }
+            var indices = core.buffer<kir.KirRef>(capacity: c.count)
+            for k in 1..<c.count {
+                if words[c.first + k] >= count { return .err(dx_unsupported(d)) }
+                let index = m.value(d.function, Int(words[c.first + k]))
+                if index.kind != .constant { return .err(dx_unsupported(d)) }
+                let ic = m.constants.span()[index.index]
+                let value = if ic.kind == .integer { u32(ic.bits & 0xffff_ffff) } else if ic.kind == .null { u32(0) } else { return .err(dx_unsupported(d)) }
+                if k == 1 { if value != 0 { return .err(dx_unsupported(d)) } } else { indices.append(dx_uint(&d, value)?) }
+            }
+            if case .handle(let resource, _) = named { return dx_library_element(&d, m, resource, base.index, indices.span(), false) }
+            if indices.count() == 0 { return .ok(.pointer(variable)) }
+            let chain = kir.kir_make_chain(&d.s, d.block, variable, indices.span())?
+            return .ok(.pointer(chain))
+        default: return .err(dx_unsupported(d))
+    }
+}
+
+// A constant structure of integers (DXIL's ResBind and ResourceProperties) as its members' values,
+// `n` of them: zeroinitializer all zero; .none for anything else.
+func dx_const_words(_ d: borrowing Dx, _ m: borrowing dxil.IrModule, _ id: Int, _ n: Int) -> [u64; 4]? {
+    if id < 0 || id >= m.value_count(d.function) || n > 4 { return .none }
+    let v = m.value(d.function, id)
+    if v.kind != .constant { return .none }
+    let c = m.constants.span()[v.index]
+    var out: [u64; 4] = [0; 4]
+    if c.kind == .null { return .some(out) }
+    if c.kind != .aggregate || c.count != n { return .none }
+    for k in 0..<n {
+        guard let bits = m.constant_integer(d.function, Int(m.words.span()[c.first + k])) else { return .none }
+        out[k] = bits
+    }
+    return .some(out)
+}
+
+// The KIR type a pointer points to, if it is a scalar's (-1 otherwise).
+func dx_pointee(_ d: borrowing Dx, _ p: kir.KirRef) -> Int {
+    var pointer_type = -1
+    if p.kind == .variable { pointer_type = d.s.variables.span()[p.index].type_ }
+    else if p.kind == .instruction { pointer_type = d.s.instructions.span()[p.index].type_ }
+    if pointer_type < 0 { return -1 }
+    let t = d.s.types.span()[pointer_type]
+    if t.kind != .pointer { return -1 }
+    let e = d.s.types.span()[t.element]
+    return if e.kind == .float_ || e.kind == .int_ || e.kind == .bool_ { t.element } else { -1 }
+}
+
+// The value `id` (absolute in the entry function) as KIR.
+func dx_value(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ id: Int) -> Result<DxVal, kir.ShaderError> {
+    let module_count = m.values.count()
+    if id < 0 || id >= m.value_count(d.function) { return .err(dx_malformed(d)) }
+    if id < module_count {
+        let v = m.values.span()[id]
+        if v.kind == .constant { return dx_constant(&d, m, m.constants.span()[v.index]) }
+        if v.kind == .global {
+            let g = d.globals.span()[v.index]
+            if d.library {
+                let named = dx_library_handle(&d, v.index)
+                if case .handle(let resource, let element) = named { return .ok(.handle(resource, element)) }
+            }
+            if g.kind == .none { return .err(dx_unsupported(d)) }
+            return .ok(.pointer(g))
+        }
+        return .err(dx_unsupported(d))
+    }
+    let local = m.value(d.function, id)
+    if local.kind == .constant { return dx_constant(&d, m, m.constants.span()[local.index]) }
+    return .ok(d.vals.span()[id - module_count])
+}
+
+// A scalar or bool operand's KIR value.
+func dx_ref(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ id: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    guard case .ref(let r) = dx_value(&d, m, id)? else { return .err(dx_unsupported(d)) }
+    return .ok(r)
+}
+
+// A 32-bit integer operand, as a constant when it is one.
+func dx_const_u32(_ d: borrowing Dx, _ m: borrowing dxil.IrModule, _ id: Int) -> u32? {
+    guard let bits = m.constant_integer(d.function, id) else { return .none }
+    return .some(u32(bits & 0xffff_ffff))
+}
+
+func dx_set(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ value: Int, _ v: DxVal) {
+    if value < 0 { return }
+    d.vals.mutable_span()[value - m.values.count()] = v
+}
+
+// The members of a struct result.
+func dx_set_parts(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ value: Int, _ members: ReadSpan<kir.KirRef>) {
+    let first = d.parts.count()
+    for r in members { d.parts.append(r) }
+    dx_set(&d, m, value, .parts(first, members.count))
+}
+
+
+// The entry point: dx.entryPoints' first, its function, signatures, resources and properties.
+struct DxEntry { let function: Int; let signatures: Int; let resources: Int; let properties: Int }
+
+func dx_entry(_ m: borrowing dxil.IrModule) -> Result<DxEntry, kir.ShaderError> {
+    let named = m.named_index("dx.entryPoints")
+    if named < 0 { return .err(dx_bad()) }
+    let entries = m.named.span()[named]
+    if entries.count != 1 { return .err(dx_missing()) }
+    let entry = dx_md_node(m, m.md_operands.span()[entries.first])?
+    if entry.count != 5 { return .err(dx_bad()) }
+    // !{function, name, signatures, resources, properties}
+    if entry[0] < 0 { return .err(dx_bad()) }
+    let fmd = m.metadata.span()[entry[0]]
+    if fmd.kind != .value || fmd.value < 0 || fmd.value >= m.values.count() { return .err(dx_bad()) }
+    let fv = m.values.span()[fmd.value]
+    if fv.kind != .function { return .err(dx_bad()) }
+    let f = m.functions.span()[fv.index]
+    if f.declaration || !f.read { return .err(dx_bad()) }
+    let ft = m.types.span()[f.type_]
+    if ft.count != 0 || m.types.span()[ft.element].kind != .void_ { return .err(dx_missing()) }
+    return .ok(DxEntry(function: fv.index, signatures: entry[2], resources: entry[3], properties: entry[4]))
+}
+
+// The control-flow graph of the entry function's blocks.
+func dx_cfg(_ d: borrowing Dx, _ m: borrowing dxil.IrModule) -> Result<kir.KirCfg, kir.ShaderError> {
+    var g = kir.kir_cfg()
+    let f = m.functions.span()[d.function]
+    var lits = core.buffer<u32>(capacity: 4)
+    var succ = core.buffer<Int>(capacity: 4)
+    for b in 0..<f.block_count {
+        let block = m.blocks.span()[f.blocks + b]
+        if block.count == 0 { return .err(dx_bad()) }
+        let term = m.instructions.span()[block.first + block.count - 1]
+        let o = m.operand_span(term)
+        while succ.count() > 0 { _ = succ.pop() }
+        while lits.count() > 0 { _ = lits.pop() }
+        switch term.op {
+            case .ret: kir.kir_cfg_add(&g, .return_, succ.span(), lits.span())
+            case .unreachable: kir.kir_cfg_add(&g, .unreachable, succ.span(), lits.span())
+            case .br:
+                if o.count == 1 { succ.append(o[0]); kir.kir_cfg_add(&g, .goto_, succ.span(), lits.span()) }
+                else { succ.append(o[0]); succ.append(o[1]); kir.kir_cfg_add(&g, .cond, succ.span(), lits.span()) }
+            case .switch_:
+                // Case values: 32-bit constants (the condition's type is checked where it is read);
+                // a 64-bit condition's cases by ordinal, which dx_flow's selector computes.
+                succ.append(o[1])
+                let wide = m.types.span()[m.value(d.function, o[0]).type_].width == 64
+                var k = 2
+                while k < o.count {
+                    guard let v = dx_const_u32(d, m, o[k]) else { return .err(dx_bad()) }
+                    lits.append(if wide { u32((k - 2) / 2) } else { v })
+                    succ.append(o[k + 1])
+                    k += 2
+                }
+                kir.kir_cfg_add(&g, .switch_, succ.span(), lits.span())
+            default: return .err(dx_bad())
+        }
+    }
+    return .ok(consume g)
+}
+
+package func import_dxil(_ bytes: ReadSpan<u8>, _ allocator: borrowing Allocator, flip_y: Bool = true, id_bases: Bool = false,
+    id_builtins: Bool = false, raster_samples: u32 = 0, links: [u8; 128]? = .none, windows: Bool = false,
+    wide_atomics: Bool = false, library: Int = -1, bounded: Bool = false, fused: Bool = false,
+    vertex_waves: Bool = false, ordered_heaps: Bool = false, image_atomics: Bool = false, doubles: Bool = false) -> Result<kir.KirShader, kir.ShaderError> {
+    guard case .ok(let m) = dxil.read_ir(bytes) else { return .err(kir.spv_error(.malformed, .header)) }
+    // DXIL 1.0 to 1.8; pixel (0), vertex (1), geometry (2), hull (3), domain (4) and compute (5)
+    // programs; or entry point `library` of a library (dxil_library's order), a ray tracing stage.
+    let major = m.program.model >> 4
+    if library >= 0 && (major != 6 || m.program.stage != 6) { return .err(kir.spv_error(.unsupported, .entry_point)) }
+    if library < 0 && major != 6 || (library < 0 && m.program.stage > 5 && m.program.stage != 13 && m.program.stage != 14) { return .err(kir.spv_error(.unsupported, .entry_point)) }
+    var stage = switch m.program.stage {
+        case 13: kir.KirStage.mesh
+        case 14: kir.KirStage.task
+        case 1: kir.KirStage.vertex
+        case 2: kir.KirStage.geometry
+        case 3: kir.KirStage.tessellation_control
+        case 4: kir.KirStage.tessellation_evaluation
+        case 5: kir.KirStage.compute
+        default: kir.KirStage.fragment
+    }
+    var library_flags = -1
+    var entry = DxEntry(function: -1, signatures: -1, resources: -1, properties: -1)
+    if library >= 0 { (entry, library_flags, stage) = dx_library_entry(m, library)? } else { entry = dx_entry(m)? }
+    var s = kir.kir_make_module(stage, core.read_span([u32(1)]), allocator)?
+    if stage == .vertex && vertex_waves { s.groups = true }
+    let void_type = kir.kir_make_void(&s)?
+    let none: [Int; 0] = []
+    _ = kir.kir_function_type(&s, void_type, core.read_span(none))?
+    let float_ = kir.kir_scalar_type(&s, .float_, false)?
+    let int_ = kir.kir_scalar_type(&s, .int_, true)?
+    let uint_ = kir.kir_scalar_type(&s, .int_, false)?
+    let bool_ = kir.kir_make_bool(&s)?
+    var vectors: [Int; 15] = [0; 15]
+    let scalars: [Int; 3] = [float_, int_, uint_]
+    for kind in 0..<3 {
+        vectors[kind * 5 + 1] = scalars[kind]
+        for lanes in 2..<5 { vectors[kind * 5 + lanes] = kir.kir_vector_type(&s, scalars[kind], lanes)? }
+    }
+    let f = m.functions.span()[entry.function]
+    var vals = core.buffer<DxVal>(capacity: f.local_count)
+    var phis = core.buffer<kir.KirRef>(capacity: f.local_count)
+    for _ in 0..<f.local_count { vals.append(.none); phis.append(kir.kir_none()) }
+    var globals = core.buffer<kir.KirRef>(capacity: m.globals.count())
+    for _ in 0..<m.globals.count() { globals.append(kir.kir_none()) }
+    var d = Dx(s: consume s, function: entry.function, kir_function: -1, block: -1, parent: -1, list: 0, float_: float_, uint_: uint_, int_: int_,
+        bool_: bool_, void_: void_type, vectors: vectors, vals: consume vals, parts: core.buffer<kir.KirRef>(capacity: 64), phis: consume phis,
+        globals: consume globals, resources: core.buffer<DxResource>(capacity: 8),
+        resource_uses: core.buffer<DxUse>(capacity: 0), local_uses: core.buffer<u8>(capacity: 0), inputs: core.buffer<DxElement>(capacity: 8),
+        outputs: core.buffer<DxElement>(capacity: 8), patches: core.buffer<DxElement>(capacity: 4), input_registers: [dx_no_register(); 32],
+        output_registers: [dx_no_register(); 32], patch_registers: [dx_no_register(); 32],
+        depth: kir.kir_none(), mask_in: kir.kir_none(), mask_out: kir.kir_none(), ids: [kir.kir_none(); 4],
+        quad_ids: [kir.kir_none(); 3],
+        flip_y: flip_y && stage != .tessellation_control,   // control points go on to a domain program
+        id_bases: id_bases, id_builtins: id_builtins, bases: kir.kir_none(), flow_nodes: core.buffer<Int>(capacity: 64), word: 0,
+        systems: core.buffer<DxSystem>(capacity: 4), reason: 0, library_globals: core.buffer<DxLibraryGlobal>(capacity: 0),
+        ray_types: core.buffer<(Int, Int)>(capacity: 0), ray_queries: core.buffer<(Int, kir.KirRef)>(capacity: 0))
+    d.raster_samples = raster_samples
+    d.windows = windows
+    d.fused = fused
+    d.bounded = bounded
+    d.wide_atomics = wide_atomics
+    d.image_atomics = image_atomics && wide_atomics
+    d.ordered_heaps = ordered_heaps && stage == .fragment
+    d.doubles = doubles
+    if let table = links {
+        if stage != .fragment { return .err(kir.spv_error(.malformed, .entry_point)) }
+        d.linked = true
+        d.links = table
+    }
+    for t in m.types.span() {
+        if t.kind != .integer || t.width != 64 { continue }
+        var wide = kir.kir_empty_type(.int_); wide.bits = 64
+        d.uint64_ = kir.kir_intern_type(&d.s, wide)?
+        wide.signed = true
+        d.int64_ = kir.kir_intern_type(&d.s, wide)?
+        dx_capability(&d, 11)   // Int64
+        break
+    }
+    for t in m.types.span() {
+        if t.kind != .double_ { continue }
+        if !d.doubles { d.reason = 4100; return .err(dx_unsupported(d)) }
+        var wide = kir.kir_empty_type(.float_); wide.bits = 64
+        d.double_ = kir.kir_intern_type(&d.s, wide)?
+        dx_capability(&d, 10)   // Float64
+        break
+    }
+    d.library = library >= 0
+    dx_properties(&d, m, library_flags)?
+    dx_properties(&d, m, entry.properties)?
+    d.fuse = stage == .compute || d.library
+    d.fuse_calls = d.fuse && !m.attaches("dx.precise")
+    if (stage == .compute || stage == .mesh || stage == .task) && d.s.entry.local_size[0] == 0 { return .err(kir.spv_error(.malformed, .entry_point)) }
+    dx_signatures(&d, m, entry.signatures)?
+    dx_vertex_reads(&d, m)?
+    dx_register_variables(&d)?
+    if stage == .mesh { dx_primitive_variables(&d)? } else { dx_patch_variables(&d)? }
+    var systems = core.buffer<DxSystem>(capacity: 4)
+    dx_systems(&d, &systems)?
+    d.systems = consume systems
+    if d.library {
+        dx_library_globals(&d, m, entry.resources)?
+        if d.s.version < 0x0001_0400 { d.s.version = 0x0001_0400 }
+        dx_capability(&d, 4479)   // RayTracingKHR
+    }
+    dx_resources(&d, m, entry.resources)?
+    if stage == .task { d.payload_global = dx_payload_global(d, m) }
+    dx_globals(&d, m)?
+    // A pixel program's too, unless it writes its depth, which another program's may have to equal.
+    if stage == .fragment && d.depth.kind == .none { d.fuse = true; d.fuse_calls = !m.attaches("dx.precise") }
+    let main = kir.kir_make_main(&d.s, void_type)?
+    d.kir_function = main.function; d.block = main.block; d.parent = main.root; d.list = 0
+    // A hull program: its control point function and patch constant function as KIR functions,
+    // main calling them as the DXBC front end's phases (dx_hull_main).
+    if stage == .tessellation_control {
+        let (points, _) = kir.kir_new_function(&d.s, void_type, core.read_span(none), 0)?
+        dx_body(&d, m, entry.function, points)?
+        var constants = -1
+        let patch_function = d.patch_function
+        if patch_function >= 0 {
+            let (made, _) = kir.kir_new_function(&d.s, void_type, core.read_span(none), 0)?
+            dx_body(&d, m, patch_function, made)?
+            constants = made
+        }
+        dx_hull_main(&d, main, points, constants)?
+        return dx_finish(&d, allocator)
+    }
+    // A vertex program's points are one pixel, as the DXBC front end writes PointSize.
+    if stage == .vertex {
+        let size_pointer = kir.kir_pointer_type(&d.s, kir.kir_output, float_)?
+        let point_size = kir.kir_make_variable(&d.s, size_pointer, builtin: 1)?
+        let one = dx_float(&d, 0x3f80_0000)?
+        kir.kir_make_store(&d.s, d.block, point_size, one)?
+    }
+    if d.library { dx_ray_parameters(&d, m)? }
+    if stage == .compute && m.program.model >= 0x66 && dx_needs_quad_ids(d, m) { dx_quad_ids(&d)? }
+    dx_input_copies(&d)?
+    dx_phis_and_flow(&d, m)?
+    return dx_finish(&d, allocator)
+}
+
+// A DXIL hull program's input control points (its HSState's), 0 when it is none or unreadable.
+package func dx_hull_input_points(_ bytes: ReadSpan<u8>) -> u32 {
+    guard case .ok(let m) = dxil.read_ir(bytes) else { return 0 }
+    if m.program.stage != 3 { return 0 }
+    guard case .ok(let entry) = dx_entry(m) else { return 0 }
+    if entry.properties < 0 { return 0 }
+    guard case .ok(let p) = dx_md_node(m, entry.properties) else { return 0 }
+    var k = 0
+    while k + 1 < p.count {
+        guard case .ok(let tag) = dx_md_int(m, p[k]) else { return 0 }
+        if tag == 3 {
+            guard case .ok(let n) = dx_md_node(m, p[k + 1]) else { return 0 }
+            if n.count != 7 { return 0 }
+            guard case .ok(let inputs) = dx_md_int(m, n[1]) else { return 0 }
+            return if inputs <= 32 { u32(inputs) } else { 0 }
+        }
+        k += 2
+    }
+    return 0
+}
+
+// An amplification program's payload: the global its DispatchMesh (173) names, -1 none.
+func dx_payload_global(_ d: borrowing Dx, _ m: borrowing dxil.IrModule) -> Int {
+    let f = m.functions.span()[d.function]
+    for k in f.instructions..<f.instructions + f.instruction_count {
+        let i = m.instructions.span()[k]
+        if i.op != .call { continue }
+        let a = m.operand_span(i)
+        if a.count != 6 { continue }
+        guard let op = m.constant_integer(d.function, a[1]) else { continue }
+        if op != 173 { continue }
+        let v = m.value(d.function, a[5])
+        if v.kind == .global { return v.index }
+    }
+    return -1
+}
+
+// The shader once its functions are translated.
+func dx_finish(_ d: inout Dx, _ allocator: borrowing Allocator) -> Result<kir.KirShader, kir.ShaderError> {
+    dx_declare_lane(&d)?
+    // Multi-level jumps made plain, and the uses their flags no longer dominate spilled.
+    kir.kir_jumps(&d.s)?
+    kir.kir_spill(&d.s, allocator: allocator)?
+    kir.kir_validate(d.s, allocator: allocator)?
+    let empty = kir.kir_shader(allocator, 0)?
+    return .ok(core.replace(&d.s, consume empty))
+}
+
+// The current IR function's phi variables, then its body, into the current KIR function.
+func dx_phis_and_flow(_ d: inout Dx, _ m: borrowing dxil.IrModule) -> Result<(), kir.ShaderError> {
+    let f = m.functions.span()[d.function]
+    for b in 0..<f.block_count {
+        let block = m.blocks.span()[f.blocks + b]
+        for k in block.first..<block.first + block.count {
+            let i = m.instructions.span()[k]
+            if i.op != .phi { continue }
+            let vector = m.types.span()[i.type_].kind == .vector
+            let type_ = if vector { dx_memory_type(&d, m, i.type_)? } else { dx_scalar_type(d, m, i.type_)? }
+            d.phis.mutable_span()[i.value - m.values.count()] = dx_local(&d, type_)?
+        }
+    }
+    let g = dx_cfg(d, m)?
+    let flow = kir.kir_structurize(g)?
+    return dx_flow(&d, m, flow)
+}
+
+// IR function `function` translated into KIR function `kir_function` (a hull program's): its
+// locals, phis and flow nodes its own.
+func dx_body(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ function: Int, _ kir_function: Int) -> Result<(), kir.ShaderError> {
+    let f = m.functions.span()[function]
+    if f.declaration { return .err(dx_bad()) }
+    var vals = core.buffer<DxVal>(capacity: f.local_count)
+    var phis = core.buffer<kir.KirRef>(capacity: f.local_count)
+    for _ in 0..<f.local_count { vals.append(.none); phis.append(kir.kir_none()) }
+    d.function = function
+    d.vals = consume vals
+    d.phis = consume phis
+    d.flow_nodes.clear()
+    let root = d.s.functions.span()[kir_function].root
+    d.kir_function = kir_function; d.parent = root; d.list = 0
+    d.block = d.s.nodes.span()[root].first[0]
+    return dx_phis_and_flow(&d, m)
+}
+
+// A hull program's main, as the DXBC front end's (dxbc_kir_hull_main): the control points, a
+// barrier, then on the first invocation alone the patch constants and the factors copied into
+// TessLevelOuter and TessLevelInner.
+func dx_hull_main(_ d: inout Dx, _ main: kir.KirMain, _ points: Int, _ constants: Int) -> Result<(), kir.ShaderError> {
+    d.kir_function = main.function; d.block = main.block; d.parent = main.root; d.list = 0
+    let void_type = d.void_
+    _ = kir.kir_make(&d.s, d.block, .call, void_type, core.read_span([kir.KirRef(kind: .function, index: points)]))?
+    let workgroup = dx_uint(&d, 2)?
+    let invocation_scope = dx_uint(&d, 4)?
+    let nothing = dx_uint(&d, 0)?
+    _ = kir.kir_append(&d.s, d.block, .intrinsic(.barrier), -1, core.read_span([workgroup, invocation_scope, nothing]), 0, 0)?
+    let invocation = dx_builtin_input(&d, 8)?
+    let point = kir.kir_make_load(&d.s, d.block, d.uint_, invocation)?
+    let zero = dx_uint(&d, 0)?
+    let is_first = dx_make(&d, .alu(.ieq), d.bool_, core.read_span([point, zero]))?
+    let only = kir.kir_make_if(&d.s, d.block, is_first)?
+    let b = only.then_block
+    d.block = b
+    if constants >= 0 { _ = kir.kir_make(&d.s, b, .call, void_type, core.read_span([kir.KirRef(kind: .function, index: constants)]))? }
+    // The factors: SV_TessFactor's rows TessLevelOuter's, SV_InsideTessFactor's TessLevelInner's.
+    var outer = kir.kir_none()
+    var inner = kir.kir_none()
+    for e in d.patches.span() {
+        if e.semantic != 25 && e.semantic != 26 { continue }
+        if outer.kind == .none { outer = dx_levels(&d, 11, 4)?; inner = dx_levels(&d, 12, 2)? }
+        let levels = if e.semantic == 25 { outer } else { inner }
+        for r in 0..<e.rows {
+            if (e.semantic == 25 && r >= 4) || (e.semantic == 26 && r >= 2) { return .err(dx_bad()) }
+            let reg = d.patch_registers[e.row + r]
+            let source = dx_component(&d, reg.variable, reg.lanes, e.column)?
+            let value = kir.kir_make_load(&d.s, b, d.float_, source)?
+            let slot = dx_uint(&d, u32(r))?
+            let target = kir.kir_make_chain(&d.s, b, levels, core.read_span([slot]))?
+            kir.kir_make_store(&d.s, b, target, value)?
+        }
+    }
+    return kir.kir_make_return(&d.s, only.after)
+}
+
+// TessLevelOuter (builtin 11, 4 floats) or TessLevelInner (12, 2), a hull program's Patch outputs.
+func dx_levels(_ d: inout Dx, _ builtin: Int, _ length: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    let count = kir.kir_scalar_constant(&d.s, d.uint_, u32(length))?
+    var array = kir.kir_empty_type(.array); array.element = d.float_; array.count = length; array.length = count
+    let array_type = kir.kir_add_type(&d.s, array)?
+    let pointer = kir.kir_pointer_type(&d.s, kir.kir_output, array_type)?
+    let variable = kir.kir_make_variable(&d.s, pointer, builtin: builtin)?
+    d.s.decorations.append(kir.KirDecoration(target: .variable, index: variable.index, member: -1, decoration: 15, value: 0))   // Patch
+    return .ok(variable)
+}
+
+// Properties: the thread group (kDxilNumThreadsTag 4) and shader flags (0), the rest refused
+// where they change what a program computes.
+func dx_properties(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ id: Int) -> Result<(), kir.ShaderError> {
+    if id < 0 { return .ok(()) }
+    let p = dx_md_node(m, id)?
+    if p.count % 2 != 0 { return .err(dx_bad()) }
+    var k = 0
+    while k < p.count {
+        let tag = dx_md_int(m, p[k])?
+        if tag == 4 {
+            let n = dx_md_node(m, p[k + 1])?
+            if n.count != 3 { return .err(dx_bad()) }
+            let x = dx_md_int(m, n[0])?; let y = dx_md_int(m, n[1])?; let z = dx_md_int(m, n[2])?
+            if x < 1 || y < 1 || z < 1 || x > 1024 || y > 1024 || z > 64 || x * y * z > 1024 { return .err(dx_bad()) }
+            d.s.entry.local_size = [Int(x), Int(y), Int(z)]
+        } else if tag == 0 {
+            // Shader flags: doubles (bit 2) require shaderFloat64 (not on Metal); 64-bit integers (bit 20)
+            // run on KIR's; ForceEarlyDepthStencil (bit 3) is KIR's early fragment tests.
+            let flags = dx_md_int(m, p[k + 1])?
+            if ((flags & 0x4) != 0 && !d.doubles) || ((flags & 0x10_0000) != 0 && d.uint64_ < 0) { d.reason = 4100; return .err(dx_unsupported(d)) }
+            d.native16 = (flags & 0x80_0000) != 0
+            if (flags & 0x8) != 0 {
+                if d.s.entry.stage != .fragment { return .err(dx_bad()) }
+                d.s.entry.early_fragment_tests = true
+            }
+        } else if tag == 1 {
+            // GSState: input primitive, most vertices, active streams, output topology, instances.
+            // Stream 0 alone (stream output is main's to come).
+            if d.s.entry.stage != .geometry { return .err(dx_bad()) }
+            let n = dx_md_node(m, p[k + 1])?
+            if n.count != 5 { return .err(dx_bad()) }
+            let input = dx_md_int(m, n[0])?
+            let most = dx_md_int(m, n[1])?
+            let streams = dx_md_int(m, n[2])?
+            let topology = dx_md_int(m, n[3])?
+            let instances = dx_md_int(m, n[4])?
+            var mode: u32 = 0
+            switch input {
+                case 1: mode = 19; d.vertices = 1   // points
+                case 2: mode = 20; d.vertices = 2   // lines
+                case 3: mode = 22; d.vertices = 3   // triangles
+                case 6: mode = 21; d.vertices = 4   // lines with adjacency
+                case 7: mode = 23; d.vertices = 6   // triangles with adjacency
+                default:
+                    if input >= 8 && input <= 39 { return .err(dx_unsupported(d)) }   // control point patches
+                    return .err(dx_bad())
+            }
+            let output: u32 = if topology == 1 { 27 } else if topology == 3 { 28 } else if topology == 5 { 29 } else { 0 }
+            if output == 0 || most < 1 || most > 1024 || instances < 1 || instances > 32 { return .err(dx_bad()) }
+            if streams != 1 { d.reason = 4001; return .err(dx_unsupported(d)) }
+            d.s.entry.geometry_input = mode
+            d.s.entry.geometry_output = output
+            d.s.entry.output_vertices = Int(most)
+            d.s.entry.invocations = Int(instances)
+            dx_capability(&d, 2)   // Geometry
+        } else if tag == 9 || tag == 10 {
+            // MSState: thread group, most vertices and primitives, topology (1 lines, 2 triangles),
+            // payload bytes. ASState: thread group, payload bytes.
+            let mesh = tag == 9
+            if d.s.entry.stage != (if mesh { kir.KirStage.mesh } else { kir.KirStage.task }) { return .err(dx_bad()) }
+            let n = dx_md_node(m, p[k + 1])?
+            if n.count != (if mesh { 5 } else { 2 }) { return .err(dx_bad()) }
+            let group = dx_md_node(m, n[0])?
+            if group.count != 3 { return .err(dx_bad()) }
+            let x = dx_md_int(m, group[0])?; let y = dx_md_int(m, group[1])?; let z = dx_md_int(m, group[2])?
+            if x < 1 || y < 1 || z < 1 || x * y * z > 128 { return .err(dx_bad()) }
+            d.s.entry.local_size = [Int(x), Int(y), Int(z)]
+            if mesh {
+                let vertices = dx_md_int(m, n[1])?
+                let primitives = dx_md_int(m, n[2])?
+                let topology = dx_md_int(m, n[3])?
+                if vertices > 256 || primitives > 256 || (topology != 1 && topology != 2) { return .err(dx_bad()) }
+                d.s.entry.output_vertices = Int(vertices)
+                d.s.entry.output_primitives = Int(primitives)
+                d.s.entry.mesh_output = if topology == 1 { u32(5269) } else { u32(5298) }   // OutputLinesEXT, OutputTrianglesEXT
+            }
+            dx_capability(&d, 5283)   // MeshShadingEXT
+            if d.s.version < 0x0001_0400 { d.s.version = 0x0001_0400 }
+        } else if tag == 3 || tag == 2 {
+            // HSState: patch constant function, input and output control points, domain,
+            // partitioning, output primitive, most factor. DSState: domain, input control points.
+            let hull = tag == 3
+            if d.s.entry.stage != (if hull { kir.KirStage.tessellation_control } else { kir.KirStage.tessellation_evaluation }) { return .err(dx_bad()) }
+            let n = dx_md_node(m, p[k + 1])?
+            if n.count != (if hull { 7 } else { 2 }) { return .err(dx_bad()) }
+            let domain = dx_md_int(m, n[if hull { 3 } else { 0 }])?
+            let inputs = dx_md_int(m, n[if hull { 1 } else { 1 }])?
+            d.s.entry.tess_domain = if domain == 1 { u32(25) } else if domain == 2 { u32(22) } else if domain == 3 { u32(24) } else { u32(0) }
+            if d.s.entry.tess_domain == 0 || inputs > 32 || (hull && inputs < 1) { return .err(dx_bad()) }
+            // A domain program reading no control point may declare none (its arrays then of one).
+            d.vertices = core.max(Int(inputs), 1)
+            if hull {
+                // The patch constant function, a metadata value naming a defined function.
+                if n[0] >= 0 {
+                    let fmd = m.metadata.span()[n[0]]
+                    if fmd.kind != .value || fmd.value < 0 || fmd.value >= m.values.count() { return .err(dx_bad()) }
+                    let fv = m.values.span()[fmd.value]
+                    if fv.kind != .function { return .err(dx_bad()) }
+                    d.patch_function = fv.index
+                }
+                let outputs = dx_md_int(m, n[2])?
+                let partitioning = dx_md_int(m, n[4])?
+                let primitive = dx_md_int(m, n[5])?
+                if outputs < 1 || outputs > 32 { return .err(dx_bad()) }
+                d.points_out = Int(outputs)
+                d.s.entry.output_vertices = Int(outputs)
+                // Integer, fractional odd and fractional even; pow2 refused, as the DXBC front end
+                // takes none of it.
+                d.s.entry.tess_spacing = if partitioning == 1 { u32(1) } else if partitioning == 3 { u32(3) } else if partitioning == 4 { u32(2) } else { u32(0) }
+                if d.s.entry.tess_spacing == 0 { return .err(dx_unsupported(d)) }
+                if primitive == 1 { d.s.entry.point_mode = true }
+                else if primitive == 3 { d.s.entry.tess_order = 4 }   // triangle_cw: VertexOrderCw
+                else if primitive == 4 { d.s.entry.tess_order = 5 }   // triangle_ccw: VertexOrderCcw
+                else if primitive != 2 { return .err(dx_bad()) }
+            }
+            dx_capability(&d, 3)   // Tessellation
+        } else if tag == 11 || tag == 23 {
+            // WaveSize (6.6: one size) and WaveSizeRange (6.8: least, most, preferred; most 0 for
+            // the least alone): Tezhip's waves are 32 lanes (OPTIONS1).
+            let n = dx_md_node(m, p[k + 1])?
+            if n.count < 1 { return .err(dx_bad()) }
+            let least = dx_md_int(m, n[0])?
+            var most = least
+            if tag == 23 && n.count >= 2 { most = dx_md_int(m, n[1])?; if most == 0 { most = least } }
+            if least > 32 || most < 32 { d.reason = 4000 + Int(tag); return .err(dx_unsupported(d)) }
+        } else if tag == 5 || tag == 12 || (d.library && tag >= 6 && tag <= 8) {
+            // AutoBindingSpace, the entry's root signature: nothing to translate. A library's entry's payload and attribute
+            // bytes and its shader kind (dx_library_entry).
+        } else { d.reason = 4000 + Int(tag); return .err(dx_unsupported(d)) }
+        k += 2
+    }
+    return .ok(())
+}
+
+// Global variables: groupshared arrays (address space 3) and constant arrays with initializers
+// (address space 0); DXC's `dx.break.cond` is one.
+func dx_globals(_ d: inout Dx, _ m: borrowing dxil.IrModule) -> Result<(), kir.ShaderError> {
+    for gi in 0..<m.globals.count() {
+        let g = m.globals.span()[gi]
+        // A library's resources, and what its other functions use.
+        if d.library && (d.library_globals.span()[gi].bound || (g.space == 0 && g.initializer < 0)) { continue }
+        let exact = gi == d.payload_global
+        let value_type = dx_memory_type(&d, m, g.type_, exact: exact)?
+        if g.space == 3 {
+            // An amplification program's payload is TaskPayloadWorkgroupEXT memory.
+            let storage = if gi == d.payload_global { 5402 } else { 4 }
+            let pointer = kir.kir_pointer_type(&d.s, storage, value_type)?   // Workgroup
+            let index = kir.kir_add_variable(&d.s, kir.KirVar(type_: pointer, storage: storage, initializer: -1, function: -1, set: -1, binding: -1,
+                location: -1, builtin: -1, interpolation: kir.rumi_smooth))?
+            d.globals.mutable_span()[gi] = kir.KirRef(kind: .variable, index: index)
+            continue
+        }
+        if g.space != 0 { return .err(dx_missing()) }
+        var initializer = -1
+        if g.initializer >= 0 { initializer = dx_memory_constant(&d, m, g.initializer, value_type)? }
+        let pointer = kir.kir_pointer_type(&d.s, 6, value_type)?   // Private
+        let index = kir.kir_add_variable(&d.s, kir.KirVar(type_: pointer, storage: 6, initializer: initializer, function: -1, set: -1, binding: -1,
+            location: -1, builtin: -1, interpolation: kir.rumi_smooth))?
+        d.globals.mutable_span()[gi] = kir.KirRef(kind: .variable, index: index)
+    }
+    return .ok(())
+}
+
+// The KIR type of memory: scalars, and arrays of them (nested).
+// `exact`: 16-bit integers and halves as 16-bit KIR types (a mesh payload's, whose bytes an
+// amplification and a mesh program may read through different structures, laid out as C lays them
+// out); otherwise as 32-bit ones, as the front end computes them.
+func dx_memory_type(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ type_: Int, exact: Bool = false) -> Result<Int, kir.ShaderError> {
+    let t = m.types.span()[type_]
+    if exact && t.kind == .integer && t.width == 16 { return dx_narrow_type(&d, false) }
+    if exact && t.kind == .half { return dx_narrow_type(&d, true) }
+    // A vector is the array of its scalars (dxil_ray.yugo's dx_vector_load).
+    if t.kind == .array || t.kind == .vector {
+        let element = dx_memory_type(&d, m, t.element, exact: exact)?
+        if t.count < 1 || t.count > 65536 { return .err(dx_unsupported(d)) }
+        let length = kir.kir_scalar_constant(&d.s, d.uint_, u32(t.count))?
+        var array = kir.kir_empty_type(.array); array.element = element; array.count = t.count; array.length = length
+        return kir.kir_add_type(&d.s, array)
+    }
+    if t.kind == .integer && (t.width == 32 || t.width == 16) { return .ok(d.uint_) }
+    if t.kind == .integer && t.width == 64 && d.uint64_ >= 0 { return .ok(d.uint64_) }
+    if t.kind == .double_ && d.double_ >= 0 { return .ok(d.double_) }
+    if t.kind == .float_ || t.kind == .half { return .ok(d.float_) }
+    // A structure (a mesh payload's): its members at their natural offsets, as MSL lays them out.
+    if t.kind == .struct_ {
+        var members = core.buffer<Int>(capacity: t.count)
+        var offsets = core.buffer<Int>(capacity: t.count)
+        var offset = 0
+        for k in 0..<t.count {
+            let member = dx_memory_type(&d, m, m.type_lists.span()[t.first + k], exact: exact)?
+            let (size, align) = dx_memory_layout(d, member)
+            offset = (offset + align - 1) / align * align
+            members.append(member); offsets.append(offset)
+            offset += size
+        }
+        return kir.kir_make_struct(&d.s, members.span(), offsets.span(), block: false, buffer_block: false)
+    }
+    return .err(dx_unsupported(d))
+}
+
+// A 16-bit unsigned integer or half KIR type, for exact memory (dx_memory_type).
+func dx_narrow_type(_ d: inout Dx, _ float: Bool) -> Result<Int, kir.ShaderError> {
+    var t = kir.kir_empty_type(if float { kir.KirTypeKind.float_ } else { kir.KirTypeKind.int_ })
+    t.bits = 16
+    dx_capability(&d, if float { u32(9) } else { 22 })   // Float16, Int16
+    return kir.kir_intern_type(&d.s, t)
+}
+
+// A memory type's bytes and alignment: scalars their width's (64-bit 8, 16-bit 2, else 4), arrays
+// their elements', structures their members'.
+func dx_memory_layout(_ d: borrowing Dx, _ type_: Int) -> (Int, Int) {
+    let t = d.s.types.span()[type_]
+    if t.kind == .array {
+        let (size, align) = dx_memory_layout(d, t.element)
+        return (size * t.count, align)
+    }
+    if t.kind == .struct_ {
+        var end = 0; var align = 1
+        for k in 0..<t.count {
+            let member = d.s.members.span()[t.first + k]
+            let (size, a) = dx_memory_layout(d, member.type_)
+            end = core.max(end, member.offset + size); align = core.max(align, a)
+        }
+        return ((end + align - 1) / align * align, align)
+    }
+    return if t.bits == 64 { (8, 8) } else if t.bits == 16 { (2, 2) } else { (4, 4) }
+}
+
+func dx_memory_constant(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ value: Int, _ type_: Int) -> Result<Int, kir.ShaderError> {
+    let v = m.values.span()[value]
+    let c = m.constants.span()[v.index]
+    let t = d.s.types.span()[type_]
+    if c.kind == .null || c.kind == .undef { return kir.kir_simple_constant(&d.s, .null, type_) }
+    if t.kind == .array {
+        var parts = core.buffer<Int>(capacity: t.count)
+        let words = m.words.span()
+        if c.kind == .aggregate {
+            for w in words[c.first..<c.first + c.count] { parts.append(dx_memory_constant(&d, m, Int(w), t.element)?) }
+        } else if c.kind == .data {
+            let element = m.types.span()[c.type_].element
+            for w in words[c.first..<c.first + c.count] {
+                if t.element == d.uint64_ || t.element == d.double_ { parts.append(kir.kir_wide_constant(&d.s, t.element, u32(w & 0xffff_ffff), u32(w >> 32))?) }
+                else { parts.append(kir.kir_scalar_constant(&d.s, t.element, dx_constant_bits(m, element, w))?) }
+            }
+        } else { return .err(dx_unsupported(d)) }
+        if parts.count() != t.count { return .err(dx_malformed(d)) }
+        return kir.kir_composite_constant(&d.s, type_, parts.span(), false)
+    }
+    if (c.kind == .integer && type_ == d.uint64_) || (c.kind == .float_ && type_ == d.double_) {
+        return kir.kir_wide_constant(&d.s, type_, u32(c.bits & 0xffff_ffff), u32(c.bits >> 32))
+    }
+    if c.kind == .integer || c.kind == .float_ { return kir.kir_scalar_constant(&d.s, type_, dx_constant_bits(m, c.type_, c.bits)) }
+    return .err(dx_unsupported(d))
+}

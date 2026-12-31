@@ -1,0 +1,326 @@
+import conversion.neutral
+import core
+import raw
+import recording
+import vk
+
+// Direct3D 12's descriptor heaps as the host's own (VK_EXT_descriptor_heap), in place of
+// heaps.yugo's descriptor sets. A descriptor is then bytes the host writes once a view, and heaps are memory the CPU copies them into:
+// - A resource heap is one slot for the descriptor of its UAV counters' addresses, then its descriptors, all HeapSteps.slot bytes apart.
+// - Only one sampler heap is bound at a time, so each the GPU reads starts with the device's static samplers (static_capacity of
+//   them), then its own.
+// - A heap only the CPU reads, which Direct3D copies from, is ordinary memory with no slots before its descriptors.
+// Shaders keep their sets and bindings: heap_mappings says where in the heaps each lies. Pipelines have no layout and take push
+// data. Binding a set or pushing constants forgets the heaps bound, and the other way round (Encoder.heaps_bound).
+
+let widest_slot: u32 = 64
+// Samplers' descriptors are at most as large.
+let sampler_slot: u32 = 32
+
+// How far apart a device's resource descriptors are, of any type (32 bytes on NVIDIA; 0 without the extension), and the bytes at the end of
+// resource and sampler heaps the driver keeps for itself.
+public struct HeapSteps {
+    var slot: u32 = 0
+    var reserve: u32 = 0
+    var sampler_reserve: u32 = 0
+    // Extra views after the logical heap, excluding the shared null image.
+    var image_slots: u32 = 0
+    var raw_r32_uavs: Bool = false
+    var storage_alignment: u64 = 1
+    var storage_range: u64 = 0
+}
+
+let max_image_aliases: u32 = 32768
+public typealias DescriptorBytes = [u64; 8]
+
+// A view's or sampler's descriptor, once made.
+struct KeptDescriptor {
+    var bytes: DescriptorBytes = [0; 8]
+    var made: Bool = false
+}
+
+// The static samplers written so far, and where each live sampler heap the GPU reads keeps its copy of them.
+public struct StaticSamplers {
+    var bytes: core.Buffer<u8>
+    var heaps: core.Buffer<*mut u8>
+}
+
+// With room for a sampler heap's, which only a device of heaps fills.
+func no_statics() -> StaticSamplers {
+    return StaticSamplers(bytes: core.buffer<u8>(capacity: 0), heaps: core.buffer<*mut u8>(capacity: 0))
+}
+
+// Where a heap's set names it to replay, in place of a descriptor set: its last `reserve` bytes are the driver's.
+struct HeapRange {
+    var address: u64 = 0
+    var size: u64 = 0
+    var reserve: u64 = 0
+}
+
+unsafe func heap_commands(_ host: borrowing vk.TezhipHostInstance, _ device: vk.VkDevice) -> vk.TezhipHostHeaps? {
+    var t = zero<vk.TezhipHostHeaps>()
+    var missing = false
+    load(&t.vkWriteResourceDescriptorsEXT, host.vkGetDeviceProcAddr(device, c_name("vkWriteResourceDescriptorsEXT")), &missing)
+    load(&t.vkWriteSamplerDescriptorsEXT, host.vkGetDeviceProcAddr(device, c_name("vkWriteSamplerDescriptorsEXT")), &missing)
+    load(&t.vkCmdBindResourceHeapEXT, host.vkGetDeviceProcAddr(device, c_name("vkCmdBindResourceHeapEXT")), &missing)
+    load(&t.vkCmdBindSamplerHeapEXT, host.vkGetDeviceProcAddr(device, c_name("vkCmdBindSamplerHeapEXT")), &missing)
+    load(&t.vkCmdPushDataEXT, host.vkGetDeviceProcAddr(device, c_name("vkCmdPushDataEXT")), &missing)
+    return if missing { .none } else { .some(t) }
+}
+
+// The steps of the host's descriptor heaps, where it has some of Direct3D's sizes. TEZHIP_DESCRIPTOR_HEAP=0 leaves them out.
+unsafe func offered_heaps(_ target: borrowing Device, _ adapter: vk.VkPhysicalDevice, _ ext: borrowing ExtensionList) -> HeapSteps {
+    let none = HeapSteps()
+    if !ext.has("VK_EXT_descriptor_heap") || !ext.has("VK_KHR_maintenance5") || !ext.has("VK_KHR_dynamic_rendering") ||
+        !ext.has("VK_KHR_buffer_device_address") || target.host.vkGetPhysicalDeviceFeatures2 == nil || target.host.vkGetPhysicalDeviceProperties2 == nil {
+        return none
+    }
+    let asked = recording.get_environment(raw.c_string("TEZHIP_DESCRIPTOR_HEAP"))
+    if asked != nil && asked.pointee == 48 { return none }
+    var maintenance5 = zero<vk.VkPhysicalDeviceMaintenance5FeaturesKHR>()
+    maintenance5.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR
+    var features = zero<vk.VkPhysicalDeviceDescriptorHeapFeaturesEXT>()
+    features.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT
+    features.pNext = raw.erase(&maintenance5)
+    query_features(target, adapter, raw.erase(&features))
+    if features.descriptorHeap == 0 || maintenance5.maintenance5 == 0 { return none }
+    var l = zero<vk.VkPhysicalDeviceDescriptorHeapPropertiesEXT>()
+    l.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_PROPERTIES_EXT
+    var query = zero<vk.VkPhysicalDeviceProperties2>()
+    query.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
+    query.pNext = raw.erase(&l)
+    target.host.vkGetPhysicalDeviceProperties2(adapter, &query)
+    let widest = core.max(l.imageDescriptorSize, l.bufferDescriptorSize)
+    var slot: UInt = 16
+    while slot < widest { slot *= 2 }
+    let sampler = UInt(sampler_slot)
+    if slot > UInt(widest_slot) || slot % l.imageDescriptorAlignment != 0 || slot % l.bufferDescriptorAlignment != 0 ||
+        l.samplerDescriptorSize > sampler || sampler % l.samplerDescriptorAlignment != 0 || l.resourceHeapAlignment > heap_alignment ||
+        l.samplerHeapAlignment > heap_alignment || l.maxPushDataSize < UInt(neutral.push_block_bytes) { return none }
+    // The driver's part starts where a descriptor could, and counts within a heap's largest size.
+    let reserve = (l.minResourceHeapReservedRange + slot - 1) / slot * slot
+    let sampler_reserve = (l.minSamplerHeapReservedRange + sampler - 1) / sampler * sampler
+    if (UInt(d3d12_any_descriptors) + 1) * slot + reserve > l.maxResourceHeapSize ||
+        UInt(d3d12_sampler_descriptors + d3d12_static_samplers) * sampler + sampler_reserve > l.maxSamplerHeapSize { return none }
+    // Keep the full D3D12 heap, the leading address descriptor and the driver's reserved range.
+    // Bound the extra storage to 1 MiB at the usual 32-byte stride, plus one null descriptor.
+    let spare = (l.maxResourceHeapSize - reserve) / slot - UInt(d3d12_any_descriptors) - 1
+    let slots = if spare > 1 { u32(core.min(spare - 1, UInt(max_image_aliases))) } else { 0 }
+    let raw_views = recording.get_environment(raw.c_string("TEZHIP_D3D12_RAW_R32_UAV"))
+    let enabled = raw_views != nil && raw_views.pointee == b'1' && raw.offset_const(raw_views, by: 1).pointee == 0
+    let limits = query.properties.limits
+    return HeapSteps(slot: u32(slot), reserve: u32(reserve), sampler_reserve: u32(sampler_reserve), image_slots: slots, raw_r32_uavs: enabled,
+        storage_alignment: u64(limits.minStorageBufferOffsetAlignment), storage_range: u64(limits.maxStorageBufferRange))
+}
+
+// What heaps' addresses are multiples of (heap_memory aligns them).
+let heap_alignment: UInt = 256
+
+// Whether the device's heaps are the host's own.
+public unsafe func direct_heaps(_ target: *mut Device) -> Bool { return if case .some(_) = target.pointee.direct { target.pointee.any_descriptors } else { false } }
+
+public unsafe func has_image_atomics(_ target: *mut Device) -> Bool {
+    return target.pointee.heap_steps.image_slots != 0 && target.pointee.any_descriptors &&
+        (target.pointee.heap_steps.slot == 0 || direct_heaps(target)) && has_addresses(target)
+}
+
+// The typed view uses the same descriptor tail and per-slot offsets as R64ui.
+// Only direct heaps can copy both descriptors as bytes.
+public unsafe func raw_r32_uavs(_ target: *mut Device) -> Bool {
+    return target.pointee.heap_steps.raw_r32_uavs && direct_heaps(target) && has_image_atomics(target)
+}
+
+// Whether pipelines of `layouts` (four) read such heaps: Direct3D 12's, whose resource heap comes first.
+unsafe func reads_heaps(_ target: *mut Device, _ layouts: *neutral.SetLayoutDesc) -> Bool {
+    return direct_heaps(target) && layouts.pointee.has(heap_any_binding) && u32(layouts.pointee.kinds[Int(heap_any_binding)]) == neutral.kind_any_resource
+}
+
+// Where in the heaps the sets' bindings lie.
+unsafe func heap_mappings(_ target: *mut Device) -> [vk.VkDescriptorSetAndBindingMappingEXT; 4] {
+    var maps = [zero<vk.VkDescriptorSetAndBindingMappingEXT>(); 4]
+    let sets: [u32; 4] = [0, 0, 1, 2]
+    let bindings: [u32; 4] = [6, heap_any_binding, 0, 0]
+    let offsets: [u32; 4] = [0, target.pointee.heap_steps.slot, target.pointee.static_capacity * sampler_slot, 0]
+    let steps: [u32; 4] = [target.pointee.heap_steps.slot, target.pointee.heap_steps.slot, sampler_slot, sampler_slot]
+    for i in 0..<4 {
+        maps[i].sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT
+        maps[i].descriptorSet = sets[i]
+        maps[i].firstBinding = bindings[i]
+        maps[i].bindingCount = 1
+        maps[i].resourceMask = vk.VK_SPIRV_RESOURCE_TYPE_ALL_EXT
+        maps[i].source = vk.VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT
+        var at = zero<vk.VkDescriptorMappingSourceConstantOffsetEXT>()
+        at.heapOffset = offsets[i]
+        at.heapArrayStride = steps[i]
+        maps[i].sourceData.constantOffset = at
+    }
+    return maps
+}
+
+func mapping_info(_ maps: *vk.VkDescriptorSetAndBindingMappingEXT) -> vk.VkShaderDescriptorSetAndBindingMappingInfoEXT {
+    return vk.VkShaderDescriptorSetAndBindingMappingInfoEXT(sType: vk.VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT,
+        pNext: nil, mappingCount: 4, pMappings: maps)
+}
+
+// A buffer for a heap the GPU reads, in video memory where there is some.
+unsafe func heap_memory(_ target: *mut Device, _ bytes: u32) -> *mut Buffer {
+    return create_buffer_with(target, bytes, u32(vk.VK_BUFFER_USAGE_DESCRIPTOR_HEAP_BIT_EXT) | vk.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, video: true)
+}
+
+unsafe func write_descriptor(_ target: *mut Device, _ kind: u32, _ data: vk.VkResourceDescriptorDataEXT, _ bytes: *mut DescriptorBytes) -> Bool {
+    guard case .some(let calls) = target.pointee.direct else { return false }
+    let info = vk.VkResourceDescriptorInfoEXT(sType: vk.VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT, pNext: nil, type_c: kind, data: data)
+    let at = vk.VkHostAddressRangeEXT(address: raw.erase(bytes), size: UInt(target.pointee.heap_steps.slot))
+    return calls.vkWriteResourceDescriptorsEXT(target.pointee.handle, 1, &info, &at) == vk.VK_SUCCESS
+}
+
+unsafe func buffer_descriptor(_ target: *mut Device, _ kind: u32, _ address: u64, _ range: u64, _ bytes: *mut DescriptorBytes) -> Bool {
+    let at = vk.VkDeviceAddressRangeEXT(address: UInt(address), size: UInt(range))
+    var data = zero<vk.VkResourceDescriptorDataEXT>()
+    data.pAddressRange = &at
+    return write_descriptor(target, kind, data, bytes)
+}
+
+unsafe func texel_descriptor(_ target: *mut Device, _ view: *mut BufferView, _ storage: Bool) -> *DescriptorBytes {
+    let kept = if storage { &view.pointee.stored } else { &view.pointee.sampled }
+    if !kept.pointee.made {
+        let info = vk.VkTexelBufferDescriptorInfoEXT(sType: vk.VK_STRUCTURE_TYPE_TEXEL_BUFFER_DESCRIPTOR_INFO_EXT, pNext: nil, format: view.pointee.format,
+            addressRange: vk.VkDeviceAddressRangeEXT(address: UInt(view.pointee.address), size: UInt(view.pointee.bytes)))
+        var data = zero<vk.VkResourceDescriptorDataEXT>()
+        data.pTexelBuffer = &info
+        if !write_descriptor(target, if storage { vk.VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER } else { vk.VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER }, data,
+            &kept.pointee.bytes) { return nil }
+        kept.pointee.made = true
+    }
+    return raw.as_const(&kept.pointee.bytes)
+}
+
+unsafe func image_descriptor(_ target: *mut Device, _ view: *mut View, _ storage: Bool) -> *DescriptorBytes {
+    let kept = if storage { &view.pointee.stored } else { &view.pointee.sampled }
+    if !kept.pointee.made {
+        var info = view.pointee.info
+        var sampling = sampled_usage()
+        if view.pointee.image.pointee.blocks != nil { info.pNext = raw.as_const(raw.erase(&sampling)) }
+        var least = zero<vk.VkImageViewMinLodCreateInfoEXT>()
+        if view.pointee.min_lod > 0 {
+            least.sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT
+            least.minLod = view.pointee.min_lod
+            least.pNext = info.pNext
+            info.pNext = raw.as_const(raw.erase(&least))
+        }
+        let described = vk.VkImageDescriptorInfoEXT(sType: vk.VK_STRUCTURE_TYPE_IMAGE_DESCRIPTOR_INFO_EXT, pNext: nil, pView: raw.as_const(&info),
+            layout: vk.VK_IMAGE_LAYOUT_GENERAL)
+        var data = zero<vk.VkResourceDescriptorDataEXT>()
+        data.pImage = &described
+        if !write_descriptor(target, if storage { vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE } else { vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE }, data,
+            &kept.pointee.bytes) { return nil }
+        kept.pointee.made = true
+    }
+    return raw.as_const(&kept.pointee.bytes)
+}
+
+// Preserve the UAV's mip, dimension and array range. Only the storage usage is needed
+// on this alias, even when the RG32 image can also serve as a color attachment.
+unsafe func atomic_image_descriptor(_ target: *mut Device, _ view: *mut View, _ bytes: *mut DescriptorBytes) -> Bool {
+    var info = view.pointee.info
+    info.format = vk.VK_FORMAT_R64_UINT
+    var usage = zero<vk.VkImageViewUsageCreateInfo>()
+    usage.sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO
+    usage.usage = vk.VK_IMAGE_USAGE_STORAGE_BIT
+    info.pNext = raw.as_const(raw.erase(&usage))
+    if bytes == nil {
+        // Descriptor sets retain a VkImageView. Descriptor writes are serialized
+        // by D3D12 and the original view owns the alias across descriptor copies.
+        if view.pointee.atomic_view == nil {
+            var handle: vk.VkImageView = nil
+            if target.pointee.fns.vkCreateImageView(target.pointee.handle, raw.as_const(&info), nil, &handle) != vk.VK_SUCCESS { return false }
+            view.pointee.atomic_view = handle
+        }
+        return true
+    }
+    let image = vk.VkImageDescriptorInfoEXT(sType: vk.VK_STRUCTURE_TYPE_IMAGE_DESCRIPTOR_INFO_EXT, pNext: nil, pView: raw.as_const(&info),
+        layout: vk.VK_IMAGE_LAYOUT_GENERAL)
+    var data = zero<vk.VkResourceDescriptorDataEXT>()
+    data.pImage = &image
+    return write_descriptor(target, vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, data, bytes)
+}
+
+unsafe func sampler_descriptor(_ target: *mut Device, _ info: *vk.VkSamplerCreateInfo, _ kept: *mut KeptDescriptor) -> Bool {
+    guard case .some(let calls) = target.pointee.direct else { return false }
+    let at = vk.VkHostAddressRangeEXT(address: raw.erase(&kept.pointee.bytes), size: UInt(sampler_slot))
+    kept.pointee.made = calls.vkWriteSamplerDescriptorsEXT(target.pointee.handle, 1, info, &at) == vk.VK_SUCCESS
+    return kept.pointee.made
+}
+
+// Adds a sampler heap's copy of the static samplers, at `at`, to those static samplers are written to, or takes it away.
+unsafe func follow_statics(_ target: *mut Device, _ at: *mut u8) {
+    let statics = core.lock_mutex(target.pointee.statics)
+    let bytes = statics.pointee.bytes.count()
+    if bytes != 0 { raw.copy_bytes(at, from: &statics.pointee.bytes.span()[0], count: bytes) }
+    statics.pointee.heaps.append(at)
+}
+
+unsafe func leave_statics(_ target: *mut Device, _ at: *mut u8) {
+    let statics = core.lock_mutex(target.pointee.statics)
+    let count = statics.pointee.heaps.count()
+    for i in 0..<count {
+        if statics.pointee.heaps.span()[i] != at { continue }
+        let last = statics.pointee.heaps.span()[count - 1]
+        statics.pointee.heaps.mutable_span()[i] = last
+        statics.pointee.heaps.truncate(count: count - 1)
+        return
+    }
+}
+
+unsafe func put_static(_ target: *mut Device, _ index: u32, _ bytes: *DescriptorBytes) {
+    let statics = core.lock_mutex(target.pointee.statics)
+    let offset = Int(index * sampler_slot)
+    let from = raw.cast_const<DescriptorBytes, u8>(bytes)
+    while statics.pointee.bytes.count() < offset + Int(sampler_slot) { statics.pointee.bytes.append(0) }
+    raw.copy_bytes(&statics.pointee.bytes.mutable_span()[offset], from: from, count: Int(sampler_slot))
+    for at in statics.pointee.heaps.span() { raw.copy_bytes(raw.offset(at, by: offset), from: from, count: Int(sampler_slot)) }
+}
+
+func bind_info(_ range: HeapRange) -> vk.VkBindHeapInfoEXT {
+    return vk.VkBindHeapInfoEXT(sType: vk.VK_STRUCTURE_TYPE_BIND_HEAP_INFO_EXT, pNext: nil,
+        heapRange: vk.VkDeviceAddressRangeEXT(address: UInt(range.address), size: UInt(range.size)), reservedRangeOffset: UInt(range.size - range.reserve),
+        reservedRangeSize: UInt(range.reserve))
+}
+
+extension Encoder {
+    // Binds the heaps of `sets` a pipeline of `used` sets reads, unless they are bound. Static samplers are in any sampler heap.
+    unsafe mutating func bind_heaps(_ used: u32, _ sets: [*mut Set; set_slots]) -> Bool {
+        guard case .some(let calls) = self.device.pointee.direct else { return false }
+        if used & 1 != 0 {
+            if sets[0] == nil || sets[0].pointee.heap.address == 0 { return false }
+            let range = sets[0].pointee.heap
+            if range.address != self.heaps_bound[0] {
+                if sets[0].pointee.failed_aliases.load(ordering: .relaxed) != 0 { return false }
+                let info = bind_info(range)
+                calls.vkCmdBindResourceHeapEXT(self.command, &info)
+                self.heaps_bound[0] = range.address
+            }
+        }
+        if used & 6 != 0 {
+            let set = if sets[1] != nil { sets[1] } else if used & 2 == 0 { sets[2] } else { nil }
+            if set == nil || set.pointee.heap.address == 0 { return false }
+            let range = set.pointee.heap
+            if range.address != self.heaps_bound[1] {
+                let info = bind_info(range)
+                calls.vkCmdBindSamplerHeapEXT(self.command, &info)
+                self.heaps_bound[1] = range.address
+            }
+        }
+        return true
+    }
+
+    // Binding a descriptor set or pushing constants forgets both.
+    mutating func forget_heaps() { self.heaps_bound = [0, 0] }
+
+    unsafe func push_data(_ offset: u32, _ words: *u32, _ bytes: u32) {
+        guard case .some(let calls) = self.device.pointee.direct else { return }
+        let info = vk.VkPushDataInfoEXT(sType: vk.VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT, pNext: nil, offset: offset,
+            data: vk.VkHostAddressRangeConstEXT(address: raw.cast_const<u32, Void>(words), size: UInt(bytes)))
+        calls.vkCmdPushDataEXT(self.command, &info)
+    }
+}

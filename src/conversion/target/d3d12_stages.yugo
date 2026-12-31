@@ -1,0 +1,322 @@
+import conversion.vulkan
+import core
+import io
+import raw
+import recording
+import sync
+import vk
+import rumi
+
+// D3D12 stages laid out for their root signatures over the descriptor heaps
+// (rumi.d3d12_layout_stage), cached and published as SPIR-V stages are, so
+// pipelines take them through described_pipeline and compute_pipeline with heap_layouts.
+
+@extern("C") unsafe func tezhip_rumi_d3d12_layout_stage(_ stage: u32, _ metal: u32, _ policy: *rumi.D3D12LayoutPolicy, _ bytes: *u8,
+    _ count: Int, _ root: *u8, _ root_count: Int, _ statics: *u32, _ static_count: Int,
+    _ stream_output: *rumi.dxbc.DxbcStreamOutput, _ output: *mut rumi.D3D12LayoutStage) -> i32
+
+@extern("C") unsafe func tezhip_rumi_d3d12_side(_ codes: **u8, _ counts: *Int, _ adjacency: u32, _ control_points: u32, _ root: *u8,
+    _ root_count: Int, _ statics: *u32, _ static_count: Int, _ fetch: *rumi.SpirvFetch, _ output: *mut rumi.SpirvStage, _ grow: u64) -> i32
+
+@extern("C") unsafe func tezhip_rumi_d3d12_capture(_ codes: **u8, _ counts: *Int, _ stream_output: *rumi.dxbc.DxbcStreamOutput,
+    _ control_points: u32, _ root: *u8, _ root_count: Int, _ statics: *u32, _ static_count: Int, _ fetch: *rumi.SpirvFetch,
+    _ output: *mut rumi.SpirvStage) -> i32
+
+// The shader cache's format for laid-out D3D12 stages; the key is the bytecode, the root
+// signature, the static samplers' indices and the policy's bytes, each after its length.
+const d3d12_layout_format: u32 = 0x1000
+// And for D3D12 side modules (d3d12_side_shader): the four stages' bytecode, the root signature,
+// the static samplers' indices, each after its length, then the fetch and the adjacency and
+// control points.
+const d3d12_side_format: u32 = 0x1001
+// And for D3D12 capture kernels (d3d12_capture_shader): the side module's key, the resolved declaration's bytes before
+// the fetch.
+const d3d12_capture_format: u32 = 0x1002
+
+func append_length(_ key: inout core.Buffer<u8>, _ length: Int) -> Bool {
+    for k in 0..<4 { if case .err(_) = key.try_append(u8(truncating: u32(truncating: length) >> u32(8 * k))) { return false } }
+    return true
+}
+
+extension Device {
+    // Never hold the device's cache lock through Rumi or the driver. Every exit (including refusal or allocation
+    // failure) must let the other callers look again.
+    func translated_layout(_ hash: u64) {
+        let cache = core.lock_mutex(self.shaders)
+        let count = cache.pointee.translating.count()
+        for i in 0..<count {
+            if cache.pointee.translating[i] != hash { continue }
+            let last = cache.pointee.translating[count - 1]
+            cache.pointee.translating.mutable_span()[i] = last
+            cache.pointee.translating.truncate(count: count - 1)
+            break
+        }
+        drop(cache)
+        self.translated.notify_all()
+    }
+
+    // Translates DXBC or DXIL bytecode of program type `stage` (1 vertex, 2 pixel, 3 compute)
+    // for the root signature `root` (`root_length` bytes, its RTS0 part or a container of it), as
+    // a stage of `policy.visibility` sees it, its static sampler k read at index `statics[k]` of the
+    // device's static sampler heap (set 2), and starts compiling it. The handle's resources()
+    // give the heap sets' bindings it reads; summary() what pipeline creation needs (its
+    // push_bytes the root block's bytes it reads); and a vertex stage's link() its input
+    // signature. Returns 0, 1 for invalid input, 2 when Rumi refuses the stage (a register no
+    // root parameter binds), 3 when it is unsupported, or 5. On host Vulkan `stream_output` makes it capture the declaration,
+    // for pipelines marked so (mark_captures).
+    public unsafe func d3d12_layout_shader(_ bytes: *u8, _ length: Int, _ stage: u32, _ root: *u8, _ root_length: Int,
+        _ statics: ReadSpan<u32>, _ policy: rumi.D3D12LayoutPolicy, _ output: *mut *mut ShaderHandle,
+        stream_output: rumi.dxbc.DxbcStreamOutput? = .none) -> i32 {
+        if bytes == nil || length <= 0 || length > rumi.d3d12_stage_byte_limit(stage) || root == nil || root_length <= 0 || root_length > 1048576 ||
+            stage < 1 || (stage > 3 && stage != rumi.spirv_mesh_shader && stage != rumi.spirv_task_shader && stage != rumi.spirv_geometry &&
+                stage != rumi.spirv_tess_control && stage != rumi.spirv_tess_evaluation) { return 1 }
+        let policy_bytes = raw.size_of<rumi.D3D12LayoutPolicy>()
+        guard var key = core.try_buffer<u8>(capacity: 12 + length + root_length + 4 * statics.count + policy_bytes,
+                allocator: core.system_allocator()),
+            append_length(&key, length), core.try_append_bytes(&key, raw.anchored_read_span(bytes, anchor: bytes, count: length)),
+            append_length(&key, root_length), core.try_append_bytes(&key, raw.anchored_read_span(root, anchor: root, count: root_length)),
+            append_length(&key, statics.count) else { return 5 }
+        for index in statics { if !append_length(&key, Int(index)) { return 5 } }
+        let laid_out = policy
+        let raw_policy = raw.cast_const<rumi.D3D12LayoutPolicy, u8>(&laid_out)
+        if !core.try_append_bytes(&key, raw.anchored_read_span(raw_policy, anchor: raw_policy, count: policy_bytes)) { return 5 }
+        var held = core.buffer<rumi.dxbc.DxbcStreamOutput>(capacity: 0)
+        var declared: *rumi.dxbc.DxbcStreamOutput = nil
+        if case .some(let d) = stream_output {
+            guard case .ok(_) = held.try_append(d) else { return 5 }
+            declared = &held.span()[0]
+            let raw_stream = raw.cast_const<rumi.dxbc.DxbcStreamOutput, u8>(declared)
+            if !core.try_append_bytes(&key, raw.anchored_read_span(raw_stream, anchor: raw_stream, count: raw.size_of<rumi.dxbc.DxbcStreamOutput>())) { return 5 }
+        }
+        let input = key.span()
+        let hash = shader_hash(d3d12_layout_format, stage, 0, 0, input)
+        var reserved = false
+        while true {
+            let cache = core.lock_mutex(self.shaders)
+            if let existing = cache.pointee.find(hash, d3d12_layout_format, stage, 0, 0, input) {
+                drop(cache)
+                return publish_shader(existing, output)
+            }
+            if cache.pointee.unsupported_layout(hash, stage, input) {
+                drop(cache)
+                if recording.tracing(recording.trace_packets) { io.eprint_line("tezhip_d3d12 reused_unsupported_stage=\(stage)") }
+                return 3
+            }
+            var pending = false
+            for h in cache.pointee.translating.span() { if h == hash { pending = true; break } }
+            if pending {
+                let _ = self.translated.wait(consume cache, self.shaders)
+                continue
+            }
+            // Bound the linear scan to 64 simultaneous misses. Beyond that, or on allocation failure, use
+            // publish's ordinary recheck, which still returns the winning stage to both callers.
+            if cache.pointee.translating.count() < 64, case .ok(_) = cache.pointee.translating.try_append(hash) { reserved = true }
+            break
+        }
+        defer { if reserved { self.translated_layout(hash) } }
+
+        var storage = raw.uninit<rumi.D3D12LayoutStage>()
+        let metal: u32 = if case .metal(_) = self.platform.pointee.backend { 1 } else { 0 }
+        let translated = tezhip_rumi_d3d12_layout_stage(stage, metal, &laid_out, bytes, length, root, root_length,
+            if statics.count == 0 { nil } else { &statics[0] }, statics.count, declared, raw.uninit_pointer(&storage))
+        // Rumi's unsupported result is deterministic for this device and
+        // complete layout key. Keep allocation failures and driver errors retryable.
+        if translated == 3 {
+            let cache = core.lock_mutex(self.shaders)
+            cache.pointee.remember_unsupported(hash, stage, consume key)
+            return translated
+        }
+        if translated != 0 { return translated }
+        let _ = compiled_stages.fetch_add(1, ordering: .relaxed)
+        let rumi.D3D12LayoutStage(stage: translation, signature: signature) = raw.assume_init(consume storage)
+        let rumi.SpirvStage(code: code, resources: resources, inputs: vertex_inputs, entry: entry, stage: found,
+            push_bytes: push_bytes, direct_sets: sets, dynamic_bindings: dynamic, dynamic_starts: starts,
+            local_size: local_size, varyings: varyings, outputs: outputs) = consume translation
+        let source = code.span()
+        if source.count == 0 { return 2 }
+        var module: *mut Void = nil
+        switch self.platform.pointee.backend {
+            case .metal(let device):
+                let status = tezhip_mtl_host_shader(device, &source[0], source.count, &module)
+                if status != 0 { return status }
+            case .vulkan(let device):
+                var handle: vk.VkShaderModule = nil
+                let status = vulkan.shader(device, &source[0], source.count, &handle)
+                if status != 0 { return status }
+                module = raw.erase(handle)
+        }
+        guard let registers = core.try_buffer<rumi.StageBinding>(capacity: 0, allocator: core.system_allocator()) else { return 5 }
+        var shader = Shader(platform: self.platform, id: next_shader.fetch_add(1, ordering: .relaxed), module: module,
+            inputs: consume signature, bindings: consume registers, resources: consume resources,
+            vertex_inputs: consume vertex_inputs, entry: consume entry,
+            summary: StageSummary(stage: found, push_bytes: push_bytes, direct_sets: sets, dynamic_bindings: 0,
+                dynamic_starts: starts, local_size: local_size, varyings: varyings, outputs: outputs, root_words: dynamic))
+        if stage == 3 && metal == 0 {
+            // Hash the emitted module once, before releasing its words. Two Rumi
+            // versions may translate the same application bytecode differently.
+            if case .some(_) = self.compute_cache_version() {
+                shader.compute_code = shader_hash(d3d12_layout_format, stage, 0, 0, source)
+            }
+            let empty: sync.Weak<Resource>? = .none
+            if case .ok(let slot) = core.try_mutex(consume empty, allocator: core.system_allocator()) {
+                shader.d3d12_kernel = .some(consume slot)
+            }
+        }
+        return self.publish(d3d12_layout_format, stage, 0, 0, input, consume shader, output)
+    }
+
+    public unsafe func compute_cache_version() -> u32? {
+        if case .vulkan(let device) = self.platform.pointee.backend { return vulkan.compute_cache_version(device) }
+        return .none
+    }
+
+    public unsafe func raw_r32_uavs() -> Bool {
+        if case .vulkan(let device) = self.platform.pointee.backend { return vulkan.raw_r32_uavs(device) }
+        return false
+    }
+
+    public unsafe func uses_direct_heaps() -> Bool {
+        if case .vulkan(let device) = self.platform.pointee.backend { return vulkan.direct_heaps(device) }
+        return false
+    }
+
+    public unsafe func accepts_compute_cache(_ data: *u8, _ size: UInt) -> Bool {
+        if case .vulkan(let device) = self.platform.pointee.backend { return vulkan.accepts_compute_cache(device, data, size) }
+        return false
+    }
+
+    // All ordinary D3D12 compute PSOs for this stage use the device's heap layouts and the stage's own
+    // set mask. Keep a weak reference so eviction and releasing the last pipeline still free the native state.
+    public unsafe func d3d12_compute_pipeline(_ kernel: borrowing ShaderHandle, _ sets: u32, _ initial: *u8, _ size: UInt) -> *mut ResourceHandle {
+        let layouts = self.heap_layouts()
+        let push = kernel.summary().push_bytes
+        if case .some(let slot) = borrow kernel.shader.pointee.d3d12_kernel {
+            let held = core.lock_mutex(slot.pointee)
+            if let weak = held.pointee, let live = sync.upgrade(weak) {
+                return box(ResourceHandle(resource: live))
+            }
+            let made = self.compute_pipeline(kernel, &layouts[0], sets, push, false, later: true, cache: .some(vulkan.ComputeSeed(bytes: initial, size: size)))
+            if made != nil { held.pointee = .some(sync.downgrade(made.pointee.resource)) }
+            return made
+        }
+        return self.compute_pipeline(kernel, &layouts[0], sets, push, false, later: true, cache: .some(vulkan.ComputeSeed(bytes: initial, size: size)))
+    }
+
+    public unsafe func compute_cache_data(_ handle: *mut ResourceHandle, _ bytes: *mut u8, _ capacity: UInt) -> UInt {
+        if case .vulkan_pipeline(let pipeline) = handle.pointee.resource.pointee.native {
+            return vulkan.compute_cache_data(pipeline, bytes, capacity)
+        }
+        return 0
+    }
+
+    // A D3D12 pipeline's vertex, hull, domain and geometry stages as one module for Metal
+    // (rumi.d3d12_side_stage): `codes` the four stages' bytecode (empty for a stage the pipeline
+    // lacks), drawing adjacency (`adjacency` 1 lines, 2 triangles) or patches of `control_points`,
+    // for the root signature `root` and its static samplers' `statics`, the vertex stage pulling the
+    // attributes `fetch` names (sixteen rumi.SpirvFetch, by location). The handle's summary()
+    // gives the module's stage and shape as spirv_mesh_shader's and spirv_tess_shader's do, its
+    // push_bytes the root block's bytes the stages read. Host Vulkan takes none (3). Returns as
+    // d3d12_layout_shader does.
+    // `grow`: grown plain triangles (adjacency 5; rumi.d3d12_side_stage's), 0 for none.
+    public unsafe func d3d12_side_shader(_ codes: [ReadSpan<u8>; 4], _ adjacency: u32, _ control_points: u32, _ root: *u8,
+        _ root_length: Int, _ statics: ReadSpan<u32>, _ fetch: *rumi.SpirvFetch, _ output: *mut *mut ShaderHandle, grow: u64 = 0) -> i32 {
+        guard case .metal(let device) = self.platform.pointee.backend else { return 3 }
+        if root == nil || root_length <= 0 || root_length > 1048576 || fetch == nil || codes[0].count == 0 { return 1 }
+        var total = 32 + root_length + 4 * statics.count + 16 * raw.size_of<rumi.SpirvFetch>()
+        for k in 0..<4 {
+            if codes[k].count > 1048576 { return 1 }
+            total += codes[k].count + 4
+        }
+        guard var key = core.try_buffer<u8>(capacity: total, allocator: core.system_allocator()) else { return 5 }
+        for k in 0..<4 { if !append_length(&key, codes[k].count) || !core.try_append_bytes(&key, codes[k]) { return 5 } }
+        if !append_length(&key, root_length) || !core.try_append_bytes(&key, raw.anchored_read_span(root, anchor: root, count: root_length)) ||
+            !append_length(&key, statics.count) { return 5 }
+        for index in statics { if !append_length(&key, Int(index)) { return 5 } }
+        let raw_fetch = raw.cast_const<rumi.SpirvFetch, u8>(fetch)
+        if !core.try_append_bytes(&key, raw.anchored_read_span(raw_fetch, anchor: raw_fetch, count: 16 * raw.size_of<rumi.SpirvFetch>())) ||
+            !append_length(&key, Int(adjacency)) || !append_length(&key, Int(control_points)) || !append_length(&key, Int(truncating: grow)) { return 5 }
+        let input = key.span()
+        if let existing = self.cached(d3d12_side_format, rumi.spirv_mesh, 0, 0, input) { return publish_shader(existing, output) }
+        var pointers: [*u8; 4] = [nil, nil, nil, nil]
+        var counts: [Int; 4] = [0, 0, 0, 0]
+        for k in 0..<4 {
+            counts[k] = codes[k].count
+            if codes[k].count > 0 { pointers[k] = &codes[k][0] }
+        }
+        var storage = raw.uninit<rumi.SpirvStage>()
+        let translated = tezhip_rumi_d3d12_side(raw.as_const(&pointers[0]), raw.as_const(&counts[0]), adjacency, control_points, root,
+            root_length, if statics.count == 0 { nil } else { &statics[0] }, statics.count, fetch, raw.uninit_pointer(&storage), grow)
+        if translated != 0 { return translated }
+        let _ = compiled_stages.fetch_add(1, ordering: .relaxed)
+        let rumi.SpirvStage(code: code, resources: resources, inputs: vertex_inputs, entry: entry, stage: found,
+            push_bytes: push_bytes, direct_sets: sets, dynamic_bindings: dynamic, dynamic_starts: starts,
+            local_size: local_size, varyings: varyings, outputs: outputs) = raw.assume_init(consume storage)
+        let source = code.span()
+        if source.count == 0 { return 2 }
+        var module: *mut Void = nil
+        let status = tezhip_mtl_host_shader(device, &source[0], source.count, &module)
+        if status != 0 { return status }
+        let shader = Shader(platform: self.platform, id: next_shader.fetch_add(1, ordering: .relaxed), module: module,
+            inputs: rumi.DxbcSignature(tag: 0, elements: core.buffer<rumi.DxbcElement>(capacity: 0),
+                names: core.buffer<u8>(capacity: 0)),
+            bindings: core.buffer<rumi.StageBinding>(capacity: 0), resources: consume resources,
+            vertex_inputs: consume vertex_inputs, entry: consume entry,
+            summary: StageSummary(stage: found, push_bytes: push_bytes, direct_sets: sets, dynamic_bindings: 0,
+                dynamic_starts: starts, local_size: local_size, varyings: varyings, outputs: outputs, root_words: dynamic))
+        return self.publish(d3d12_side_format, rumi.spirv_mesh, 0, 0, input, consume shader, output)
+    }
+
+    // A D3D12 pipeline's stream output capture kernel (rumi.d3d12_capture_stage): `codes` as d3d12_side_shader takes
+    // them, the last stage declaring `stream_output` (resolved), for patches of `control_points`, attached to the
+    // pipeline's variant with attach_capture. Host Vulkan takes none (3). Returns as d3d12_side_shader does.
+    public unsafe func d3d12_capture_shader(_ codes: [ReadSpan<u8>; 4], _ stream_output: *rumi.dxbc.DxbcStreamOutput, _ control_points: u32,
+        _ root: *u8, _ root_length: Int, _ statics: ReadSpan<u32>, _ fetch: *rumi.SpirvFetch, _ output: *mut *mut ShaderHandle) -> i32 {
+        guard case .metal(let device) = self.platform.pointee.backend else { return 3 }
+        if root == nil || root_length <= 0 || root_length > 1048576 || fetch == nil || stream_output == nil || codes[0].count == 0 { return 1 }
+        let declared_bytes = raw.size_of<rumi.dxbc.DxbcStreamOutput>()
+        var total = 32 + root_length + 4 * statics.count + 16 * raw.size_of<rumi.SpirvFetch>() + declared_bytes
+        for k in 0..<4 {
+            if codes[k].count > 1048576 { return 1 }
+            total += codes[k].count + 4
+        }
+        guard var key = core.try_buffer<u8>(capacity: total, allocator: core.system_allocator()) else { return 5 }
+        for k in 0..<4 { if !append_length(&key, codes[k].count) || !core.try_append_bytes(&key, codes[k]) { return 5 } }
+        if !append_length(&key, root_length) || !core.try_append_bytes(&key, raw.anchored_read_span(root, anchor: root, count: root_length)) ||
+            !append_length(&key, statics.count) { return 5 }
+        for index in statics { if !append_length(&key, Int(index)) { return 5 } }
+        let raw_declared = raw.cast_const<rumi.dxbc.DxbcStreamOutput, u8>(stream_output)
+        let raw_fetch = raw.cast_const<rumi.SpirvFetch, u8>(fetch)
+        if !core.try_append_bytes(&key, raw.anchored_read_span(raw_declared, anchor: raw_declared, count: declared_bytes)) ||
+            !core.try_append_bytes(&key, raw.anchored_read_span(raw_fetch, anchor: raw_fetch, count: 16 * raw.size_of<rumi.SpirvFetch>())) ||
+            !append_length(&key, Int(control_points)) { return 5 }
+        let input = key.span()
+        if let existing = self.cached(d3d12_capture_format, rumi.spirv_capture, 0, 0, input) { return publish_shader(existing, output) }
+        var pointers: [*u8; 4] = [nil, nil, nil, nil]
+        var counts: [Int; 4] = [0, 0, 0, 0]
+        for k in 0..<4 {
+            counts[k] = codes[k].count
+            if codes[k].count > 0 { pointers[k] = &codes[k][0] }
+        }
+        var storage = raw.uninit<rumi.SpirvStage>()
+        let translated = tezhip_rumi_d3d12_capture(raw.as_const(&pointers[0]), raw.as_const(&counts[0]), stream_output, control_points, root,
+            root_length, if statics.count == 0 { nil } else { &statics[0] }, statics.count, fetch, raw.uninit_pointer(&storage))
+        if translated != 0 { return translated }
+        let _ = compiled_stages.fetch_add(1, ordering: .relaxed)
+        let rumi.SpirvStage(code: code, resources: resources, inputs: vertex_inputs, entry: entry, stage: found,
+            push_bytes: push_bytes, direct_sets: sets, dynamic_bindings: dynamic, dynamic_starts: starts,
+            local_size: local_size, varyings: varyings, outputs: outputs) = raw.assume_init(consume storage)
+        let source = code.span()
+        if source.count == 0 { return 2 }
+        var module: *mut Void = nil
+        let status = tezhip_mtl_host_shader(device, &source[0], source.count, &module)
+        if status != 0 { return status }
+        let shader = Shader(platform: self.platform, id: next_shader.fetch_add(1, ordering: .relaxed), module: module,
+            inputs: rumi.DxbcSignature(tag: 0, elements: core.buffer<rumi.DxbcElement>(capacity: 0),
+                names: core.buffer<u8>(capacity: 0)),
+            bindings: core.buffer<rumi.StageBinding>(capacity: 0), resources: consume resources,
+            vertex_inputs: consume vertex_inputs, entry: consume entry,
+            summary: StageSummary(stage: found, push_bytes: push_bytes, direct_sets: sets, dynamic_bindings: 0,
+                dynamic_starts: starts, local_size: local_size, varyings: varyings, outputs: outputs, root_words: dynamic))
+        return self.publish(d3d12_capture_format, rumi.spirv_capture, 0, 0, input, consume shader, output)
+    }
+}

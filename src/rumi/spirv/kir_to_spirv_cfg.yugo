@@ -1,0 +1,513 @@
+import core
+import rumi.kir
+
+// KIR's tree → structured SPIR-V blocks.
+// - A block ends by what follows it: an if (OpSelectionMerge and OpBranchConditional),
+//   a loop (OpBranch to its header), a switch (OpSelectionMerge and OpSwitch), or the end
+//   of its list (OpBranch to the list's continuation: the construct's merge, the next
+//   case, the continue target or, from a continue list, the header).
+// - A loop's first body block is its header and carries OpLoopMerge; when a selection
+//   follows it, the header ends with OpBranch to a new block holding the selection.
+// - An if whose lists are an empty block and a block holding only a break or continue is
+//   a conditional branch without a merge, as glslang writes loop conditions; its empty
+//   side branches straight on. An empty list of a real if, or an empty case, branches
+//   straight to the merge.
+// - Fused blocks are not written; their label is the one of the block that branched for
+//   them, which is also what phis name.
+func kir_out_function(_ out: inout KirOut, _ s: borrowing kir.KirShader, _ f: Int) -> Result<(), kir.ShaderError> {
+    let function = s.functions.span()[f]
+    out.patches.clear()
+    kir_out_op(&out.code, 54, core.read_span([out.type_ids.span()[function.result], out.function_ids.span()[f], function.control,
+        out.type_ids.span()[function.type_]]))
+    for p in 0..<function.count {
+        let parameter = s.parameters.span()[function.first + p]
+        kir_out_op(&out.code, 55, core.read_span([out.type_ids.span()[parameter.type_], out.parameter_ids.span()[function.first + p]]))
+        kir_out_pointer_aliases(&out, s, parameter.type_, out.parameter_ids.span()[function.first + p])
+    }
+    kir_out_list(&out, s, function.root, 0, 0)?
+    kir_out_op(&out.code, 56, core.read_span(kir_out_no_words()))
+    for p in out.patches.span() { out.code.mutable_span()[p.at] = out.exits.span()[p.block] }
+    return .ok(())
+}
+
+func kir_out_no_words() -> [u32; 0] { return [] }
+
+// A list; `continuation` is the label its last block falls through to (0: none).
+func kir_out_list(_ out: inout KirOut, _ s: borrowing kir.KirShader, _ parent: Int, _ list: Int, _ continuation: u32) -> Result<(), kir.ShaderError> {
+    var node = s.nodes.span()[parent].first[list]
+    while node >= 0 {
+        let n = s.nodes.span()[node]
+        switch n.kind {
+            case .block: kir_out_block(&out, s, node, continuation)?
+            case .if_:
+                let after = kir_out_label(&out, n.next)
+                if !kir_out_branch_pattern(s, node) {
+                    kir_out_list(&out, s, node, 0, after)?
+                    kir_out_list(&out, s, node, 1, after)?
+                }
+            case .loop:
+                let header = kir_out_label(&out, n.first[0])
+                let target = if n.first[1] >= 0 { kir_out_label(&out, n.first[1]) } else { header }
+                kir_out_list(&out, s, node, 0, target)?
+                if n.first[1] >= 0 { kir_out_list(&out, s, node, 1, header)? }
+            case .switch_:
+                let after = kir_out_label(&out, n.next)
+                var case_node = n.first[0]
+                while case_node >= 0 {
+                    let c = s.nodes.span()[case_node]
+                    let next = if c.fallthrough && c.next >= 0 { kir_out_entry(&out, s, c.next, 0, after) } else { after }
+                    kir_out_list(&out, s, case_node, 0, next)?
+                    case_node = c.next
+                }
+            case .root, .case_: return .err(kir.spv_error(.malformed, .control_flow))
+        }
+        node = n.next
+    }
+    return .ok(())
+}
+
+// The label a branch into list 0 of `node` targets: its first block, or `after` when the
+// list is a single empty block that falls through (fused).
+func kir_out_entry(_ out: inout KirOut, _ s: borrowing kir.KirShader, _ node: Int, _ list: Int, _ after: u32) -> u32 {
+    let first = s.nodes.span()[node].first[list]
+    if kir_out_empty_list(s, node, list) && !s.nodes.span()[node].fallthrough { return after }
+    return kir_out_label(&out, first)
+}
+
+// Whether node `node` is a block whose first instruction is a phi.
+func kir_out_starts_with_phi(_ s: borrowing kir.KirShader, _ node: Int) -> Bool {
+    if node < 0 { return false }
+    let n = s.nodes.span()[node]
+    if n.kind != .block || n.head < 0 { return false }
+    if case .phi = s.instructions.span()[n.head].op { return true }
+    return false
+}
+
+func kir_out_empty_list(_ s: borrowing kir.KirShader, _ node: Int, _ list: Int) -> Bool {
+    let first = s.nodes.span()[node].first[list]
+    return first >= 0 && first == s.nodes.span()[node].last[list] && s.nodes.span()[first].kind == .block && s.nodes.span()[first].head < 0
+}
+
+// An if written as a conditional branch without a merge: one list is an empty block and
+// the other a block holding only a break or continue, or both hold only one.
+func kir_out_branch_pattern(_ s: borrowing kir.KirShader, _ node: Int) -> Bool {
+    var jumps = 0
+    for list in 0..<2 {
+        let first = s.nodes.span()[node].first[list]
+        if first < 0 || first != s.nodes.span()[node].last[list] || s.nodes.span()[first].kind != .block { return false }
+        let b = s.nodes.span()[first]
+        if b.head < 0 { continue }
+        if b.head != b.tail { return false }
+        guard let jump = kir.kir_block_jump(s, first) else { return false }
+        if jump != .break_ && jump != .continue_ { return false }
+        jumps += 1
+    }
+    return jumps > 0
+}
+
+// The label a break or continue out of `target` branches to.
+func kir_out_jump_target(_ out: inout KirOut, _ s: borrowing kir.KirShader, _ jump: kir.KirJump, _ target: Int) -> u32 {
+    let n = s.nodes.span()[target]
+    if jump == .break_ { return kir_out_label(&out, n.next) }
+    return if n.first[1] >= 0 { kir_out_label(&out, n.first[1]) } else { kir_out_label(&out, n.first[0]) }
+}
+
+// Where a block of an if's list sends control: its jump's target, or `after`.
+func kir_out_side(_ out: inout KirOut, _ s: borrowing kir.KirShader, _ block: Int, _ after: u32) -> u32 {
+    guard let jump = kir.kir_block_jump(s, block) else { return after }
+    let tail = s.nodes.span()[block].tail
+    return kir_out_jump_target(&out, s, jump, s.instructions.span()[tail].aux)
+}
+
+func kir_out_block(_ out: inout KirOut, _ s: borrowing kir.KirShader, _ b: Int, _ continuation: u32) -> Result<(), kir.ShaderError> {
+    if out.fused.span()[b] { return .ok(()) }
+    let n = s.nodes.span()[b]
+    let label = kir_out_label(&out, b)
+    kir_out_op(&out.code, 248, core.read_span([label]))
+    out.exits.mutable_span()[b] = label
+    let parent = s.nodes.span()[n.parent]
+    // The function's first block declares its variables.
+    if parent.kind == .root && n.prev < 0 {
+        for v in 0..<s.variables.count() {
+            let variable = s.variables.span()[v]
+            if variable.function != n.function { continue }
+            let id = out.variable_ids.span()[v]
+            if variable.initializer >= 0 {
+                kir_out_op(&out.code, 59, core.read_span([out.type_ids.span()[variable.type_], id, 7, out.constant_ids.span()[variable.initializer]]))
+            } else { kir_out_op(&out.code, 59, core.read_span([out.type_ids.span()[variable.type_], id, 7])) }
+        }
+    }
+    let first_block = parent.kind == .root && n.prev < 0
+    var at = n.head
+    var jump = -1
+    var tasks = -1
+    var begun = !out.interlock.on
+    while at >= 0 {
+        let instruction = s.instructions.span()[at]
+        if !begun {
+            var phi = false
+            if case .phi = instruction.op { phi = true }
+            if !phi { kir_out_interlock_at(&out, b, true, first_block); begun = true }
+        }
+        // A task stage's mesh workgroups end its block, so they are written as the return after them (Direct3D's DispatchMesh is
+        // the program's last work; anything between the two in the block runs before).
+        if case .intrinsic(.emit_tasks) = instruction.op { tasks = at; at = instruction.next; continue }
+        if case .jump(_) = instruction.op { jump = at } else { kir_out_instruction(&out, s, at)? }
+        at = instruction.next
+    }
+    if out.interlock.on {
+        if !begun { kir_out_interlock_at(&out, b, true, first_block) }
+        kir_out_interlock_at(&out, b, false, first_block)
+    }
+    // A loop header's merge instruction; a selection after it moves to a new block.
+    let next = n.next
+    let next_kind = if next >= 0 { s.nodes.span()[next].kind } else { kir.KirNodeKind.block }
+    if parent.kind == .loop && n.list == 0 && n.prev < 0 && jump < 0 {
+        let continue_target = if parent.first[1] >= 0 { kir_out_label(&out, parent.first[1]) } else { label }
+        kir_out_op(&out.code, 246, core.read_span([kir_out_label(&out, parent.next), continue_target, 0]))
+        if (next_kind == .if_ && !kir_out_branch_pattern(s, next)) || next_kind == .switch_ {
+            let split = kir_out_id(&out)
+            kir_out_op(&out.code, 249, core.read_span([split]))
+            kir_out_op(&out.code, 248, core.read_span([split]))
+            out.exits.mutable_span()[b] = split
+        }
+    } else if parent.kind == .loop && n.list == 0 && n.prev < 0 {
+        let continue_target = if parent.first[1] >= 0 { kir_out_label(&out, parent.first[1]) } else { label }
+        kir_out_op(&out.code, 246, core.read_span([kir_out_label(&out, parent.next), continue_target, 0]))
+    }
+    if tasks >= 0 {
+        if jump < 0 { return .err(kir.spv_error(.unsupported, .control_flow, s.instructions.span()[tasks].word)) }
+        guard case .jump(.return_) = s.instructions.span()[jump].op
+            else { return .err(kir.spv_error(.unsupported, .control_flow, s.instructions.span()[tasks].word)) }
+        let word = kir_out_begin(&out.code)
+        kir_out_operands(&out, s, tasks, 0)
+        for v in 0..<s.variables.count() {
+            if s.variables.span()[v].storage == 5402 { out.code.append(out.variable_ids.span()[v]); break }   // TaskPayloadWorkgroupEXT
+        }
+        kir_out_end(&out.code, word, 5294)
+        return .ok(())
+    }
+    if jump >= 0 { return kir_out_jump(&out, s, jump) }
+    if next < 0 {
+        if continuation == 0 { kir_out_op(&out.code, 255, core.read_span(kir_out_no_words())) }
+        else { kir_out_op(&out.code, 249, core.read_span([continuation])) }
+        return .ok(())
+    }
+    let following = s.nodes.span()[next]
+    let exit = out.exits.span()[b]
+    switch following.kind {
+        case .loop: kir_out_op(&out.code, 249, core.read_span([kir_out_label(&out, following.first[0])]))
+        case .if_:
+            let condition = kir_out_value(&out, following.condition)
+            let after_block = following.next
+            var after = kir_out_label(&out, after_block)
+            if kir_out_branch_pattern(s, next) {
+                // An empty block after the if that ends its list branches straight on too, so a
+                // continue construct's last block stays its back-edge block. Not when the jump
+                // goes there as well: a phi could not tell the two edges apart.
+                let a = s.nodes.span()[after_block]
+                let jumping = kir_out_side(&out, s, following.first[0], 0) | kir_out_side(&out, s, following.first[1], 0)
+                if a.head < 0 && a.next < 0 && continuation != 0 && jumping != continuation {
+                    after = continuation
+                    out.fused.mutable_span()[after_block] = true
+                    out.exits.mutable_span()[after_block] = exit
+                }
+                let t = kir_out_side(&out, s, following.first[0], after); let e = kir_out_side(&out, s, following.first[1], after)
+                for list in 0..<2 { out.fused.mutable_span()[following.first[list]] = true; out.exits.mutable_span()[following.first[list]] = exit }
+                // Both sides jump: the block after the if is unreachable and empty.
+                if kir.kir_block_has_jump(s, following.first[0]) && kir.kir_block_has_jump(s, following.first[1]) {
+                    out.fused.mutable_span()[after_block] = true
+                }
+                kir_out_op(&out.code, 250, core.read_span([condition, t, e]))
+            } else {
+                kir_out_op(&out.code, 247, core.read_span([after, 0]))
+                // An empty list branches straight to the merge, unless both are empty.
+                var targets: [u32; 2] = [kir_out_label(&out, following.first[0]), kir_out_label(&out, following.first[1])]
+                let empty = [kir_out_empty_list(s, next, 0), kir_out_empty_list(s, next, 1)]
+                let side = if empty[1] { 1 } else if empty[0] { 0 } else { -1 }
+                if side >= 0 {
+                    targets[side] = after
+                    let fused = following.first[side]
+                    out.fused.mutable_span()[fused] = true; out.exits.mutable_span()[fused] = exit
+                }
+                kir_out_op(&out.code, 250, core.read_span([condition, targets[0], targets[1]]))
+            }
+        case .switch_:
+            let after = kir_out_label(&out, following.next)
+            kir_out_op(&out.code, 247, core.read_span([after, 0]))
+            let at_switch = kir_out_begin(&out.code)
+            out.code.append(kir_out_value(&out, following.condition))
+            // An empty case branches straight to the merge (fused), unless the merge starts with
+            // phis: then each case's edge must come from a block of its own, which a phi's
+            // parents tell apart (fused cases would all be the switch's block).
+            let phis = kir_out_starts_with_phi(s, following.next)
+            var fallback = after
+            var case_node = following.first[0]
+            while case_node >= 0 {
+                let c = s.nodes.span()[case_node]
+                if c.default_ { fallback = if phis { kir_out_label(&out, c.first[0]) } else { kir_out_entry(&out, s, case_node, 0, after) } }
+                case_node = c.next
+            }
+            out.code.append(fallback)
+            // A 64-bit selector's literals take two words each.
+            let selector = s.types.span()[kir.kir_ref_type(s, following.condition)]
+            let words = if selector.kind == .int_ && selector.bits == 64 { 2 } else { 1 }
+            case_node = following.first[0]
+            while case_node >= 0 {
+                let c = s.nodes.span()[case_node]
+                let entry = if phis { kir_out_label(&out, c.first[0]) } else { kir_out_entry(&out, s, case_node, 0, after) }
+                if entry == after && kir_out_empty_list(s, case_node, 0) {
+                    out.fused.mutable_span()[c.first[0]] = true; out.exits.mutable_span()[c.first[0]] = exit
+                }
+                for k in 0..<c.literal_count {
+                    for w in 0..<words { out.code.append(s.words.span()[c.literals + words * k + w]) }
+                    out.code.append(entry)
+                }
+                case_node = c.next
+            }
+            kir_out_end(&out.code, at_switch, 251)
+        case .block, .root, .case_: return .err(kir.spv_error(.malformed, .control_flow))
+    }
+    return .ok(())
+}
+
+func kir_out_jump(_ out: inout KirOut, _ s: borrowing kir.KirShader, _ at: Int) -> Result<(), kir.ShaderError> {
+    let instruction = s.instructions.span()[at]
+    guard case .jump(let jump) = instruction.op else { return .err(kir.spv_error(.malformed, .control_flow, instruction.word)) }
+    switch jump {
+        case .break_, .continue_: kir_out_op(&out.code, 249, core.read_span([kir_out_jump_target(&out, s, jump, instruction.aux)]))
+        case .return_:
+            if out.interlock.on && out.interlock.whole && s.nodes.span()[instruction.block].function == s.entry.function {
+                kir_out_op(&out.code, kir_out_end_interlock, core.read_span(kir_out_no_words()))
+            }
+            if instruction.count == 1 { kir_out_op(&out.code, 254, core.read_span([kir_out_value(&out, s.operands.span()[instruction.first])])) }
+            else { kir_out_op(&out.code, 253, core.read_span(kir_out_no_words())) }
+        case .kill where out.fate != 0:
+            kir_out_op(&out.code, out.fate, core.read_span(kir_out_no_words()))
+            out.fate = 0
+        case .kill: kir_out_op(&out.code, 252, core.read_span(kir_out_no_words()))
+        case .unreachable: kir_out_op(&out.code, 255, core.read_span(kir_out_no_words()))
+    }
+    return .ok(())
+}
+
+// One instruction. A deref without a non-deref user writes nothing; one with such users
+// writes its whole chain as one OpAccessChain.
+// The residency code of the sparse operation at `at`; 0 for none written.
+func kir_out_code(_ out: borrowing KirOut, _ at: Int) -> u32 {
+    for entry in out.codes.span() { if entry.0 == at { return entry.1 } }
+    return 0
+}
+
+// The id of the 32-bit unsigned type, which a program that reads a residency has (its result's).
+func kir_out_unsigned(_ out: borrowing KirOut, _ s: borrowing kir.KirShader) -> u32 {
+    for k in 0..<s.types.count() {
+        let t = s.types.span()[k]
+        if t.kind == .int_ && t.bits == 32 && !t.signed { return out.type_ids.span()[k] }
+    }
+    return 0
+}
+
+// A structure of a residency code and a texel of type `texel`.
+func kir_out_pair(_ out: inout KirOut, _ s: borrowing kir.KirShader, _ texel: u32) -> u32 {
+    let id = kir_out_id(&out)
+    kir_out_op(&out.globals, 30, core.read_span([id, kir_out_unsigned(out, s), texel]))
+    return id
+}
+
+// KirTex.residency of `code`, begun at `w`: `clear` (0) where every texel was resident, else 1.
+func kir_out_residency(_ out: inout KirOut, _ s: borrowing kir.KirShader, _ w: Int, _ type_: u32, _ id: u32, _ code: u32, _ clear: u32) {
+    if out.flag_type == 0 {
+        for k in 0..<s.types.count() { if s.types.span()[k].kind == .bool_ { out.flag_type = out.type_ids.span()[k] } }
+        if out.flag_type == 0 {
+            out.flag_type = kir_out_id(&out)
+            kir_out_op(&out.globals, 20, core.read_span([out.flag_type]))
+        }
+        out.one = kir_out_id(&out)
+        kir_out_op(&out.globals, 43, core.read_span([kir_out_unsigned(out, s), out.one, 1]))
+    }
+    let resident = kir_out_id(&out)
+    out.code.append(out.flag_type); out.code.append(resident); out.code.append(code)
+    kir_out_end(&out.code, w, 316)   // OpImageSparseTexelsResident
+    kir_out_op(&out.code, 169, core.read_span([type_, id, resident, clear, out.one]))
+}
+
+func kir_out_instruction(_ out: inout KirOut, _ s: borrowing kir.KirShader, _ at: Int) -> Result<(), kir.ShaderError> {
+    let instruction = s.instructions.span()[at]
+    if case .deref(_) = instruction.op { if !out.used.span()[at] { return .ok(()) } }
+    let id = if instruction.type_ >= 0 { kir_out_result(&out, at) } else { u32(0) }
+    let type_ = if instruction.type_ >= 0 { out.type_ids.span()[instruction.type_] } else { u32(0) }
+    if instruction.flags & kir.kir_flag_exact != 0 && id != 0 { kir_out_op(&out.annotations, 71, core.read_span([id, 42])) }
+    if id != 0 && kir_out_nonuniform(s, at) {
+        kir_out_op(&out.annotations, 71, core.read_span([id, 5300]))
+        out.nonuniform = true
+    }
+    let w = kir_out_begin(&out.code)
+    var opcode: u32 = 0
+    switch instruction.op {
+        case .alu(let alu):
+            // A conversion rounding toward zero: FConvert, decorated FPRoundingMode RTZ.
+            if case .fconvert_rtz = alu {
+                kir_out_op(&out.annotations, 71, core.read_span([id, 39, 1]))
+                opcode = 115
+            } else if case .bitcast = alu {
+                // OpConvertUToPtr, of an address, and OpConvertPtrToU; an address's two words are bitcast.
+                let wanted = s.types.span()[instruction.type_]
+                let given = s.types.span()[kir.kir_ref_type(s, s.operands.span()[instruction.first])]
+                opcode = if wanted.kind == .pointer && given.kind == .int_ { 120 } else if given.kind == .pointer && wanted.kind == .int_ { 117 } else { 124 }
+            } else { opcode = kir_alu_opcode(alu) }
+            out.code.append(type_); out.code.append(id)
+            kir_out_operands(&out, s, at, 0)
+        case .glsl(let glsl):
+            opcode = 12
+            out.code.append(type_); out.code.append(id); out.code.append(out.glsl); out.code.append(kir_glsl_number(glsl))
+            kir_out_operands(&out, s, at, 0)
+        case .intrinsic(let intrinsic):
+            opcode = kir_intrinsic_opcode(intrinsic)
+            // Stores, atomic stores and barriers have no result.
+            if instruction.type_ >= 0 { out.code.append(type_); out.code.append(id) }
+            kir_out_operands(&out, s, at, 0)
+            if s.physical_buffers && (opcode == 61 || opcode == 62) {
+                let aligned = kir_out_aligned(s, s.operands.span()[instruction.first], instruction.aux)
+                if aligned != 0 { out.code.append(2); out.code.append(aligned) }   // Aligned
+            }
+        case .ray(let ray):
+            // An any-hit stage's fate is the terminator of its block (kir_out_jump).
+            opcode = kir_ray_opcode(ray)
+            if opcode == 4448 || opcode == 4449 { out.fate = opcode; _ = out.code.pop(); return .ok(()) }
+            if instruction.type_ >= 0 { out.code.append(type_); out.code.append(id) }
+            kir_out_operands(&out, s, at, 0)
+        case .group(let group):
+            if !kir.kir_group_votes(group) && !s.groups { return .err(kir.spv_error(.unsupported, .instruction, instruction.word)) }
+            opcode = kir.kir_group_opcode(group)
+            out.code.append(type_); out.code.append(id)
+            if kir.kir_group_operated(group) {
+                // The scope, the operation, then the value and any cluster size.
+                out.code.append(kir_out_value(&out, s.operands.span()[instruction.first]))
+                out.code.append(u32(instruction.aux))
+                kir_out_operands(&out, s, at, 1)
+            } else { kir_out_operands(&out, s, at, 0) }
+        case .tex(let tex):
+            opcode = kir_tex_opcode(tex)
+            // Without sparse residency, every texel reads as resident: the residency is its zero.
+            if case .residency = tex {
+                let code = kir_out_code(out, s.operands.span()[instruction.first].index)
+                if code != 0 {
+                    let clear = kir_out_value(&out, s.operands.span()[instruction.first + 1])
+                    kir_out_residency(&out, s, w, type_, id, code, clear)
+                    return .ok(())
+                }
+                out.code.append(type_); out.code.append(id)
+                out.code.append(kir_out_value(&out, s.operands.span()[instruction.first + 1]))
+                kir_out_end(&out.code, w, opcode)
+                return .ok(())
+            }
+            // A sparse operation gives its residency code and its texel together.
+            let sparse = s.sparse && instruction.flags & kir.kir_flag_residency != 0
+            let pair = if sparse { kir_out_id(&out) } else { u32(0) }
+            if sparse { out.code.append(kir_out_pair(&out, s, type_)); out.code.append(pair) }
+            else if !kir.kir_tex_writes(tex) { out.code.append(type_); out.code.append(id) }
+            let fixed = kir.kir_tex_fixed(tex)
+            for k in 0..<core.min(fixed, instruction.count) { out.code.append(kir_out_value(&out, s.operands.span()[instruction.first + k])) }
+            if instruction.aux >= 0 {
+                // MinLod (Direct3D's sample clamps), the mask's last operand, is left out for hosts without
+                // shaderResourceMinLod.
+                let min_lod = instruction.aux & 0x80 != 0 && !s.sparse
+                if instruction.aux & 0x80 != 0 && s.sparse { out.min_lod = true }
+                out.code.append(u32(if min_lod { instruction.aux & ~0x80 } else { instruction.aux }))
+                let count = instruction.count - (if min_lod { 1 } else { 0 })
+                for k in fixed..<count { out.code.append(kir_out_value(&out, s.operands.span()[instruction.first + k])) }
+            }
+            if sparse {
+                // OpImageSparse*: the operations' numbers 218 on, OpImageSparseRead apart.
+                kir_out_end(&out.code, w, if opcode == 98 { u32(320) } else { opcode + 218 })
+                let code = kir_out_id(&out)
+                kir_out_op(&out.code, 81, core.read_span([kir_out_unsigned(out, s), code, pair, 0]))
+                kir_out_op(&out.code, 81, core.read_span([type_, id, pair, 1]))
+                out.codes.append((at, code))
+                return .ok(())
+            }
+        case .phi:
+            opcode = 245
+            out.code.append(type_); out.code.append(id)
+            var k = 0
+            while k + 1 < instruction.count {
+                out.code.append(kir_out_value(&out, s.operands.span()[instruction.first + k]))
+                out.patches.append(KirPatch(at: out.code.count(), block: s.operands.span()[instruction.first + k + 1].index))
+                out.code.append(0)
+                k += 2
+            }
+        case .call:
+            opcode = 57
+            out.code.append(type_); out.code.append(id)
+            kir_out_operands(&out, s, at, 0)
+        case .deref(_):
+            opcode = 65
+            out.code.append(kir_out_pointer(out, s, at)); out.code.append(id)
+            // The chain from its root, innermost index last.
+            var indices = core.buffer<u32>(capacity: 8)
+            var current = at
+            var root: u32 = 0
+            while true {
+                let d = s.instructions.span()[current]
+                // Whole pointees first (OpPtrAccessChain), from a pointer of its own.
+                if case .deref(.element) = d.op {
+                    opcode = 67
+                    indices.append(kir_out_value(&out, s.operands.span()[d.first + 1]))
+                    root = kir_out_value(&out, s.operands.span()[d.first])
+                    break
+                }
+                indices.append(kir_out_value(&out, s.operands.span()[d.first + 1]))
+                let base = s.operands.span()[d.first]
+                if kir.kir_is_deref(s, base) { current = base.index } else { root = kir_out_value(&out, base); break }
+            }
+            out.code.append(root)
+            var k = indices.count()
+            while k > 0 { k -= 1; out.code.append(indices.span()[k]) }
+        case .jump(_): return .err(kir.spv_error(.malformed, .control_flow, instruction.word))
+    }
+    kir_out_end(&out.code, w, opcode)
+    return .ok(())
+}
+
+// Vulkan needs NonUniform on the resource operand of the consuming instruction.
+// Sampling and gathering take the result of OpSampledImage. Either descriptor
+// used to form that pair can vary across invocations.
+func kir_out_nonuniform(_ s: borrowing kir.KirShader, _ at: Int) -> Bool {
+    let i = s.instructions.span()[at]
+    if case .tex(.combine) = i.op {
+        if i.flags & kir.kir_flag_nonuniform != 0 { return true }
+        for k in 0..<i.count {
+            let value = s.operands.span()[i.first + k]
+            if value.kind == .instruction && kir_out_nonuniform_access(s, value.index) { return true }
+        }
+        return false
+    }
+    return kir_out_nonuniform_access(s, at)
+}
+
+// Follow the load or texel pointer and its access chain, which is emitted
+// whole at the last step. Any step can carry the original descriptor index.
+func kir_out_nonuniform_access(_ s: borrowing kir.KirShader, _ at: Int) -> Bool {
+    var current = at
+    var steps = 0
+    while steps < 64 {
+        let i = s.instructions.span()[current]
+        if i.flags & kir.kir_flag_nonuniform != 0 { return true }
+        var follows = false
+        if case .deref(_) = i.op { follows = true }
+        if case .intrinsic(.load) = i.op { follows = steps == 0 }
+        if case .intrinsic(.texel_pointer) = i.op { follows = steps == 0 }
+        if !follows || i.count == 0 { return false }
+        let base = s.operands.span()[i.first]
+        if base.kind != .instruction { return false }
+        current = base.index
+        steps += 1
+    }
+    return false
+}
+
+func kir_out_operands(_ out: inout KirOut, _ s: borrowing kir.KirShader, _ at: Int, _ from: Int) {
+    let instruction = s.instructions.span()[at]
+    for k in from..<instruction.count { out.code.append(kir_out_value(&out, s.operands.span()[instruction.first + k])) }
+}

@@ -1,0 +1,970 @@
+import core
+import dxil
+import rumi.kir
+
+// Signatures (dx.entryPoints' second operand: inputs, outputs, patch constants). An element is
+// !{id, name, component type, semantic kind, semantic indices, interpolation, rows, columns, first
+// row, first column, extended properties}. Plain elements share their registers' variables, as the
+// DXBC front end's packed elements do; system values are built-ins.
+let dx_kind_arbitrary: Int = 0
+let dx_kind_vertex_id: Int = 1
+let dx_kind_instance_id: Int = 2
+let dx_kind_position: Int = 3
+let dx_kind_rt_array_index: Int = 4
+let dx_kind_viewport_index: Int = 5
+let dx_kind_clip_distance: Int = 6
+let dx_kind_cull_distance: Int = 7
+let dx_kind_primitive_id: Int = 10
+let dx_kind_sample_index: Int = 12
+let dx_kind_front_face: Int = 13
+let dx_kind_coverage: Int = 14
+let dx_kind_target: Int = 16
+let dx_kind_depth: Int = 17
+let dx_kind_depth_le: Int = 18
+let dx_kind_depth_ge: Int = 19
+let dx_kind_stencil_ref: Int = 20
+let dx_kind_barycentrics: Int = 28
+
+// DXIL's component types as rumi_kind_*: I1, U16 and U32 unsigned, I16 and I32 signed, F16, F32
+// and the 16- and 32-bit normalized floats float (16-bit types on 32-bit lanes: dxil_narrow.yugo);
+// -1 for the 64-bit ones.
+func dx_component_kind(_ t: u64) -> Int {
+    if t == 1 || t == 3 || t == 5 { return kir.rumi_kind_unsigned }
+    if t == 2 || t == 4 { return kir.rumi_kind_signed }
+    if t == 8 || t == 9 || t == 11 || t == 12 || t == 13 || t == 14 { return kir.rumi_kind_float }
+    return -1
+}
+
+func dx_signatures(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ id: Int) -> Result<(), kir.ShaderError> {
+    if id < 0 { return .ok(()) }
+    let sig = dx_md_node(m, id)?
+    if sig.count != 3 { return .err(dx_bad()) }
+    let tess = d.s.entry.stage == .tessellation_control || d.s.entry.stage == .tessellation_evaluation
+    let mesh = d.s.entry.stage == .mesh
+    if sig[2] >= 0 && !tess && !mesh { d.reason = 3300; return .err(dx_unsupported(d)) }
+    for io in 0..<2 {
+        if sig[io] < 0 { continue }
+        let list = dx_md_node(m, sig[io])?
+        for e in list { dx_element(&d, m, e, io == 0)? }
+    }
+    // A mesh program's primitive outputs take the rows after its vertex outputs'.
+    for e in d.outputs.span() { if e.row >= 0 { d.vertex_rows = core.max(d.vertex_rows, e.row + e.rows) } }
+    if sig[2] >= 0 {
+        let list = dx_md_node(m, sig[2])?
+        for e in list { if mesh { dx_primitive_element(&d, m, e)? } else { dx_patch_element(&d, m, e)? } }
+    }
+    return .ok(())
+}
+
+// A mesh program's primitive output: plain rows (PerPrimitiveEXT arrays of its primitives, at
+// locations after its vertex outputs' rows: D3D12 links a pixel program's inputs to the vertex
+// outputs, then the primitive outputs), or SV_PrimitiveID, SV_RenderTargetArrayIndex,
+// SV_ViewportArrayIndex or SV_CullPrimitive (per-primitive built-ins), kept with the patch
+// constants' elements (dx_patch_element) as a mesh program has none.
+func dx_primitive_element(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ id: Int) -> Result<(), kir.ShaderError> {
+    let a = dx_md_node(m, id)?
+    if a.count != 11 { return .err(dx_bad()) }
+    if Int(dx_md_int(m, a[0])?) != d.patches.count() { return .err(dx_bad()) }
+    let kind = dx_component_kind(dx_md_int(m, a[2])?)
+    let semantic = Int(dx_md_int(m, a[3])?)
+    let rows = Int(dx_md_int(m, a[6])?)
+    let columns = Int(dx_md_int(m, a[7])?)
+    let row_bits = dx_md_int(m, a[8])?
+    let column = Int(dx_md_int(m, a[9])? & 0xff)
+    d.reason = 3500 + semantic
+    let system = semantic == dx_kind_primitive_id || semantic == dx_kind_rt_array_index || semantic == dx_kind_viewport_index || semantic == 30
+    if semantic != dx_kind_arbitrary && !system { return .err(dx_unsupported(d)) }
+    if kind < 0 || rows < 1 || columns < 1 || columns > 4 { return .err(dx_unsupported(d)) }
+    let row = if row_bits == 0xffff_ffff { -1 } else { Int(row_bits) }
+    if !system {
+        if row < 0 || d.vertex_rows + row + rows > 32 || column + columns > 4 { return .err(dx_unsupported(d)) }
+        for r in row..<row + rows {
+            let reg = d.patch_registers[r]
+            if reg.lanes != 0 && reg.kind != kind { d.reason = 3200; return .err(dx_unsupported(d)) }
+            d.patch_registers[r] = DxRegister(variable: reg.variable, kind: kind, lanes: core.max(reg.lanes, column + columns), builtin: -1)
+        }
+    } else if rows != 1 || columns != 1 { return .err(dx_bad()) }
+    d.patches.append(DxElement(id: d.patches.count(), row: row, rows: rows, column: column, columns: columns, semantic: semantic, index: 0, type_: kind,
+        interpolation: 0))
+    return .ok(())
+}
+
+// A mesh program's per-primitive variables: an array of its primitives each, PerPrimitiveEXT.
+func dx_primitive_array(_ d: inout Dx, _ element: Int, _ location: Int, _ builtin: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    let count = core.max(d.s.entry.output_primitives, 1)
+    let length = kir.kir_scalar_constant(&d.s, d.uint_, u32(count))?
+    var array = kir.kir_empty_type(.array); array.element = element; array.count = count; array.length = length
+    let array_type = kir.kir_add_type(&d.s, array)?
+    let pointer = kir.kir_pointer_type(&d.s, kir.kir_output, array_type)?
+    let index = kir.kir_add_variable(&d.s, kir.KirVar(type_: pointer, storage: kir.kir_output, initializer: -1, function: -1, set: -1, binding: -1,
+        location: location, builtin: builtin, interpolation: kir.rumi_flat))?
+    d.s.decorations.append(kir.KirDecoration(target: .variable, index: index, member: -1, decoration: 5271, value: 0))   // PerPrimitiveEXT
+    return .ok(kir.KirRef(kind: .variable, index: index))
+}
+
+func dx_primitive_variables(_ d: inout Dx) -> Result<(), kir.ShaderError> {
+    for r in 0..<32 {
+        let reg = d.patch_registers[r]
+        if reg.lanes == 0 || reg.variable.kind != .none { continue }
+        let variable = dx_primitive_array(&d, d.vectors[reg.kind * 5 + reg.lanes], d.vertex_rows + r, -1)?
+        d.patch_registers[r] = DxRegister(variable: variable, kind: reg.kind, lanes: reg.lanes, builtin: -1)
+    }
+    return .ok(())
+}
+
+// StorePrimitiveOutput (172): [element, row, column, value, primitive]; StoreVertexOutput (171):
+// [element, row, column, value, vertex], a vertex output's (Position's y negated with flip_y).
+func dx_mesh_output(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ a: ReadSpan<Int>, _ op: u32) -> Result<(), kir.ShaderError> {
+    if d.s.entry.stage != .mesh || a.count != 7 { return .err(dx_malformed(d)) }
+    guard let element = dx_const_u32(d, m, a[2]) else { return .err(dx_malformed(d)) }
+    guard let column = dx_const_u32(d, m, a[4]) else { return .err(dx_malformed(d)) }
+    let value_type = m.value(d.function, a[5]).type_
+    let type_ = dx_scalar_type(d, m, value_type)?
+    var value = dx_ref(&d, m, a[5])?
+    let at = dx_ref(&d, m, a[6])?
+    let primitive = op == 172
+    guard let row = dx_const_u32(d, m, a[3]) else { return dx_mesh_output_rows(&d, m, a, primitive, value, value_type, type_, at) }
+    if Int(element) >= (if primitive { d.patches.count() } else { d.outputs.count() }) { return .err(dx_malformed(d)) }
+    let e = if primitive { d.patches.span()[Int(element)] } else { d.outputs.span()[Int(element)] }
+    if Int(row) >= e.rows || Int(column) >= e.columns { return .err(dx_malformed(d)) }
+    var reg = dx_no_register()
+    if primitive {
+        if e.semantic != dx_kind_arbitrary {
+            let slot = if e.semantic == dx_kind_primitive_id { 0 } else if e.semantic == dx_kind_rt_array_index { 1 } else if e.semantic == dx_kind_viewport_index { 2 } else { 3 }
+            if d.primitive_builtins[slot].kind == .none {
+                let builtin = switch slot { case 0: 7; case 1: 9; case 2: 10; default: 5299 }
+                if slot == 2 { dx_capability(&d, 57) }
+                let element = if slot == 3 { d.bool_ } else { d.uint_ }
+                let made = dx_primitive_array(&d, element, -1, builtin)?
+                d.primitive_builtins[slot] = made
+            }
+            let array = d.primitive_builtins[slot]
+            let target = kir.kir_make_chain(&d.s, d.block, array, core.read_span([at]))?
+            if slot == 3 && type_ != d.bool_ {
+                // DXC stores SV_CullPrimitive's boolean as a 32-bit integer.
+                if type_ != d.uint_ { return .err(dx_malformed(d)) }
+                let zero = dx_uint(&d, 0)?
+                value = dx_make(&d, .alu(.ine), d.bool_, core.read_span([value, zero]))?
+            }
+            return kir.kir_make_store(&d.s, d.block, target, value)
+        }
+        reg = d.patch_registers[e.row + Int(row)]
+    } else if let system = dx_system(d, false, Int(element)) { reg = system } else { reg = d.output_registers[e.row + Int(row)] }
+    let component = e.column + Int(column)
+    if reg.kind == kir.rumi_kind_signed { value = dx_widened_signed(&d, m, value_type, value)? }
+    value = dx_to_kind(&d, value, type_, reg.kind)?
+    if reg.builtin == 0 && component == 1 && d.flip_y { value = dx_make(&d, .alu(.fneg), d.float_, core.read_span([value]))? }
+    // The rasterizer reads a dense array of distances for each vertex. The pixel shader
+    // reads the same values from their packed signature components, as for vertex shaders.
+    if reg.builtin == 3 || reg.builtin == 4 {
+        let place = dx_uint(&d, u32(dx_distance_index(d, e, Int(row), Int(column))))?
+        let distance = kir.kir_make_chain(&d.s, d.block, reg.variable, core.read_span([at, place]))?
+        kir.kir_make_store(&d.s, d.block, distance, value)?
+        reg = d.output_registers[e.row + Int(row)]
+    }
+    let base = kir.kir_make_chain(&d.s, d.block, reg.variable, core.read_span([at]))?
+    let pointer = dx_component(&d, base, reg.lanes, component)?
+    return kir.kir_make_store(&d.s, d.block, pointer, value)
+}
+
+// A mesh output at a row the program computes: each plain row's component of the vertex's (or
+// primitive's) element kept or replaced as the row is it, as dx_store_output's.
+func dx_mesh_output_rows(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ a: ReadSpan<Int>, _ primitive: Bool, _ value: kir.KirRef,
+    _ value_type: Int, _ type_: Int, _ at: kir.KirRef) -> Result<(), kir.ShaderError> {
+    guard let element = dx_const_u32(d, m, a[2]) else { return .err(dx_malformed(d)) }
+    guard let column = dx_const_u32(d, m, a[4]) else { return .err(dx_malformed(d)) }
+    let count = if primitive { d.patches.count() } else { d.outputs.count() }
+    if Int(element) >= count { return .err(dx_malformed(d)) }
+    let e = if primitive { d.patches.span()[Int(element)] } else { d.outputs.span()[Int(element)] }
+    if Int(column) >= e.columns || e.row < 0 { return .err(dx_malformed(d)) }
+    if e.semantic != dx_kind_arbitrary { return .err(dx_unsupported(d)) }
+    let index = dx_ref(&d, m, a[3])?
+    for r in 0..<e.rows {
+        let reg = if primitive { d.patch_registers[e.row + r] } else { d.output_registers[e.row + r] }
+        if reg.lanes == 0 || reg.variable.kind == .none { return .err(dx_malformed(d)) }
+        var stored = value
+        if reg.kind == kir.rumi_kind_signed { stored = dx_widened_signed(&d, m, value_type, stored)? }
+        stored = dx_to_kind(&d, stored, type_, reg.kind)?
+        let scalar = if reg.kind == kir.rumi_kind_float { d.float_ } else if reg.kind == kir.rumi_kind_signed { d.int_ } else { d.uint_ }
+        let base = kir.kir_make_chain(&d.s, d.block, reg.variable, core.read_span([at]))?
+        let pointer = dx_component(&d, base, reg.lanes, e.column + Int(column))?
+        let old = kir.kir_make_load(&d.s, d.block, scalar, pointer)?
+        let here_row = dx_uint(&d, u32(r))?
+        let here = dx_make(&d, .alu(.ieq), d.bool_, core.read_span([index, here_row]))?
+        let chosen = dx_make(&d, .alu(.select), scalar, core.read_span([here, stored, old]))?
+        kir.kir_make_store(&d.s, d.block, pointer, chosen)?
+    }
+    return .ok(())
+}
+
+// EmitIndices (169): [primitive, v0, v1, (v2)], the primitive's corners into the index built-in
+// (PrimitiveTriangleIndicesEXT, or PrimitiveLineIndicesEXT for lines).
+func dx_emit_indices(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ a: ReadSpan<Int>) -> Result<(), kir.ShaderError> {
+    let lines = d.s.entry.mesh_output == 5269
+    if d.s.entry.stage != .mesh || a.count != (if lines { 5 } else { 6 }) { return .err(dx_malformed(d)) }
+    let corners = if lines { 2 } else { 3 }
+    let vector = d.vectors[kir.rumi_kind_unsigned * 5 + corners]
+    if d.indices.kind == .none {
+        let count = core.max(d.s.entry.output_primitives, 1)
+        let length = kir.kir_scalar_constant(&d.s, d.uint_, u32(count))?
+        var array = kir.kir_empty_type(.array); array.element = vector; array.count = count; array.length = length
+        let array_type = kir.kir_add_type(&d.s, array)?
+        let pointer = kir.kir_pointer_type(&d.s, kir.kir_output, array_type)?
+        d.indices = kir.kir_make_variable(&d.s, pointer, builtin: if lines { 5295 } else { 5296 })?
+    }
+    var parts: [kir.KirRef; 3] = [kir.kir_none(); 3]
+    for c in 0..<corners { parts[c] = dx_ref(&d, m, a[3 + c])? }
+    let all = core.read_span(parts)
+    let corners_value = dx_make(&d, .alu(.construct), vector, all[0..<corners])?
+    let primitive = dx_ref(&d, m, a[2])?
+    let target = kir.kir_make_chain(&d.s, d.block, d.indices, core.read_span([primitive]))?
+    return kir.kir_make_store(&d.s, d.block, target, corners_value)
+}
+
+// A hull or domain program's patch constant element: a plain one, or SV_TessFactor (25) or
+// SV_InsideTessFactor (26), whose rows are TessLevelOuter's and TessLevelInner's (dx_hull_main).
+// Each row is a Patch variable at its number as its location (an output of a hull program, an
+// input of a domain one), as the DXBC front end's patch registers.
+func dx_patch_element(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ id: Int) -> Result<(), kir.ShaderError> {
+    let a = dx_md_node(m, id)?
+    if a.count != 11 { return .err(dx_bad()) }
+    if Int(dx_md_int(m, a[0])?) != d.patches.count() { return .err(dx_bad()) }
+    let kind = dx_component_kind(dx_md_int(m, a[2])?)
+    let semantic = Int(dx_md_int(m, a[3])?)
+    let rows = Int(dx_md_int(m, a[6])?)
+    let columns = Int(dx_md_int(m, a[7])?)
+    let row_bits = dx_md_int(m, a[8])?
+    let column = Int(dx_md_int(m, a[9])? & 0xff)
+    d.reason = 3400 + semantic
+    if semantic != dx_kind_arbitrary && semantic != 25 && semantic != 26 { return .err(dx_unsupported(d)) }
+    if kind < 0 || row_bits == 0xffff_ffff || rows < 1 || columns < 1 || columns > 4 { return .err(dx_unsupported(d)) }
+    let row = Int(row_bits)
+    if row + rows > 16 || column + columns > 4 { return .err(dx_unsupported(d)) }
+    if semantic != dx_kind_arbitrary && (kind != kir.rumi_kind_float || columns != 1) { return .err(dx_bad()) }
+    for r in row..<row + rows {
+        let reg = d.patch_registers[r]
+        if reg.lanes != 0 && reg.kind != kind { d.reason = 3200; return .err(dx_unsupported(d)) }
+        d.patch_registers[r] = DxRegister(variable: reg.variable, kind: kind, lanes: core.max(reg.lanes, column + columns), builtin: -1)
+    }
+    d.patches.append(DxElement(id: d.patches.count(), row: row, rows: rows, column: column, columns: columns, semantic: semantic, index: 0, type_: kind,
+        interpolation: 0))
+    return .ok(())
+}
+
+// The patch constants' Patch variables, by row.
+func dx_patch_variables(_ d: inout Dx) -> Result<(), kir.ShaderError> {
+    let storage = if d.s.entry.stage == .tessellation_control { kir.kir_output } else { kir.kir_input }
+    for r in 0..<32 {
+        let reg = d.patch_registers[r]
+        if reg.lanes == 0 || reg.variable.kind != .none { continue }
+        let pointer = kir.kir_pointer_type(&d.s, storage, d.vectors[reg.kind * 5 + reg.lanes])?
+        let index = kir.kir_add_variable(&d.s, kir.KirVar(type_: pointer, storage: storage, initializer: -1, function: -1, set: -1, binding: -1,
+            location: r, builtin: -1, interpolation: kir.rumi_smooth))?
+        d.s.decorations.append(kir.KirDecoration(target: .variable, index: index, member: -1, decoration: 15, value: 0))   // Patch
+        d.patch_registers[r] = DxRegister(variable: kir.KirRef(kind: .variable, index: index), kind: reg.kind, lanes: reg.lanes, builtin: -1)
+    }
+    return .ok(())
+}
+
+// StorePatchConstant (106, [element, row, column, value], a hull program's) and LoadPatchConstant
+// (104, [element, row, column], a domain program's): the row's Patch variable's component.
+func dx_patch_constant(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>, _ op: u32) -> Result<(), kir.ShaderError> {
+    let store = op == 106
+    let tess = if store { kir.KirStage.tessellation_control } else { kir.KirStage.tessellation_evaluation }
+    if d.s.entry.stage != tess || a.count != (if store { 6 } else { 5 }) { return .err(dx_malformed(d)) }
+    guard let element = dx_const_u32(d, m, a[2]) else { return .err(dx_malformed(d)) }
+    if Int(element) >= d.patches.count() { return .err(dx_malformed(d)) }
+    guard let row = dx_const_u32(d, m, a[3]) else { return .err(dx_unsupported(d)) }   // dynamic rows
+    guard let column = dx_const_u32(d, m, a[4]) else { return .err(dx_malformed(d)) }
+    let e = d.patches.span()[Int(element)]
+    if Int(row) >= e.rows || Int(column) >= e.columns { return .err(dx_malformed(d)) }
+    let reg = d.patch_registers[e.row + Int(row)]
+    let pointer = dx_component(&d, reg.variable, reg.lanes, e.column + Int(column))?
+    let scalar = if reg.kind == kir.rumi_kind_float { d.float_ } else if reg.kind == kir.rumi_kind_signed { d.int_ } else { d.uint_ }
+    if store {
+        let value_type = m.value(d.function, a[5]).type_
+        let type_ = dx_scalar_type(d, m, value_type)?
+        var value = dx_ref(&d, m, a[5])?
+        if reg.kind == kir.rumi_kind_signed { value = dx_widened_signed(&d, m, value_type, value)? }
+        value = dx_to_kind(&d, value, type_, reg.kind)?
+        return kir.kir_make_store(&d.s, d.block, pointer, value)
+    }
+    let type_ = dx_scalar_type(d, m, i.type_)?
+    let loaded = kir.kir_make_load(&d.s, d.block, scalar, pointer)?
+    var produced = dx_from_kind(&d, loaded, reg.kind, type_)?
+    produced = dx_narrowed(&d, m, i.type_, produced)?
+    dx_set(&d, m, i.value, .ref(produced))
+    return .ok(())
+}
+
+// LoadOutputControlPoint (103, a hull program's patch constant function's): [element, row, column,
+// point], an output control point's component.
+func dx_output_point(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>) -> Result<(), kir.ShaderError> {
+    if d.s.entry.stage != .tessellation_control || a.count != 6 { return .err(dx_malformed(d)) }
+    guard let element = dx_const_u32(d, m, a[2]) else { return .err(dx_malformed(d)) }
+    if Int(element) >= d.outputs.count() { return .err(dx_malformed(d)) }
+    guard let row = dx_const_u32(d, m, a[3]) else { return .err(dx_unsupported(d)) }
+    guard let column = dx_const_u32(d, m, a[4]) else { return .err(dx_malformed(d)) }
+    let e = d.outputs.span()[Int(element)]
+    if Int(row) >= e.rows || Int(column) >= e.columns { return .err(dx_malformed(d)) }
+    var reg = d.output_registers[e.row + Int(row)]
+    if let system = dx_system(d, false, Int(element)) { reg = system }
+    let point = dx_ref(&d, m, a[5])?
+    let base = kir.kir_make_chain(&d.s, d.block, reg.variable, core.read_span([point]))?
+    let pointer = dx_component(&d, base, reg.lanes, e.column + Int(column))?
+    let scalar = if reg.kind == kir.rumi_kind_float { d.float_ } else if reg.kind == kir.rumi_kind_signed { d.int_ } else { d.uint_ }
+    let type_ = dx_scalar_type(d, m, i.type_)?
+    let loaded = kir.kir_make_load(&d.s, d.block, scalar, pointer)?
+    var produced = dx_from_kind(&d, loaded, reg.kind, type_)?
+    produced = dx_narrowed(&d, m, i.type_, produced)?
+    dx_set(&d, m, i.value, .ref(produced))
+    return .ok(())
+}
+
+func dx_element(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ id: Int, _ input: Bool) -> Result<(), kir.ShaderError> {
+    let a = dx_md_node(m, id)?
+    if a.count != 11 { return .err(dx_bad()) }
+    let element_id = Int(dx_md_int(m, a[0])?)
+    let expected = if input { d.inputs.count() } else { d.outputs.count() }
+    if element_id != expected { return .err(dx_bad()) }
+    let kind = dx_component_kind(dx_md_int(m, a[2])?)
+    let semantic = Int(dx_md_int(m, a[3])?)
+    let indices = dx_md_node(m, a[4])?
+    let index = if indices.count > 0 { Int(dx_md_int(m, indices[0])?) } else { 0 }
+    let mode = Int(dx_md_int(m, a[5])?)
+    let rows = Int(dx_md_int(m, a[6])?)
+    let columns = Int(dx_md_int(m, a[7])?)
+    let row_bits = dx_md_int(m, a[8])?
+    var column = Int(dx_md_int(m, a[9])? & 0xff)
+    var row = if row_bits == 0xffff_ffff { -1 } else { Int(row_bits) }
+    d.reason = 3000 + semantic + (if kind < 0 { 100 } else { 0 })
+    if kind < 0 || rows < 1 || rows > 32 || columns < 1 || columns > 4 { return .err(dx_unsupported(d)) }
+    let pixel = d.s.entry.stage == .fragment
+    // A mesh pipeline's pixel input reads the mesh output its link gives (d3d12_mesh_links).
+    if pixel && input && d.linked && semantic == dx_kind_arbitrary && row >= 0 && row < 32 {
+        let link = u32(d.links[row * 4 + column])
+        row = Int(link & 0x1f)
+        column = Int((link >> 5) & 3)
+        if link & 0x80 != 0 {
+            if row + rows > 32 { return .err(dx_bad()) }
+            for r in row..<row + rows { d.primitive_inputs |= u32(1) << u32(r) }
+        }
+    }
+    // Barycentrics are packed nowhere, their row and column all ones.
+    if semantic == dx_kind_barycentrics && row < 0 { column = 0 }
+    var e = DxElement(id: element_id, row: row, rows: rows, column: column, columns: columns, semantic: semantic, index: index, type_: kind,
+        interpolation: mode)
+    if dx_plain(semantic, input, pixel || d.s.entry.stage == .geometry, d.s.entry.stage == .vertex) || dx_tess_plain(d, semantic) {
+        if row < 0 || row + rows > 32 || column + columns > 4 { return .err(dx_bad()) }
+        if pixel && !input && row + rows > 8 { return .err(dx_missing()) }   // SV_Target0 to SV_Target7
+        // Interpolation: constant (1) flat, the no-perspective modes (4, 5, 7) no-perspective,
+        // linear (2, 3, 6) smooth; centroid (3, 5) and sample (6, 7) decorated.
+        var interpolation = kir.rumi_smooth
+        if pixel && input {
+            if mode == 1 { interpolation = kir.rumi_flat }
+            else if mode == 4 || mode == 5 || mode == 7 { interpolation = kir.rumi_no_perspective }
+            else if mode != 0 && mode != 2 && mode != 3 && mode != 6 { return .err(dx_bad()) }
+            if kind != kir.rumi_kind_float && interpolation != kir.rumi_flat { interpolation = kir.rumi_flat }
+        }
+        // The variable is made once every element is known (dx_register_variables).
+        for r in row..<row + rows {
+            let reg = if input { d.input_registers[r] } else { d.output_registers[r] }
+            // Elements of different types packed on one varying's register make it unsigned lanes, each element's bits kept
+            // (reads and stores cast), as the DXBC front end's `mixed` registers: Direct3D packs them only where none
+            // interpolates. A vertex program's attributes and a pixel program's targets keep one type.
+            let mixes = reg.lanes != 0 && reg.kind != kind
+            if mixes && ((input && d.s.entry.stage == .vertex) || (!input && pixel)) { d.reason = 3200; return .err(dx_unsupported(d)) }
+            let updated = DxRegister(variable: reg.variable, kind: if mixes { kir.rumi_kind_unsigned } else { kind }, lanes: core.max(reg.lanes, column + columns), builtin: -1)
+            if input { d.input_registers[r] = updated } else { d.output_registers[r] = updated }
+        }
+        if pixel && input {
+            e = DxElement(id: element_id, row: row, rows: rows, column: column, columns: columns, semantic: semantic, index: index, type_: kind,
+                interpolation: interpolation | ((if mode == 3 || mode == 5 { 1 } else { 0 }) << 4) | ((if mode == 6 || mode == 7 { 1 } else { 0 }) << 5))
+        }
+    } else {
+        // A system value: checked here, its variable made with the registers'.
+        let vertex = d.s.entry.stage == .vertex
+        let geometry = d.s.entry.stage == .geometry
+        let domain = d.s.entry.stage == .tessellation_evaluation
+        let tess = domain || d.s.entry.stage == .tessellation_control
+        let ok = (vertex && input && (semantic == dx_kind_vertex_id || semantic == dx_kind_instance_id)) ||
+            ((vertex || d.s.entry.stage == .mesh) && !input &&
+                (semantic == dx_kind_position || semantic == dx_kind_clip_distance || semantic == dx_kind_cull_distance)) ||
+            (geometry && input && (semantic == dx_kind_position || semantic == dx_kind_primitive_id)) ||
+            (tess && semantic == dx_kind_position) || (tess && input && semantic == dx_kind_primitive_id) ||
+            (domain && !input && (semantic == dx_kind_clip_distance || semantic == dx_kind_cull_distance)) ||
+            // A vertex or domain program's layer and viewport (VPAndRTArrayIndexFromAnyShaderFeedingRasterizer).
+            ((vertex || domain) && !input && (semantic == dx_kind_rt_array_index || semantic == dx_kind_viewport_index)) ||
+            (geometry && !input && (semantic == dx_kind_position || semantic == dx_kind_clip_distance || semantic == dx_kind_cull_distance ||
+                semantic == dx_kind_rt_array_index || semantic == dx_kind_viewport_index || semantic == dx_kind_primitive_id)) ||
+            (pixel && input && (semantic == dx_kind_position || semantic == dx_kind_front_face || semantic == dx_kind_sample_index ||
+                semantic == dx_kind_primitive_id || semantic == dx_kind_rt_array_index || semantic == dx_kind_viewport_index ||
+                (semantic == dx_kind_barycentrics && rows == 1 && kind == kir.rumi_kind_float))) ||
+            (pixel && !input && (semantic == dx_kind_depth || semantic == dx_kind_depth_le || semantic == dx_kind_depth_ge || semantic == dx_kind_coverage ||
+                semantic == dx_kind_stencil_ref))
+        if !ok { return .err(dx_unsupported(d)) }
+    }
+    // A vertex program's clip and cull distances are also written to their rows as plain
+    // outputs (dx_store_output), which is how a pixel program reads them (dx_plain).
+    if vertex_distance(semantic, input, d.s.entry.stage == .vertex || d.s.entry.stage == .geometry ||
+        d.s.entry.stage == .tessellation_evaluation || d.s.entry.stage == .mesh) {
+        if row < 0 || row + rows > 32 || column + columns > 4 || kind != kir.rumi_kind_float { return .err(dx_bad()) }
+        for r in row..<row + rows {
+            let reg = d.output_registers[r]
+            if reg.lanes != 0 && reg.kind != kind { d.reason = 3200; return .err(dx_unsupported(d)) }
+            d.output_registers[r] = DxRegister(variable: reg.variable, kind: kind, lanes: core.max(reg.lanes, column + columns), builtin: -1)
+        }
+    }
+    if input { d.inputs.append(e) } else { d.outputs.append(e) }
+    return .ok(())
+}
+
+// A hull or domain program's plain element (its arbitrary ones: dx_plain's first case).
+func dx_tess_plain(_ d: borrowing Dx, _ semantic: Int) -> Bool {
+    let stage = d.s.entry.stage
+    return semantic == dx_kind_arbitrary && (stage == .tessellation_control || stage == .tessellation_evaluation || stage == .mesh)
+}
+
+// Whether an element is plain registers: arbitrary ones, a pixel program's targets, and a pixel
+// program's clip and cull distances (its vertex program's mirror of them, vertex_distance).
+func dx_plain(_ semantic: Int, _ input: Bool, _ pixel: Bool, _ vertex: Bool) -> Bool {
+    return semantic == dx_kind_arbitrary || (semantic == dx_kind_target && !input && pixel) ||
+        (pixel && input && (semantic == dx_kind_clip_distance || semantic == dx_kind_cull_distance))
+}
+
+func vertex_distance(_ semantic: Int, _ input: Bool, _ vertex: Bool) -> Bool {
+    return vertex && !input && (semantic == dx_kind_clip_distance || semantic == dx_kind_cull_distance)
+}
+
+// The rows a pixel program's GetAttributeAtVertex reads (attributeAtVertex, 137), found before their variables are made.
+func dx_vertex_reads(_ d: inout Dx, _ m: borrowing dxil.IrModule) -> Result<(), kir.ShaderError> {
+    if d.s.entry.stage != .fragment { return .ok(()) }
+    let f = m.functions.span()[d.function]
+    for b in 0..<f.block_count {
+        let block = m.blocks.span()[f.blocks + b]
+        for k in block.first..<block.first + block.count {
+            let i = m.instructions.span()[k]
+            if i.op != .call { continue }
+            let a = m.operand_span(i)
+            if a.count != 6 { continue }
+            let callee = m.value(d.function, a[0])
+            if callee.kind != .function || !m.name_starts(m.functions.span()[callee.index].name, "dx.op.attributeAtVertex") { continue }
+            guard let element = dx_const_u32(d, m, a[2]) else { return .err(dx_malformed(d)) }
+            if Int(element) >= d.inputs.count() { return .err(dx_malformed(d)) }
+            let e = d.inputs.span()[Int(element)]
+            // HLSL takes nointerpolation inputs alone.
+            if !dx_plain(e.semantic, true, true, false) || e.interpolation & 15 != kir.rumi_flat { d.reason = 137; return .err(dx_unsupported(d)) }
+            for r in e.row..<e.row + e.rows { d.vertex_inputs |= u32(1) << u32(r) }
+        }
+    }
+    return .ok(())
+}
+
+// Each register's variable, and each system value's.
+func dx_register_variables(_ d: inout Dx) -> Result<(), kir.ShaderError> {
+    let pixel = d.s.entry.stage == .fragment
+    for io in 0..<2 {
+        let input = io == 0
+        let count = if input { d.inputs.count() } else { d.outputs.count() }
+        for k in 0..<count {
+            let e = if input { d.inputs.span()[k] } else { d.outputs.span()[k] }
+            let geometry = d.s.entry.stage == .geometry
+            let last = d.s.entry.stage == .vertex || geometry || d.s.entry.stage == .tessellation_evaluation || d.s.entry.stage == .mesh
+            if !dx_plain(e.semantic, input, pixel || geometry, false) && !vertex_distance(e.semantic, input, last) && !dx_tess_plain(d, e.semantic) { continue }
+            for r in e.row..<e.row + e.rows {
+                let reg = if input { d.input_registers[r] } else { d.output_registers[r] }
+                if reg.variable.kind != .none { continue }
+                // A mesh primitive's output reaches the pixel program flat (PerPrimitiveEXT).
+                let primitive = input && pixel && (d.primitive_inputs >> u32(r)) & 1 != 0
+                // Rows read at vertices (dx_vertex_reads): PerVertexKHR arrays of the primitive's three.
+                let corners = input && pixel && (d.vertex_inputs >> u32(r)) & 1 != 0
+                if corners && primitive { return .err(dx_unsupported(d)) }
+                let interpolation = if primitive { kir.rumi_flat } else if corners { kir.rumi_smooth } else if input && pixel { e.interpolation & 15 } else { kir.rumi_smooth }
+                let variable = dx_interface(&d, if input { kir.kir_input } else { kir.kir_output }, reg.kind, reg.lanes, r, -1, interpolation,
+                    corners: if corners { 3 } else { 0 })?
+                if corners {
+                    d.s.decorations.append(kir.KirDecoration(target: .variable, index: variable.index, member: -1, decoration: 5285, value: 0))
+                    dx_capability(&d, 5284)
+                }
+                if primitive {
+                    d.s.decorations.append(kir.KirDecoration(target: .variable, index: variable.index, member: -1, decoration: 5271, value: 0))
+                    dx_capability(&d, 5283)
+                }
+                if input && pixel && !corners && ((e.interpolation >> 4) & 1) != 0 {
+                    d.s.decorations.append(kir.KirDecoration(target: .variable, index: variable.index, member: -1, decoration: 16, value: 0))
+                }
+                if input && pixel && !corners && ((e.interpolation >> 5) & 1) != 0 {
+                    d.s.decorations.append(kir.KirDecoration(target: .variable, index: variable.index, member: -1, decoration: 17, value: 0))
+                    dx_capability(&d, 35)
+                }
+                let filled = DxRegister(variable: variable, kind: reg.kind, lanes: reg.lanes, builtin: -1)
+                if input { d.input_registers[r] = filled } else { d.output_registers[r] = filled }
+            }
+        }
+    }
+    return .ok(())
+}
+
+// A system value's variable, by element: built-ins as the DXBC front end declares them.
+func dx_system_value(_ d: inout Dx, _ e: DxElement, _ input: Bool) -> Result<DxRegister, kir.ShaderError> {
+    let u = kir.rumi_kind_unsigned
+    let fl = kir.rumi_kind_float
+    if input {
+        switch e.semantic {
+            case 1, 2:   // VertexIndex, InstanceIndex (copied less the draw's bases with id_bases)
+                let builtin = if e.semantic == dx_kind_vertex_id { 42 } else { 43 }
+                return .ok(DxRegister(variable: dx_interface(&d, kir.kir_input, u, 1, -1, builtin, kir.rumi_smooth)?, kind: u, lanes: 1, builtin: builtin))
+            case 3:
+                // A geometry program's Position, per vertex; a pixel program's FragCoord, through a copy.
+                let stage = d.s.entry.stage
+                if stage == .geometry || stage == .tessellation_control || stage == .tessellation_evaluation {
+                    return .ok(DxRegister(variable: dx_interface(&d, kir.kir_input, fl, 4, -1, 0, kir.rumi_smooth)?, kind: fl, lanes: 4, builtin: 0))
+                }
+                return .ok(DxRegister(variable: kir.kir_none(), kind: fl, lanes: 4, builtin: 15))
+            case 13: return .ok(DxRegister(variable: kir.kir_none(), kind: u, lanes: 1, builtin: 17))   // FrontFacing, through a copy
+            case 12:
+                dx_capability(&d, 35)
+                return .ok(DxRegister(variable: dx_interface(&d, kir.kir_input, u, 1, -1, 18, kir.rumi_flat)?, kind: u, lanes: 1, builtin: 18))
+            case 10:
+                dx_capability(&d, 2)
+                return .ok(DxRegister(variable: dx_interface(&d, kir.kir_input, u, 1, -1, 7, kir.rumi_flat)?, kind: u, lanes: 1, builtin: 7))
+            case 4, 5:
+                let builtin = if e.semantic == dx_kind_rt_array_index { 9 } else { 10 }
+                dx_capability(&d, if builtin == 9 { 2 } else { 57 })
+                return .ok(DxRegister(variable: dx_interface(&d, kir.kir_input, u, 1, -1, builtin, kir.rumi_flat)?, kind: u, lanes: 1, builtin: builtin))
+            case 28:   // SV_Barycentrics: BaryCoordKHR, or BaryCoordNoPerspKHR, at the centre, the centroid or the sample
+                dx_capability(&d, 5284)
+                let mode = e.interpolation
+                let builtin = if mode == 4 || mode == 5 || mode == 7 { 5287 } else { 5286 }
+                let place = dx_interface(&d, kir.kir_input, fl, 3, -1, builtin, kir.rumi_smooth)?
+                if mode == 3 || mode == 5 {
+                    d.s.decorations.append(kir.KirDecoration(target: .variable, index: place.index, member: -1, decoration: 16, value: 0))
+                } else if mode == 6 || mode == 7 {
+                    d.s.decorations.append(kir.KirDecoration(target: .variable, index: place.index, member: -1, decoration: 17, value: 0))
+                    dx_capability(&d, 35)
+                }
+                return .ok(DxRegister(variable: place, kind: fl, lanes: 3, builtin: builtin))
+            default: return .err(dx_missing())
+        }
+    }
+    switch e.semantic {
+        case 3: return .ok(DxRegister(variable: dx_interface(&d, kir.kir_output, fl, 4, -1, 0, kir.rumi_smooth)?, kind: fl, lanes: 4, builtin: 0))
+        case 6, 7: return dx_distances(&d, e.semantic == dx_kind_cull_distance)
+        case 4, 5, 10:   // a geometry program's Layer, ViewportIndex and PrimitiveId
+            let builtin = if e.semantic == dx_kind_rt_array_index { 9 } else if e.semantic == dx_kind_viewport_index { 10 } else { 7 }
+            // A vertex or domain program's take ShaderViewportIndexLayerEXT; a geometry program's viewport MultiViewport.
+            if d.s.entry.stage == .vertex || d.s.entry.stage == .tessellation_evaluation {
+                dx_capability(&d, 5254)
+                d.s.viewport_layer = true
+            } else if builtin == 10 { dx_capability(&d, 57) }
+            return .ok(DxRegister(variable: dx_interface(&d, kir.kir_output, u, 1, -1, builtin, kir.rumi_smooth)?, kind: u, lanes: 1, builtin: builtin))
+        case 17, 18, 19:
+            d.s.entry.depth_replacing = true
+            d.s.entry.depth_less = e.semantic == dx_kind_depth_le
+            d.s.entry.depth_greater = e.semantic == dx_kind_depth_ge
+            let v = dx_interface(&d, kir.kir_output, fl, 1, -1, 22, kir.rumi_smooth)?
+            d.depth = v
+            return .ok(DxRegister(variable: v, kind: fl, lanes: 1, builtin: 22))
+        case 14:
+            let mask = dx_sample_mask(&d, kir.kir_output)?
+            d.mask_out = mask
+            return .ok(DxRegister(variable: mask, kind: u, lanes: 1, builtin: 20))
+        case 20:   // SV_StencilRef: FragStencilRefEXT
+            dx_capability(&d, 5013)   // StencilExportEXT
+            d.s.stencil_export = true
+            d.s.entry.stencil_replacing = true
+            return .ok(DxRegister(variable: dx_interface(&d, kir.kir_output, u, 1, -1, 5014, kir.rumi_smooth)?, kind: u, lanes: 1, builtin: 5014))
+        default: return .err(dx_missing())
+    }
+}
+
+// A vertex program's SV_ClipDistance (ClipDistance, builtin 3) or SV_CullDistance (CullDistance,
+// builtin 4) elements, as the DXBC front end declares them: one array of floats of every such
+// element's components, numbered by semantic index and then component (D3D's numbering of them,
+// dx_distance_index), at most 8; made at the first element, shared by the rest.
+func dx_distances(_ d: inout Dx, _ culling: Bool) -> Result<DxRegister, kir.ShaderError> {
+    let builtin = if culling { 4 } else { 3 }
+    var count = 0
+    for e in d.outputs.span() { if e.semantic == (if culling { dx_kind_cull_distance } else { dx_kind_clip_distance }) { count += e.rows * e.columns } }
+    if count == 0 || count > 8 { return .err(dx_bad()) }
+    var variable = if culling { d.cull } else { d.clip }
+    if variable.kind == .none {
+        let length = kir.kir_scalar_constant(&d.s, d.uint_, u32(count))?
+        var array = kir.kir_empty_type(.array); array.element = d.float_; array.count = count; array.length = length
+        var array_type = kir.kir_add_type(&d.s, array)?
+        if d.s.entry.stage == .mesh {
+            // StoreVertexOutput indexes the outer array by output vertex, just like Position.
+            let vertices = d.s.entry.output_vertices
+            if vertices < 1 { return .err(dx_bad()) }
+            var outer = kir.kir_empty_type(.array)
+            outer.element = array_type
+            outer.count = vertices
+            outer.length = kir.kir_scalar_constant(&d.s, d.uint_, u32(vertices))?
+            array_type = kir.kir_add_type(&d.s, outer)?
+        }
+        let pointer = kir.kir_pointer_type(&d.s, kir.kir_output, array_type)?
+        let index = kir.kir_add_variable(&d.s, kir.KirVar(type_: pointer, storage: kir.kir_output, initializer: -1, function: -1, set: -1, binding: -1,
+            location: -1, builtin: builtin, interpolation: kir.rumi_smooth))?
+        variable = kir.KirRef(kind: .variable, index: index)
+        dx_capability(&d, if culling { 33 } else { 32 })   // CullDistance, ClipDistance
+        if culling { d.cull = variable } else { d.clip = variable }
+    }
+    return .ok(DxRegister(variable: variable, kind: kir.rumi_kind_float, lanes: count, builtin: builtin))
+}
+
+// Component `column` of row `row` of distance element `e`'s place in its array: after every
+// component of the rows of lower semantic index (a row's semantic index its element's first plus
+// the row).
+func dx_distance_index(_ d: borrowing Dx, _ e: DxElement, _ row: Int, _ column: Int) -> Int {
+    let at = e.index + row
+    var base = 0
+    for other in d.outputs.span() {
+        if other.semantic != e.semantic { continue }
+        for r in 0..<other.rows { if other.index + r < at { base += other.columns } }
+    }
+    return base + column
+}
+
+// SampleMask (builtin 20): an array of one word, as the DXBC front end declares it.
+func dx_sample_mask(_ d: inout Dx, _ storage: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    let count = kir.kir_scalar_constant(&d.s, d.uint_, 1)?
+    var array = kir.kir_empty_type(.array); array.element = d.uint_; array.count = 1; array.length = count
+    let array_type = kir.kir_add_type(&d.s, array)?
+    let pointer = kir.kir_pointer_type(&d.s, storage, array_type)?
+    return kir.kir_make_variable(&d.s, pointer, builtin: 20)
+}
+
+// System values' variables, made before main (copies main makes first follow in
+// dx_input_copies).
+struct DxSystem { let input: Bool; let element: Int; var register: DxRegister }
+
+func dx_systems(_ d: inout Dx, _ out: inout core.Buffer<DxSystem>) -> Result<(), kir.ShaderError> {
+    for io in 0..<2 {
+        let input = io == 0
+        let count = if input { d.inputs.count() } else { d.outputs.count() }
+        for k in 0..<count {
+            let e = if input { d.inputs.span()[k] } else { d.outputs.span()[k] }
+            if dx_plain(e.semantic, input, d.s.entry.stage == .fragment || d.s.entry.stage == .geometry, false) || (e.semantic == dx_kind_target && !input) ||
+                dx_tess_plain(d, e.semantic) { continue }
+            out.append(DxSystem(input: input, element: k, register: dx_system_value(&d, e, input)?))
+        }
+    }
+    return .ok(())
+}
+
+// Copies main makes first, as the DXBC front end's: a vertex program's IDs less the draw's
+// bases (id_bases), a pixel program's FrontFacing as D3D's mask, and FragCoord with w as D3D gives
+// it (1/w).
+func dx_input_copies(_ d: inout Dx) -> Result<(), kir.ShaderError> {
+    for k in 0..<d.systems.count() {
+        let sys = d.systems.span()[k]
+        if !sys.input { continue }
+        let builtin = sys.register.builtin
+        if d.id_bases && (builtin == 42 || builtin == 43) {
+            if !d.id_builtins && d.bases.kind == .none {
+                let block = kir.kir_make_struct(&d.s, core.read_span([d.uint_, d.uint_]), core.read_span([0, 4]), block: true, buffer_block: false)?
+                let block_pointer = kir.kir_pointer_type(&d.s, kir.kir_push_constant, block)?
+                d.bases = kir.kir_make_variable(&d.s, block_pointer)?
+            }
+            let copy = dx_local(&d, d.uint_)?
+            let index = kir.kir_make_load(&d.s, d.block, d.uint_, sys.register.variable)?
+            var base = kir.kir_none()
+            if d.id_builtins {
+                let input_pointer = kir.kir_pointer_type(&d.s, kir.kir_input, d.uint_)?
+                let variable = kir.kir_make_variable(&d.s, input_pointer, builtin: if builtin == 42 { 4424 } else { 4425 })?
+                dx_capability(&d, 4427)   // DrawParameters
+                d.s.draw_parameters = true
+                base = kir.kir_make_load(&d.s, d.block, d.uint_, variable)?
+            } else {
+                let member = dx_signed(&d, if builtin == 42 { 0 } else { 1 })?
+                let base_pointer = kir.kir_make_chain(&d.s, d.block, d.bases, core.read_span([member]))?
+                base = kir.kir_make_load(&d.s, d.block, d.uint_, base_pointer)?
+            }
+            let value = dx_make(&d, .alu(.isub), d.uint_, core.read_span([index, base]))?
+            kir.kir_make_store(&d.s, d.block, copy, value)?
+            d.systems.mutable_span()[k].register.variable = copy
+        } else if builtin == 17 {
+            let bool_pointer = kir.kir_pointer_type(&d.s, kir.kir_input, d.bool_)?
+            let facing = kir.kir_make_variable(&d.s, bool_pointer, builtin: 17)?
+            let copy = dx_local(&d, d.uint_)?
+            let front = kir.kir_make_load(&d.s, d.block, d.bool_, facing)?
+            let ones = dx_uint(&d, 0xffff_ffff)?
+            let zero = dx_uint(&d, 0)?
+            let mask = dx_make(&d, .alu(.select), d.uint_, core.read_span([front, ones, zero]))?
+            kir.kir_make_store(&d.s, d.block, copy, mask)?
+            d.systems.mutable_span()[k].register.variable = copy
+        } else if builtin == 15 {
+            let vec4 = d.vectors[kir.rumi_kind_float * 5 + 4]
+            let frag_coord = dx_interface(&d, kir.kir_input, kir.rumi_kind_float, 4, -1, 15, kir.rumi_smooth)?
+            let copy = dx_local(&d, vec4)?
+            let value = kir.kir_make_load(&d.s, d.block, vec4, frag_coord)?
+            let w = kir.kir_make_extract(&d.s, d.block, d.float_, value, 3)?
+            let one = dx_float(&d, 0x3f80_0000)?
+            let reciprocal = dx_exact(&d, .alu(.fdiv), d.float_, core.read_span([one, w]))?
+            let fixed = dx_make(&d, .alu(.insert), vec4, core.read_span([reciprocal, value, kir.kir_literal(3)]))?
+            kir.kir_make_store(&d.s, d.block, copy, fixed)?
+            d.systems.mutable_span()[k].register.variable = copy
+        }
+    }
+    return .ok(())
+}
+
+// A geometry program's input `variable` at vertex `vertex_id` (loadInput's last operand): its
+// array's element; a pixel program's input read at vertices (dx_vertex_reads), at the constant vertex attributeAtVertex names, or
+// the first, a flat input's own, for loadInput; another program's input as it is.
+func dx_input_vertex(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ variable: kir.KirRef, _ vertex_id: Int, _ corner: Bool) -> Result<kir.KirRef, kir.ShaderError> {
+    let stage = d.s.entry.stage
+    if stage == .fragment && variable.kind == .variable && d.vertex_inputs != 0 {
+        let place = d.s.variables.span()[variable.index].location
+        if place < 0 || place > 31 || (d.vertex_inputs >> u32(place)) & 1 == 0 { return .ok(variable) }
+        var vertex: u32 = 0
+        if corner {
+            guard let given = dx_const_u32(d, m, vertex_id), given < 3 else { return .err(dx_malformed(d)) }
+            vertex = given
+        }
+        let at = dx_uint(&d, vertex)?
+        return kir.kir_make_chain(&d.s, d.block, variable, core.read_span([at]))
+    }
+    if (stage != .geometry && stage != .tessellation_control && stage != .tessellation_evaluation) || variable.kind != .variable { return .ok(variable) }
+    let t = d.s.types.span()[d.s.types.span()[d.s.variables.span()[variable.index].type_].element]
+    if t.kind != .array { return .ok(variable) }
+    let vertex = dx_ref(&d, m, vertex_id)?
+    return kir.kir_make_chain(&d.s, d.block, variable, core.read_span([vertex]))
+}
+
+// A register's component as a pointer: the variable itself when it has one lane.
+func dx_component(_ d: inout Dx, _ variable: kir.KirRef, _ lanes: Int, _ component: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    if lanes == 1 { return .ok(variable) }
+    let c = dx_uint(&d, u32(component))?
+    return kir.kir_make_chain(&d.s, d.block, variable, core.read_span([c]))
+}
+
+// A value of register kind `kind` as the IR's 32-bit type `type_`, or the other way.
+func dx_from_kind(_ d: inout Dx, _ value: kir.KirRef, _ kind: Int, _ type_: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    if type_ == d.bool_ {
+        let word = if kind == kir.rumi_kind_signed { dx_make(&d, .alu(.bitcast), d.uint_, core.read_span([value]))? } else { value }
+        let zero = dx_uint(&d, 0)?
+        return dx_make(&d, .alu(.ine), d.bool_, core.read_span([word, zero]))
+    }
+    let have = if kind == kir.rumi_kind_float { d.float_ } else if kind == kir.rumi_kind_signed { d.int_ } else { d.uint_ }
+    if have == type_ { return .ok(value) }
+    return dx_make(&d, .alu(.bitcast), type_, core.read_span([value]))
+}
+
+func dx_to_kind(_ d: inout Dx, _ value: kir.KirRef, _ type_: Int, _ kind: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    let want = if kind == kir.rumi_kind_float { d.float_ } else if kind == kir.rumi_kind_signed { d.int_ } else { d.uint_ }
+    if type_ == d.bool_ {
+        let one = dx_uint(&d, if kind == kir.rumi_kind_float { 0x3f80_0000 } else { 1 })?
+        let zero = dx_uint(&d, 0)?
+        let word = dx_make(&d, .alu(.select), d.uint_, core.read_span([value, one, zero]))?
+        return if want == d.uint_ { .ok(word) } else { dx_make(&d, .alu(.bitcast), want, core.read_span([word])) }
+    }
+    if type_ == want { return .ok(value) }
+    return dx_make(&d, .alu(.bitcast), want, core.read_span([value]))
+}
+
+func dx_system(_ d: borrowing Dx, _ input: Bool, _ element: Int) -> DxRegister? {
+    for s in d.systems.span() { if s.input == input && s.element == element { return .some(s.register) } }
+    return .none
+}
+
+// loadInput (4) and attributeAtVertex (137, `corner`): [callee, opcode, input element, row, column, vertex].
+func dx_load_input(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>, corner: Bool = false) -> Result<(), kir.ShaderError> {
+    if a.count != 6 { return .err(dx_malformed(d)) }
+    guard let element = dx_const_u32(d, m, a[2]) else { return .err(dx_malformed(d)) }
+    if Int(element) >= d.inputs.count() { return .err(dx_malformed(d)) }
+    guard let column = dx_const_u32(d, m, a[4]) else { return .err(dx_malformed(d)) }
+    let e = d.inputs.span()[Int(element)]
+    let type_ = dx_scalar_type(d, m, i.type_)?
+    // A row the program computes: each row's component read, the row's chosen.
+    guard let row = dx_const_u32(d, m, a[3]) else {
+        if Int(column) >= e.columns { return .err(dx_malformed(d)) }
+        if let _ = dx_system(d, true, Int(element)) { return .err(dx_unsupported(d)) }
+        let index = dx_ref(&d, m, a[3])?
+        var chosen = kir.kir_none()
+        for r in 0..<e.rows {
+            let reg = d.input_registers[e.row + r]
+            let scalar = if reg.kind == kir.rumi_kind_float { d.float_ } else if reg.kind == kir.rumi_kind_signed { d.int_ } else { d.uint_ }
+            let base = dx_input_vertex(&d, m, reg.variable, a[5], corner)?
+            let pointer = dx_component(&d, base, reg.lanes, e.column + Int(column))?
+            let loaded = kir.kir_make_load(&d.s, d.block, scalar, pointer)?
+            var value = dx_from_kind(&d, loaded, reg.kind, type_)?
+            value = dx_narrowed(&d, m, i.type_, value)?
+            if r == 0 { chosen = value; continue }
+            let at = dx_uint(&d, u32(r))?
+            let here = dx_make(&d, .alu(.ieq), d.bool_, core.read_span([index, at]))?
+            chosen = dx_make(&d, .alu(.select), type_, core.read_span([here, value, chosen]))?
+        }
+        dx_set(&d, m, i.value, .ref(chosen))
+        return .ok(())
+    }
+    if Int(row) >= e.rows || Int(column) >= e.columns { return .err(dx_malformed(d)) }
+    var reg = dx_no_register()
+    var component = Int(column)
+    if let system = dx_system(d, true, Int(element)) { reg = system; component += e.column } else {
+        reg = d.input_registers[e.row + Int(row)]
+        component += e.column
+    }
+    if reg.builtin == 15 && component > 3 { return .err(dx_malformed(d)) }
+    let scalar = if reg.kind == kir.rumi_kind_float { d.float_ } else if reg.kind == kir.rumi_kind_signed { d.int_ } else { d.uint_ }
+    let base = dx_input_vertex(&d, m, reg.variable, a[5], corner)?
+    let pointer = dx_component(&d, base, reg.lanes, component)?
+    let value = kir.kir_make_load(&d.s, d.block, scalar, pointer)?
+    var produced = dx_from_kind(&d, value, reg.kind, type_)?
+    produced = dx_narrowed(&d, m, i.type_, produced)?
+    dx_set(&d, m, i.value, .ref(produced))
+    return .ok(())
+}
+
+// Pull-model interpolation, a pixel program's, as the DXBC front end's eval_*: EvalSnapped (87,
+// [input, row, column, x, y]) at an offset from the pixel's centre in sixteenths of a pixel, each
+// the signed value of its low four bits; EvalSampleIndex (88, [input, row, column, sample]) at a
+// sample; EvalCentroid (89, [input, row, column]) at the centroid. A constant-interpolated attribute
+// reads its one value; system values and dynamic rows are refused.
+func dx_eval(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>, _ op: u32) -> Result<(), kir.ShaderError> {
+    if d.s.entry.stage != .fragment || a.count != (if op == 87 { 7 } else if op == 88 { 6 } else { 5 }) { return .err(dx_malformed(d)) }
+    guard let element = dx_const_u32(d, m, a[2]) else { return .err(dx_malformed(d)) }
+    if Int(element) >= d.inputs.count() { return .err(dx_malformed(d)) }
+    guard let row = dx_const_u32(d, m, a[3]) else { return .err(dx_unsupported(d)) }   // dynamic rows
+    guard let column = dx_const_u32(d, m, a[4]) else { return .err(dx_malformed(d)) }
+    let e = d.inputs.span()[Int(element)]
+    if Int(row) >= e.rows || Int(column) >= e.columns { return .err(dx_malformed(d)) }
+    if let _ = dx_system(d, true, Int(element)) { return .err(dx_unsupported(d)) }
+    let reg = d.input_registers[e.row + Int(row)]
+    let component = Int(column) + e.column
+    if reg.variable.kind != .variable || component >= reg.lanes { return .err(dx_malformed(d)) }
+    let type_ = dx_scalar_type(d, m, i.type_)?
+    let scalar = if reg.kind == kir.rumi_kind_float { d.float_ } else if reg.kind == kir.rumi_kind_signed { d.int_ } else { d.uint_ }
+    var value = kir.kir_none()
+    if d.s.variables.span()[reg.variable.index].interpolation == kir.rumi_flat || reg.kind != kir.rumi_kind_float {
+        let pointer = dx_component(&d, reg.variable, reg.lanes, component)?
+        value = kir.kir_make_load(&d.s, d.block, scalar, pointer)?
+    } else {
+        var arguments: [kir.KirRef; 2] = [reg.variable, kir.kir_none()]
+        var n = 1
+        var glsl: kir.KirGlsl = .interpolate_centroid
+        if op == 88 {
+            arguments[1] = dx_ref(&d, m, a[5])?
+            n = 2; glsl = .interpolate_sample
+        } else if op == 87 {
+            var offsets: [kir.KirRef; 2] = [kir.kir_none(); 2]
+            let twenty_eight = dx_uint(&d, 28)?
+            let sixteenth = dx_float(&d, core.bit_pattern32(0.0625))?
+            for c in 0..<2 {
+                let raw = dx_ref(&d, m, a[5 + c])?
+                let high = dx_make(&d, .alu(.shl), d.uint_, core.read_span([raw, twenty_eight]))?
+                let signed = dx_make(&d, .alu(.bitcast), d.int_, core.read_span([high]))?
+                let low = dx_make(&d, .alu(.sar), d.int_, core.read_span([signed, twenty_eight]))?
+                let sixteenths = dx_make(&d, .alu(.s2f), d.float_, core.read_span([low]))?
+                offsets[c] = dx_make(&d, .alu(.fmul), d.float_, core.read_span([sixteenths, sixteenth]))?
+            }
+            arguments[1] = dx_make(&d, .alu(.construct), d.vectors[kir.rumi_kind_float * 5 + 2], core.read_span(offsets))?
+            n = 2; glsl = .interpolate_offset
+        }
+        dx_capability(&d, 52)   // InterpolationFunction
+        let all = core.read_span(arguments)
+        let interpolated = dx_make(&d, .glsl(glsl), d.vectors[kir.rumi_kind_float * 5 + reg.lanes], all[0..<n])?
+        value = if reg.lanes == 1 { interpolated } else { kir.kir_make_extract(&d.s, d.block, d.float_, interpolated, component)? }
+    }
+    var produced = dx_from_kind(&d, value, reg.kind, type_)?
+    produced = dx_narrowed(&d, m, i.type_, produced)?
+    dx_set(&d, m, i.value, .ref(produced))
+    return .ok(())
+}
+
+// storeOutput (5): [callee, opcode, output element, row, column, value]. A vertex program's Position has its y
+// negated with flip_y, as the DXBC front end's.
+func dx_store_output(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ a: ReadSpan<Int>) -> Result<(), kir.ShaderError> {
+    if a.count != 6 { return .err(dx_malformed(d)) }
+    guard let element = dx_const_u32(d, m, a[2]) else { return .err(dx_malformed(d)) }
+    if Int(element) >= d.outputs.count() { return .err(dx_malformed(d)) }
+    guard let column = dx_const_u32(d, m, a[4]) else { return .err(dx_malformed(d)) }
+    let e = d.outputs.span()[Int(element)]
+    if Int(column) >= e.columns { return .err(dx_malformed(d)) }
+    let value_type = m.value(d.function, a[5]).type_
+    let type_ = dx_scalar_type(d, m, value_type)?
+    var value = dx_ref(&d, m, a[5])?
+    let distance = vertex_distance(e.semantic, false, d.s.entry.stage == .vertex)
+    // A row the program computes: a distance's element of its array at that row, and each plain
+    // row's component kept or replaced as the row is it.
+    guard let row = dx_const_u32(d, m, a[3]) else {
+        if d.s.entry.stage == .tessellation_control { return .err(dx_unsupported(d)) }   // control points at computed rows
+        if let _ = dx_system(d, false, Int(element)) { if !distance { return .err(dx_unsupported(d)) } }
+        let index = dx_ref(&d, m, a[3])?
+        let float_value = dx_to_kind(&d, value, type_, kir.rumi_kind_float)
+        // Host Vulkan's distances are written row by row below: NVIDIA's driver (620.85.02) loses every element of the array where one
+        // is written at a computed index.
+        if distance && d.windows {
+            guard let system = dx_system(d, false, Int(element)) else { return .err(dx_malformed(d)) }
+            let first = dx_uint(&d, u32(dx_distance_index(d, e, 0, Int(column))))?
+            let per = dx_uint(&d, u32(e.columns))?
+            let step = dx_make(&d, .alu(.imul), d.uint_, core.read_span([index, per]))?
+            let place = dx_make(&d, .alu(.iadd), d.uint_, core.read_span([first, step]))?
+            let element_pointer = kir.kir_make_chain(&d.s, d.block, system.variable, core.read_span([place]))?
+            kir.kir_make_store(&d.s, d.block, element_pointer, float_value?)?
+        }
+        for r in 0..<e.rows {
+            let reg = d.output_registers[e.row + r]
+            if reg.lanes == 0 { return .err(dx_malformed(d)) }
+            var stored = value
+            if reg.kind == kir.rumi_kind_signed { stored = dx_widened_signed(&d, m, value_type, stored)? }
+            stored = dx_to_kind(&d, stored, type_, reg.kind)?
+            let scalar = if reg.kind == kir.rumi_kind_float { d.float_ } else if reg.kind == kir.rumi_kind_signed { d.int_ } else { d.uint_ }
+            let pointer = dx_component(&d, reg.variable, reg.lanes, e.column + Int(column))?
+            let old = kir.kir_make_load(&d.s, d.block, scalar, pointer)?
+            let at = dx_uint(&d, u32(r))?
+            let here = dx_make(&d, .alu(.ieq), d.bool_, core.read_span([index, at]))?
+            let chosen = dx_make(&d, .alu(.select), scalar, core.read_span([here, stored, old]))?
+            kir.kir_make_store(&d.s, d.block, pointer, chosen)?
+            if distance && !d.windows {
+                guard let system = dx_system(d, false, Int(element)) else { return .err(dx_malformed(d)) }
+                let place = dx_uint(&d, u32(dx_distance_index(d, e, r, Int(column))))?
+                let place_pointer = kir.kir_make_chain(&d.s, d.block, system.variable, core.read_span([place]))?
+                kir.kir_make_store(&d.s, d.block, place_pointer, chosen)?
+            }
+        }
+        return .ok(())
+    }
+    if Int(row) >= e.rows { return .err(dx_malformed(d)) }
+    var reg = dx_no_register()
+    if let system = dx_system(d, false, Int(element)) { reg = system } else { reg = d.output_registers[e.row + Int(row)] }
+    let component = e.column + Int(column)
+    // An i16 to a signed register: sign-extended, as its 32-bit form reads.
+    if reg.kind == kir.rumi_kind_signed { value = dx_widened_signed(&d, m, value_type, value)? }
+    value = dx_to_kind(&d, value, type_, reg.kind)?
+    if reg.builtin == 0 && component == 1 && d.flip_y { value = dx_make(&d, .alu(.fneg), d.float_, core.read_span([value]))? }
+    if reg.builtin == 20 {
+        let zero = dx_uint(&d, 0)?
+        let word = kir.kir_make_chain(&d.s, d.block, reg.variable, core.read_span([zero]))?
+        return kir.kir_make_store(&d.s, d.block, word, value)
+    }
+    if reg.builtin == 3 || reg.builtin == 4 {   // a clip or cull distance's element of its array, and its row's mirror
+        let place = dx_uint(&d, u32(dx_distance_index(d, e, Int(row), Int(column))))?
+        let element_pointer = kir.kir_make_chain(&d.s, d.block, reg.variable, core.read_span([place]))?
+        kir.kir_make_store(&d.s, d.block, element_pointer, value)?
+        let mirror = d.output_registers[e.row + Int(row)]
+        let mirror_pointer = dx_component(&d, mirror.variable, mirror.lanes, component)?
+        return kir.kir_make_store(&d.s, d.block, mirror_pointer, value)
+    }
+    let point_base = dx_output_point_base(&d, reg.variable)?
+    let pointer = dx_component(&d, point_base, reg.lanes, component)?
+    return kir.kir_make_store(&d.s, d.block, pointer, value)
+}
+
+// A hull program's output `variable` (an array of its control points) at this invocation's;
+// another program's output as it is.
+func dx_output_point_base(_ d: inout Dx, _ variable: kir.KirRef) -> Result<kir.KirRef, kir.ShaderError> {
+    if d.s.entry.stage != .tessellation_control || variable.kind != .variable { return .ok(variable) }
+    let invocation = dx_builtin_input(&d, 8)?
+    let point = kir.kir_make_load(&d.s, d.block, d.uint_, invocation)?
+    return kir.kir_make_chain(&d.s, d.block, variable, core.read_span([point]))
+}
+
+// A flat unsigned input built-in (SampleId 18, PrimitiveId 7), made once.
+func dx_builtin_input(_ d: inout Dx, _ builtin: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    for v in 0..<d.s.variables.count() {
+        let x = d.s.variables.span()[v]
+        if x.builtin == builtin && x.storage == kir.kir_input { return .ok(kir.KirRef(kind: .variable, index: v)) }
+    }
+    return dx_interface(&d, kir.kir_input, kir.rumi_kind_unsigned, 1, -1, builtin, kir.rumi_flat)
+}

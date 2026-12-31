@@ -1,0 +1,356 @@
+import conversion.d3d
+import conversion.neutral
+import conversion.target
+import core
+import d3d12_api as dx
+import raw
+import recording
+import sync
+
+// ClearUnorderedAccessViewUint and ClearUnorderedAccessViewFloat: the view a
+// CPU handle names (heaps' UAV records, descriptors.yugo), or the resource's whole when the record
+// has none. Textures clear each subresource of the view (clear_image packets), or with rectangles
+// a pass on the view's targets object that loads it and clears each; buffers fill the view's
+// words (fill_buffer packets), within each rectangle's elements when given. Uint clears of
+// integer formats take the values' low bits; of other formats, the bits as the format's channels
+// (UNORM, SNORM and FLOAT of 8, 16 and 32 bits). Float clears convert to the format.
+
+// A format's channels: their count, bits, and kind (0 UNORM, 1 SNORM, 2 UINT, 3 SINT, 4 FLOAT).
+struct Channels {
+    let count: u32
+    let bits: u32
+    let kind: u32
+}
+
+// The channels of a neutral (VkFormat-numbered) color format; .none for packed ones Tezhip does not
+// clear this way (10:10:10:2 and 11:11:10 have their own) and others.
+func channels_of(_ format: u32) -> Channels? {
+    // 8-bit: R8 9-15, R8G8 16-22, R8G8B8A8 37-43, B8G8R8A8 44-50 (in VkFormat's order: UNORM,
+    // SNORM, USCALED, SSCALED, UINT, SINT, SRGB).
+    let eight_first: [u32; 4] = [9, 16, 37, 44]
+    let eight_count: [u32; 4] = [1, 2, 4, 4]
+    for i in 0..<4 {
+        let first = eight_first[i]
+        let count = eight_count[i]
+        if format >= first && format < first + 7 {
+            let k = format - first
+            let kind: u32 = if k == 0 || k == 6 { 0 } else if k == 1 { 1 } else if k == 4 { 2 } else if k == 5 { 3 } else { 9 }
+            return if kind == 9 { .none } else { .some(Channels(count: count, bits: 8, kind: kind)) }
+        }
+    }
+    // 16-bit: R16 70-76, R16G16 77-83, R16G16B16A16 91-97 (UNORM, SNORM, USCALED, SSCALED, UINT,
+    // SINT, SFLOAT).
+    let sixteen_first: [u32; 3] = [70, 77, 91]
+    let sixteen_count: [u32; 3] = [1, 2, 4]
+    for i in 0..<3 {
+        let first = sixteen_first[i]
+        let count = sixteen_count[i]
+        if format >= first && format < first + 7 {
+            let k = format - first
+            let kind: u32 = if k == 0 { 0 } else if k == 1 { 1 } else if k == 4 { 2 } else if k == 5 { 3 } else if k == 6 { 4 } else { 9 }
+            return if kind == 9 { .none } else { .some(Channels(count: count, bits: 16, kind: kind)) }
+        }
+    }
+    // 32-bit: R32 98-100 to R32G32B32A32 107-109 (UINT, SINT, SFLOAT).
+    if format >= 98 && format <= 109 {
+        let k = (format - 98) % 3
+        return .some(Channels(count: (format - 98) / 3 + 1, bits: 32, kind: if k == 0 { 2 } else if k == 1 { 3 } else { 4 }))
+    }
+    return .none
+}
+
+// A float as a half's bits (round to nearest even; overflow to infinity).
+func half_bits(_ value: f32) -> u32 {
+    let bits = core.bit_pattern32(value)
+    let sign = (bits >> 16) & 0x8000
+    let exponent = Int((bits >> 23) & 0xff) - 127 + 15
+    let mantissa = bits & 0x7f_ffff
+    if (bits >> 23) & 0xff == 0xff { return sign | 0x7c00 | (if mantissa != 0 { u32(0x200) } else { 0 }) }
+    if exponent >= 31 { return sign | 0x7c00 }
+    if exponent <= 0 {
+        if exponent < -10 { return sign }
+        let full = mantissa | 0x80_0000
+        let shift = u32(14 - exponent)
+        let rounded = (full + (u32(1) << (shift - 1)) - 1 + ((full >> shift) & 1)) >> shift
+        return sign | rounded
+    }
+    let rounded = (mantissa + 0xfff + ((mantissa >> 13) & 1)) >> 13
+    return sign | ((u32(exponent) << 10) + rounded)
+}
+
+// A half's bits as a float.
+func half_value(_ half: u32) -> f32 {
+    let sign: u32 = (half & 0x8000) << 16
+    let exponent = (half >> 10) & 0x1f
+    let mantissa = half & 0x3ff
+    if exponent == 0x1f { return core.f32_from_bits(sign | 0x7f80_0000 | (mantissa << 13)) }
+    if exponent == 0 {
+        let magnitude = f32(mantissa) / 16777216.0   // 2^-24
+        return if sign != 0 { -magnitude } else { magnitude }
+    }
+    return core.f32_from_bits(sign | ((exponent + 112) << 23) | (mantissa << 13))
+}
+
+// R11G11B10_FLOAT's view (VK_FORMAT_B10G11R11_UFLOAT_PACK32): unsigned floats of a 5-bit exponent
+// and 6 (red, green) or 5 (blue) bits of mantissa, which clear packed.
+let packed_float_format: u32 = 122
+
+// A float as an unsigned float of `mantissa` bits: negative values give 0, NaN a NaN, values past
+// the largest infinity.
+func small_float_bits(_ value: f32, _ mantissa: u32) -> u32 {
+    let infinity = u32(0x1f) << mantissa
+    if value != value { return infinity | 1 }
+    if !(value > 0) { return 0 }
+    let half = half_bits(value)
+    if half >= 0x7c00 { return infinity }
+    let drop = 10 - mantissa
+    let rounded = (half + (u32(1) << (drop - 1)) - 1 + ((half >> drop) & 1)) >> drop
+    return core.min(rounded, infinity)
+}
+
+// An unsigned float's bits as a float.
+func small_float_value(_ bits: u32, _ mantissa: u32) -> f32 { return half_value(bits << (10 - mantissa)) }
+
+// An R11G11B10_FLOAT element of a clear: the floats packed, or with integer values each channel's
+// low bits.
+func packed_float_word(_ values: [u32; 4], _ float: Bool) -> u32 {
+    if float {
+        return small_float_bits(core.f32_from_bits(values[0]), 6) | (small_float_bits(core.f32_from_bits(values[1]), 6) << 11) |
+            (small_float_bits(core.f32_from_bits(values[2]), 5) << 22)
+    }
+    return (values[0] & 0x7ff) | ((values[1] & 0x7ff) << 11) | ((values[2] & 0x3ff) << 22)
+}
+
+// R10G10B10A2's channels (UNORM 64, UINT 68), which clear packed; .none for other formats.
+func tens_of(_ format: u32, _ channel: Int) -> Channels? {
+    if format != 64 && format != 68 { return .none }
+    return .some(Channels(count: 1, bits: if channel == 3 { 2 } else { 10 }, kind: if format == 64 { 0 } else { 2 }))
+}
+
+// Two's complement reinterpretations.
+func unsigned_bits(_ value: i32) -> u32 { return u32(truncating: i64(value)) }
+func signed_bits(_ value: u32) -> i32 { return i32(truncating: i64(value)) }
+
+// One channel of a clear as the channel's bits.
+func channel_bits(_ c: Channels, _ word: u32, _ float: Bool) -> u32 {
+    let mask: u32 = if c.bits == 32 { u32.max_value } else { (u32(1) << c.bits) - 1 }
+    if !float { return word & mask }
+    let value = core.f32_from_bits(word)
+    switch c.kind {
+        case 0:
+            let clamped = if !(value > 0) { f32(0) } else if value > 1 { f32(1) } else { value }
+            return u32(clamped * f32(mask) + 0.5)
+        case 1:
+            let top = f32(mask >> 1)
+            let clamped = if !(value > -1) { f32(-1) } else if value > 1 { f32(1) } else { value }
+            let scaled = clamped * top
+            let rounded = i32(if scaled < 0 { scaled - 0.5 } else { scaled + 0.5 })
+            return unsigned_bits(rounded) & mask
+        case 2:
+            let n = if !(value > 0) { u32(0) } else if value >= 4294967295.0 { u32.max_value } else { u32(value) }
+            return if c.bits == 32 { n } else { core.min(n, mask) }
+        case 3:
+            let n = if !(value > -2147483648.0) { i32.min_value } else if value >= 2147483647.0 { i32.max_value } else { i32(value) }
+            return unsigned_bits(n) & mask
+        default:
+            return if c.bits == 16 { half_bits(value) } else { word }
+    }
+}
+
+// The clear_image words of a clear (floats for non-integer formats, integers for integer ones).
+func image_words(_ c: Channels, _ values: [u32; 4], _ float: Bool) -> [u32; 4] {
+    var words: [u32; 4] = [0; 4]
+    for k in 0..<4 {
+        let bits = channel_bits(c, values[k], float)
+        switch c.kind {
+            case 2: words[k] = bits
+            case 3:
+                // Sign-extended from the channel's bits.
+                let shift = 32 - c.bits
+                words[k] = unsigned_bits(signed_bits(bits << shift) >> i32(shift))
+            case 0: words[k] = core.bit_pattern32(f32(bits) / f32(if c.bits == 32 { u32.max_value } else { (u32(1) << c.bits) - 1 }))
+            case 1:
+                let shift = 32 - c.bits
+                let signed = signed_bits(bits << shift) >> i32(shift)
+                let top = f32((u32(1) << (c.bits - 1)) - 1)
+                let value = f32(signed) / top
+                words[k] = core.bit_pattern32(if value < -1 { f32(-1) } else { value })
+            default: words[k] = if c.bits == 16 { core.bit_pattern32(half_value(bits)) } else { bits }
+        }
+    }
+    return words
+}
+
+// A typed buffer element's bytes of a clear, packed as the format packs them (up to 16).
+func element_bytes(_ c: Channels, _ values: [u32; 4], _ float: Bool, _ out: inout [u8; 16]) -> u32 {
+    let size = c.bits / 8
+    for k in 0..<Int(c.count) {
+        let bits = channel_bits(c, values[k], float)
+        for b in 0..<Int(size) { out[k * Int(size) + b] = u8(truncating: bits >> u32(8 * b)) }
+    }
+    return c.count * size
+}
+
+extension RecordedList {
+    // ClearUnorderedAccessViewUint (`float` false) and ClearUnorderedAccessViewFloat (`values` the
+    // floats' bits) of the UAV at CPU handle `cpu` of `resource`.
+    public unsafe mutating func clear_uav(_ device: *target.Device, _ registry: *ResourceRegistry, _ cpu: u64, _ resource: *AllocationHandle,
+        _ values: [u32; 4], _ float: Bool, _ count: u32, _ rects: *dx.D3D12_RECT) -> i32 {
+        if resource == nil || (count != 0 && rects == nil) { return invalid_argument }
+        var recorded: sync.Shared<Allocation>? = .none
+        var desc = raw.assume_init(raw.zeroed<dx.D3D12_UNORDERED_ACCESS_VIEW_DESC>())
+        let described = registry.pointee.uav_record(cpu, &recorded, &desc)
+        let owner = resource.pointee.allocation
+        // The record's description serves the resource it names.
+        let use_desc = described && (if case .some(let r) = recorded { r.pointee.id == owner.pointee.id } else { false })
+        self.draw.end_pass(self.stream)
+        if owner.pointee.desc.Flags & dx.D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS == 0 { return invalid_argument }
+        let status = self.work.use_resource(owner, dx.D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+        if status != 0 { return status }
+        return if owner.pointee.buffer() { self.clear_buffer_uav(owner.pointee, use_desc, desc, values, float, count, rects) }
+            else { self.clear_texture_uav(device, owner.pointee, use_desc, desc, values, float, count, rects) }
+    }
+
+    unsafe mutating func clear_buffer_uav(_ a: borrowing Allocation, _ described: Bool, _ desc: dx.D3D12_UNORDERED_ACCESS_VIEW_DESC,
+        _ values: [u32; 4], _ float: Bool, _ count: u32, _ rects: *dx.D3D12_RECT) -> i32 {
+        let width = u64(a.desc.Width)
+        // The view's first byte, elements and element size; its word, repeated.
+        var first: u64 = 0
+        var elements: u64 = width / 4
+        var size: u64 = 4
+        var word = values[0]
+        if described {
+            if desc.ViewDimension != dx.D3D12_UAV_DIMENSION_BUFFER { return invalid_argument }
+            let b = desc.anonymous_2.Buffer
+            elements = u64(b.NumElements)
+            if b.Flags & dx.D3D12_BUFFER_UAV_FLAG_RAW != 0 || b.StructureByteStride != 0 {
+                size = if b.StructureByteStride != 0 { u64(b.StructureByteStride) } else { 4 }
+            } else {
+                // A typed view: its element's bytes, the word they repeat in.
+                guard let entry = d3d.dxgi_format(desc.Format) else { return not_implemented }
+                if entry.view == packed_float_format {
+                    word = packed_float_word(values, float)
+                } else if case .some(_) = tens_of(entry.view, 0) {
+                    word = 0
+                    for k in 0..<4 { if let c = tens_of(entry.view, k) { word |= channel_bits(c, values[k], float) << u32(10 * k) } }
+                } else {
+                    guard let c = channels_of(entry.view) else { return not_implemented }
+                    var bytes: [u8; 16] = [0; 16]
+                    let n = element_bytes(c, values, float, &bytes)
+                    size = u64(n)
+                    if n == 1 || n == 2 {
+                        for k in 0..<4 { bytes[k] = bytes[k % Int(n)] }
+                    } else if n > 4 {
+                        // Fill packets repeat a word: wider elements clear so when their words agree.
+                        for k in 4..<Int(n) { if bytes[k] != bytes[k % 4] { return not_implemented } }
+                    }
+                    word = u32(bytes[0]) | (u32(bytes[1]) << 8) | (u32(bytes[2]) << 16) | (u32(bytes[3]) << 24)
+                }
+            }
+            first = u64(b.FirstElement) * size
+        }
+        let storage = a.storage.pointee.packet()
+        let pieces = if count == 0 { 1 } else { Int(count) }
+        for i in 0..<pieces {
+            // A rectangle's elements are its left to right.
+            var start = first
+            var bytes = elements * size
+            if count != 0 {
+                let r = raw.offset_const(rects, by: i).pointee
+                let left = u64(core.max(r.left, 0))
+                let right = core.min(u64(core.max(r.right, 0)), elements)
+                if right <= left { continue }
+                start = first + left * size
+                bytes = (right - left) * size
+            }
+            if start > width { continue }
+            let end = core.min(start + bytes, width)
+            if start % 4 != 0 || (end - start) % 4 != 0 { return not_implemented }
+            if end == start { continue }
+            self.stream.pointee.push(recording.Packet(op: recording.Opcode.fill_buffer.raw_value(), repeats: 1, first: storage, second: nil,
+                offset: start, length: end - start, values: [word, 0, 0, 0, 0, 0, 0, 0]))
+        }
+        return 0
+    }
+
+    unsafe mutating func clear_texture_uav(_ device: *target.Device, _ a: borrowing Allocation, _ described: Bool,
+        _ desc: dx.D3D12_UNORDERED_ACCESS_VIEW_DESC, _ values: [u32; 4], _ float: Bool, _ count: u32, _ rects: *dx.D3D12_RECT) -> i32 {
+        let shape = a.shape
+        var level: u32 = 0
+        var first: u32 = 0
+        var layers: u32 = if shape.dims == 3 { core.max(shape.depth, 1) } else { shape.layers }
+        var format = a.desc.Format
+        if described {
+            if desc.Format != dx.DXGI_FORMAT_UNKNOWN { format = desc.Format }
+            let u = desc.anonymous_2
+            let dim = desc.ViewDimension
+            if dim == dx.D3D12_UAV_DIMENSION_TEXTURE1D { level = u.Texture1D.MipSlice; layers = 1 }
+            else if dim == dx.D3D12_UAV_DIMENSION_TEXTURE1DARRAY {
+                level = u.Texture1DArray.MipSlice; first = u.Texture1DArray.FirstArraySlice; layers = u.Texture1DArray.ArraySize
+            } else if dim == dx.D3D12_UAV_DIMENSION_TEXTURE2D { level = u.Texture2D.MipSlice; layers = 1 }
+            else if dim == dx.D3D12_UAV_DIMENSION_TEXTURE2DARRAY {
+                level = u.Texture2DArray.MipSlice; first = u.Texture2DArray.FirstArraySlice; layers = u.Texture2DArray.ArraySize
+            } else if dim == dx.D3D12_UAV_DIMENSION_TEXTURE3D {
+                level = u.Texture3D.MipSlice; first = u.Texture3D.FirstWSlice; layers = u.Texture3D.WSize
+            } else { return invalid_argument }
+        }
+        if level >= shape.mips { return invalid_argument }
+        // Layers (a volume's depth slices at the level) from `first`, u32's largest for the rest.
+        let total = if shape.dims == 3 { core.max(shape.depth >> level, 1) } else { shape.layers }
+        if first >= total { return invalid_argument }
+        if layers == u32.max_value || layers > total - first { layers = total - first }
+        guard let entry = d3d.dxgi_format(format) else { return not_implemented }
+        var words: [u32; 4] = [0, 0, 0, core.bit_pattern32(f32(1))]
+        if entry.view == packed_float_format {
+            // The packed element's channels as the floats the target clears with.
+            let packed = packed_float_word(values, float)
+            words[0] = core.bit_pattern32(small_float_value(packed & 0x7ff, 6))
+            words[1] = core.bit_pattern32(small_float_value((packed >> 11) & 0x7ff, 6))
+            words[2] = core.bit_pattern32(small_float_value(packed >> 22, 5))
+        } else if case .some(_) = tens_of(entry.view, 0) {
+            for k in 0..<4 { if let c = tens_of(entry.view, k) { words[k] = image_words(c, [values[k], 0, 0, 0], float)[0] } }
+        } else {
+            guard let c = channels_of(entry.view) else { return not_implemented }
+            words = image_words(c, values, float)
+        }
+        if count == 0 {
+            for layer in first..<(first + layers) {
+                self.stream.pointee.push(recording.Packet(op: recording.Opcode.clear_image.raw_value(), repeats: 1,
+                    first: a.storage.pointee.packet(), second: nil, offset: 0, length: 0,
+                    values: [words[0], words[1], words[2], words[3], level, layer, 0, 0]))
+            }
+            return 0
+        }
+        // Rectangles: a pass on the view's targets object, in its format, that loads it (a volume's
+        // depth slices its layers).
+        let targets = a.view(device, target_key(level, first, layers, if entry.view == a.native { 0 } else { entry.view }))
+        if targets == nil { return not_implemented }
+        self.draw.begin_pass(self.stream, targets.pointee.pass(), nil, 1)
+        self.clear_area(a.extent(level), layers, count, rects, 1, words, 0, 0)
+        return 0
+    }
+}
+
+// A render target clear's words for a view of `format` (neutral): the floats' bits, or for an
+// integer format each value as Direct3D converts it, truncated toward zero and clamped to the
+// channel's range (a NaN 0), which the clear takes as integers.
+unsafe func target_clear_words(_ format: u32, _ clear: *f32) -> [u32; 4] {
+    var words: [u32; 4] = [0; 4]
+    let channels = channels_of(format)
+    for i in 0..<4 {
+        var kind: u32 = 0
+        var bits: u32 = 32
+        if let c = channels { kind = c.kind; bits = c.bits } else if let c = tens_of(format, i) { kind = c.kind; bits = c.bits }
+        let value = f64(raw.offset_const(clear, by: i).pointee)
+        if kind != 2 && kind != 3 { words[i] = core.bit_pattern32(raw.offset_const(clear, by: i).pointee); continue }
+        if !(value == value) { continue }
+        if kind == 2 {
+            let most = if bits >= 32 { f64(u32.max_value) } else { f64((u64(1) << u64(bits)) - 1) }
+            words[i] = u32(u64(core.min(core.max(value, 0.0), most)))
+        } else {
+            let most = f64((i64(1) << i64(bits - 1)) - 1)
+            words[i] = u32(truncating: i64(core.min(core.max(value, -most - 1.0), most)))
+        }
+    }
+    return words
+}

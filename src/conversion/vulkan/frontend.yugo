@@ -1,0 +1,2128 @@
+import conversion.neutral
+import core
+import raw
+import recording
+import sync
+import vk
+
+// Host Vulkan objects for a frontend that manages its own memory, descriptor pools
+// and pipeline layouts, described with conversion.neutral.
+
+// Every use a frontend buffer may have; the frontend checks its own buffers' usage.
+let all_buffer_usage: u32 = vk.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+    vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT | vk.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | vk.VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+    vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+    vk.VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | vk.VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT
+
+// The same for `target`'s buffers, which stream output writes where the device captures it.
+unsafe func buffer_usage(_ target: *mut Device) -> u32 {
+    return all_buffer_usage | (if case .some(_) = target.pointee.conditions { vk.VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT } else { 0 }) |
+        (if case .some(_) = target.pointee.streams {
+        vk.VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT | vk.VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT } else { 0 }) |
+        (if has_addresses(target) { vk.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT } else { 0 }) |
+        (if traces_rays(target) { vk.VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | vk.VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR |
+            vk.VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR } else { 0 })
+}
+
+// `attachment` makes a color image a color attachment and a depth image a depth one.
+func image_usage(_ format: u32, _ attachment: Bool, _ sampled: Bool) -> u32 {
+    var usage = vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT | vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT
+    if attachment {
+        usage |= if neutral.depth_slot(format) != .none { vk.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT }
+            else { vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT }
+    }
+    if sampled { usage |= vk.VK_IMAGE_USAGE_SAMPLED_BIT }
+    return usage
+}
+
+// The aspects of a format's images: color, depth, depth and stencil, or stencil alone (S8).
+func format_aspect(_ format: u32) -> u32 {
+    if neutral.has_stencil(format) && !neutral.has_depth(format) { return vk.VK_IMAGE_ASPECT_STENCIL_BIT }
+    if neutral.has_stencil(format) { return vk.VK_IMAGE_ASPECT_DEPTH_BIT | vk.VK_IMAGE_ASPECT_STENCIL_BIT }
+    return if neutral.depth_slot(format) != .none { vk.VK_IMAGE_ASPECT_DEPTH_BIT } else { vk.VK_IMAGE_ASPECT_COLOR_BIT }
+}
+
+unsafe func image_info(_ width: u32, _ height: u32, _ format: u32, _ color: Bool, _ sampled: Bool,
+    _ shape: neutral.ImageShape) -> vk.VkImageCreateInfo {
+    var info = zero<vk.VkImageCreateInfo>()
+    info.sType = vk.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO
+    info.imageType = if shape.dims == 1 { vk.VK_IMAGE_TYPE_1D } else if shape.dims == 3 { vk.VK_IMAGE_TYPE_3D } else { vk.VK_IMAGE_TYPE_2D }
+    info.format = format
+    info.extent = vk.VkExtent3D(width: width, height: height, depth: if shape.dims == 3 { shape.depth } else { 1 })
+    info.samples = shape.samples
+    info.arrayLayers = shape.layers
+    info.mipLevels = shape.mips
+    if shape.cube != 0 { info.flags = vk.VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT }
+    // Views in other formats of its class (neutral.view_compatible).
+    if shape.formats != 0 { info.flags |= vk.VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT }
+    // A 3D color image a pass renders into: its slices are attachments through 2D views (attachment_view; GL's 3D
+    // attachments).
+    if shape.dims == 3 && color && neutral.depth_slot(format) == .none { info.flags |= vk.VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT }
+    info.tiling = vk.VK_IMAGE_TILING_OPTIMAL
+    info.usage = image_usage(format, color, sampled) | (if shape.storage != 0 { vk.VK_IMAGE_USAGE_STORAGE_BIT } else { 0 })
+    return info
+}
+
+// Allocation queries and creation must agree on mutable formats. D3D12 heaps with
+// 64-bit atomics need a second storage view of a typed RG32_UINT image. Typeless images are
+// already mutable through shape.formats.
+unsafe func device_image_info(_ target: *mut Device, _ width: u32, _ height: u32, _ format: u32, _ color: Bool, _ sampled: Bool,
+    _ shape: neutral.ImageShape) -> vk.VkImageCreateInfo {
+    var info = image_info(width, height, format, color && target.pointee.unrendered & neutral.packed_bit(format) == 0, sampled, shape)
+    if shape.storage != 0 && format == vk.VK_FORMAT_R32G32_UINT && has_image_atomics(target) {
+        info.flags |= vk.VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT
+    }
+    return info
+}
+
+// A linear image: copied to and from, in host-visible memory.
+// A linear image's description; a `storage` one is also read and written by shaders.
+unsafe func linear_info(_ width: u32, _ height: u32, _ format: u32, _ storage: Bool) -> vk.VkImageCreateInfo {
+    var info = image_info(width, height, format, false, false, neutral.single_image())
+    if storage { info.usage |= vk.VK_IMAGE_USAGE_STORAGE_BIT }
+    info.tiling = vk.VK_IMAGE_TILING_LINEAR
+    info.initialLayout = vk.VK_IMAGE_LAYOUT_PREINITIALIZED
+    return info
+}
+
+// Whether buffers have GPU addresses (Device.addresses).
+public unsafe func has_addresses(_ target: *mut Device) -> Bool { return if case .some(_) = target.pointee.addresses { true } else { false } }
+
+// What an allocation buffers are bound in chains, so that they have addresses.
+func address_flags() -> vk.VkMemoryAllocateFlagsInfo {
+    return vk.VkMemoryAllocateFlagsInfo(sType: vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, pNext: nil,
+        flags: vk.VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, deviceMask: 0)
+}
+
+// A buffer's GPU address; 0 where the device has none.
+public unsafe func buffer_address(_ target: *mut Device, _ buffer: *Buffer) -> u64 {
+    guard case .some(let calls) = target.pointee.addresses else { return 0 }
+    let info = vk.VkBufferDeviceAddressInfo(sType: vk.VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, pNext: nil, buffer: buffer.pointee.handle)
+    return u64(calls.vkGetBufferDeviceAddressKHR(target.pointee.handle, &info))
+}
+
+unsafe func buffer_info(_ usage: u32, _ size: u64) -> vk.VkBufferCreateInfo {
+    var info = zero<vk.VkBufferCreateInfo>()
+    info.sType = vk.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO
+    info.size = UInt(size)
+    info.usage = usage
+    return info
+}
+
+// Chooses the host memory types for the frontend's buffer and image memory from a
+// probe buffer and image, and the alignment buffers need.
+unsafe func choose_memory(_ target: inout Device) -> Bool {
+    let device = target.handle
+    var buffer: vk.VkBuffer = nil
+    let info = buffer_info(buffer_usage(&target), 256)
+    if target.fns.vkCreateBuffer(device, &info, nil, &buffer) != vk.VK_SUCCESS { return false }
+    var req = zero<vk.VkMemoryRequirements>()
+    target.fns.vkGetBufferMemoryRequirements(device, buffer, &req)
+    target.fns.vkDestroyBuffer(device, buffer, nil)
+    let visible = vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+    guard let buffers = select_mapped(target.memory, req.memoryTypeBits) else { return false }
+    target.buffer_type = buffers
+    // A discrete GPU's video memory the host maps.
+    if target.memory.memoryTypes[Int(buffers)].propertyFlags & vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT == 0 {
+        if let video = select_memory(target.memory, req.memoryTypeBits, visible | vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, fallback: false) {
+            target.video_type = video
+            target.video_limit = u64(target.memory.memoryHeaps[Int(target.memory.memoryTypes[Int(video)].heapIndex)].size) / 4 * 3
+            // Tests of what does not fit it take less (MiB, at least 1).
+            let asked = recording.get_environment(raw.c_string("TEZHIP_VIDEO_MAPPED_MIB"))
+            if asked != nil {
+                var mib: u64 = 0
+                var at = 0
+                while at < 6 {
+                    let digit = raw.offset_const(asked, by: at).pointee
+                    if digit < 48 || digit > 57 { break }
+                    mib = mib * 10 + u64(digit - 48)
+                    at += 1
+                }
+                target.video_limit = core.min(target.video_limit, core.max(mib, 1) << 20)
+            }
+        }
+    }
+    target.buffer_alignment = u64(req.alignment)
+    let buffer_types = req.memoryTypeBits
+    var image: vk.VkImage = nil
+    // Image requirements refuse a format whose images need another memory type.
+    let probe = image_info(4, 4, neutral.format_rgba8, true, true, neutral.single_image())
+    if target.fns.vkCreateImage(device, &probe, nil, &image) != vk.VK_SUCCESS { return false }
+    target.fns.vkGetImageMemoryRequirements(device, image, &req)
+    target.fns.vkDestroyImage(device, image, nil)
+    guard let images = select_memory(target.memory, req.memoryTypeBits, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        fallback: true) else { return false }
+    target.image_type = images
+    target.local_buffers = target.video_limit != 0 && buffer_types & (u32(1) << images) != 0
+    return true
+}
+
+// Whether the host's robustBufferAccess holds: offered by a host that is not a
+// portability-subset implementation (MoltenVK 1.4.1 offers it, but fetches past a vertex
+// binding read the allocation's other bytes and storage buffers read past their ranges, as
+// tests/vulkan/robust.c found).
+// The bytes of the memory a discrete GPU has of its own, those of it the host maps, whose heap may be the same (`shared`), and the system's;
+// zeros where the GPU's memory is the system's.
+public struct VideoMemory { public var local: u64; public var mapped: u64; public var system: u64; public var shared: Bool }
+public unsafe func video_memory(_ target: *mut Device) -> VideoMemory {
+    if !target.pointee.local_buffers { return VideoMemory(local: 0, mapped: 0, system: 0, shared: false) }
+    let memory = &target.pointee.memory
+    let local = memory.pointee.memoryTypes[Int(target.pointee.image_type)].heapIndex
+    let mapped = memory.pointee.memoryTypes[Int(target.pointee.video_type)].heapIndex
+    let system = memory.pointee.memoryTypes[Int(target.pointee.buffer_type)].heapIndex
+    return VideoMemory(local: u64(memory.pointee.memoryHeaps[Int(local)].size), mapped: u64(memory.pointee.memoryHeaps[Int(mapped)].size),
+        system: u64(memory.pointee.memoryHeaps[Int(system)].size), shared: local == mapped)
+}
+// Whether the host's shaders take 64-bit integers (shaderInt64), which Rumi's SPIR-V passes on.
+public unsafe func offers_int64(_ target: *mut Device) -> Bool {
+    var offered = zero<vk.VkPhysicalDeviceFeatures>()
+    target.pointee.host.vkGetPhysicalDeviceFeatures(target.pointee.adapter, &offered)
+    return offered.shaderInt64 != 0
+}
+
+// Whether the host's images in RG32 UINT, SINT and SFLOAT and RGBA8 SNORM are storage images
+// and its A8B8G8R8 SNORM texel buffers storage texel buffers, as Vulkan requires (MoltenVK
+// 1.4.1 reports them), so Tezhip reports them too (neutral.storage_format's `wide`).
+public unsafe func offers_wide_storage(_ target: *mut Device) -> Bool {
+    let images: [vk.VkFormat; 4] = [vk.VK_FORMAT_R32G32_UINT, vk.VK_FORMAT_R32G32_SINT, vk.VK_FORMAT_R32G32_SFLOAT, vk.VK_FORMAT_R8G8B8A8_SNORM]
+    for format in images {
+        var properties = zero<vk.VkFormatProperties>()
+        target.pointee.host.vkGetPhysicalDeviceFormatProperties(target.pointee.adapter, format, &properties)
+        if properties.optimalTilingFeatures & vk.VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT == 0 { return false }
+    }
+    var texels = zero<vk.VkFormatProperties>()
+    target.pointee.host.vkGetPhysicalDeviceFormatProperties(target.pointee.adapter, vk.VK_FORMAT_A8B8G8R8_SNORM_PACK32, &texels)
+    return texels.bufferFeatures & vk.VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT != 0
+}
+
+// Whether the host device has shaderStorageImageExtendedFormats (open_device enables what it offers).
+public unsafe func offers_extended_storage(_ target: *mut Device) -> Bool {
+    var offered = zero<vk.VkPhysicalDeviceFeatures>()
+    target.pointee.host.vkGetPhysicalDeviceFeatures(target.pointee.adapter, &offered)
+    return offered.shaderStorageImageExtendedFormats != 0
+}
+
+// Of neutral.extra_vertex_formats, those the host device reads as vertex buffers (VERTEX_BUFFER_BIT), a bit an index.
+public unsafe func offered_vertex_formats(_ target: *mut Device) -> u64 {
+    var offered: u64 = 0
+    for k in 0..<40 {
+        let format = neutral.extra_vertex_formats[k]
+        if format == 0 { continue }
+        var properties = zero<vk.VkFormatProperties>()
+        target.pointee.host.vkGetPhysicalDeviceFormatProperties(target.pointee.adapter, format, &properties)
+        if properties.bufferFeatures & vk.VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT != 0 { offered |= u64(1) << u64(k) }
+    }
+    return offered
+}
+
+// The stride alignment the host's vertex bindings take (Device.vertex_stride_alignment).
+public unsafe func vertex_stride_alignment(_ target: *mut Device) -> u32 { return target.pointee.vertex_stride_alignment }
+
+// The images a target takes (target.Offers.images): the side of its 1D, 2D and cube images and of
+// its framebuffers and viewports, the side of its 3D images, the layers of an image and of a
+// framebuffer, and whether its BC images may be 3D (sampled and copied, as their 2D ones are).
+public struct ImageLimits { public let side: u32; public let volume: u32; public let layers: u32; public let framebuffer_layers: u32; public let block_volumes: Bool }
+
+// The host device's, which Vulkan guarantees only to 4,096 a side, 256 a 3D side and 256 layers.
+public unsafe func image_limits(_ target: *mut Device) -> ImageLimits {
+    var properties = zero<vk.VkPhysicalDeviceProperties>()
+    target.pointee.host.vkGetPhysicalDeviceProperties(target.pointee.adapter, &properties)
+    let l = properties.limits
+    let side = core.min(core.min(core.min(l.maxImageDimension1D, l.maxImageDimension2D), core.min(l.maxImageDimensionCube, l.maxFramebufferWidth)),
+        core.min(core.min(l.maxFramebufferHeight, l.maxViewportDimensions[0]), l.maxViewportDimensions[1]))
+    // BC1_RGB_UNORM_BLOCK (131) to BC7_SRGB_BLOCK (146), every one sampled and copied in 3D.
+    let usage = vk.VK_IMAGE_USAGE_SAMPLED_BIT | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT | vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT
+    var block_volumes = true
+    for format in u32(131)...u32(146) {
+        var image = zero<vk.VkImageFormatProperties>()
+        if target.pointee.host.vkGetPhysicalDeviceImageFormatProperties(target.pointee.adapter, format, vk.VK_IMAGE_TYPE_3D,
+            vk.VK_IMAGE_TILING_OPTIMAL, usage, 0, &image) != vk.VK_SUCCESS || image.maxExtent.depth < 4 { block_volumes = false }
+    }
+    return ImageLimits(side: side, volume: l.maxImageDimension3D, layers: l.maxImageArrayLayers, framebuffer_layers: l.maxFramebufferLayers,
+        block_volumes: block_volumes)
+}
+
+// Whether the host device has cull distances (shaderCullDistance; open_device enables what it offers).
+public unsafe func offers_cull_distances(_ target: *mut Device) -> Bool {
+    var offered = zero<vk.VkPhysicalDeviceFeatures>()
+    target.pointee.host.vkGetPhysicalDeviceFeatures(target.pointee.adapter, &offered)
+    return offered.shaderCullDistance != 0
+}
+
+// Whether the host device blends with a second source (dualSrcBlend; open_device enables what it offers).
+public unsafe func offers_dual_source(_ target: *mut Device) -> Bool {
+    var offered = zero<vk.VkPhysicalDeviceFeatures>()
+    target.pointee.host.vkGetPhysicalDeviceFeatures(target.pointee.adapter, &offered)
+    return offered.dualSrcBlend != 0
+}
+
+// Whether the host's R32G32B32 UINT, SINT and SFLOAT buffers are uniform texel buffers, all three.
+public unsafe func offers_rgb32_texels(_ target: *mut Device) -> Bool {
+    return adapter_rgb32_texels(target.pointee.host, target.pointee.adapter)
+}
+
+unsafe func adapter_rgb32_texels(_ host: borrowing vk.TezhipHostInstance, _ adapter: vk.VkPhysicalDevice) -> Bool {
+    let formats: [vk.VkFormat; 3] = [vk.VK_FORMAT_R32G32B32_UINT, vk.VK_FORMAT_R32G32B32_SINT, vk.VK_FORMAT_R32G32B32_SFLOAT]
+    for format in formats {
+        var properties = zero<vk.VkFormatProperties>()
+        host.vkGetPhysicalDeviceFormatProperties(adapter, format, &properties)
+        if properties.bufferFeatures & vk.VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT == 0 { return false }
+    }
+    return true
+}
+
+public unsafe func offers_robustness(_ target: *mut Device) -> Bool {
+    var offered = zero<vk.VkPhysicalDeviceFeatures>()
+    target.pointee.host.vkGetPhysicalDeviceFeatures(target.pointee.adapter, &offered)
+    guard let ext = extensions(target.pointee.global, target.pointee.host, target.pointee.adapter) else { return false }
+    return offered.robustBufferAccess != 0 && !ext.has("VK_KHR_portability_subset")
+}
+
+// Whether the host's views may take formats of other components or bit widths of their
+// class: on any host but a portability-subset one, and there when its subset's
+// imageViewFormatReinterpretation holds (MoltenVK 1.4.1 reports it on).
+// Whether the host device resolves depth and stencil (VK_KHR_depth_stencil_resolve, enabled
+// with render passes from the extensible structures).
+public unsafe func offers_depth_resolve(_ target: *mut Device) -> Bool {
+    return if case .some(_) = target.pointee.renderpass2 { true } else { false }
+}
+
+// Whether the host device takes inline uniform blocks.
+public unsafe func offers_inline_blocks(_ target: *mut Device) -> Bool { return target.pointee.inline_blocks }
+
+// Whether images may be ETC2 and EAC: where they are decoded (decode.yugo), or the host samples them (textureCompressionETC2, which open_device enables
+// where the host offers it).
+public unsafe func offers_etc2(_ target: *mut Device) -> Bool {
+    var offered = zero<vk.VkPhysicalDeviceFeatures>()
+    target.pointee.host.vkGetPhysicalDeviceFeatures(target.pointee.adapter, &offered)
+    return offered.textureCompressionETC2 != 0 || target.pointee.decodes_etc2
+}
+
+// Whether images may be ASTC, decoded or sampled by the host (textureCompressionASTC_LDR, enabled as textureCompressionETC2 is).
+public unsafe func offers_astc(_ target: *mut Device) -> Bool {
+    var offered = zero<vk.VkPhysicalDeviceFeatures>()
+    target.pointee.host.vkGetPhysicalDeviceFeatures(target.pointee.adapter, &offered)
+    return offered.textureCompressionASTC_LDR != 0 || target.pointee.decodes_astc
+}
+
+// Whether the host device takes pipelines of clip z [-w, w] (VK_EXT_depth_clip_control, which open_device enables where
+// the host offers it).
+public unsafe func offers_depth_clip_control(_ target: *mut Device) -> Bool { return target.pointee.depth_clip_control }
+
+// Whether the host device takes conditional rendering (VK_EXT_conditional_rendering, which open_device enables where the
+// host offers it; conditions.yugo).
+public unsafe func offers_conditional_rendering(_ target: *mut Device) -> Bool {
+    return if case .some(_) = target.pointee.conditions { true } else { false }
+}
+
+// Whether the host device takes shaders with scalar and standard uniform buffer block layouts.
+public unsafe func offers_block_layouts(_ target: *mut Device) -> Bool { return target.pointee.block_layouts }
+// Whether the host device takes Tezhip's small types: 8- and 16-bit integers and 16-bit floats in
+// shaders and blocks (Device.small_types).
+public unsafe func offers_small_types(_ target: *mut Device) -> Bool { return target.pointee.small_types }
+
+// Whether the host device offers tessellation stages (open_device enables them where asked).
+public unsafe func draws_geometry(_ target: *mut Device) -> Bool { return target.pointee.geometry }
+public unsafe func draws_streams(_ target: *mut Device) -> Bool { return if case .some(_) = target.pointee.streams { true } else { false } }
+// Whether the host bounds raw and structured buffers as Direct3D does (Device.bounds).
+public unsafe func bounds_buffers(_ target: *mut Device) -> Bool { return target.pointee.bounds }
+public unsafe func reads_nulls(_ target: *mut Device) -> Bool { return target.pointee.nulls }
+// Whether the host fetches vertices of `format` (a VkFormat).
+public unsafe func fetches_format(_ target: *mut Device, _ format: u32) -> Bool {
+    var properties = zero<vk.VkFormatProperties>()
+    target.pointee.host.vkGetPhysicalDeviceFormatProperties(target.pointee.adapter, format, &properties)
+    return properties.bufferFeatures & vk.VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT != 0
+}
+public unsafe func draws_tessellation(_ target: *mut Device) -> Bool { return target.pointee.tessellation }
+public unsafe func offers_tessellation(_ target: *mut Device) -> Bool { return target.pointee.tessellation_offered }
+
+// Whether the device enabled viewport arrays, with their counts dynamic (neutral.viewports_repeat).
+public unsafe func repeats_viewports(_ target: *mut Device) -> Bool {
+    guard case .some(_) = target.pointee.extended_dynamic else { return false }
+    return target.pointee.viewports && target.pointee.viewports_offered > 1
+}
+
+// The viewports the host's pipelines and draws take: its own (at most 16) where it offers
+// multiViewport and extended dynamic state (whose with-count commands set a pipeline's counts
+// commands give), else 1.
+public unsafe func offers_viewports(_ target: *mut Device) -> u32 {
+    return if offers_extended_dynamic(target) { target.pointee.viewports_offered } else { 1 }
+}
+
+// Whether the host's S8_UINT images are stencil attachments, copied and sampled, as Tezhip's are
+// (target.Offers.stencil8).
+public unsafe func offers_stencil8(_ target: *mut Device) -> Bool {
+    var properties = zero<vk.VkFormatProperties>()
+    target.pointee.host.vkGetPhysicalDeviceFormatProperties(target.pointee.adapter, vk.VK_FORMAT_S8_UINT, &properties)
+    let needed = vk.VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | vk.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        vk.VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | vk.VK_FORMAT_FEATURE_TRANSFER_DST_BIT
+    return properties.optimalTilingFeatures & needed == needed
+}
+
+// The host device's isoline domains (bit 0) and point mode (bit 1) for tessellation.
+public unsafe func offers_tessellation_modes(_ target: *mut Device) -> u32 { return target.pointee.tessellation_modes }
+
+// The common wave profile covers compute and pixel shaders. Vertex support is optional.
+public unsafe func has_waves(_ target: *mut Device, vertex: Bool = false) -> Bool {
+    let stages = target.pointee.wave_stages
+    return if vertex { stages & vk.VK_SHADER_STAGE_VERTEX_BIT != 0 } else { stages != 0 }
+}
+public unsafe func has_wide_atomics(_ target: *mut Device) -> Bool { return target.pointee.wide_atomics }
+public unsafe func has_float64(_ target: *mut Device) -> Bool { return target.pointee.float64 }
+public unsafe func has_meshes(_ target: *mut Device) -> Bool { return if case .some(_) = target.pointee.meshes { true } else { false } }
+public unsafe func has_view_clamps(_ target: *mut Device) -> Bool { return target.pointee.view_clamps }
+
+// Whether the host device takes atomic loads, stores, exchanges and adds of 32-bit floats in buffers.
+public unsafe func offers_float_atomics(_ target: *mut Device) -> Bool { return target.pointee.float_atomics }
+
+// Whether the host device's fragment stages may read barycentric coordinates.
+public unsafe func offers_barycentrics(_ target: *mut Device) -> Bool { return target.pointee.barycentrics }
+
+// Whether the host device takes demoting fragment invocations to helpers.
+public unsafe func offers_demote(_ target: *mut Device) -> Bool { return target.pointee.demote }
+// Instance divisors: whether the host takes them, the largest it takes, and whether from a
+// nonzero first instance.
+public unsafe func offers_divisors(_ target: *mut Device) -> Bool { return target.pointee.divisors }
+public unsafe func divisor_limit(_ target: *mut Device) -> u32 { return target.pointee.max_divisor }
+public unsafe func divisor_first_instance(_ target: *mut Device) -> Bool { return target.pointee.divisor_first_instance }
+// Whether the host memory Tezhip maps (its buffers' memory type) is cached on the CPU.
+public unsafe func offers_host_cached(_ target: *mut Device) -> Bool {
+    let kind = target.pointee.buffer_type
+    return kind < target.pointee.memory.memoryTypeCount &&
+        target.pointee.memory.memoryTypes[Int(kind)].propertyFlags & vk.VK_MEMORY_PROPERTY_HOST_CACHED_BIT != 0
+}
+
+// Whether the host device takes workgroup variables initialized with OpConstantNull.
+public unsafe func offers_zero_workgroup(_ target: *mut Device) -> Bool { return target.pointee.zero_workgroup }
+
+// Whether the host device takes integer dot products.
+public unsafe func offers_dot_product(_ target: *mut Device) -> Bool { return target.pointee.dot_product }
+
+// Whether the host device takes shaders reading draw parameters (base vertex, base instance,
+// draw index).
+public unsafe func offers_draw_parameters(_ target: *mut Device) -> Bool { return target.pointee.draw_parameters }
+
+// Whether the host device was opened with descriptor indexing, which it offers (wants_indexing).
+public unsafe func offers_descriptor_indexing(_ target: *mut Device) -> Bool { return target.pointee.indexes }
+
+// Held while `pool`'s sets updated after binding are written, which any thread may do at once (Device.tables).
+public unsafe func pool_updates_after_bind(_ pool: *mut SetPool) -> Bool { return pool.pointee.after_bind }
+
+// Whether the host device takes extended dynamic state (VK_EXT_extended_dynamic_state).
+public unsafe func offers_extended_dynamic(_ target: *mut Device) -> Bool {
+    return if case .some(_) = target.pointee.extended_dynamic { true } else { false }
+}
+
+// Whether the host device takes extended dynamic state 2's enables.
+public unsafe func offers_extended_dynamic2(_ target: *mut Device) -> Bool {
+    return if case .some(_) = target.pointee.extended_dynamic2 { true } else { false }
+}
+
+public unsafe func offers_reinterpretation(_ target: *mut Device) -> Bool {
+    guard let ext = extensions(target.pointee.global, target.pointee.host, target.pointee.adapter) else { return false }
+    if !ext.has("VK_KHR_portability_subset") { return true }
+    if target.pointee.host.vkGetPhysicalDeviceFeatures2 == nil { return false }
+    var portability = zero<vk.VkPhysicalDevicePortabilitySubsetFeaturesKHR>()
+    portability.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR
+    var query = zero<vk.VkPhysicalDeviceFeatures2>()
+    query.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2
+    query.pNext = raw.erase(&portability)
+    target.pointee.host.vkGetPhysicalDeviceFeatures2(target.pointee.adapter, &query)
+    return portability.imageViewFormatReinterpretation != 0
+}
+
+// The adapter's name, NUL-terminated, and the size of its largest device-local heap.
+public unsafe func describe(_ target: *mut Device, _ name: *mut u8, _ capacity: Int, _ memory: *mut u64,
+    _ storage_range: *mut u64) -> Bool {
+    if capacity <= 0 { return false }
+    var properties = zero<vk.VkPhysicalDeviceProperties>()
+    target.pointee.host.vkGetPhysicalDeviceProperties(target.pointee.adapter, &properties)
+    var length = 0
+    while length < capacity - 1 && length < 255 && properties.deviceName[length] != 0 {
+        raw.offset(name, by: length).pointee = u8(truncating: properties.deviceName[length])
+        length += 1
+    }
+    raw.offset(name, by: length).pointee = 0
+    var largest: u64 = 0
+    let heaps = target.pointee.memory
+    for i in 0..<Int(heaps.memoryHeapCount) {
+        let heap = heaps.memoryHeaps[i]
+        if heap.flags & vk.VK_MEMORY_HEAP_DEVICE_LOCAL_BIT != 0 && u64(heap.size) > largest { largest = u64(heap.size) }
+    }
+    memory.pointee = largest
+    storage_range.pointee = u64(properties.limits.maxStorageBufferRange)
+    return true
+}
+
+// Whether the adapter is a discrete GPU, with memory of its own.
+public unsafe func is_discrete(_ target: *mut Device) -> Bool { return target.pointee.discrete }
+
+// Whether the host renders and samples images of eight samples.
+public unsafe func renders_eight(_ target: *mut Device) -> Bool { return target.pointee.eight }
+
+public unsafe func raster_traits(_ target: *mut Device) -> neutral.RasterTraits { return target.pointee.traits }
+
+public unsafe func unrendered(_ target: *mut Device) -> u32 { return target.pointee.unrendered }
+
+// Whether Tezhip offers VK_KHR_maintenance7 over this host: where the device enabled the host's, so 32-bit query results,
+// which the host writes, are the low 32 bits of the 64-bit ones.
+public unsafe func offers_maintenance7(_ target: *mut Device) -> Bool { return target.pointee.wraps_queries }
+
+// The host's maxMultiDrawCount where the device enabled its VK_EXT_multi_draw (find_later), else 0.
+public unsafe func multi_draw_most(_ target: *mut Device) -> u32 { return target.pointee.multi_draw_most }
+
+// The implementations Tezhip runs on over this host (neutral.LayeredApis; VK_KHR_maintenance7, so where the host offers it):
+// those the host reports under itself, the bottom-most first, up to max_layered_apis - 1 of them, then the host.
+public unsafe func layered_apis(_ target: *mut Device, _ out: *mut neutral.LayeredApis) {
+    out.pointee = neutral.LayeredApis()
+    if !target.pointee.wraps_queries || target.pointee.host.vkGetPhysicalDeviceProperties2 == nil { return }
+    let adapter = target.pointee.adapter
+    var list = zero<vk.VkPhysicalDeviceLayeredApiPropertiesListKHR>()
+    list.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LAYERED_API_PROPERTIES_LIST_KHR
+    var query = zero<vk.VkPhysicalDeviceProperties2>()
+    query.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
+    query.pNext = raw.erase(&list)
+    target.pointee.host.vkGetPhysicalDeviceProperties2(adapter, &query)
+    let below = core.min(Int(list.layeredApiCount), neutral.max_layered_apis - 1)
+    if below > 0 {
+        var layers = [zero<vk.VkPhysicalDeviceLayeredApiPropertiesKHR>(); 3]
+        var vulkans = [zero<vk.VkPhysicalDeviceLayeredApiVulkanPropertiesKHR>(); 3]
+        var drivers = [zero<vk.VkPhysicalDeviceDriverProperties>(); 3]
+        var ids = [zero<vk.VkPhysicalDeviceIDProperties>(); 3]
+        for k in 0..<below {
+            chain_identity(&vulkans[k].properties, &drivers[k], &ids[k], target.pointee.driver_named)
+            vulkans[k].sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LAYERED_API_VULKAN_PROPERTIES_KHR
+            layers[k].sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LAYERED_API_PROPERTIES_KHR
+            layers[k].pNext = raw.erase(&vulkans[k])
+        }
+        list.layeredApiCount = u32(below)
+        list.pLayeredApis = &layers[0]
+        target.pointee.host.vkGetPhysicalDeviceProperties2(adapter, &query)
+        for k in 0..<core.min(Int(list.layeredApiCount), below) {
+            var layer = neutral.LayeredApi()
+            layer.api = u32(layers[k].layeredAPI)
+            layer.vendor = layers[k].vendorID
+            layer.device = layers[k].deviceID
+            for i in 0..<255 { layer.name[i] = u8(truncating: layers[k].deviceName[i]) }
+            if layer.api == neutral.layered_vulkan {
+                describe_layer(&layer, vulkans[k].properties.properties, drivers[k], ids[k], target.pointee.driver_named)
+            }
+            out.pointee.layers[out.pointee.count] = layer
+            out.pointee.count += 1
+        }
+    }
+    // The host itself, a Vulkan implementation.
+    var host = zero<vk.VkPhysicalDeviceProperties2>()
+    var driver = zero<vk.VkPhysicalDeviceDriverProperties>()
+    var id = zero<vk.VkPhysicalDeviceIDProperties>()
+    chain_identity(&host, &driver, &id, target.pointee.driver_named)
+    target.pointee.host.vkGetPhysicalDeviceProperties2(adapter, &host)
+    var layer = neutral.LayeredApi()
+    layer.api = neutral.layered_vulkan
+    layer.vendor = host.properties.vendorID
+    layer.device = host.properties.deviceID
+    for i in 0..<255 { layer.name[i] = u8(truncating: host.properties.deviceName[i]) }
+    describe_layer(&layer, host.properties, driver, id, target.pointee.driver_named)
+    out.pointee.layers[out.pointee.count] = layer
+    out.pointee.count += 1
+}
+
+// `properties` asking a Vulkan implementation's ID properties (Vulkan 1.1, which the host's instance is where it offers
+// maintenance7) and, where the host names its driver, its driver properties.
+unsafe func chain_identity(_ properties: *mut vk.VkPhysicalDeviceProperties2, _ driver: *mut vk.VkPhysicalDeviceDriverProperties,
+    _ ids: *mut vk.VkPhysicalDeviceIDProperties, _ named: Bool) {
+    ids.pointee.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES
+    driver.pointee.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES
+    driver.pointee.pNext = nil
+    ids.pointee.pNext = if named { raw.erase(driver) } else { nil }
+    properties.pointee.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
+    properties.pointee.pNext = raw.erase(ids)
+}
+
+// A Vulkan layer's properties (neutral.LayeredApi's), from what chain_identity asked.
+unsafe func describe_layer(_ layer: *mut neutral.LayeredApi, _ properties: vk.VkPhysicalDeviceProperties,
+    _ driver: vk.VkPhysicalDeviceDriverProperties, _ ids: vk.VkPhysicalDeviceIDProperties, _ named: Bool) {
+    layer.pointee.api_version = properties.apiVersion
+    layer.pointee.driver_version = properties.driverVersion
+    layer.pointee.device_type = u32(properties.deviceType)
+    for i in 0..<16 { layer.pointee.cache_uuid[i] = properties.pipelineCacheUUID[i] }
+    layer.pointee.identified = true
+    for i in 0..<16 {
+        layer.pointee.device_uuid[i] = ids.deviceUUID[i]
+        layer.pointee.driver_uuid[i] = ids.driverUUID[i]
+    }
+    for i in 0..<8 { layer.pointee.luid[i] = ids.deviceLUID[i] }
+    layer.pointee.node_mask = ids.deviceNodeMask
+    layer.pointee.luid_valid = ids.deviceLUIDValid != 0
+    if !named { return }
+    layer.pointee.driven = true
+    layer.pointee.driver_id = u32(driver.driverID)
+    for i in 0..<255 {
+        layer.pointee.driver_name[i] = u8(truncating: driver.driverName[i])
+        layer.pointee.driver_info[i] = u8(truncating: driver.driverInfo[i])
+    }
+    layer.pointee.conformance = [driver.conformanceVersion.major, driver.conformanceVersion.minor, driver.conformanceVersion.subminor,
+        driver.conformanceVersion.patch]
+}
+
+// The adapter's PCI vendor and device, and its VkPhysicalDeviceType.
+public unsafe func identity(_ target: *mut Device) -> [u32; 3] {
+    var properties = zero<vk.VkPhysicalDeviceProperties>()
+    target.pointee.host.vkGetPhysicalDeviceProperties(target.pointee.adapter, &properties)
+    return [properties.vendorID, properties.deviceID, u32(properties.deviceType)]
+}
+
+// Memory a frontend allocates: host-visible for buffers, mapped while it lives, or
+// device-local for images.
+public struct Memory {
+    let device: vk.VkDevice
+    let fns: *vk.TezhipHostDevice
+    var handle: vk.VkDeviceMemory
+    public var mapping: *mut Void
+    let size: u64
+    // A small one is a slot of its device's memory (blocks.yugo), `base` bytes into `handle`.
+    var base: u64 = 0
+    var slot: Slot
+    var owner: *mut Device
+    // Its bytes in video memory the host maps (take_video), which `owner` counts.
+    var video: u64 = 0
+    // Memory of tiles (allocate_tiles): its memory type, which buffers placed in it take though the host maps it not; -1 for other memory.
+    var tile_kind: Int = -1
+    // Memory other devices may import (Device.exports): its host allocation's bytes and type, which an import names; 0 for other memory.
+    var exported: u64 = 0
+    var kind: u32 = 0
+
+    deinit {
+        unsafe {
+            if self.video != 0 { return_video(self.owner, self.video) }
+            if self.slot.block != nil {
+                return_slot(self.owner, self.slot)
+                return
+            }
+            if self.mapping != nil { self.fns.pointee.vkUnmapMemory(self.device, self.handle) }
+            if self.handle != nil { self.fns.pointee.vkFreeMemory(self.device, self.handle, nil) }
+        }
+    }
+}
+
+// What a frontend's memory is aligned to, which its placed resources' offsets count from: the most
+// a resource of a few pages needs. A larger resource's slot is at least its size, and so aligned to more.
+const placed_alignment: u64 = 65536
+
+// `video`: memory the CPU writes and never reads, in video memory while there is some (take_video), zeroed.
+// `unseen`: buffers' memory the CPU never touches, zeroed: past a slot's size, video memory the host does not map.
+public unsafe func allocate_memory(_ target: *mut Device, _ size: u64, _ visible: Bool, video: Bool = false, unseen: Bool = false) -> *mut Memory {
+    if unseen && size > largest_slot && target.pointee.local_buffers && target.pointee.zeroes {
+        let made = allocate_unseen(target, size)
+        if made != nil { return made }
+    }
+    let device = target.pointee.handle
+    let fns = raw.as_const(&target.pointee.fns)
+    var result = Memory(device: device, fns: fns, handle: nil, mapping: nil, size: size, slot: no_slot(), owner: nil)
+    let kind = if visible { target.pointee.buffer_type } else { target.pointee.image_type }
+    var flags = address_flags()
+    var chain: *Void = if (visible || target.pointee.local_buffers) && has_addresses(target) { raw.as_const(raw.erase(&flags)) } else { nil }
+    let exports = exporting(target)
+    var outside = export_info(chain)
+    if exports { chain = raw.as_const(raw.erase(&outside)) }
+    result.kind = kind
+    if video && visible && target.pointee.video_limit != 0 {
+        result.slot = take_slot(target, target.pointee.video_type, size, placed_alignment, true, exported: exports)
+        if result.slot.block == nil && size > largest_slot && take_video(target, size) {
+            result.owner = target
+            result.video = size
+            if exports { result.exported = size }
+            result.kind = target.pointee.video_type
+            let own = vk.VkMemoryAllocateInfo(sType: vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, pNext: chain, allocationSize: UInt(size),
+                memoryTypeIndex: target.pointee.video_type)
+            if fns.pointee.vkAllocateMemory(device, &own, nil, &result.handle) == vk.VK_SUCCESS {
+                if fns.pointee.vkMapMemory(device, result.handle, 0, UInt(size), 0, &result.mapping) != vk.VK_SUCCESS { return nil }
+                raw.fill_bytes(raw.from_void<u8>(result.mapping), with: 0, count: Int(size))
+                return host_object(consume result)
+            }
+            return_video(target, size)
+            result.video = 0
+            result.owner = nil
+            result.kind = kind
+        }
+    }
+    if result.slot.block == nil { result.slot = take_slot(target, kind, size, placed_alignment, visible, exported: exports) }
+    if result.slot.block != nil {
+        result.owner = target
+        result.handle = result.slot.memory
+        result.base = result.slot.offset
+        result.mapping = result.slot.mapping
+        let block = result.slot.block
+        result.kind = block.pointee.kind
+        if exports { result.exported = block.pointee.slot * u64(block.pointee.slots) }
+        return host_object(consume result)
+    }
+    if exports { result.exported = size }
+    let info = vk.VkMemoryAllocateInfo(sType: vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, pNext: chain,
+        allocationSize: UInt(size), memoryTypeIndex: kind)
+    if size == 0 || fns.pointee.vkAllocateMemory(device, &info, nil, &result.handle) != vk.VK_SUCCESS { return nil }
+    if visible && fns.pointee.vkMapMemory(device, result.handle, 0, UInt(size), 0, &result.mapping) != vk.VK_SUCCESS { return nil }
+    return host_object(consume result)
+}
+
+unsafe func allocate_unseen(_ target: *mut Device, _ size: u64) -> *mut Memory {
+    var result = Memory(device: target.pointee.handle, fns: raw.as_const(&target.pointee.fns), handle: nil, mapping: nil, size: size, slot: no_slot(), owner: nil)
+    result.kind = target.pointee.image_type
+    var outside = export_info(nil)
+    var flags = address_flags()
+    flags.flags = allocate_zeroed | (if has_addresses(target) { vk.VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT } else { 0 })
+    if exporting(target) {
+        result.exported = size
+        flags.pNext = raw.as_const(raw.erase(&outside))
+    }
+    let info = vk.VkMemoryAllocateInfo(sType: vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, pNext: raw.as_const(raw.erase(&flags)), allocationSize: UInt(size),
+        memoryTypeIndex: result.kind)
+    if target.pointee.fns.vkAllocateMemory(target.pointee.handle, &info, nil, &result.handle) != vk.VK_SUCCESS { return nil }
+    return host_object(consume result)
+}
+
+public unsafe func buffer_requirements(_ target: *mut Device, _ size: u64, _ bytes: *mut u64, _ alignment: *mut u64) -> Bool {
+    var buffer: vk.VkBuffer = nil
+    var info = buffer_info(buffer_usage(target), size)
+    var outside = external_buffer_info()
+    if exporting(target) { info.pNext = raw.as_const(raw.erase(&outside)) }
+    if size == 0 || target.pointee.fns.vkCreateBuffer(target.pointee.handle, raw.as_const(&info), nil, &buffer) != vk.VK_SUCCESS { return false }
+    var req = zero<vk.VkMemoryRequirements>()
+    target.pointee.fns.vkGetBufferMemoryRequirements(target.pointee.handle, buffer, &req)
+    target.pointee.fns.vkDestroyBuffer(target.pointee.handle, buffer, nil)
+    bytes.pointee = u64(req.size)
+    alignment.pointee = u64(req.alignment)
+    return req.memoryTypeBits & (u32(1) << target.pointee.buffer_type) != 0
+}
+
+// A buffer at `offset` in host-visible memory, or in video memory where that holds buffers (local_buffers). The caller keeps the memory alive.
+public unsafe func placed_buffer(_ target: *mut Device, _ memory: *Memory, _ offset: u64, _ length: u64) -> *mut Buffer {
+    let device = target.pointee.handle
+    let fns = raw.as_const(&target.pointee.fns)
+    let tiles = memory.pointee.tile_kind
+    if memory.pointee.mapping == nil && tiles < 0 && !target.pointee.local_buffers { return nil }
+    let kind = if tiles >= 0 { u32(tiles) } else { memory.pointee.kind }
+    var result = Buffer(device: device, fns: fns, handle: nil, memory: nil, placement: memory, slot: no_slot(), owner: nil,
+        mapping: nil, size: length, record: nil, tiles: nil)
+    var info = buffer_info(buffer_usage(target), length)
+    var outside = external_buffer_info()
+    if memory.pointee.exported != 0 {
+        info.pNext = raw.as_const(raw.erase(&outside))
+        result.home = .some(home_of(memory, offset))
+    }
+    if fns.pointee.vkCreateBuffer(device, raw.as_const(&info), nil, &result.handle) != vk.VK_SUCCESS { return nil }
+    var req = zero<vk.VkMemoryRequirements>()
+    fns.pointee.vkGetBufferMemoryRequirements(device, result.handle, &req)
+    let size = memory.pointee.size
+    if req.memoryTypeBits & (u32(1) << kind) == 0 || req.alignment == 0 ||
+        (memory.pointee.base + offset) % u64(req.alignment) != 0 || offset > size || u64(req.size) > size - offset ||
+        fns.pointee.vkBindBufferMemory(device, result.handle, memory.pointee.handle, UInt(memory.pointee.base + offset)) != vk.VK_SUCCESS { return nil }
+    return host_object(consume result)
+}
+
+// `format` is one of neutral's color or depth formats, numbered as VkFormat; `color`
+// makes the image an attachment.
+public unsafe func image_requirements(_ target: *mut Device, _ width: u32, _ height: u32, _ format: u32, _ color: Bool,
+    _ sampled: Bool, _ shape: neutral.ImageShape, _ bytes: *mut u64, _ alignment: *mut u64) -> Bool {
+    if !neutral.is_sampled_color(format) && neutral.depth_slot(format) == .none { return false }
+    var image: vk.VkImage = nil
+    var info = device_image_info(target, width, height, format, color, sampled, shape)
+    if decodes(target, format) { decoded_info(&info, format) }
+    var outside = external_image_info()
+    if exporting(target) { info.pNext = raw.as_const(raw.erase(&outside)) }
+    if target.pointee.fns.vkCreateImage(target.pointee.handle, raw.as_const(&info), nil, &image) != vk.VK_SUCCESS { return false }
+    var req = zero<vk.VkMemoryRequirements>()
+    target.pointee.fns.vkGetImageMemoryRequirements(target.pointee.handle, image, &req)
+    target.pointee.fns.vkDestroyImage(target.pointee.handle, image, nil)
+    bytes.pointee = u64(req.size)
+    alignment.pointee = u64(req.alignment)
+    return req.memoryTypeBits & (u32(1) << target.pointee.image_type) != 0
+}
+
+// A linear color image's bytes, alignment and row pitch in host-visible memory, as the
+// host lays it out.
+public unsafe func linear_layout(_ target: *mut Device, _ width: u32, _ height: u32, _ format: u32, _ storage: Bool,
+    _ bytes: *mut u64, _ alignment: *mut u64, _ row_pitch: *mut u64) -> Bool {
+    guard let entry = neutral.color_format(format) else { return false }
+    var image: vk.VkImage = nil
+    let info = linear_info(width, height, format, storage)
+    if target.pointee.fns.vkCreateImage(target.pointee.handle, &info, nil, &image) != vk.VK_SUCCESS { return false }
+    var req = zero<vk.VkMemoryRequirements>()
+    target.pointee.fns.vkGetImageMemoryRequirements(target.pointee.handle, image, &req)
+    let sub = vk.VkImageSubresource(aspectMask: vk.VK_IMAGE_ASPECT_COLOR_BIT, mipLevel: 0, arrayLayer: 0)
+    var layout = zero<vk.VkSubresourceLayout>()
+    target.pointee.fns.vkGetImageSubresourceLayout(target.pointee.handle, image, &sub, &layout)
+    target.pointee.fns.vkDestroyImage(target.pointee.handle, image, nil)
+    // Tezhip reports the image's rows from offset 0.
+    if layout.offset != 0 || u64(layout.rowPitch) < u64(width) * u64(entry.bytes) { return false }
+    bytes.pointee = u64(req.size)
+    alignment.pointee = u64(req.alignment)
+    row_pitch.pointee = u64(layout.rowPitch)
+    return req.memoryTypeBits & (u32(1) << target.pointee.buffer_type) != 0
+}
+
+// A linear color image at `offset` in host-visible memory, for copies. The caller keeps
+// the memory alive.
+public unsafe func placed_linear_image(_ target: *mut Device, _ memory: *Memory, _ offset: u64, _ width: u32, _ height: u32,
+    _ format: u32, _ storage: Bool) -> *mut Image {
+    let device = target.pointee.handle
+    let fns = raw.as_const(&target.pointee.fns)
+    if !neutral.is_color(format) || memory.pointee.mapping == nil { return nil }
+    // Linear images take no pass, so their slot names none.
+    var result = Image(device: device, fns: fns, handle: nil, view: nil, framebuffer: nil, memory: nil, placement: memory, sample_view: nil,
+        width: width, height: height, slot: extended_slot, texels: nil, record: nil, tiles: nil, blocks: nil)
+    result.format = format
+    result.linear = true
+    result.last = ImageAccess(layout: vk.VK_IMAGE_LAYOUT_PREINITIALIZED, stages: vk.VK_PIPELINE_STAGE_HOST_BIT,
+        access: vk.VK_ACCESS_HOST_WRITE_BIT)
+    let info = linear_info(width, height, format, storage)
+    if fns.pointee.vkCreateImage(device, &info, nil, &result.handle) != vk.VK_SUCCESS { return nil }
+    var req = zero<vk.VkMemoryRequirements>()
+    fns.pointee.vkGetImageMemoryRequirements(device, result.handle, &req)
+    let size = memory.pointee.size
+    if req.memoryTypeBits & (u32(1) << target.pointee.buffer_type) == 0 || req.alignment == 0 ||
+        (memory.pointee.base + offset) % u64(req.alignment) != 0 || offset > size || u64(req.size) > size - offset ||
+        fns.pointee.vkBindImageMemory(device, result.handle, memory.pointee.handle, UInt(memory.pointee.base + offset)) != vk.VK_SUCCESS { return nil }
+    // A storage image's descriptors name its one view.
+    if storage {
+        var view = zero<vk.VkImageViewCreateInfo>()
+        view.sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO
+        view.image = result.handle
+        view.viewType = vk.VK_IMAGE_VIEW_TYPE_2D
+        view.format = format
+        view.subresourceRange = whole_range(raw.as_const(&result))
+        if fns.pointee.vkCreateImageView(device, raw.as_const(&view), nil, &result.view) != vk.VK_SUCCESS { return nil }
+    }
+    return host_object(consume result)
+}
+
+// An image at `offset` in device-local memory, with a view if it is a color target or
+// sampled, and, for a color target, its framebuffer. The caller keeps the memory alive.
+public unsafe func placed_image(_ target: *mut Device, _ memory: *Memory, _ offset: u64, _ width: u32, _ height: u32,
+    _ format: u32, _ color: Bool, _ sampled: Bool, _ shape: neutral.ImageShape) -> *mut Image {
+    if memory == nil { return nil }
+    return make_image(target, memory, offset, width, height, format, color, sampled, shape, nil, false)
+}
+
+// placed_image's, in an allocation dedicated to it: nil where the driver does not prefer
+// one, or the image is small enough to share a block (blocks.yugo), or its memory is one devices export.
+public unsafe func whole_image(_ target: *mut Device, _ bytes: u64, _ width: u32, _ height: u32, _ format: u32, _ color: Bool,
+    _ sampled: Bool, _ shape: neutral.ImageShape) -> *mut Image {
+    guard case .some(_) = target.pointee.whole else { return nil }
+    if bytes <= largest_slot || exporting(target) { return nil }
+    return make_image(target, nil, 0, width, height, format, color, sampled, shape, nil, false, whole: true)
+}
+
+// Allocates and binds memory for `image` alone, of `bytes`; false where the driver does not prefer that.
+unsafe func dedicate(_ target: *mut Device, _ image: *mut Image, _ bytes: u64) -> Bool {
+    guard case .some(let calls) = target.pointee.whole else { return false }
+    let device = target.pointee.handle
+    let fns = raw.as_const(&target.pointee.fns)
+    var preference = zero<vk.VkMemoryDedicatedRequirements>()
+    preference.sType = vk.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS
+    var answer = zero<vk.VkMemoryRequirements2>()
+    answer.sType = vk.VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2
+    answer.pNext = raw.erase(&preference)
+    let query = vk.VkImageMemoryRequirementsInfo2(sType: vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, pNext: nil, image: image.pointee.handle)
+    calls.vkGetImageMemoryRequirements2KHR(device, &query, &answer)
+    if preference.prefersDedicatedAllocation == 0 { return false }
+    var alone = vk.VkMemoryDedicatedAllocateInfo(sType: vk.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, pNext: nil, image: image.pointee.handle, buffer: nil)
+    let info = vk.VkMemoryAllocateInfo(sType: vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, pNext: raw.as_const(raw.erase(&alone)),
+        allocationSize: UInt(bytes), memoryTypeIndex: target.pointee.image_type)
+    return fns.pointee.vkAllocateMemory(device, &info, nil, &image.pointee.memory) == vk.VK_SUCCESS &&
+        fns.pointee.vkBindImageMemory(device, image.pointee.handle, image.pointee.memory, 0) == vk.VK_SUCCESS
+}
+
+// placed_image's; `whole` in memory dedicated to it (whole_image); `reserved`, without memory, one whose tiles are unmapped (sparse.yugo); or otherwise without `memory` an image in memory of its own that devices share (external.yugo): new, or `from`'s.
+unsafe func make_image(_ target: *mut Device, _ memory: *Memory, _ offset: u64, _ width: u32, _ height: u32, _ format: u32,
+    _ color: Bool, _ sampled: Bool, _ shape: neutral.ImageShape, _ from: *mut ExternalRecord, _ reserved: Bool,
+    whole: Bool = false) -> *mut Image {
+    let device = target.pointee.handle
+    let fns = raw.as_const(&target.pointee.fns)
+    let depth = neutral.depth_slot(format) != .none
+    if (!neutral.is_sampled_color(format) && !depth) || (memory != nil && memory.pointee.mapping != nil) { return nil }
+    // The four prebuilt formats' slots; other color formats use cached passes.
+    let slot: u32 = if let prebuilt = neutral.color_slot(format) { u32(prebuilt) } else if depth { 0 } else { extended_slot }
+    var result = Image(device: device, fns: fns, handle: nil, view: nil, framebuffer: nil, memory: nil, placement: memory, sample_view: nil,
+        width: width, height: height, slot: slot, texels: nil, record: nil, tiles: nil, blocks: nil)
+    result.format = format
+    result.aspect = format_aspect(format)
+    result.mips = shape.mips
+    result.layers = shape.layers
+    result.dims = shape.dims
+    result.depth = if shape.dims == 3 { shape.depth } else { 1 }
+    result.samples = shape.samples
+    // Only an image of one level and layer is an attachment of its own pass, with a
+    // framebuffer. A 3D image's slices are attachments through attachment_view's 2D views.
+    let own_pass = shape.mips == 1 && shape.layers == 1 && shape.samples == 1 && shape.dims != 3
+    var info = device_image_info(target, width, height, format, color, sampled, shape)
+    if decodes(target, format) { decoded_info(&info, format) }
+    if info.usage & vk.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT != 0 { result.read_layout = vk.VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL }
+    var outside = external_image_info()
+    if reserved { info.flags |= sparse_image_flags }
+    else if !whole && (memory == nil || memory.pointee.exported != 0) {
+        if memory != nil {
+            result.home = .some(home_of(memory, offset))
+            result.color = color
+            result.sampled = sampled
+            result.shape = .some(shape)
+        }
+        info.pNext = raw.as_const(raw.erase(&outside))
+    }
+    if fns.pointee.vkCreateImage(device, raw.as_const(&info), nil, &result.handle) != vk.VK_SUCCESS { return nil }
+    var req = zero<vk.VkMemoryRequirements>()
+    fns.pointee.vkGetImageMemoryRequirements(device, result.handle, &req)
+    if req.memoryTypeBits & (u32(1) << target.pointee.image_type) == 0 || req.alignment == 0 { return nil }
+    if reserved {
+        result.tiles = image_tiles(target, raw.as_const(&result), u64(req.alignment))
+        if result.tiles == nil { return nil }
+    } else if whole {
+        if !dedicate(target, &result, u64(req.size)) { return nil }
+    } else if memory == nil {
+        result.record = external_memory(target, from, result.handle, nil, u64(req.size), target.pointee.image_type, &result.memory)
+        if result.record == nil || fns.pointee.vkBindImageMemory(device, result.handle, result.memory, UInt(result.record.pointee.offset)) != vk.VK_SUCCESS { return nil }
+        if from == nil {
+            describe_image(result.record, width, height, format, color, sampled, shape)
+        }
+        finish_sends(target)
+        target.pointee.shared_images = true
+    } else {
+        let size = memory.pointee.size
+        if (memory.pointee.base + offset) % u64(req.alignment) != 0 || offset > size || u64(req.size) > size - offset ||
+            fns.pointee.vkBindImageMemory(device, result.handle, memory.pointee.handle, UInt(memory.pointee.base + offset)) != vk.VK_SUCCESS { return nil }
+    }
+    // Vulkan allows a view only of an image a view can use: an image used for copies
+    // alone has none, and descriptor writes refuse it.
+    if color || sampled || shape.storage != 0 {
+        var view = zero<vk.VkImageViewCreateInfo>()
+        view.sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO
+        view.image = result.handle
+        // The default view covers every level and layer; frontends make other views.
+        view.viewType = if shape.dims == 3 { vk.VK_IMAGE_VIEW_TYPE_3D }
+            else if shape.dims == 1 { if shape.layers == 1 { vk.VK_IMAGE_VIEW_TYPE_1D } else { vk.VK_IMAGE_VIEW_TYPE_1D_ARRAY } }
+            else if shape.layers == 1 { vk.VK_IMAGE_VIEW_TYPE_2D } else { vk.VK_IMAGE_VIEW_TYPE_2D_ARRAY }
+        view.format = sampled_format(target, format)
+        var sampling = sampled_usage()
+        if decodes(target, format) {
+            result.blocks = hold_blocks(target, raw.as_const(&result))
+            if result.blocks == nil { return nil }
+            view.pNext = raw.as_const(raw.erase(&sampling))
+        }
+        view.subresourceRange = whole_range(raw.as_const(&result))
+        // BC1's RGB forms read alpha as 1.
+        if neutral.opaque_block(format) { view.components.a = vk.VK_COMPONENT_SWIZZLE_ONE }
+        if fns.pointee.vkCreateImageView(device, raw.as_const(&view), nil, &result.view) != vk.VK_SUCCESS { return nil }
+        // A combined image samples its depth through a view of that aspect alone (a stencil image's
+        // own view is its stencil).
+        if sampled && neutral.has_stencil(format) && neutral.has_depth(format) {
+            view.subresourceRange.aspectMask = vk.VK_IMAGE_ASPECT_DEPTH_BIT
+            if fns.pointee.vkCreateImageView(device, raw.as_const(&view), nil, &result.sample_view) != vk.VK_SUCCESS { return nil }
+        }
+    }
+    // A depth image's framebuffer belongs to the Targets naming it.
+    if color && !depth && own_pass && info.usage & vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT != 0 {
+        let attachment = result.view
+        var frame = zero<vk.VkFramebufferCreateInfo>()
+        frame.sType = vk.VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO
+        frame.renderPass = if slot < u32(neutral.color_formats) { target.pointee.passes[Int(slot) * pass_kinds + compatible_pass] }
+            else { format_pass(target, format, 0, 1, 1, 0, 0, 0, 0) }
+        if frame.renderPass == nil { return nil }
+        frame.attachmentCount = 1
+        frame.pAttachments = &attachment
+        frame.layers = 1
+        frame.width = width
+        frame.height = height
+        if fns.pointee.vkCreateFramebuffer(device, raw.as_const(&frame), nil, &result.framebuffer) != vk.VK_SUCCESS { return nil }
+    }
+    return host_object(consume result)
+}
+
+// neutral.swizzle_of's packed components as Vulkan's.
+func component_mapping(_ swizzle: u32) -> vk.VkComponentMapping {
+    return vk.VkComponentMapping(r: swizzle & 0xff, g: (swizzle >> 8) & 0xff, b: (swizzle >> 16) & 0xff, a: swizzle >> 24)
+}
+
+public struct Sampler {
+    let device: vk.VkDevice
+    let fns: *vk.TezhipHostDevice
+    var handle: vk.VkSampler
+    // Its descriptor, on devices with the host's own heaps (heap_memory.yugo).
+    var kept: KeptDescriptor = KeptDescriptor()
+
+    deinit { unsafe { if self.handle != nil { self.fns.pointee.vkDestroySampler(self.device, self.handle, nil) } } }
+}
+
+// An event of the host's. Command buffers set and reset it at every stage; `device_last` says
+// whether a command buffer (rather than the host) changed it last, as encoded, so waits name
+// the stages Vulkan's rule for them asks (those of its sets, and the host's).
+public struct Event {
+    let device: vk.VkDevice
+    let fns: *vk.TezhipHostDevice
+    var handle: vk.VkEvent
+    var device_set: Bool = false
+
+    deinit { unsafe { if self.handle != nil { self.fns.pointee.vkDestroyEvent(self.device, self.handle, nil) } } }
+}
+
+public unsafe func create_event(_ target: *mut Device) -> *mut Event {
+    var result = Event(device: target.pointee.handle, fns: raw.as_const(&target.pointee.fns), handle: nil)
+    var info = zero<vk.VkEventCreateInfo>()
+    info.sType = vk.VK_STRUCTURE_TYPE_EVENT_CREATE_INFO
+    if target.pointee.fns.vkCreateEvent(target.pointee.handle, raw.as_const(&info), nil, &result.handle) != vk.VK_SUCCESS { return nil }
+    return host_object(consume result)
+}
+
+// vkSetEvent or vkResetEvent from the host; its result.
+public unsafe func change_event(_ event: *mut Event, _ set: Bool) -> i32 {
+    event.pointee.device_set = false
+    return if set { event.pointee.fns.pointee.vkSetEvent(event.pointee.device, event.pointee.handle) }
+        else { event.pointee.fns.pointee.vkResetEvent(event.pointee.device, event.pointee.handle) }
+}
+
+public unsafe func event_status(_ event: *mut Event) -> i32 {
+    return event.pointee.fns.pointee.vkGetEventStatus(event.pointee.device, event.pointee.handle)
+}
+
+// An occlusion query pool of the host's, and the host's reset of queries from the host when
+// it has one.
+public struct QueryPool {
+    let device: vk.VkDevice
+    let fns: *vk.TezhipHostDevice
+    var handle: vk.VkQueryPool
+    let count: u32
+    let reset: vk.TezhipHostQueryReset?
+    // A pool counted in segments (counts.yugo) has no host pool: its results, and what encoding keeps of its queries.
+    var results: *mut Buffer
+    var queries: core.Buffer<CountedQuery>
+
+    deinit { unsafe { drop_object(self.results); if self.handle != nil { self.fns.pointee.vkDestroyQueryPool(self.device, self.handle, nil) } } }
+}
+
+public unsafe func create_query_pool(_ target: *mut Device, _ count: u32) -> *mut QueryPool {
+    return create_pool_of(target, vk.VK_QUERY_TYPE_OCCLUSION, count)
+}
+
+// Stream output's queries (capture.yugo): the primitives written and needed (two values a query), or with `generated` the
+// primitives generated. Each is reset, so that one no command begins reads as not ready. Nil where the device has none.
+public unsafe func create_stream_pool(_ target: *mut Device, _ count: u32, _ generated: Bool) -> *mut QueryPool {
+    if !draws_streams(target) { return nil }
+    let pool = create_pool_of(target, if generated { vk.VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT } else { vk.VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT },
+        count)
+    if pool != nil { let _ = reset_queries(pool, 0, count) }
+    return pool
+}
+
+unsafe func create_pool_of(_ target: *mut Device, _ kind: u32, _ count: u32) -> *mut QueryPool {
+    var result = QueryPool(device: target.pointee.handle, fns: raw.as_const(&target.pointee.fns), handle: nil, count: count,
+        reset: target.pointee.query_reset, results: nil, queries: core.buffer<CountedQuery>(capacity: 0))
+    var info = zero<vk.VkQueryPoolCreateInfo>()
+    info.sType = vk.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO
+    info.queryType = kind
+    info.queryCount = count
+    if count == 0 || target.pointee.fns.vkCreateQueryPool(target.pointee.handle, raw.as_const(&info), nil, &result.handle) != vk.VK_SUCCESS {
+        return nil
+    }
+    return host_object(consume result)
+}
+
+// A timestamp pool of `count` queries (D3D12's timestamp queries); nil where the host's queues take
+// no timestamps.
+public unsafe func create_timestamp_pool(_ target: *mut Device, _ count: u32) -> *mut QueryPool {
+    if target.pointee.timestamp_period == 0 { return nil }
+    var result = QueryPool(device: target.pointee.handle, fns: raw.as_const(&target.pointee.fns), handle: nil, count: count,
+        reset: target.pointee.query_reset, results: nil, queries: core.buffer<CountedQuery>(capacity: 0))
+    var info = zero<vk.VkQueryPoolCreateInfo>()
+    info.sType = vk.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO
+    info.queryType = vk.VK_QUERY_TYPE_TIMESTAMP
+    info.queryCount = count
+    if count == 0 || target.pointee.fns.vkCreateQueryPool(target.pointee.handle, raw.as_const(&info), nil, &result.handle) != vk.VK_SUCCESS {
+        return nil
+    }
+    return host_object(consume result)
+}
+
+// The host's timestamp rate in hertz; 0 without timestamps.
+// The nanoseconds the host's timestamps count, 0 where its queue has none.
+public unsafe func timestamp_period_of(_ target: *mut Device) -> f32 { return target.pointee.timestamp_period }
+
+// The extension alone does not guarantee a monotonic host clock. Check once
+// when opening the device. The current Vulkan time domains fit in eight slots.
+unsafe func calibration_domains(_ host: borrowing vk.TezhipHostInstance, _ adapter: vk.VkPhysicalDevice) -> Bool {
+    if host.vkGetPhysicalDeviceCalibrateableTimeDomainsKHR == nil { return false }
+    var domains: [u32; 8] = [0; 8]
+    var count: u32 = 8
+    if host.vkGetPhysicalDeviceCalibrateableTimeDomainsKHR(adapter, &count, &domains[0]) != vk.VK_SUCCESS { return false }
+    var device = false
+    var monotonic = false
+    for i in 0..<Int(count) {
+        if domains[i] == vk.VK_TIME_DOMAIN_DEVICE_KHR { device = true }
+        if domains[i] == vk.VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR { monotonic = true }
+    }
+    return device && monotonic
+}
+
+// A timestamp and CLOCK_MONOTONIC's nanoseconds, read together (VK_KHR_calibrated_timestamps); false where the host cannot.
+public unsafe func calibrate(_ target: *mut Device, _ gpu: *mut u64, _ cpu: *mut u64) -> Bool {
+    guard case .some(let calls) = target.pointee.calibrated else { return false }
+    let infos = [clock(vk.VK_TIME_DOMAIN_DEVICE_KHR), clock(vk.VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR)]
+    var times: [UInt; 2] = [0; 2]
+    var deviation: UInt = 0
+    if calls.vkGetCalibratedTimestampsKHR(target.pointee.handle, 2, &infos[0], &times[0], &deviation) != vk.VK_SUCCESS { return false }
+    gpu.pointee = u64(times[0])
+    cpu.pointee = u64(times[1])
+    return true
+}
+
+unsafe func clock(_ domain: u32) -> vk.VkCalibratedTimestampInfoKHR {
+    var info = zero<vk.VkCalibratedTimestampInfoKHR>()
+    info.sType = vk.VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR
+    info.timeDomain = domain
+    return info
+}
+
+public unsafe func texel_aligned(_ target: *mut Device) -> Bool { return target.pointee.texel_aligned }
+
+public unsafe func timestamp_frequency(_ target: *mut Device) -> u64 {
+    let period = target.pointee.timestamp_period
+    return if period > 0 { u64(1e9 / f64(period) + 0.5) } else { 0 }
+}
+
+// A texel buffer: a host view of `bytes` bytes of `buffer` from `offset` as `format`.
+public struct BufferView {
+    let device: vk.VkDevice
+    let fns: *vk.TezhipHostDevice
+    var handle: vk.VkBufferView
+    // What its descriptors say, and those made (heap_memory.yugo): as a uniform texel buffer and as a storage one.
+    var format: u32 = 0
+    var address: u64 = 0
+    var bytes: u64 = 0
+    var sampled: KeptDescriptor = KeptDescriptor()
+    var stored: KeptDescriptor = KeptDescriptor()
+
+    deinit { unsafe { if self.handle != nil { self.fns.pointee.vkDestroyBufferView(self.device, self.handle, nil) } } }
+}
+
+public unsafe func create_buffer_view(_ target: *mut Device, _ buffer: *mut Buffer, _ offset: u64, _ bytes: u64,
+    _ format: u32) -> *mut BufferView {
+    var result = BufferView(device: target.pointee.handle, fns: raw.as_const(&target.pointee.fns), handle: nil)
+    var info = zero<vk.VkBufferViewCreateInfo>()
+    info.sType = vk.VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO
+    info.buffer = buffer.pointee.handle
+    info.format = format
+    info.offset = UInt(offset)
+    info.range = UInt(bytes)
+    if bytes == 0 || offset > buffer.pointee.size || bytes > buffer.pointee.size - offset ||
+        target.pointee.fns.vkCreateBufferView(target.pointee.handle, raw.as_const(&info), nil, &result.handle) != vk.VK_SUCCESS {
+        return nil
+    }
+    if direct_heaps(target) {
+        result.format = format
+        result.address = buffer_address(target, raw.as_const(buffer)) + offset
+        result.bytes = bytes
+    }
+    return host_object(consume result)
+}
+
+// Whether the host resets queries from the host.
+public unsafe func host_query_reset(_ target: *mut Device) -> Bool {
+    return if case .some(_) = target.pointee.query_reset { true } else { false }
+}
+
+// vkResetQueryPool on the host's pool; false without the host's reset.
+public unsafe func reset_queries(_ pool: *mut QueryPool, _ first: u32, _ count: u32) -> Bool {
+    guard case .some(let reset) = pool.pointee.reset else { return false }
+    reset.vkResetQueryPoolEXT(pool.pointee.device, pool.pointee.handle, first, count)
+    return true
+}
+
+// vkGetQueryPoolResults on the host's pool: its own result.
+public unsafe func query_results(_ pool: *mut QueryPool, _ first: u32, _ count: u32, _ size: u64, _ data: *mut Void, _ stride: u64,
+    _ flags: u32) -> i32 {
+    return pool.pointee.fns.pointee.vkGetQueryPoolResults(pool.pointee.device, pool.pointee.handle, first, count, UInt(size), data,
+        UInt(stride), flags)
+}
+
+// Neutral filters, mip modes, address modes and border colors have Vulkan's numbering.
+public unsafe func create_sampler(_ target: *mut Device, _ desc: *neutral.SamplerDesc) -> *mut Sampler {
+    let d = desc.pointee
+    var result = Sampler(device: target.pointee.handle, fns: raw.as_const(&target.pointee.fns), handle: nil)
+    var info = zero<vk.VkSamplerCreateInfo>()
+    info.sType = vk.VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO
+    info.minFilter = d.min_filter
+    info.magFilter = d.mag_filter
+    info.mipmapMode = d.mip_filter
+    info.addressModeU = d.address[0]
+    info.addressModeV = d.address[1]
+    info.addressModeW = d.address[2]
+    info.minLod = d.min_lod
+    info.maxLod = d.max_lod
+    // The host applies the bias, within its maxSamplerLodBias.
+    let most = target.pointee.max_lod_bias
+    info.mipLodBias = if d.lod_bias > most { most } else if d.lod_bias < -most { -most } else { d.lod_bias }
+    info.borderColor = d.border
+    info.anisotropyEnable = if d.anisotropy > 1 { 1 } else { 0 }
+    info.maxAnisotropy = f32(d.anisotropy)
+    if d.compare != 0 {
+        info.compareEnable = 1
+        info.compareOp = d.compare - 1
+    }
+    info.unnormalizedCoordinates = d.unnormalized
+    // Minimum and maximum filtering (VkSamplerReductionMode's numbers).
+    var reduction = zero<vk.VkSamplerReductionModeCreateInfo>()
+    if d.reduction != 0 {
+        if !target.pointee.minmax { return nil }
+        reduction.sType = vk.VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO
+        reduction.reductionMode = d.reduction
+        info.pNext = raw.as_const(raw.erase(&reduction))
+    }
+    var mapping = zero<vk.VkSamplerBorderColorComponentMappingCreateInfoEXT>()
+    if d.swizzle != 0 && target.pointee.border_swizzles {
+        mapping.sType = vk.VK_STRUCTURE_TYPE_SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT
+        mapping.components = component_mapping(d.swizzle)
+        mapping.pNext = info.pNext
+        info.pNext = raw.as_const(raw.erase(&mapping))
+    }
+    if target.pointee.fns.vkCreateSampler(target.pointee.handle, raw.as_const(&info), nil, &result.handle) != vk.VK_SUCCESS {
+        return nil
+    }
+    if direct_heaps(target) && !sampler_descriptor(target, raw.as_const(&info), &result.kept) { return nil }
+    return host_object(consume result)
+}
+
+// The push range every pipeline layout of the device declares: the Vulkan frontend's push
+// constants, or a D3D12 device's root block (Device.heaps).
+unsafe func push_range(_ target: *mut Device) -> u32 {
+    return u32(if target.pointee.heaps { neutral.push_block_bytes } else { neutral.push_bytes })
+}
+
+// A layout with arrays the device made, kept for its life.
+public struct ArraySetLayout { let desc: neutral.SetLayoutDesc; let layout: vk.VkDescriptorSetLayout }
+
+// A pipeline layout the device made (pushing_layout), kept for its life.
+public struct SharedLayout { let sets: [vk.VkDescriptorSetLayout; set_slots]; let stages: u32; let layout: vk.VkPipelineLayout }
+
+// The device's layout for `desc`, created on first use and kept for the device's life (sets
+// may be updated only while their layout lives). Every binding is visible to both stages.
+// Layouts with arrays or with indices from 16, which the cache's key cannot tell apart, are
+// kept in a list compared whole.
+unsafe func set_layout(_ target: *mut Device, _ desc: borrowing neutral.SetLayoutDesc) -> vk.VkDescriptorSetLayout {
+    let key = desc.key()
+    let arrays = desc.keyed_apart()
+    let layouts = core.lock_mutex(target.pointee.set_layouts)
+    let listed = core.lock_mutex(target.pointee.array_set_layouts)
+    if arrays {
+        for entry in listed.pointee.span() { if entry.desc.same(desc) { return entry.layout } }
+    } else if let found = layouts.pointee.get_mut(key) { return found.pointee }
+    var bindings: [vk.VkDescriptorSetLayoutBinding; neutral.layout_bindings] = [zero<vk.VkDescriptorSetLayoutBinding>(); neutral.layout_bindings]
+    var count = 0
+    for b in 0..<Int(desc.top) {
+        if !desc.has(u32(b)) { continue }
+        // An inline uniform block's count is its size in bytes.
+        let block = u32(desc.kinds[b]) == neutral.kind_inline_uniform
+        bindings[count] = vk.VkDescriptorSetLayoutBinding(binding: u32(b),
+            descriptorType: if block { vk.VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK } else { host_descriptor(u32(desc.kinds[b])) },
+            descriptorCount: if block { desc.inline_size(u32(b)) } else { desc.count(b) }, stageFlags: target.pointee.set_stages, pImmutableSamplers: nil)
+        count += 1
+    }
+    var info = zero<vk.VkDescriptorSetLayoutCreateInfo>()
+    info.sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
+    info.bindingCount = u32(count)
+    if count != 0 { info.pBindings = raw.as_const(&bindings[0]) }
+    // Update-after-bind layouts (D3D12's heaps, and applications' with descriptor indexing): every binding partially bound and
+    // updated after binding; an application's, also while work that does not use it is pending. A layout with dynamic buffers
+    // has no binding updated after binding, and inline blocks are only where the host updates them so.
+    var binding_flags: [u32; neutral.layout_bindings] = [0; neutral.layout_bindings]
+    var flags_info = zero<vk.VkDescriptorSetLayoutBindingFlagsCreateInfo>()
+    var any_types = heap_types
+    var any_lists: [vk.VkMutableDescriptorTypeListEXT; 8] = [zero<vk.VkMutableDescriptorTypeListEXT>(); 8]
+    var any_info = zero<vk.VkMutableDescriptorTypeCreateInfoEXT>()
+    if desc.update_after_bind != 0 {
+        var after = desc.update_after_bind == 1
+        for k in 0..<count {
+            let type_ = bindings[k].descriptorType
+            if type_ == vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || type_ == vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC { after = false }
+        }
+        for k in 0..<count {
+            let updated = after && (bindings[k].descriptorType != vk.VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK || target.pointee.inline_after_bind) &&
+                (bindings[k].descriptorType != vk.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR || target.pointee.structures_after_bind)
+            binding_flags[k] = (if updated { vk.VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT } else { 0 }) | vk.VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+                (if updated && target.pointee.indexes { vk.VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT } else { 0 }) |
+                (if bindings[k].binding + 1 == desc.variable { vk.VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT } else { 0 })
+        }
+        flags_info.sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO
+        flags_info.bindingCount = u32(count)
+        if count != 0 { flags_info.pBindingFlags = raw.as_const(&binding_flags[0]) }
+        info.pNext = raw.as_const(raw.erase(&flags_info))
+        if desc.has(heap_any_binding) && u32(desc.kinds[Int(heap_any_binding)]) == neutral.kind_any_resource {
+            for k in 0..<count {
+                if bindings[k].descriptorType == vk.VK_DESCRIPTOR_TYPE_MUTABLE_EXT { any_lists[k] = heap_types_list(&any_types) }
+            }
+            any_info = heap_types_info(u32(count), &any_lists[0])
+            flags_info.pNext = raw.as_const(raw.erase(&any_info))
+        }
+        if desc.update_after_bind == 1 { info.flags = vk.VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT }
+    }
+    var layout: vk.VkDescriptorSetLayout = nil
+    if target.pointee.fns.vkCreateDescriptorSetLayout(target.pointee.handle, raw.as_const(&info), nil, &layout) != vk.VK_SUCCESS {
+        return nil
+    }
+    if arrays {
+        listed.pointee.append(ArraySetLayout(desc: desc, layout: layout))
+        return layout
+    }
+    if case .err(_) = layouts.pointee.try_insert(key, layout) {
+        target.pointee.fns.vkDestroyDescriptorSetLayout(target.pointee.handle, layout, nil)
+        return nil
+    }
+    return layout
+}
+
+// A pool set's layout: its descriptor counts by binding index (an array's length, else 0 or
+// 1) below `top`.
+public struct PoolShape {
+    var top: u32
+    var counts: [u32; 128]
+}
+
+// The shape of a pool's set `index` (its layout's, from allocate_pool_set), or nil.
+public unsafe func pool_shape(_ pool: *mut SetPool, _ index: u32) -> *mut PoolShape {
+    return if index < pool.pointee.count { raw.offset(pool.pointee.shapes, by: Int(index)) } else { nil }
+}
+
+// The slot of a pool set's `binding` element `element` (neutral.SetLayoutDesc.slot).
+public unsafe func set_slot(_ pool: *mut SetPool, _ index: u32, _ binding: u32, _ element: u32) -> u32 {
+    let shape = pool_shape(pool, index)
+    if shape == nil || binding >= shape.pointee.top || shape.pointee.counts[Int(binding)] < 2 { return binding }
+    var base: u32 = core.max(shape.pointee.top, 16)
+    for b in 0..<Int(binding) { if shape.pointee.counts[b] > 1 { base += u32(shape.pointee.counts[b]) } }
+    return base + element
+}
+
+// Whether a pool set's `binding` keeps its descriptors' images in `elements`: an array, or a
+// single binding from 16.
+unsafe func listed(_ shape: *mut PoolShape, _ binding: u32) -> Bool { return binding >= 16 || shape.pointee.counts[Int(binding)] > 1 }
+
+// The place of a dynamic buffer's `binding` among the set's (Set.dynamic_bindings), or none.
+unsafe func dynamic_place(_ set: *mut Set, _ binding: u32) -> Int? {
+    for j in 0..<Int(set.pointee.dynamic) { if u32(set.pointee.dynamic_bindings[j]) == binding { return .some(j) } }
+    return .none
+}
+
+// A frontend descriptor pool's sets. Each slot keeps its host set while reallocated
+// with the same layout; the frontend synchronizes a pool's use, as Vulkan requires.
+public struct SetPool {
+    let owner: *mut Device
+    let device: vk.VkDevice
+    let fns: *vk.TezhipHostDevice
+    var pool: vk.VkDescriptorPool
+    // Whether its sets may be updated after binding.
+    let after_bind: Bool
+    let sets: *mut Set
+    // Each set's layout shape, beside the sets.
+    let shapes: *mut PoolShape
+    let count: u32
+
+    deinit {
+        unsafe {
+            if self.sets != nil {
+                for i in 0..<Int(self.count) { raw.destroy(raw.offset(self.sets, by: i)) }
+                raw.deallocate(self.sets, count: Int(self.count), allocator: raw.system_allocator())
+            }
+            if self.shapes != nil { raw.deallocate(self.shapes, count: Int(self.count), allocator: raw.system_allocator()) }
+            if self.pool != nil { self.fns.pointee.vkDestroyDescriptorPool(self.device, self.pool, nil) }
+        }
+    }
+}
+
+// `count` sets holding at most `sizes` descriptors of each kind: samplers, combined
+// image samplers, sampled images, uniform buffers, dynamic uniform buffers, storage buffers,
+// dynamic storage buffers, storage images, and uniform and storage texel buffers; then inline
+// uniform blocks' bytes, in sets of at most neutral.set_inline_limit blocks.
+public unsafe func create_set_pool(_ target: *mut Device, _ count: u32, _ sizes: [u32; 11], structures: u32 = 0,
+    after_bind: Bool = false) -> *mut SetPool {
+    let device = target.pointee.handle
+    let fns = raw.as_const(&target.pointee.fns)
+    guard let sets = raw.allocate<Set>(count: Int(count), allocator: raw.system_allocator()) else { return nil }
+    guard let shapes = raw.allocate<PoolShape>(count: Int(count), allocator: raw.system_allocator()) else {
+        raw.deallocate(sets, count: Int(count), allocator: raw.system_allocator())
+        return nil
+    }
+    for i in 0..<Int(count) {
+        raw.initialize(raw.offset(sets, by: i), to: Set(page: .none, handle: nil, sampler: nil, images: [nil; 16],
+            elements: core.buffer<ElementImage>(capacity: 0), failed_aliases: sync.atomic(u32(0))))
+        raw.initialize(raw.offset(shapes, by: i), to: PoolShape(top: 0, counts: [0; 128]))
+    }
+    var result = SetPool(owner: target, device: device, fns: fns, pool: nil, after_bind: after_bind, sets: sets, shapes: shapes, count: count)
+    let kinds = [vk.VK_DESCRIPTOR_TYPE_SAMPLER, vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+        vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        vk.VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, vk.VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER]
+    var entries: [vk.VkDescriptorPoolSize; 12] = [vk.VkDescriptorPoolSize(type_c: 0, descriptorCount: 0); 12]
+    var used: u32 = 0
+    for i in 0..<10 {
+        if sizes[i] == 0 { continue }
+        entries[Int(used)] = vk.VkDescriptorPoolSize(type_c: kinds[i], descriptorCount: sizes[i])
+        used += 1
+    }
+    // Inline uniform blocks: their bytes, and (chained) bindings for every set's blocks, whatever
+    // the application counted (the frontend does not count them).
+    var blocks = zero<vk.VkDescriptorPoolInlineUniformBlockCreateInfo>()
+    blocks.sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_INLINE_UNIFORM_BLOCK_CREATE_INFO
+    blocks.maxInlineUniformBlockBindings = count * u32(neutral.set_inline_limit)
+    if sizes[10] != 0 {
+        if !target.pointee.inline_blocks { return nil }
+        entries[Int(used)] = vk.VkDescriptorPoolSize(type_c: vk.VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK, descriptorCount: sizes[10])
+        used += 1
+    }
+    if structures != 0 && traces_rays(target) {
+        entries[Int(used)] = vk.VkDescriptorPoolSize(type_c: vk.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, descriptorCount: structures)
+        used += 1
+    }
+    let info = vk.VkDescriptorPoolCreateInfo(sType: vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        pNext: if sizes[10] != 0 { raw.as_const(raw.erase(&blocks)) } else { nil },
+        flags: vk.VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT | (if after_bind { vk.VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT } else { 0 }), maxSets: count, poolSizeCount: used, pPoolSizes: raw.as_const(&entries[0]))
+    if count == 0 || fns.pointee.vkCreateDescriptorPool(device, &info, nil, &result.pool) != vk.VK_SUCCESS { return nil }
+    return host_object(consume result)
+}
+
+public unsafe func pool_set(_ pool: *mut SetPool, _ index: u32) -> *mut Set {
+    return if index < pool.pointee.count { raw.offset(pool.pointee.sets, by: Int(index)) } else { nil }
+}
+
+// Prepares slot `index` for a new allocation with `desc`'s layout. A slot keeps its
+// host set when the layout matches; its descriptors are then rewritten before use.
+public unsafe func allocate_pool_set(_ target: *mut Device, _ pool: *mut SetPool, _ index: u32,
+    _ desc: borrowing neutral.SetLayoutDesc, variable: u32 = 0) -> Bool {
+    let set = pool_set(pool, index)
+    if set == nil { return false }
+    let key = desc.key()
+    let arrays = desc.keyed_apart()
+    set.pointee.image_mask = 0
+    set.pointee.writable_mask = 0
+    // The layout's dynamic buffers each take an offset when the set is bound, an array's one an
+    // element, whether written or copied (or neither, which Vulkan leaves undefined to read but
+    // not to bind). An array's places follow one another (dynamic_place gives the first).
+    var dynamic: u32 = 0
+    for b in 0..<Int(desc.top) {
+        let kind = u32(desc.kinds[b])
+        if !desc.has(u32(b)) || (kind != neutral.kind_uniform_buffer_dynamic && kind != neutral.kind_storage_buffer_dynamic) { continue }
+        for _ in 0..<Int(desc.count(b)) {
+            if dynamic == recording.set_offsets_limit { return false }
+            set.pointee.dynamic_bindings[Int(dynamic)] = u8(b)
+            dynamic += 1
+        }
+    }
+    set.pointee.dynamic = dynamic
+    set.pointee.limits = [0; 12]
+    set.pointee.limit = 0
+    // The listed bindings' element images start empty, and grow to the furthest written (store_element).
+    set.pointee.elements.clear()
+    set.pointee.writable_elements = 0
+    set.pointee.writable_images = 0
+    set.pointee.after_bind = desc.update_after_bind != 0
+    set.pointee.version += 1
+    let shape = pool_shape(pool, index)
+    let reuse = set.pointee.handle != nil && set.pointee.key == key && !arrays && shape.pointee.counts == desc.counts &&
+        shape.pointee.top == desc.top
+    shape.pointee.counts = desc.counts
+    shape.pointee.top = desc.top
+    if reuse { return true }
+    let fns = pool.pointee.fns
+    if set.pointee.handle != nil {
+        let handle = set.pointee.handle
+        let _ = fns.pointee.vkFreeDescriptorSets(pool.pointee.device, pool.pointee.pool, 1, &handle)
+        set.pointee.handle = nil
+    }
+    let layout = set_layout(target, desc)
+    if layout == nil { return false }
+    // The set's own count at the layout's variable binding.
+    var counted = zero<vk.VkDescriptorSetVariableDescriptorCountAllocateInfo>()
+    counted.sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO
+    counted.descriptorSetCount = 1
+    counted.pDescriptorCounts = &variable
+    let info = vk.VkDescriptorSetAllocateInfo(sType: vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        pNext: if desc.variable != 0 { raw.as_const(raw.erase(&counted)) } else { nil }, descriptorPool: pool.pointee.pool, descriptorSetCount: 1, pSetLayouts: &layout)
+    var handle: vk.VkDescriptorSet = nil
+    if fns.pointee.vkAllocateDescriptorSets(pool.pointee.device, &info, &handle) != vk.VK_SUCCESS { return false }
+    set.pointee.handle = handle
+    set.pointee.key = key
+    return true
+}
+
+// A buffer range of `kind` (a neutral kind: uniform, dynamic uniform or storage buffer), at a
+// binding or (`element`) an array binding's element. A dynamic one takes an offset when
+// bound, up to `limit`; arrays are not dynamic.
+public unsafe func write_buffer(_ pool: *mut SetPool, _ index: u32, _ binding: u32, _ element: u32, _ buffer: *Buffer, _ offset: u64,
+    _ range: u64, _ kind: u32) -> Bool {
+    if kind != neutral.kind_uniform_buffer && kind != neutral.kind_uniform_buffer_dynamic && kind != neutral.kind_storage_buffer &&
+        kind != neutral.kind_storage_buffer_dynamic {
+        return false
+    }
+    let dynamic = kind == neutral.kind_uniform_buffer_dynamic || kind == neutral.kind_storage_buffer_dynamic
+    let set = pool_set(pool, index)
+    let shape = pool_shape(pool, index)
+    if set == nil || set.pointee.handle == nil || binding >= core.max(shape.pointee.top, 1) || offset > buffer.pointee.size || range == 0 ||
+        range > buffer.pointee.size - offset { return false }
+    let array = shape.pointee.counts[Int(binding)] > 1
+    if (array && element >= u32(shape.pointee.counts[Int(binding)])) || (!array && element != 0) { return false }
+    let info = vk.VkDescriptorBufferInfo(buffer: buffer.pointee.handle, offset: UInt(offset), range: UInt(range))
+    var write = zero<vk.VkWriteDescriptorSet>()
+    write.sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+    write.dstSet = set.pointee.handle
+    write.dstBinding = binding
+    write.dstArrayElement = element
+    write.descriptorCount = 1
+    write.descriptorType = kind
+    write.pBufferInfo = &info
+    pool.pointee.fns.pointee.vkUpdateDescriptorSets(pool.pointee.device, 1, raw.as_const(&write), 0, nil)
+    let storage = kind == neutral.kind_storage_buffer || kind == neutral.kind_storage_buffer_dynamic
+    // A listed binding's element holds no image, and says whether shaders write it; below 16 a
+    // storage array's binding counts as written, as a single one's does.
+    if listed(shape, binding) { put_element(pool, set, set_slot(pool, index, binding, element), ElementImage(image: nil, writable: storage)) }
+    if binding < 16 {
+        let bit = u32(1) << binding
+        set.pointee.writable_mask = if storage { set.pointee.writable_mask | bit } else { set.pointee.writable_mask & ~bit }
+    }
+    // A dynamic buffer's place came with the layout; Direct3D's sets name theirs as written.
+    var place = dynamic_place(set, binding)
+    if dynamic && place == .none && set.pointee.dynamic < recording.set_offsets_limit {
+        set.pointee.dynamic_bindings[Int(set.pointee.dynamic)] = u8(binding)
+        place = .some(Int(set.pointee.dynamic))
+        set.pointee.dynamic += 1
+    }
+    set.pointee.limit = buffer.pointee.size - offset - range
+    if let j = place {
+        if j + Int(element) < Int(recording.set_offsets_limit) {
+            set.pointee.limits[j + Int(element)] = u32(truncating: core.min(buffer.pointee.size - offset - range, u64(u32.max_value)))
+        }
+    }
+    return true
+}
+
+// Writes an image, a sampler or both, as `kind` (a neutral resource kind) holds, at a
+// binding or (`element`) an array binding's element.
+public unsafe func write_image(_ pool: *mut SetPool, _ index: u32, _ binding: u32, _ element: u32, _ kind: u32, _ image: *mut Image,
+    _ sampler: *Sampler) -> Bool {
+    return write_image_view(pool, index, binding, element, kind, image, sampler, nil)
+}
+
+// A view's descriptor; layout transitions follow its image.
+public unsafe func write_view(_ pool: *mut SetPool, _ index: u32, _ binding: u32, _ element: u32, _ kind: u32, _ view: *mut View,
+    _ sampler: *Sampler) -> Bool {
+    if view == nil { return false }
+    return write_image_view(pool, index, binding, element, kind, view.pointee.image, sampler, view.pointee.handle)
+}
+
+// `view`, when given, replaces the image's own view.
+unsafe func write_image_view(_ pool: *mut SetPool, _ index: u32, _ binding: u32, _ element: u32, _ kind: u32, _ image: *mut Image,
+    _ sampler: *Sampler, _ view: vk.VkImageView) -> Bool {
+    let set = pool_set(pool, index)
+    let shape = pool_shape(pool, index)
+    if set == nil || set.pointee.handle == nil || binding >= core.max(shape.pointee.top, 1) { return false }
+    let array = shape.pointee.counts[Int(binding)] > 1
+    if (array && element >= u32(shape.pointee.counts[Int(binding)])) || (!array && element != 0) { return false }
+    let needs_image = kind != neutral.kind_sampler
+    let needs_sampler = kind == neutral.kind_sampler || kind == neutral.kind_combined
+    let storage = kind == neutral.kind_storage_image
+    if needs_image != (image != nil) || needs_sampler != (sampler != nil) { return false }
+    let image_view = if view != nil { view } else if !needs_image { nil }
+        else if image.pointee.sample_view != nil { image.pointee.sample_view } else { image.pointee.view }
+    if needs_image && image_view == nil { return false }
+    let info = vk.VkDescriptorImageInfo(sampler: if needs_sampler { sampler.pointee.handle } else { nil },
+        imageView: if needs_image { image_view } else { nil },
+        imageLayout: if storage { vk.VK_IMAGE_LAYOUT_GENERAL } else if needs_image { image.pointee.read_layout }
+            else { vk.VK_IMAGE_LAYOUT_UNDEFINED })
+    var write = zero<vk.VkWriteDescriptorSet>()
+    write.sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+    write.dstSet = set.pointee.handle
+    write.dstBinding = binding
+    write.dstArrayElement = element
+    write.descriptorCount = 1
+    write.descriptorType = kind
+    write.pImageInfo = &info
+    pool.pointee.fns.pointee.vkUpdateDescriptorSets(pool.pointee.device, 1, raw.as_const(&write), 0, nil)
+    if listed(shape, binding) {
+        // An element's image; a sampler alone keeps the element's.
+        if needs_image { put_element(pool, set, set_slot(pool, index, binding, element), ElementImage(image: image, writable: storage)) }
+        return true
+    }
+    let bit = u32(1) << binding
+    if needs_image {
+        set.pointee.images[Int(binding)] = image
+        set.pointee.image_mask |= bit
+    } else {
+        set.pointee.image_mask &= ~bit
+    }
+    set.pointee.writable_mask = if storage { set.pointee.writable_mask | bit } else { set.pointee.writable_mask & ~bit }
+    return true
+}
+
+// No resource at a binding or array element of `kind` (Device.nulls): shaders read zeros there and write nothing.
+public unsafe func write_null(_ pool: *mut SetPool, _ index: u32, _ binding: u32, _ element: u32, _ kind: u32, _ sampler: *Sampler) -> Bool {
+    let set = pool_set(pool, index)
+    let shape = pool_shape(pool, index)
+    if set == nil || set.pointee.handle == nil || binding >= core.max(shape.pointee.top, 1) || kind == neutral.kind_sampler ||
+        kind == neutral.kind_uniform_buffer_dynamic || kind == neutral.kind_storage_buffer_dynamic ||
+        (kind == neutral.kind_combined) != (sampler != nil) { return false }
+    let array = shape.pointee.counts[Int(binding)] > 1
+    if (array && element >= u32(shape.pointee.counts[Int(binding)])) || (!array && element != 0) { return false }
+    let buffer = vk.VkDescriptorBufferInfo(buffer: nil, offset: 0, range: UInt.max_value)
+    let image = vk.VkDescriptorImageInfo(sampler: if sampler != nil { sampler.pointee.handle } else { nil }, imageView: nil,
+        imageLayout: vk.VK_IMAGE_LAYOUT_UNDEFINED)
+    let texels: vk.VkBufferView = nil
+    var structures = zero<vk.VkWriteDescriptorSetAccelerationStructureKHR>()
+    let structure: vk.VkAccelerationStructureKHR = nil
+    structures.sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR
+    structures.accelerationStructureCount = 1
+    structures.pAccelerationStructures = &structure
+    var write = zero<vk.VkWriteDescriptorSet>()
+    write.sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+    if kind == neutral.kind_acceleration { write.pNext = raw.as_const(raw.erase(&structures)) }
+    write.dstSet = set.pointee.handle
+    write.dstBinding = binding
+    write.dstArrayElement = element
+    write.descriptorCount = 1
+    write.descriptorType = host_descriptor(kind)
+    write.pBufferInfo = &buffer
+    write.pImageInfo = &image
+    write.pTexelBufferView = &texels
+    pool.pointee.fns.pointee.vkUpdateDescriptorSets(pool.pointee.device, 1, raw.as_const(&write), 0, nil)
+    if listed(shape, binding) { put_element(pool, set, set_slot(pool, index, binding, element), ElementImage(image: nil, writable: false)) }
+    if binding < 16 {
+        let bit = u32(1) << binding
+        set.pointee.image_mask &= ~bit
+        set.pointee.writable_mask &= ~bit
+    }
+    return true
+}
+
+// The host's type of descriptors of `kind`: neutral's numbers are Vulkan's but for acceleration structures.
+func host_descriptor(_ kind: u32) -> u32 {
+    return if kind == neutral.kind_acceleration { vk.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR }
+        else if kind == neutral.kind_any_resource { vk.VK_DESCRIPTOR_TYPE_MUTABLE_EXT } else { kind }
+}
+
+public unsafe func write_acceleration(_ pool: *mut SetPool, _ index: u32, _ binding: u32, _ element: u32, _ structure: *Acceleration) -> Bool {
+    let set = pool_set(pool, index)
+    let shape = pool_shape(pool, index)
+    if set == nil || set.pointee.handle == nil || binding >= core.max(shape.pointee.top, 1) { return false }
+    let array = shape.pointee.counts[Int(binding)] > 1
+    if (array && element >= u32(shape.pointee.counts[Int(binding)])) || (!array && element != 0) { return false }
+    var structures = zero<vk.VkWriteDescriptorSetAccelerationStructureKHR>()
+    structures.sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR
+    structures.accelerationStructureCount = 1
+    structures.pAccelerationStructures = &structure.pointee.handle
+    var write = zero<vk.VkWriteDescriptorSet>()
+    write.sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+    write.pNext = raw.as_const(raw.erase(&structures))
+    write.dstSet = set.pointee.handle
+    write.dstBinding = binding
+    write.dstArrayElement = element
+    write.descriptorCount = 1
+    write.descriptorType = vk.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
+    pool.pointee.fns.pointee.vkUpdateDescriptorSets(pool.pointee.device, 1, raw.as_const(&write), 0, nil)
+    return true
+}
+
+// A texel buffer at a binding, or an array binding's element, of `kind` (uniform or storage
+// texel); a storage one counts as a binding shaders write.
+public unsafe func write_texels(_ pool: *mut SetPool, _ index: u32, _ binding: u32, _ element: u32, _ kind: u32,
+    _ view: *mut BufferView) -> Bool {
+    let set = pool_set(pool, index)
+    let shape = pool_shape(pool, index)
+    if set == nil || set.pointee.handle == nil || binding >= core.max(shape.pointee.top, 1) || view == nil ||
+        (kind != neutral.kind_uniform_texel && kind != neutral.kind_storage_texel) { return false }
+    let array = shape.pointee.counts[Int(binding)] > 1
+    if (array && element >= u32(shape.pointee.counts[Int(binding)])) || (!array && element != 0) { return false }
+    var write = zero<vk.VkWriteDescriptorSet>()
+    write.sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+    write.dstSet = set.pointee.handle
+    write.dstBinding = binding
+    write.dstArrayElement = element
+    write.descriptorCount = 1
+    write.descriptorType = kind
+    write.pTexelBufferView = raw.as_const(&view.pointee.handle)
+    pool.pointee.fns.pointee.vkUpdateDescriptorSets(pool.pointee.device, 1, raw.as_const(&write), 0, nil)
+    // A listed binding's element holds no image, and says whether shaders write it; below 16 a
+    // storage texel array's binding counts as written, as a single one's does.
+    let storage = kind == neutral.kind_storage_texel
+    if listed(shape, binding) { put_element(pool, set, set_slot(pool, index, binding, element), ElementImage(image: nil, writable: storage)) }
+    if binding < 16 {
+        let bit = u32(1) << binding
+        set.pointee.image_mask &= ~bit
+        set.pointee.writable_mask = if storage { set.pointee.writable_mask | bit } else { set.pointee.writable_mask & ~bit }
+    }
+    return true
+}
+
+// Writes `size` bytes of `data` at byte `offset` of inline uniform block `binding`.
+public unsafe func write_inline(_ pool: *mut SetPool, _ index: u32, _ binding: u32, _ offset: u32, _ data: *Void, _ size: u32) -> Bool {
+    let set = pool_set(pool, index)
+    if set == nil || set.pointee.handle == nil || size == 0 { return false }
+    var block = vk.VkWriteDescriptorSetInlineUniformBlock(sType: vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK,
+        pNext: nil, dataSize: size, pData: data)
+    var write = zero<vk.VkWriteDescriptorSet>()
+    write.sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+    write.pNext = raw.as_const(raw.erase(&block))
+    write.dstSet = set.pointee.handle
+    write.dstBinding = binding
+    write.dstArrayElement = offset
+    write.descriptorCount = size
+    write.descriptorType = vk.VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK
+    pool.pointee.fns.pointee.vkUpdateDescriptorSets(pool.pointee.device, 1, raw.as_const(&write), 0, nil)
+    return true
+}
+
+// Copies `size` bytes between inline uniform blocks (the frontend has checked both ranges).
+public unsafe func copy_inline(_ to: *mut SetPool, _ to_index: u32, _ to_binding: u32, _ to_offset: u32, _ from: *mut SetPool,
+    _ from_index: u32, _ from_binding: u32, _ from_offset: u32, _ size: u32) -> Bool {
+    let dst = pool_set(to, to_index)
+    let src = pool_set(from, from_index)
+    if dst == nil || src == nil || dst.pointee.handle == nil || src.pointee.handle == nil || size == 0 { return false }
+    var copy = zero<vk.VkCopyDescriptorSet>()
+    copy.sType = vk.VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET
+    copy.srcSet = src.pointee.handle
+    copy.srcBinding = from_binding
+    copy.srcArrayElement = from_offset
+    copy.dstSet = dst.pointee.handle
+    copy.dstBinding = to_binding
+    copy.dstArrayElement = to_offset
+    copy.descriptorCount = size
+    to.pointee.fns.pointee.vkUpdateDescriptorSets(to.pointee.device, 0, nil, 1, raw.as_const(&copy))
+    return true
+}
+
+// Copies one descriptor: a binding's, or an array binding's element.
+public unsafe func copy_binding(_ to: *mut SetPool, _ to_index: u32, _ to_binding: u32, _ to_element: u32, _ from: *mut SetPool,
+    _ from_index: u32, _ from_binding: u32, _ from_element: u32) -> Bool {
+    let dst = pool_set(to, to_index)
+    let src = pool_set(from, from_index)
+    let dst_shape = pool_shape(to, to_index)
+    let src_shape = pool_shape(from, from_index)
+    if dst == nil || src == nil || dst.pointee.handle == nil || src.pointee.handle == nil || to_binding >= core.max(dst_shape.pointee.top, 1) ||
+        from_binding >= core.max(src_shape.pointee.top, 1) { return false }
+    let from_array = src_shape.pointee.counts[Int(from_binding)] > 1
+    let to_array = dst_shape.pointee.counts[Int(to_binding)] > 1
+    if (from_array && from_element >= u32(src_shape.pointee.counts[Int(from_binding)])) || (!from_array && from_element != 0) ||
+        (to_array && to_element >= u32(dst_shape.pointee.counts[Int(to_binding)])) || (!to_array && to_element != 0) { return false }
+    var copy = zero<vk.VkCopyDescriptorSet>()
+    copy.sType = vk.VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET
+    copy.srcSet = src.pointee.handle
+    copy.srcBinding = from_binding
+    copy.srcArrayElement = from_element
+    copy.dstSet = dst.pointee.handle
+    copy.dstBinding = to_binding
+    copy.dstArrayElement = to_element
+    copy.descriptorCount = 1
+    to.pointee.fns.pointee.vkUpdateDescriptorSets(to.pointee.device, 0, nil, 1, raw.as_const(&copy))
+    // The descriptor's image, and whether shaders write it, follow it.
+    var moved = ElementImage(image: nil, writable: false)
+    if listed(src_shape, from_binding) {
+        let at = Int(set_slot(from, from_index, from_binding, from_element)) - 16
+        if src.pointee.after_bind {
+            let held = core.lock_mutex(from.pointee.owner.pointee.tables)
+            held.pointee += 1
+            if at < src.pointee.elements.count() { moved = src.pointee.elements.span()[at] }
+        } else if at < src.pointee.elements.count() { moved = src.pointee.elements.span()[at] }
+    } else {
+        if src.pointee.image_mask & (u32(1) << from_binding) != 0 { moved.image = src.pointee.images[Int(from_binding)] }
+        moved.writable = (src.pointee.writable_mask >> from_binding) & 1 != 0
+    }
+    if listed(dst_shape, to_binding) { put_element(to, dst, set_slot(to, to_index, to_binding, to_element), moved) }
+    else {
+        let bit = u32(1) << to_binding
+        if moved.image != nil {
+            dst.pointee.images[Int(to_binding)] = moved.image
+            dst.pointee.image_mask |= bit
+        } else {
+            dst.pointee.image_mask &= ~bit
+        }
+        dst.pointee.writable_mask = if moved.writable { dst.pointee.writable_mask | bit } else { dst.pointee.writable_mask & ~bit }
+    }
+    // A dynamic buffer's largest offset comes with it.
+    if let first = dynamic_place(dst, to_binding) {
+        if let from_first = dynamic_place(src, from_binding) {
+            let j = core.min(first + Int(to_element), Int(recording.set_offsets_limit) - 1)
+            let i = core.min(from_first + Int(from_element), Int(recording.set_offsets_limit) - 1)
+            dst.pointee.limits[j] = src.pointee.limits[i]
+            dst.pointee.limit = u64(src.pointee.limits[i])
+        }
+    }
+    return true
+}
+
+// A pipeline whose layout holds the device's layouts for `layouts` (four of them).
+// `used_sets` names the sets the stages read.
+public unsafe func create_described_pipeline(_ target: *mut Device, _ vertex: vk.VkShaderModule, _ fragment: vk.VkShaderModule,
+    _ desc: *neutral.PipelineDesc, _ layouts: *neutral.SetLayoutDesc, _ used_sets: u32, _ control: vk.VkShaderModule,
+    _ evaluation: vk.VkShaderModule, _ geometry: vk.VkShaderModule, _ task: vk.VkShaderModule) -> *mut Pipeline {
+    let device = target.pointee.handle
+    let fns = raw.as_const(&target.pointee.fns)
+    var pipeline = Pipeline(device: device, fns: fns, state: nil, cache: nil, layout: nil, sets: [nil; set_slots], recipe: nil)
+    pipeline.owns_sets = false
+    pipeline.pushes = true
+    pipeline.used_sets = used_sets
+    // One push range for both stages in every layout keeps all of them compatible, so
+    // push constants survive pipeline changes.
+    pipeline.direct = reads_heaps(target, layouts)
+    if !pipeline.direct {
+        pipeline.layout = pushing_layout(target, layouts, &pipeline.sets[0])
+        if pipeline.layout == nil { return nil }
+    }
+    var bindings: [vk.VkVertexInputBindingDescription; neutral.vertex_bindings] = [zero<vk.VkVertexInputBindingDescription>(); neutral.vertex_bindings]
+    var inputs: [vk.VkVertexInputAttributeDescription; neutral.vertex_bindings] = [zero<vk.VkVertexInputAttributeDescription>(); neutral.vertex_bindings]
+    var binding_count = 0
+    var input_count = 0
+    let d = desc.pointee
+    for b in 0..<neutral.vertex_bindings {
+        let binding = d.bindings[b]
+        if !neutral.binding_used(binding) { continue }
+        // A constant binding is Vulkan's stride 0 (at either rate).
+        let rate = if neutral.steps_by_instance(binding.per_instance) { vk.VK_VERTEX_INPUT_RATE_INSTANCE } else { vk.VK_VERTEX_INPUT_RATE_VERTEX }
+        bindings[binding_count] = vk.VkVertexInputBindingDescription(binding: u32(b), stride: binding.stride, inputRate: rate)
+        binding_count += 1
+    }
+    for location in 0..<neutral.vertex_bindings {
+        let input = d.inputs[location]
+        if input.components == 0 { continue }
+        if input.kind > 2 || input.components > 4 || input.binding >= u32(neutral.vertex_bindings) ||
+            !neutral.binding_used(d.bindings[Int(input.binding)]) || !(neutral.is_vertex_format(input.format) || input.format == 122 || input.format == 68 || neutral.extra_vertex_index(input.format) >= 0) { return nil }
+        inputs[input_count] = vk.VkVertexInputAttributeDescription(location: u32(location), binding: input.binding,
+            format: input.format, offset: input.offset)
+        input_count += 1
+        pipeline.vertex_slots |= u32(1) << input.binding
+    }
+    let slots = raw.anchored_read_span(raw.as_const(&bindings[0]), anchor: raw.as_const(&bindings[0]), count: binding_count)
+    let elements = raw.anchored_read_span(raw.as_const(&inputs[0]), anchor: raw.as_const(&inputs[0]), count: input_count)
+    // One of the four prebuilt formats alone takes its compatible prebuilt pass; other
+    // attachments a cached pass of the same formats.
+    if d.color_count > u32(neutral.color_targets) { return nil }
+    // A pass without resolve attachments serves: Vulkan ignores them when comparing passes of
+    // one subpass.
+    var formats = PassFormats(colors: [0; neutral.color_targets], count: d.color_count, depth: d.depth_format, samples: d.samples)
+    formats.views = d.views
+    for i in 0..<Int(d.color_count) { formats.colors[i] = d.colors[i].format }
+    let slot = if d.color_count == 1 && d.depth_format == 0 && d.samples == 1 && d.views == 0 { neutral.color_slot(d.colors[0].format) }
+        else { .none }
+    let pass = if let prebuilt = slot { target.pointee.passes[prebuilt * pass_kinds + compatible_pass] }
+        else { attachment_pass(target, formats, loading_actions()) }
+    if pass == nil { return nil }
+    if !build_state(target, &pipeline, vertex, fragment, slots, elements, 15, d.cull, d.counter_clockwise != 0, pass, desc, control,
+        evaluation, geometry, task) {
+        return nil
+    }
+    if target.pointee.copies_viewports && d.viewports == 1 && d.fixed_viewport == 0 && d.dynamic_states & neutral.dynamic_generated == 0 {
+        pipeline.recipe = host_object(Recipe(target: target, stages: [vertex, fragment, control, evaluation, geometry, task], desc: d,
+            layouts: [layouts.pointee, raw.offset_const(layouts, by: 1).pointee, raw.offset_const(layouts, by: 2).pointee, raw.offset_const(layouts, by: 3).pointee],
+            used_sets: used_sets, viewport: no_viewport, repeats: 0, holder: nil, release: nil, copies: [nil; viewport_copies],
+            viewports: [no_viewport; viewport_copies], count: 0))
+    }
+    return host_object(consume pipeline)
+}
+
+// For a frontend whose constant buffers are sets 0 and 1 of every pipeline, alone in them. Before it makes any pipeline.
+public unsafe func constants_come_first(_ target: *mut Device) { target.pointee.constants_first = true }
+
+// For a frontend that changes and drops what a submission names only once it is done (Submission.poll), descriptors of sets updated after
+// binding included: its presenting submissions are encoded on the sender's thread too (sender.yugo).
+public unsafe func encode_on_sender(_ target: *mut Device) { target.pointee.sender_encodes = true }
+
+unsafe func one_constant_layout(_ target: *mut Device) -> vk.VkDescriptorSetLayout {
+    var desc = neutral.empty_set_layout()
+    desc.bindings[0] = 1
+    desc.kinds[0] = u8(neutral.kind_uniform_buffer_dynamic)
+    desc.counts[0] = 1
+    desc.top = 1
+    return set_layout(target, desc)
+}
+
+// A pipeline layout of the device's set layouts for `layouts` (four of them, also written to `sets` unless nil), with the push range
+// every layout declares, for `stages` where given; nil where the host refuses it. Made on first use and kept for the device's life, as
+// set layouts are: pipelines of the same sets share one, as NVIDIA's vkCmdBindDescriptorSets forgets what it knows of the
+// command buffer's sets (2.3 KB cleared) whenever its layout is not the last bind's. A bound set also stays only while the layouts
+// of those before it do, so where the first two sets are constant buffers (Device.constants_first) and the pipeline reads none,
+// they are declared as the commonest kind, of one dynamic buffer: nothing has to be bound there.
+unsafe func pushing_layout(_ target: *mut Device, _ layouts: *neutral.SetLayoutDesc, _ sets: *mut vk.VkDescriptorSetLayout, stages: u32 = 0) -> vk.VkPipelineLayout {
+    var made: [vk.VkDescriptorSetLayout; set_slots] = [nil; set_slots]
+    for i in 0..<set_slots {
+        let desc = raw.offset_const(layouts, by: i)
+        made[i] = if i < 2 && desc.pointee.top == 0 && target.pointee.constants_first { one_constant_layout(target) }
+            else { set_layout(target, desc.pointee) }
+        if made[i] == nil { return nil }
+        if sets != nil { raw.offset(sets, by: i).pointee = made[i] }
+    }
+    let kept = core.lock_mutex(target.pointee.pipeline_layouts)
+    for entry in kept.pointee.span() {
+        if entry.stages == stages && entry.sets[0] == made[0] && entry.sets[1] == made[1] && entry.sets[2] == made[2] && entry.sets[3] == made[3] { return entry.layout }
+    }
+    let push = vk.VkPushConstantRange(stageFlags: if stages != 0 { stages } else { target.pointee.stages }, offset: 0, size: push_range(target))
+    var info = zero<vk.VkPipelineLayoutCreateInfo>()
+    info.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
+    info.setLayoutCount = u32(set_slots)
+    info.pSetLayouts = raw.as_const(&made[0])
+    info.pushConstantRangeCount = 1
+    info.pPushConstantRanges = &push
+    var layout: vk.VkPipelineLayout = nil
+    if target.pointee.fns.vkCreatePipelineLayout(target.pointee.handle, raw.as_const(&info), nil, &layout) != vk.VK_SUCCESS { return nil }
+    kept.pointee.append(SharedLayout(sets: made, stages: stages, layout: layout))
+    return layout
+}
+
+// A compute pipeline whose layout holds the device's layouts for `layouts` (four of
+// them), with the push range every layout declares. `used_sets` names the sets it reads.
+// `dispatch_base`: made for dispatches from a base workgroup, which the host runs only for
+// pipelines that ask (VK_PIPELINE_CREATE_DISPATCH_BASE_BIT, with VK_KHR_device_group).
+public unsafe func create_compute_pipeline(_ target: *mut Device, _ module: vk.VkShaderModule,
+    _ layouts: *neutral.SetLayoutDesc, _ used_sets: u32, _ dispatch_base: Bool, generated: Bool = false,
+    cache: ComputeSeed? = .none) -> *mut Pipeline {
+    let device = target.pointee.handle
+    let fns = raw.as_const(&target.pointee.fns)
+    var pipeline = Pipeline(device: device, fns: fns, state: nil, cache: nil, layout: nil, sets: [nil; set_slots], recipe: nil)
+    pipeline.owns_sets = false
+    pipeline.pushes = true
+    pipeline.used_sets = used_sets
+    pipeline.direct = reads_heaps(target, layouts)
+    if !pipeline.direct {
+        pipeline.layout = pushing_layout(target, layouts, &pipeline.sets[0])
+        if pipeline.layout == nil { return nil }
+    }
+    var stage = zero<vk.VkPipelineShaderStageCreateInfo>()
+    stage.sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
+    stage.stage = vk.VK_SHADER_STAGE_COMPUTE_BIT
+    stage.module_c = module
+    stage.pName = c_name("main")
+    var create = zero<vk.VkComputePipelineCreateInfo>()
+    create.sType = vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO
+    create.stage = stage
+    create.layout = pipeline.layout
+    if dispatch_base {
+        guard case .some(_) = target.pointee.dispatch_base else { return nil }
+        create.flags = 0x10   // VK_PIPELINE_CREATE_DISPATCH_BASE_BIT
+    }
+    // For commands generated on the GPU (generated.yugo).
+    if generated && !generates_commands(target) { return nil }
+    var wide = wide_flags((if generated { bindable } else { 0 }) | (if pipeline.direct { reading_heaps } else { 0 }) | u64(create.flags))
+    if generated || pipeline.direct { create.pNext = raw.as_const(raw.erase(&wide)) }
+    var maps = heap_mappings(target)
+    var mapping = mapping_info(raw.as_const(&maps[0]))
+    if pipeline.direct { create.stage.pNext = raw.as_const(raw.erase(&mapping)) }
+    if let seed = cache { pipeline.cache = make_compute_cache(target, seed.bytes, seed.size) }
+    if fns.pointee.vkCreateComputePipelines(device, pipeline.cache, 1, raw.as_const(&create), nil, &pipeline.state) != vk.VK_SUCCESS {
+        return nil
+    }
+    return host_object(consume pipeline)
+}
+
+// A pass's color image and depth image with their framebuffer, created against a pass
+// compatible with both formats. The caller keeps both images alive.
+// A view of `image` (type as neutral.view_* numbers them) over levels [base_mip,
+// base_mip + mips) and layers [base_layer, base_layer + layers), in its format: of a
+// depth-stencil image's stencil when `stencil`, else of its depth; `swizzle` packs its
+// components as neutral.swizzle_of does.
+// `format` is the view's format, 0 for the image's own (another of its class only for an
+// image made with ImageShape.formats).
+// `min_lod` above 0 is the least level sampled, of the image's, where the device has view_clamps.
+public unsafe func create_view(_ target: *mut Device, _ image: *mut Image, _ type_: u32, _ base_mip: u32, _ mips: u32,
+    _ base_layer: u32, _ layers: u32, _ stencil: Bool, _ swizzle: u32, _ format: u32, min_lod: f32 = 0) -> *mut View {
+    if image == nil || type_ > neutral.view_3d || mips == 0 || layers == 0 || base_mip >= image.pointee.mips ||
+        (stencil && image.pointee.aspect & vk.VK_IMAGE_ASPECT_STENCIL_BIT == 0) ||
+        mips > image.pointee.mips - base_mip || base_layer >= image.pointee.layers || layers > image.pointee.layers - base_layer {
+        return nil
+    }
+    let types = [vk.VK_IMAGE_VIEW_TYPE_2D, vk.VK_IMAGE_VIEW_TYPE_2D_ARRAY, vk.VK_IMAGE_VIEW_TYPE_CUBE, vk.VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
+        vk.VK_IMAGE_VIEW_TYPE_1D, vk.VK_IMAGE_VIEW_TYPE_1D_ARRAY, vk.VK_IMAGE_VIEW_TYPE_3D]
+    var result = View(device: target.pointee.handle, fns: raw.as_const(&target.pointee.fns), image: image, handle: nil,
+        info: zero<vk.VkImageViewCreateInfo>(), atomic_view: nil)
+    var info = zero<vk.VkImageViewCreateInfo>()
+    info.sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO
+    info.image = image.pointee.handle
+    info.viewType = types[Int(type_)]
+    info.format = sampled_format(target, if format == 0 || stencil { image.pointee.format } else { format })
+    var sampling = sampled_usage()
+    if image.pointee.blocks != nil { info.pNext = raw.as_const(raw.erase(&sampling)) }
+    info.components = component_mapping(swizzle)
+    // Views are sampled, which reads one aspect of a depth-stencil image.
+    let aspect = if stencil { vk.VK_IMAGE_ASPECT_STENCIL_BIT }
+        else if image.pointee.aspect & vk.VK_IMAGE_ASPECT_DEPTH_BIT != 0 { vk.VK_IMAGE_ASPECT_DEPTH_BIT } else { image.pointee.aspect }
+    info.subresourceRange = vk.VkImageSubresourceRange(aspectMask: aspect, baseMipLevel: base_mip, levelCount: mips,
+        baseArrayLayer: base_layer, layerCount: layers)
+    var least = zero<vk.VkImageViewMinLodCreateInfoEXT>()
+    if min_lod > 0 && target.pointee.view_clamps {
+        least.sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT
+        least.minLod = core.min(min_lod, f32(base_mip + mips - 1))
+        least.pNext = info.pNext
+        info.pNext = raw.as_const(raw.erase(&least))
+    }
+    if target.pointee.fns.vkCreateImageView(target.pointee.handle, raw.as_const(&info), nil, &result.handle) != vk.VK_SUCCESS {
+        return nil
+    }
+    // (The chain is this call's: image_descriptor makes it again.)
+    result.info = info
+    result.info.pNext = nil
+    result.min_lod = least.minLod
+    return host_object(consume result)
+}
+
+// Makes a one-row color image stand for the texels of `buffer` from byte `offset` (Image.texels); false where they do not fit.
+public unsafe func hold_texels(_ image: *mut Image, _ buffer: *mut Buffer, _ offset: u64) -> Bool {
+    let row = u64(image.pointee.width) * u64(neutral.copy_texel_bytes(image.pointee.format, neutral.copy_all))
+    if row == 0 || image.pointee.height != 1 || offset > buffer.pointee.size || row > buffer.pointee.size - offset { return false }
+    image.pointee.texels = buffer
+    image.pointee.texels_offset = offset
+    return true
+}
+
+// A pass's targets: `color` (nil for a depth-only pass) and `depth`, of the same size.
+// A view of `image`'s level `level` and layer `layer` as an attachment: every aspect it has.
+// An attachment's view of `layers` layers from `layer` (several for a multiview subpass's views).
+// `format` is the format it renders in (the image's own, or another of its class).
+unsafe func attachment_view(_ target: *mut Device, _ image: *mut Image, _ level: u32, _ layer: u32, _ layers: u32,
+    _ format: u32) -> vk.VkImageView {
+    var info = zero<vk.VkImageViewCreateInfo>()
+    info.sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO
+    info.image = image.pointee.handle
+    // A layer of a layered image is a one-layer array view: MoltenVK 1.4.1 resolves integer
+    // formats in a pass into the wrong layer through a 2D view of a layer above 0 (it
+    // resolves correctly through an array view), and Vulkan takes either as an attachment.
+    // A 3D image's slices (made 2D-array compatible, image_info) are a 2D view's layers.
+    let array = layers > 1 || image.pointee.layers > 1
+    info.viewType = if image.pointee.dims == 1 { if array { vk.VK_IMAGE_VIEW_TYPE_1D_ARRAY } else { vk.VK_IMAGE_VIEW_TYPE_1D } }
+        else if image.pointee.dims == 3 { if layers > 1 { vk.VK_IMAGE_VIEW_TYPE_2D_ARRAY } else { vk.VK_IMAGE_VIEW_TYPE_2D } }
+        else { if array { vk.VK_IMAGE_VIEW_TYPE_2D_ARRAY } else { vk.VK_IMAGE_VIEW_TYPE_2D } }
+    info.format = format
+    info.subresourceRange = vk.VkImageSubresourceRange(aspectMask: image.pointee.aspect, baseMipLevel: level, levelCount: 1,
+        baseArrayLayer: layer, layerCount: layers)
+    var view: vk.VkImageView = nil
+    if target.pointee.fns.vkCreateImageView(target.pointee.handle, raw.as_const(&info), nil, &view) != vk.VK_SUCCESS { return nil }
+    return view
+}
+
+// Whether `image` has level `level` of at least `width` by `height` and layer `layer`, and a
+// color format, or with `depth` a depth format.
+unsafe func attachment_fits(_ image: *mut Image, _ level: u32, _ layer: u32, _ width: u32, _ height: u32, _ depth: Bool,
+    _ layers: u32) -> Bool {
+    // A 3D image's layers are its level's slices.
+    let available = if image.pointee.dims == 3 { core.max(image.pointee.depth >> level, 1) } else { image.pointee.layers }
+    if image.pointee.handle == nil || level >= image.pointee.mips || layer >= available || layers > available - layer ||
+        (image.pointee.aspect == vk.VK_IMAGE_ASPECT_COLOR_BIT) == depth { return false }
+    // Attachments may be larger than the framebuffer, as Vulkan allows.
+    return core.max(image.pointee.width >> level, 1) >= width && core.max(image.pointee.height >> level, 1) >= height
+}
+
+// The targets of a framebuffer's attachments (`attachments` names host Images).
+public unsafe func create_attachments(_ target: *mut Device, _ attachments: *neutral.Attachments) -> *mut Targets {
+    let a = attachments.pointee
+    // A layered framebuffer's attachments are its layers; a multiview subpass's are its views.
+    let framebuffer_layers = core.max(a.framebuffer_layers, 1)
+    if a.count > u32(neutral.color_targets) || a.width == 0 || a.height == 0 || a.views > 0xff ||
+        (a.views != 0 && framebuffer_layers > 1) { return nil }
+    var colors: [*mut Image; neutral.color_targets] = [nil; neutral.color_targets]
+    var formats = PassFormats(colors: [0; neutral.color_targets], count: a.count, depth: 0)
+    // A multiview subpass's attachments are views of its views' layers.
+    formats.views = a.views
+    let layers: u32 = if a.views == 0 { framebuffer_layers } else { 32 - u32(core.leading_zeros(a.views)) }
+    var samples: u32 = 0
+    var texels = false
+    for i in 0..<Int(a.count) {
+        let image = raw.from_void<Image>(a.colors[i])
+        if image == nil { continue }
+        if image.pointee.texels != nil { texels = true }
+        if !attachment_fits(image, a.levels[i], a.layers[i], a.width, a.height, false, layers) ||
+            (samples != 0 && image.pointee.samples != samples) { return nil }
+        samples = image.pointee.samples
+        colors[i] = image
+        formats.colors[i] = if a.formats[i] == 0 { image.pointee.format } else { a.formats[i] }
+    }
+    let depth = raw.from_void<Image>(a.depth)
+    if depth != nil {
+        if !attachment_fits(depth, a.levels[8], a.layers[8], a.width, a.height, true, layers) ||
+            (samples != 0 && depth.pointee.samples != samples) { return nil }
+        samples = depth.pointee.samples
+        formats.depth = depth.pointee.format
+        formats.read_only = if a.depth_resolve == nil { a.read_only & 3 } else { 0 }
+    }
+    formats.samples = if samples == 0 { core.max(a.raster_samples, 1) } else { samples }
+    // A multisampled color slot's single-sampled resolve image, of its format.
+    var resolves: [*mut Image; neutral.color_targets] = [nil; neutral.color_targets]
+    var resolve_formats: [u32; neutral.color_targets] = [0; neutral.color_targets]
+    for i in 0..<Int(a.count) {
+        let image = raw.from_void<Image>(a.resolves[i])
+        if image == nil { continue }
+        resolve_formats[i] = if a.resolve_formats[i] == 0 { image.pointee.format } else { a.resolve_formats[i] }
+        if colors[i] == nil || formats.samples == 1 || image.pointee.samples != 1 || resolve_formats[i] != formats.colors[i] ||
+            !attachment_fits(image, a.resolve_levels[i], a.resolve_layers[i], a.width, a.height, false, layers) { return nil }
+        resolves[i] = image
+        formats.resolves |= u32(1) << u32(i)
+    }
+    // The multisampled depth attachment's single-sampled resolve image, of its format or (D32
+    // of D32S8) its depth alone (PassFormats.depth_resolve's bit 16).
+    let depth_resolve = raw.from_void<Image>(a.depth_resolve)
+    if depth_resolve != nil {
+        let depth_only = depth != nil && depth.pointee.format == neutral.format_d32_s8 && depth_resolve.pointee.format == neutral.format_d32
+        if depth == nil || formats.samples == 1 || depth_resolve.pointee.samples != 1 ||
+            (depth_resolve.pointee.format != depth.pointee.format && !depth_only) || a.depth_resolve_modes == 0 ||
+            a.depth_resolve_modes >> 16 != 0 || (a.depth_resolve_modes >> 8 != 0 && !neutral.has_stencil(depth_resolve.pointee.format)) ||
+            !attachment_fits(depth_resolve, a.depth_resolve_level, a.depth_resolve_layer, a.width, a.height, true, layers) { return nil }
+        formats.depth_resolve = a.depth_resolve_modes | (if depth_only { u32(1) << 16 } else { 0 })
+    }
+    let pass = attachment_pass(target, formats, loading_actions())
+    if pass == nil { return nil }
+    var result = Targets(device: target.pointee.handle, fns: raw.as_const(&target.pointee.fns), colors: colors, depth: depth,
+        resolves: resolves, depth_resolve: depth_resolve, formats: formats, width: a.width, height: a.height, layers: framebuffer_layers, texels: texels,
+        levels: a.levels, bases: a.layers, spans: layers, views: [nil; 18], framebuffer: nil)
+    // The views in the pass's attachment order: the used color slots, then depth.
+    var count = 0
+    for i in 0..<Int(a.count) {
+        if colors[i] == nil { continue }
+        result.views[count] = attachment_view(target, colors[i], a.levels[i], a.layers[i], layers, formats.colors[i])
+        if result.views[count] == nil { return nil }
+        count += 1
+    }
+    if depth != nil {
+        result.views[count] = attachment_view(target, depth, a.levels[8], a.layers[8], layers, depth.pointee.format)
+        if result.views[count] == nil { return nil }
+        count += 1
+    }
+    for i in 0..<Int(a.count) {
+        if resolves[i] == nil { continue }
+        result.views[count] = attachment_view(target, resolves[i], a.resolve_levels[i], a.resolve_layers[i], layers, resolve_formats[i])
+        if result.views[count] == nil { return nil }
+        count += 1
+    }
+    if depth_resolve != nil {
+        result.views[count] = attachment_view(target, depth_resolve, a.depth_resolve_level, a.depth_resolve_layer, layers,
+            depth_resolve.pointee.format)
+        if result.views[count] == nil { return nil }
+        count += 1
+    }
+    var frame = zero<vk.VkFramebufferCreateInfo>()
+    frame.sType = vk.VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO
+    frame.renderPass = pass
+    frame.attachmentCount = u32(count)
+    frame.pAttachments = raw.as_const(&result.views[0])
+    frame.layers = framebuffer_layers
+    frame.width = a.width
+    frame.height = a.height
+    if target.pointee.fns.vkCreateFramebuffer(target.pointee.handle, raw.as_const(&frame), nil, &result.framebuffer) != vk.VK_SUCCESS {
+        return nil
+    }
+    return host_object(consume result)
+}
+
+// Waits up to `timeout` nanoseconds for the device timeline to reach `value`.
+public unsafe func wait_timeline(_ target: *mut Device, _ value: u64, _ timeout: u64) -> Bool {
+    let semaphore = target.pointee.timeline
+    if semaphore == nil {
+        // Without a timeline, wait briefly and let the caller poll.
+        let _ = usleep(u32(core.min(timeout / 1000, u64(1000))))
+        return false
+    }
+    var info = zero<vk.VkSemaphoreWaitInfo>()
+    info.sType = vk.VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO
+    info.semaphoreCount = 1
+    info.pSemaphores = &semaphore
+    info.pValues = &value
+    return target.pointee.waits.vkWaitSemaphoresKHR(target.pointee.handle, raw.as_const(&info), timeout) == vk.VK_SUCCESS
+}
+
+@extern("C", name: "usleep") unsafe func usleep(_ microseconds: u32) -> i32

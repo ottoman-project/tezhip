@@ -1,0 +1,520 @@
+import core
+import rumi.kir
+
+// Transform feedback's capture kernel: a vertex stage, called once a
+// record, writing its captured outputs (those of the Xfb execution mode decorated XfbBuffer, XfbStride and Offset)
+// to up to 4 buffers before the pass. Thread i is vertex i mod n of output primitive i / n of all the draw's
+// instances (n 1, 2 or 3 by the draw's topology), its source vertex found as the mesh path finds it (rumi_vertex_id,
+// in Vulkan's vertex order), its inputs pulled. A primitive is written only where all of its vertices fit in every
+// buffer the stage captures to (Vulkan, GL and D3D alike); Tezhip's replay then advances each buffer's written bytes
+// by the primitives that fit.
+
+// The capture's state (RumiCapture): each buffer's GPU address from its bound offset, the running counters' address
+// (each buffer's bytes written so far, then the queries' primitives), and each buffer's bytes from its bound offset.
+public let kir_msl_capture_buffer: Int = 21
+
+// The buffers a capture writes (bit b for buffer b) and each one's stride, in bytes.
+public struct KirMslCaptureShape {
+    public var buffers: u32
+    public var strides: [u32; 4]
+    // Each buffer's stream, buffer b's in bits 2b and 2b + 1 (a geometry stage's; 0 for a vertex stage's).
+    public var streams: u32
+}
+
+// The 32-bit words of a captured slot's type (a scalar or vector of 32-bit floats or integers), else an error:
+// 16- and 64-bit outputs are not captured yet.
+func kir_msl_capture_slot_words(_ s: borrowing kir.KirShader, _ slot_type: Int) -> Result<Int, kir.ShaderError> {
+    let t = s.types.span()[slot_type]
+    let scalar = s.types.span()[kir.kir_scalar_of(s, slot_type)]
+    if scalar.bits != 32 || (scalar.kind != .float_ && scalar.kind != .int_) { return .err(kir.spv_error(.unsupported, .interface)) }
+    return .ok(if t.kind == .vector { t.count } else { 1 })
+}
+
+// The vertex call's built-in fields a capture reads (kir_msl_capture_store's `index`): its position, point size and
+// clip distances.
+let kir_msl_capture_position: Int = -1
+let kir_msl_capture_point_size: Int = -2
+let kir_msl_capture_clip: Int = -3
+let kir_msl_capture_cull: Int = -4
+let kir_msl_capture_zero: Int = -5
+
+// The stores of `words` words of a field of the vertex call's result (`rumi_v.o` and `index`, or a built-in field by
+// kir_msl_capture_position, _point_size or _clip), from its component `first` where it is a vector, at byte `offset` of
+// buffer `buffer`'s record.
+// Added to a location for its member of integer bits (kir_msl_mixed).
+const kir_msl_capture_bits: Int = 4096
+
+func kir_msl_capture_store(_ m: inout KirMsl, _ buffer: Int, _ offset: Int, _ index: Int, _ words: Int, _ vector: Bool, _ first: Int = 0) -> Result<(), kir.ShaderError> {
+    let prefix: StaticString = if m.capture_geometry { "v." } else { "rumi_v." }
+    if offset < 0 || offset % 4 != 0 { return .err(kir.spv_error(.unsupported, .interface)) }
+    for c in 0..<words {
+        kir_msl_line(&m); kir_msl_name(&m, "rumi_w", buffer); kir_msl_name(&m, "[", offset / 4 + c); kir_msl_put(&m, "] = as_type<uint>(")
+        if index == kir_msl_capture_zero { kir_msl_put(&m, "0u") }
+        else { kir_msl_put(&m, prefix) }
+        if index == kir_msl_capture_position { kir_msl_put(&m, "gl_Position") }
+        else if index == kir_msl_capture_point_size { kir_msl_put(&m, "gl_PointSize") }
+        else if index == kir_msl_capture_clip { kir_msl_put(&m, "gl_ClipDistance") }
+        else if index == kir_msl_capture_cull { kir_msl_name(&m, "rumi_cull", first + c) }
+        else if index >= kir_msl_capture_bits { kir_msl_name(&m, "o", index - kir_msl_capture_bits); kir_msl_put(&m, "i") }
+        else if index != kir_msl_capture_zero { kir_msl_name(&m, "o", index) }
+        if vector && index != kir_msl_capture_cull && index != kir_msl_capture_zero { kir_msl_name(&m, "[", first + c); kir_msl_put(&m, "]") }
+        kir_msl_put(&m, ");")
+    }
+    return .ok(())
+}
+
+// The captured outputs' stores, and their shape: on stream `stream`, or every stream's where it is -1 (a vertex stage's
+// outputs are stream 0's). An output is captured where it (or, for a block, its member) has an Offset, with an
+// XfbBuffer and XfbStride (a block member's own, else its variable's), on the Stream it names likewise (0 without
+// one): located scalars, vectors and their arrays and matrices (each slot's words in turn from the Offset), blocks'
+// located members, arrays of blocks, and the built-ins kir_msl_capture_builtin takes. 16- and 64-bit outputs are
+// refused (not yet).
+func kir_msl_capture_stores(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ stream: Int) -> Result<KirMslCaptureShape, kir.ShaderError> {
+    var shape = KirMslCaptureShape(buffers: 0, strides: [0; 4], streams: 0)
+    let variables = s.variables.span()
+    for v in 0..<variables.count {
+        let variable = variables[v]
+        if variable.function >= 0 || variable.storage != 3 { continue }
+        let pointee = variable_pointee(s, v)
+        let t = s.types.span()[pointee]
+        // A block, or an array of blocks, element e captured to buffer `buffer` + e at the same member offsets with the
+        // same stride (GLSL's rule for arrayed blocks).
+        let arrayed = t.kind == .array && s.types.span()[t.element].kind == .struct_
+        if t.kind == .struct_ || arrayed {
+            let block = if arrayed { t.element } else { pointee }
+            let b = s.types.span()[block]
+            let elements = if arrayed { t.count } else { 1 }
+            let per = kir_msl_slot_count(s, block)
+            for e in 0..<elements {
+                var start = e * per
+                for k in 0..<b.count {
+                    let member = s.members.span()[b.first + k]
+                    let slots = kir_msl_slot_count(s, member.type_)
+                    defer { start += slots }
+                    let buffer = kir_msl_capture_decoration(s, v, block, k, 36)
+                    if member.offset < 0 || buffer < 0 { continue }
+                    let on = core.max(kir_msl_capture_decoration(s, v, block, k, 29), 0)
+                    if stream >= 0 && on != stream { continue }
+                    let target = buffer + e
+                    kir_msl_capture_claim(&shape, target, kir_msl_capture_decoration(s, v, block, k, 37), on, v)?
+                    if member.builtin == 0 || member.builtin == 1 || member.builtin == 3 || member.builtin == 4 {
+                        kir_msl_capture_builtin(&m, s, target, member.offset, member.builtin, member.type_)?
+                        continue
+                    }
+                    if member.builtin >= 0 || variable.location < 0 { return .err(kir.spv_error(.unsupported, .interface, 0, v)) }
+                    var at = member.offset
+                    for slot in start..<(start + slots) {
+                        let slot_type = kir_msl_slot_type_at(s, pointee, slot)
+                        let words = kir_msl_capture_slot_words(s, slot_type)?
+                        kir_msl_capture_store(&m, target, at, kir_msl_slot_location(s, pointee, variable.location, slot), words,
+                            s.types.span()[slot_type].kind == .vector)?
+                        at += 4 * words
+                    }
+                }
+            }
+            continue
+        }
+        let buffer = kir.kir_variable_decoration(s, v, 36)
+        let offset = kir.kir_variable_decoration(s, v, 35)
+        if buffer < 0 || offset < 0 { continue }
+        let on = core.max(kir.kir_variable_decoration(s, v, 29), 0)
+        if stream >= 0 && on != stream { continue }
+        kir_msl_capture_claim(&shape, buffer, kir.kir_variable_decoration(s, v, 37), on, v)?
+        if variable.builtin == 0 || variable.builtin == 1 || variable.builtin == 3 || variable.builtin == 4 {
+            kir_msl_capture_builtin(&m, s, buffer, offset, variable.builtin, pointee)?
+            continue
+        }
+        if variable.builtin >= 0 || variable.location < 0 || kir_msl_holds_struct(s, pointee) {
+            return .err(kir.spv_error(.unsupported, .interface, 0, v))
+        }
+        var at = offset
+        for slot in 0..<kir_msl_slot_count(s, pointee) {
+            let slot_type = kir_msl_slot_type_at(s, pointee, slot)
+            let words = kir_msl_capture_slot_words(s, slot_type)?
+            let location = kir_msl_slot_location(s, pointee, variable.location, slot)
+            // A packed location (Component): one field of the location's width, this slot's words from its component.
+            if kir_msl_packed(s, v, slot) {
+                let field = if kir_msl_in_bits(s, v, slot) { kir_msl_capture_bits + location } else { location }
+                kir_msl_capture_store(&m, buffer, at, field, words, kir_msl_packed_width(s, v, slot) > 1, kir_msl_slot_component(s, v, slot))?
+            } else {
+                kir_msl_capture_store(&m, buffer, at, location, words, s.types.span()[slot_type].kind == .vector)?
+            }
+            at += 4 * words
+        }
+    }
+    return .ok(shape)
+}
+
+// An output's transform feedback decoration `decoration` (Stream, XfbBuffer or XfbStride): block `block`'s member
+// `member`'s where it has one (`block` -1 for none), else variable `v`'s; -1 without either.
+func kir_msl_capture_decoration(_ s: borrowing kir.KirShader, _ v: Int, _ block: Int, _ member: Int, _ decoration: u32) -> Int {
+    if block >= 0 {
+        let own = kir.kir_member_decoration(s, block, member, decoration)
+        if own >= 0 { return own }
+    }
+    return kir.kir_variable_decoration(s, v, decoration)
+}
+
+// Buffer `buffer` taken by an output of variable `v` on stream `stream` with stride `stride`: one stride and one stream
+// a buffer, as Vulkan requires.
+func kir_msl_capture_claim(_ shape: inout KirMslCaptureShape, _ buffer: Int, _ stride: Int, _ stream: Int, _ v: Int) -> Result<(), kir.ShaderError> {
+    if buffer > 3 || stream > 3 || stride <= 0 || stride % 4 != 0 || stride > 2048 { return .err(kir.spv_error(.unsupported, .interface, 0, v)) }
+    let bit = u32(1) << u32(buffer)
+    if shape.buffers & bit != 0 && (shape.strides[buffer] != u32(stride) || (shape.streams >> u32(2 * buffer)) & 3 != u32(stream)) {
+        return .err(kir.spv_error(.malformed, .interface, 0, v))
+    }
+    shape.buffers |= bit
+    shape.strides[buffer] = u32(stride)
+    shape.streams |= u32(stream) << u32(2 * buffer)
+    return .ok(())
+}
+
+// A captured built-in at byte `offset`: the position (4 words), the point size (1), or the clip or cull distances (a
+// word each: the vertex call's gl_ClipDistance and rumi_cull fields, kir_msl_output_distances'; zeros for an array the
+// stage never stores to, whose values Vulkan leaves undefined).
+func kir_msl_capture_builtin(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ buffer: Int, _ offset: Int, _ builtin: Int, _ type_: Int) -> Result<(), kir.ShaderError> {
+    if builtin == 0 { return kir_msl_capture_store(&m, buffer, offset, kir_msl_capture_position, 4, true) }
+    if builtin == 1 { return kir_msl_capture_store(&m, buffer, offset, kir_msl_capture_point_size, 1, false) }
+    let t = s.types.span()[type_]
+    if (builtin != 3 && builtin != 4) || t.kind != .array { return .err(kir.spv_error(.unsupported, .interface)) }
+    let (written, _, _) = kir_msl_output_distances(s, builtin)
+    if written != t.count { return kir_msl_capture_store(&m, buffer, offset, kir_msl_capture_zero, t.count, false) }
+    return kir_msl_capture_store(&m, buffer, offset, if builtin == 3 { kir_msl_capture_clip } else { kir_msl_capture_cull }, t.count, true)
+}
+
+func variable_pointee(_ s: borrowing kir.KirShader, _ v: Int) -> Int { return s.types.span()[s.variables.span()[v].type_].element }
+
+// Ends the kernel's thread unless its primitive fits every buffer it writes.
+func kir_msl_capture_fit(_ m: inout KirMsl, _ shape: KirMslCaptureShape) {
+    // The primitive fits where its last vertex's record ends within every buffer it writes.
+    for b in 0..<4 {
+        if shape.buffers & (u32(1) << u32(b)) == 0 { continue }
+        kir_msl_line(&m); kir_msl_name(&m, "if (ulong(rumi_written[", b); kir_msl_put(&m, "]) + ulong(rumi_primitive_all + 1u) * ulong(rumi_n) * ")
+        kir_msl_name(&m, "", Int(shape.strides[b])); kir_msl_name(&m, "ul > ulong(rumi_capture.sizes[", b); kir_msl_put(&m, "])) { return; }")
+    }
+}
+
+// A vertex stage `vs` with the Xfb execution mode as Metal's capture kernel (above): the stage a function in namespace
+// tezhip_vs, pulling the attributes `fetch` names, and main0 the kernel. Returns the module and its shape, or an
+// error for a stage capturing nothing or what is not captured yet.
+package func kir_to_msl_capture(_ vs: borrowing kir.KirShader, _ direct_sets: u32, _ dynamic_bindings: u64, _ dynamic_starts: u32,
+    _ robust: Bool, _ fetch: [KirMslFetch; 16], _ allocator: borrowing Allocator, robust_images: Bool = false, nulls: Bool = false,
+    texel_alpha: Bool = false, texel_triples: Bool = false, heap: Bool = false, gl_order: Bool = false) -> Result<(core.Array<u8>, KirMslCaptureShape), kir.ShaderError> {
+    if vs.entry.stage != .vertex || !vs.entry.xfb { return .err(kir.spv_error(.malformed, .entry_point)) }
+    let sets = if robust { u32(0) } else { direct_sets }
+    var v = kir_msl_state(vs, kir_msl_vertex_call, 0xffff_ffff, dual: false, sample_rate: false, point_facing: false, fixed_slots: true,
+        direct_sets: sets, dynamic_bindings: dynamic_bindings, dynamic_starts: dynamic_starts, robust: robust, pulling: true,
+        fetch: fetch, input_widths: 0, robust_images: robust_images, output_variant: 0, nulls: nulls, texel_alpha: texel_alpha, texel_triples: texel_triples)?
+    v.heap = heap
+    v.gl_order = gl_order
+    v.capture_call = true
+    kir_msl_header(&v)
+    kir_msl_put(&v, "namespace tezhip_vs\n{\n\n")
+    kir_msl_write(&v, vs)?
+    kir_msl_put(&v, "\n} // namespace tezhip_vs\n\n")
+    v.callee = core.replace(&v.params, core.buffer<KirMslParam>(capacity: 0))
+    kir_msl_put(&v, "struct RumiMeshDraw { uint first; uint count; int base_vertex; uint first_instance; uint instance_count; uint primitives; uint topology; uint index_width; uint index_bytes; uint restart; };\n")
+    kir_msl_index_helpers(&v, false)
+    kir_msl_put(&v, "struct RumiCapture { device uchar* buffers[4]; device uint* counters; uint sizes[4]; };\n")
+    kir_msl_put(&v, "kernel void main0(uint rumi_i [[thread_position_in_grid]]")
+    kir_msl_callee_parameters(&v)
+    kir_msl_name(&v, ", constant RumiMeshDraw& rumi_mesh_draw [[buffer(", kir_msl_mesh_draw_buffer)
+    kir_msl_name(&v, ")]], const device uchar* rumi_indices [[buffer(", kir_msl_mesh_index_buffer)
+    kir_msl_name(&v, ")]], constant RumiCapture& rumi_capture [[buffer(", kir_msl_capture_buffer)
+    kir_msl_put(&v, ")]])\n{")
+    v.indent = 1
+    // The draw's primitives' corners (points, lines with or without adjacency, else triangles), its record's
+    // primitive among all instances' and corner.
+    kir_msl_line(&v); kir_msl_put(&v, "uint rumi_topology = rumi_mesh_draw.topology;")
+    kir_msl_line(&v); kir_msl_put(&v, "uint rumi_n = rumi_topology == 0u ? 1u : (rumi_topology <= 2u || rumi_topology == 6u || rumi_topology == 7u ? 2u : 3u);")
+    kir_msl_line(&v); kir_msl_put(&v, "uint rumi_primitive_all = rumi_i / rumi_n;")
+    kir_msl_line(&v); kir_msl_put(&v, "uint rumi_k = rumi_i - rumi_primitive_all * rumi_n;")
+    kir_msl_line(&v); kir_msl_put(&v, "uint rumi_per_instance = rumi_mesh_draw.primitives;")
+    kir_msl_line(&v); kir_msl_put(&v, "if (rumi_per_instance == 0u || rumi_primitive_all >= rumi_per_instance * rumi_mesh_draw.instance_count) { return; }")
+    kir_msl_line(&v); kir_msl_put(&v, "const device uint* rumi_written = rumi_capture.counters;")
+    // The stores, written aside first: they decide the buffers the fit is checked against.
+    let before = v.out.count()
+    let indent = v.indent
+    v.indent = 1
+    // A stage capturing nothing (Xfb without a decorated output) has an empty kernel, which the target leaves unattached.
+    let shape = kir_msl_capture_stores(&v, vs, -1)?
+    var stores = core.buffer<u8>(capacity: v.out.count() - before)
+    let written = v.out.span()
+    for i in before..<written.count { stores.append(written[i]) }
+    v.out.truncate(count: before)
+    v.indent = indent
+    // (A stage that writes storage runs for a primitive that does not fit too: a draw after this kernel leaves those writes out.)
+    let first = kir.kir_writes_storage(vs)
+    if !first { kir_msl_capture_fit(&v, shape) }
+    kir_msl_line(&v); kir_msl_put(&v, "uint rumi_instance = rumi_primitive_all / rumi_per_instance;")
+    kir_msl_line(&v); kir_msl_put(&v, "uint rumi_primitive_in = rumi_primitive_all - rumi_instance * rumi_per_instance;")
+    // Lines with adjacency take vertices 1 and 2 of their four, triangles with adjacency 0, 2 and 4 of their six.
+    kir_msl_line(&v); kir_msl_put(&v, "uint rumi_corner = rumi_topology == 6u || rumi_topology == 7u ? 1u + rumi_k : (rumi_topology == 8u || rumi_topology == 9u ? 2u * rumi_k : rumi_k);")
+    kir_msl_line(&v); kir_msl_put(&v, "uint gl_VertexIndex = rumi_vertex_id(rumi_mesh_draw, rumi_indices, rumi_primitive_in, rumi_primitive_in, rumi_corner);")
+    kir_msl_line(&v); kir_msl_put(&v, "uint gl_InstanceIndex = rumi_mesh_draw.first_instance + rumi_instance;")
+    kir_msl_line(&v); kir_msl_put(&v, "uint gl_BaseVertex = as_type<uint>(rumi_mesh_draw.base_vertex);")
+    kir_msl_line(&v); kir_msl_put(&v, "uint gl_BaseInstance = rumi_mesh_draw.first_instance;")
+    kir_msl_line(&v); kir_msl_put(&v, "tezhip_vs::main0_out rumi_v = tezhip_vs::vertex_call(")
+    kir_msl_vertex_arguments(&v)
+    kir_msl_put(&v, ");")
+    if first { kir_msl_capture_fit(&v, shape) }
+    for b in 0..<4 {
+        if shape.buffers & (u32(1) << u32(b)) == 0 { continue }
+        kir_msl_line(&v); kir_msl_name(&v, "device uint* rumi_w", b); kir_msl_name(&v, " = (device uint*)(rumi_capture.buffers[", b)
+        kir_msl_name(&v, "] + rumi_written[", b); kir_msl_name(&v, "] + rumi_i * ", Int(shape.strides[b])); kir_msl_put(&v, "u);")
+    }
+    for b in stores.span() { v.out.append(b) }
+    v.indent = 0
+    kir_msl_put(&v, "\n}\n")
+    if v.out.count() > kir_msl_max_bytes { return .err(kir.spv_error(.budget, .instruction)) }
+    return .ok((kir.spv_freeze(core.replace(&v.out, core.buffer<u8>(capacity: 0)))?, shape))
+}
+
+
+// A geometry stage's capture (KirMsl.capture_geometry): its mesh function as a kernel, a thread an
+// invocation of an input primitive of an instance (Vulkan's order), run twice before the pass. RumiCapture.pass 0
+// counts each invocation's primitives on each stream into `counts` (rumi_finish; stream s's after s times the grid's
+// threads); Tezhip then turns each stream's into each invocation's first primitive (an exclusive sum, the stream's
+// total after them all); pass 1 runs again and writes each primitive's records at its place in its stream's buffers,
+// its vertices in Vulkan's order for its output strip (a triangle i of (i, i + 1 + i % 2, i + 2 - i % 2)), where it
+// fits in every one of them. Each stream has its strip (rumi_mesh_t.strips; rumi_strip stream 0's). The emitted
+// vertices are the stage's outputs as written (no y negation, clip remap or point size clamp).
+func kir_msl_capture_geometry_helpers(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ corners: Int) -> Result<(), kir.ShaderError> {
+    let vertices = m.mesh_vertices
+    let streams = kir_msl_geometry_streams(s)
+    m.capture_streams = streams
+    // `items`: the counts' stride (each stream's from s times it), at least the threads that run.
+    kir_msl_put(&m, "struct RumiCapture { device uchar* buffers[4]; device uint* counters; uint sizes[4]; device uint* counts; uint pass; uint items; };\n")
+    kir_msl_put(&m, "struct RumiStrip { uint vertex_base; uint primitive_base; uint vertices; uint primitives; uint run; main0_out keep[2]; };\n")
+    kir_msl_name(&m, "struct rumi_mesh_t { constant RumiCapture* capture; uint item; uint items; uint first[", streams)
+    kir_msl_name(&m, "]; RumiStrip strips[", streams); kir_msl_put(&m, "]; };\n")
+    kir_msl_put(&m, "struct RumiMeshDraw { uint first; uint count; int base_vertex; uint first_instance; uint instance_count; uint primitives; uint topology; uint index_width; uint index_bytes; uint restart; };\n")
+    // After tessellation, the tessellated draw (kir_msl_tess_mesh_prologue's).
+    if m.callee_tes { kir_msl_tess_draw_struct(&m) }
+    // One vertex's captured words on stream `stream` at record `record` (each stream's stores written aside first: they
+    // name its buffers).
+    kir_msl_put(&m, "static void rumi_capture_vertex(constant RumiCapture& capture, thread const main0_out& v, uint record, uint stream)\n{")
+    kir_msl_put(&m, "\n    const device uint* rumi_written = capture.counters;")
+    var all = KirMslCaptureShape(buffers: 0, strides: [0; 4], streams: 0)
+    var shapes: [KirMslCaptureShape; 4] = [KirMslCaptureShape(buffers: 0, strides: [0; 4], streams: 0); 4]
+    for stream in 0..<streams {
+        let before = m.out.count()
+        m.indent = 2
+        let shape = kir_msl_capture_stores(&m, s, stream)?
+        var stores = core.buffer<u8>(capacity: m.out.count() - before)
+        let written = m.out.span()
+        for i in before..<written.count { stores.append(written[i]) }
+        m.out.truncate(count: before)
+        // One stream a buffer.
+        if all.buffers & shape.buffers != 0 { return .err(kir.spv_error(.malformed, .interface)) }
+        all.buffers |= shape.buffers
+        all.streams |= shape.streams
+        for b in 0..<4 { if shape.buffers & (u32(1) << u32(b)) != 0 { all.strides[b] = shape.strides[b] } }
+        shapes[stream] = shape
+        if shape.buffers == 0 { continue }
+        kir_msl_name(&m, "\n    if (stream == ", stream); kir_msl_put(&m, "u)\n    {")
+        for b in 0..<4 {
+            if shape.buffers & (u32(1) << u32(b)) == 0 { continue }
+            kir_msl_name(&m, "\n        device uint* rumi_w", b); kir_msl_name(&m, " = (device uint*)(capture.buffers[", b)
+            kir_msl_name(&m, "] + rumi_written[", b); kir_msl_name(&m, "] + record * ", Int(shape.strides[b])); kir_msl_put(&m, "u);")
+        }
+        for c in stores.span() { m.out.append(c) }
+        kir_msl_put(&m, "\n    }")
+    }
+    m.indent = 0
+    kir_msl_put(&m, "\n}\n")
+    // Whether output primitive `q` of stream `stream` (of the draw's) fits in every one of its buffers.
+    kir_msl_put(&m, "static bool rumi_capture_fits(constant RumiCapture& capture, uint q, uint stream)\n{")
+    for stream in 0..<streams {
+        let shape = shapes[stream]
+        for b in 0..<4 {
+            if shape.buffers & (u32(1) << u32(b)) == 0 { continue }
+            kir_msl_name(&m, "\n    if (stream == ", stream); kir_msl_name(&m, "u && ulong(capture.counters[", b)
+            kir_msl_name(&m, "]) + ulong(q + 1u) * ", corners * Int(shape.strides[b]))
+            kir_msl_name(&m, "ul > ulong(capture.sizes[", b); kir_msl_put(&m, "])) { return false; }")
+        }
+    }
+    kir_msl_put(&m, "\n    return true;\n}\n")
+    m.capture_shape = all
+    // An emitted vertex on stream `stream` (its strip `strip`): counted, or its finished primitive's records written;
+    // past OutputVertices dropped.
+    kir_msl_put(&m, "static void rumi_emit(thread rumi_mesh_t& mesh, thread RumiStrip& strip, thread const main0_out& v, thread const rumi_primitive& p, uint stream)\n{")
+    kir_msl_name(&m, "\n    if (strip.vertices >= ", vertices); kir_msl_put(&m, "u) { return; }")
+    kir_msl_put(&m, "\n    strip.vertices += 1u;\n    strip.run += 1u;")
+    kir_msl_name(&m, "\n    if (strip.run >= ", corners); kir_msl_put(&m, "u)\n    {")
+    kir_msl_put(&m, "\n        uint q = mesh.first[stream] + strip.primitives;")
+    kir_msl_put(&m, "\n        if (mesh.capture->pass != 0u && rumi_capture_fits(*mesh.capture, q, stream))\n        {")
+    if corners == 1 {
+        kir_msl_put(&m, "\n            rumi_capture_vertex(*mesh.capture, v, q, stream);")
+    } else if corners == 2 {
+        kir_msl_put(&m, "\n            rumi_capture_vertex(*mesh.capture, strip.keep[1], 2u * q, stream);\n            rumi_capture_vertex(*mesh.capture, v, 2u * q + 1u, stream);")
+    } else {
+        kir_msl_put(&m, "\n            bool odd = ((strip.run - 3u) & 1u) != 0u;")
+        if m.gl_order {
+            // GL's records: an odd triangle as (i - 1, i - 2, i), an even one (i - 2, i - 1, i).
+            kir_msl_put(&m, "\n            rumi_capture_vertex(*mesh.capture, odd ? strip.keep[1] : strip.keep[0], 3u * q, stream);")
+            kir_msl_put(&m, "\n            rumi_capture_vertex(*mesh.capture, odd ? strip.keep[0] : strip.keep[1], 3u * q + 1u, stream);")
+            kir_msl_put(&m, "\n            rumi_capture_vertex(*mesh.capture, v, 3u * q + 2u, stream);")
+        } else {
+            // Vulkan's: an odd triangle as (i - 2, i, i - 1).
+            kir_msl_put(&m, "\n            rumi_capture_vertex(*mesh.capture, strip.keep[0], 3u * q, stream);")
+            kir_msl_put(&m, "\n            rumi_capture_vertex(*mesh.capture, odd ? v : strip.keep[1], 3u * q + 1u, stream);")
+            kir_msl_put(&m, "\n            rumi_capture_vertex(*mesh.capture, odd ? strip.keep[1] : v, 3u * q + 2u, stream);")
+        }
+    }
+    kir_msl_put(&m, "\n        }\n        strip.primitives += 1u;\n    }")
+    kir_msl_put(&m, "\n    strip.keep[0] = strip.keep[1];\n    strip.keep[1] = v;\n}\n")
+    kir_msl_put(&m, "static void rumi_finish(thread rumi_mesh_t& mesh, thread RumiStrip& strip)\n{")
+    kir_msl_put(&m, "\n    if (mesh.capture->pass != 0u) { return; }")
+    kir_msl_name(&m, "\n    for (uint s = 0u; s < ", streams)
+    kir_msl_put(&m, "u; ++s) { mesh.capture->counts[s * mesh.items + mesh.item] = mesh.strips[s].primitives; }\n}\n")
+    kir_msl_index_helpers(&m, kir_msl_reads_primitive(s))
+    return .ok(())
+}
+
+// The streams a geometry stage's capture keeps (1 to 4): past the highest one its stream forms name and its outputs
+// are on.
+func kir_msl_geometry_streams(_ s: borrowing kir.KirShader) -> Int {
+    var streams = 1
+    for at in 0..<s.instructions.count() {
+        let i = s.instructions.span()[at]
+        if i.block < 0 { continue }
+        guard case .intrinsic(let intrinsic) = i.op else { continue }
+        var named = false
+        if case .emit_stream = intrinsic { named = true }
+        if case .cut_stream = intrinsic { named = true }
+        if !named || i.count != 1 { continue }
+        let stream = kir_msl_constant_index(s, s.operands.span()[i.first])
+        if stream >= 0 && stream < 4 { streams = core.max(streams, stream + 1) }
+    }
+    for v in 0..<s.variables.count() {
+        let variable = s.variables.span()[v]
+        if variable.function >= 0 || variable.storage != 3 { continue }
+        let stream = kir.kir_variable_decoration(s, v, 29)
+        if stream >= 0 && stream < 4 { streams = core.max(streams, stream + 1) }
+    }
+    for d in s.decorations.span() {
+        if d.target == .member && d.decoration == 29 && d.value < 4 { streams = core.max(streams, Int(d.value) + 1) }
+    }
+    return streams
+}
+
+// A geometry pipeline's capture kernel (above): the vertex stage `vs` as a function in namespace tezhip_vs, pulling the
+// attributes `fetch` names, called by the geometry stage `gs`'s kernel. Returns the module, its shape and its streams. A
+// geometry stage without Xfb writes no buffer: its count pass alone runs, counting each stream's primitives for
+// primitives-generated queries.
+package func kir_to_msl_geometry_capture(_ vs: borrowing kir.KirShader, _ gs: borrowing kir.KirShader, _ direct_sets: u32, _ dynamic_bindings: u64,
+    _ dynamic_starts: u32, _ robust: Bool, _ fetch: [KirMslFetch; 16], _ allocator: borrowing Allocator, robust_images: Bool = false,
+    nulls: Bool = false, texel_alpha: Bool = false, texel_triples: Bool = false, heap: Bool = false, gl_order: Bool = false) -> Result<(core.Array<u8>, KirMslCaptureShape, Int), kir.ShaderError> {
+    if vs.entry.stage != .vertex || gs.entry.stage != .geometry { return .err(kir.spv_error(.malformed, .entry_point)) }
+    let sets = if robust { u32(0) } else { direct_sets }
+    var v = kir_msl_state(vs, kir_msl_vertex_call, 0xffff_ffff, dual: false, sample_rate: false, point_facing: false, fixed_slots: true,
+        direct_sets: sets, dynamic_bindings: dynamic_bindings, dynamic_starts: dynamic_starts, robust: robust, pulling: true,
+        fetch: fetch, input_widths: 0, robust_images: robust_images, output_variant: 0, nulls: nulls, texel_alpha: texel_alpha, texel_triples: texel_triples)?
+    v.heap = heap
+    kir_msl_header(&v)
+    kir_msl_put(&v, "namespace tezhip_vs\n{\n\n")
+    kir_msl_write(&v, vs)?
+    kir_msl_put(&v, "\n} // namespace tezhip_vs\n\n")
+    var g = kir_msl_state(gs, kir_msl_geometry, 0xffff_ffff, dual: false, sample_rate: false, point_facing: false, fixed_slots: true,
+        direct_sets: sets, dynamic_bindings: dynamic_bindings, dynamic_starts: dynamic_starts, robust: robust, pulling: false,
+        fetch: [KirMslFetch(binding: 0, offset: 0, format: 0, stride: 0, step: 0); 16], input_widths: 0, robust_images: robust_images,
+        output_variant: 0, nulls: nulls, texel_alpha: texel_alpha, texel_triples: texel_triples)?
+    g.heap = heap
+    g.capture_geometry = true
+    g.demoting = kir_msl_writes_any(g, gs)
+    g.gl_order = gl_order
+    g.capture_call = true
+    g.out = core.replace(&v.out, core.buffer<u8>(capacity: 0))
+    g.callee = core.replace(&v.params, core.buffer<KirMslParam>(capacity: 0))
+    for k in 0..<vs.variables.count() {
+        let index = v.buffers.span()[k]
+        if index >= 0 && index < 32 && v.writable.span()[k] && kir_msl_argument_set(vs, k) < 0 { g.callee_writable |= u32(1) << u32(index) }
+    }
+    g.callee_widths = v.output_widths
+    g.callee_clip = kir_msl_distances(vs, 3); g.callee_cull = kir_msl_distances(vs, 4)
+    kir_msl_write(&g, gs)?
+    if g.out.count() > kir_msl_max_bytes { return .err(kir.spv_error(.budget, .instruction)) }
+    let shape = g.capture_shape
+    let streams = g.capture_streams
+    return .ok((kir.spv_freeze(core.replace(&g.out, core.buffer<u8>(capacity: 0)))?, shape, streams))
+}
+
+// A tessellation pipeline's capture kernel: the vertex and control stages as the pipeline's module
+// has them (kir_msl_tess_front; their records' layout the evaluation call reads), the evaluation stage `tes` as
+// tezhip_tes::eval_call, and main0 a kernel whose thread i runs corner i % n of tessellated primitive i / n (n 1 for
+// point mode, 2 for isolines, else 3) of Tezhip's tessellator's output (the draw's patches in order, each patch's as
+// the tessellator gives them, triangles in Vulkan's winding), evaluating the stage at it and writing its record where
+// the primitive fits in every buffer. Its tessellated draw and the tessellator's output bind at 19 and 21 (as the mesh
+// function after tessellation takes them), its RumiCapture at 20. The vertex is captured as the stage wrote it (no y
+// negation, clip remap or point size clamp). Returns the module, its shape and n.
+package func kir_to_msl_tess_capture(_ vs: borrowing kir.KirShader, _ tcs: borrowing kir.KirShader, _ tes: borrowing kir.KirShader,
+    _ control_points: Int, _ direct_sets: u32, _ dynamic_bindings: u64, _ dynamic_starts: u32, _ robust: Bool,
+    _ fetch: [KirMslFetch; 16], _ allocator: borrowing Allocator, robust_images: Bool = false, nulls: Bool = false,
+    texel_alpha: Bool = false, texel_triples: Bool = false, heap: Bool = false) -> Result<(core.Array<u8>, KirMslCaptureShape, Int), kir.ShaderError> {
+    if vs.entry.stage != .vertex || tcs.entry.stage != .tessellation_control || tes.entry.stage != .tessellation_evaluation || !tes.entry.xfb {
+        return .err(kir.spv_error(.malformed, .entry_point))
+    }
+    let points = tcs.entry.output_vertices
+    let (domain, _, _, point_mode) = kir_msl_tess_modes(tcs, tes)
+    if (domain != 22 && domain != 24 && domain != 25) || points < 1 || points > kir_msl_tess_max_points || control_points < 0 ||
+        control_points > kir_msl_tess_max_points {
+        return .err(kir.spv_error(.unsupported, .entry_point))
+    }
+    let corners = if point_mode { 1 } else if domain == 25 { 2 } else { 3 }
+    let sets = if robust { u32(0) } else { direct_sets }
+    var c = kir_msl_tess_front(vs, tcs, control_points, domain, sets, dynamic_bindings, dynamic_starts, robust, fetch,
+        robust_images: robust_images, nulls: nulls, texel_alpha: texel_alpha, texel_triples: texel_triples, heap: heap)?
+    var e = kir_msl_tess_back(&c, tes, sets, dynamic_bindings, dynamic_starts, robust, robust_images: robust_images, nulls: nulls,
+        texel_alpha: texel_alpha, texel_triples: texel_triples, heap: heap)?
+    e.tess_call = true
+    e.capture_call = true
+    kir_msl_put(&e, "namespace tezhip_tes\n{\n\n")
+    kir_msl_write(&e, tes)?
+    kir_msl_put(&e, "\n} // namespace tezhip_tes\n\n")
+    e.callee = core.replace(&e.params, core.buffer<KirMslParam>(capacity: 0))
+    e.callee_tes = true
+    kir_msl_tess_draw_struct(&e)
+    kir_msl_put(&e, "struct RumiCapture { device uchar* buffers[4]; device uint* counters; uint sizes[4]; };\n")
+    kir_msl_put(&e, "kernel void main0(uint rumi_i [[thread_position_in_grid]]")
+    kir_msl_callee_parameters(&e)
+    kir_msl_name(&e, ", constant RumiTessDraw& rumi_tess_draw [[buffer(", kir_msl_tess_draw_buffer)
+    kir_msl_name(&e, ")]], const device uchar* rumi_tess_out [[buffer(", kir_msl_tess_records_buffer)
+    kir_msl_name(&e, ")]], constant RumiCapture& rumi_capture [[buffer(", kir_msl_tess_capture_buffer)
+    kir_msl_put(&e, ")]])\n{")
+    e.indent = 1
+    kir_msl_line(&e); kir_msl_name(&e, "uint rumi_primitive_all = rumi_i / ", corners); kir_msl_put(&e, "u;")
+    kir_msl_line(&e); kir_msl_name(&e, "uint rumi_k = rumi_i - rumi_primitive_all * ", corners); kir_msl_put(&e, "u;")
+    kir_msl_line(&e); kir_msl_put(&e, "const device uint* rumi_totals = (const device uint*)(rumi_tess_out + rumi_tess_draw.totals_offset);")
+    kir_msl_line(&e); kir_msl_put(&e, "if (rumi_primitive_all >= rumi_totals[1]) { return; }")
+    kir_msl_line(&e); kir_msl_put(&e, "const device uint* rumi_written = rumi_capture.counters;")
+    // The stores, written aside first: they decide the buffers the fit is checked against.
+    let before = e.out.count()
+    let shape = kir_msl_capture_stores(&e, tes, -1)?
+    var stores = core.buffer<u8>(capacity: e.out.count() - before)
+    let written = e.out.span()
+    for i in before..<written.count { stores.append(written[i]) }
+    e.out.truncate(count: before)
+    for b in 0..<4 {
+        if shape.buffers & (u32(1) << u32(b)) == 0 { continue }
+        kir_msl_line(&e); kir_msl_name(&e, "if (ulong(rumi_written[", b); kir_msl_put(&e, "]) + ulong(rumi_primitive_all + 1u) * ")
+        kir_msl_name(&e, "", corners * Int(shape.strides[b])); kir_msl_name(&e, "ul > ulong(rumi_capture.sizes[", b); kir_msl_put(&e, "])) { return; }")
+    }
+    kir_msl_tess_primitive(&e, "rumi_primitive_all")
+    kir_msl_line(&e); kir_msl_put(&e, "const device float2* rumi_uv = (const device float2*)(rumi_tess_out + rumi_tess_draw.coords_offset);")
+    kir_msl_line(&e); kir_msl_put(&e, "float2 rumi_at = rumi_uv[rumi_first + rumi_local[rumi_k]];")
+    kir_msl_line(&e); kir_msl_put(&e, "tezhip_tes::main0_out rumi_v = tezhip_tes::eval_call(")
+    kir_msl_vertex_arguments(&e)
+    kir_msl_put(&e, ", *(constant tezhip_tes::RumiTessDraw*)&rumi_tess_draw, rumi_tess_out, rumi_tess_patch, ")
+    kir_msl_put(&e, if domain == 22 { "float3(rumi_at, 1.0 - rumi_at.x - rumi_at.y));" } else { "float3(rumi_at, 0.0));" })
+    for b in 0..<4 {
+        if shape.buffers & (u32(1) << u32(b)) == 0 { continue }
+        kir_msl_line(&e); kir_msl_name(&e, "device uint* rumi_w", b); kir_msl_name(&e, " = (device uint*)(rumi_capture.buffers[", b)
+        kir_msl_name(&e, "] + rumi_written[", b); kir_msl_name(&e, "] + rumi_i * ", Int(shape.strides[b])); kir_msl_put(&e, "u);")
+    }
+    for b in stores.span() { e.out.append(b) }
+    e.indent = 0
+    kir_msl_put(&e, "\n}\n")
+    if e.out.count() > kir_msl_max_bytes { return .err(kir.spv_error(.budget, .instruction)) }
+    return .ok((kir.spv_freeze(core.replace(&e.out, core.buffer<u8>(capacity: 0)))?, shape, corners))
+}

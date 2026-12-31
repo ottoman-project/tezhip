@@ -1,0 +1,2550 @@
+import conversion.neutral
+import core
+import raw
+import recording
+
+const vertex_slots = 16
+const argument_slots = 4
+
+// What replay reads from a native pipeline: the argument sets the fragment and
+// vertex stages read, and its viewport and scissor state.
+@repr("C") struct PipelineState {
+    var sets: u32
+    var dynamic_viewport: u32
+    var dynamic_scissor: u32
+    var scissor: recording.Rect
+    var vertex_sets: u32
+    // The buffer index of vertex binding 0, and the push-constant bytes each stage reads.
+    var vertex_base: u32
+    var vertex_push: u32
+    var fragment_push: u32
+    // The layout's dynamic uniform buffers outside directly bound sets, bit 16n + b for
+    // binding b of set n, when a stage reads their offsets, and those stages (1 vertex,
+    // 2 fragment).
+    var dynamic_bindings: u64
+    var dynamic_stages: u32
+    // How its vertex buffers bind: bit 0 when its vertex function pulls its attributes (a
+    // robust device's; tezhip_mtl_bind_vertex_bounded, which also sends their bytes), bit 1 with
+    // the strides vertex binds give (tezhip_mtl_bind_vertex_strided), bit 2 to a geometry
+    // pipeline's mesh function, which takes the vertex stage's resources (mesh_mode). 0 for the
+    // plain bind.
+    var vertex_mode: u32
+    // Where each dynamic binding's offsets start among them when one is an array (bit k for
+    // offset k, and one after the last), else 0.
+    var dynamic_starts: u32
+}
+
+let mesh_mode: u32 = 4
+// PipelineState.vertex_mode's bit of a tessellation pipeline, whose draws run its kernel before
+// their pass (prepare_pass) and draw patches from what it wrote.
+let tess_mode: u32 = 8
+// A mesh shading pipeline with a task stage: its object function takes what its mesh function
+// takes, so the vertex stage's binds go to both (stage bits 4 and 8).
+let object_mode: u32 = 16
+// A pipeline whose draws take each primitive's last vertex as the provoking one (TzPipeline.provokingLast): its
+// draws' primitives are rotated before their pass (prepare_pass, tezhip_mtl_rotate) and drawn from the copies.
+let provoke_mode: u32 = 32
+// The vertex_mode bit of every pipeline while conditional rendering is active (VK_EXT_conditional_rendering; condition
+// packets): the replay's (Encoder.condition_bits) rather than the pipeline's, so that the draws it holds for take the
+// branch special pipelines' draws take (conditional_draw) at no cost to any other draw.
+let condition_mode: u32 = 64
+// The vertex_mode bits that bind vertex buffers otherwise than plainly (bind_vertex_special): all but provoke_mode,
+// whose draws bind theirs as other pipelines do, and condition_mode.
+let special_binds: u32 = ~(provoke_mode | condition_mode)
+
+// A conditional draw as the indirect draws of its copy (conditional_draw): `most` records of `words` words, indexed, or
+// mesh tasks draws; `most` 0 for a draw of nothing.
+struct ConditionalForm {
+    var most: u32
+    var words: u32
+    var indexed: Bool = false
+    var meshes: Bool = false
+}
+
+func conditional_form(_ p: recording.Packet, _ op: recording.Opcode) -> ConditionalForm {
+    return switch op {
+        case .draw: ConditionalForm(most: if p.values[0] == 0 || p.values[1] == 0 { 0 } else { p.repeats }, words: 4)
+        case .draw_indexed: ConditionalForm(most: if p.draw().indices == 0 || p.draw().instances == 0 { 0 } else { p.repeats }, words: 5,
+            indexed: true)
+        case .draw_mesh_tasks: ConditionalForm(most: p.repeats, words: 3, meshes: true)
+        case .draw_indirect: ConditionalForm(most: p.values[0], words: 4)
+        case .draw_indexed_indirect: ConditionalForm(most: p.values[0], words: 5, indexed: true)
+        case .draw_mesh_tasks_indirect: ConditionalForm(most: p.values[0], words: 3, meshes: true)
+        // A draw from a transform feedback counter is a draw of one.
+        case .draw_indirect_count:
+            if p.values[2] == recording.counted_byte_count { ConditionalForm(most: 1, words: 4) }
+            else if p.values[2] == recording.counted_indexed { ConditionalForm(most: p.values[0], words: 5, indexed: true) }
+            else if p.values[2] == recording.counted_mesh_tasks { ConditionalForm(most: p.values[0], words: 3, meshes: true) }
+            else { ConditionalForm(most: p.values[0], words: 4) }
+        default: ConditionalForm(most: 0, words: 4)
+    }
+}
+
+// The commands conditional rendering holds for inside passes (prepare_conditional).
+func conditional_op(_ op: recording.Opcode) -> Bool {
+    return switch op {
+        case .draw, .draw_indexed, .draw_indirect, .draw_indexed_indirect, .draw_mesh_tasks, .draw_mesh_tasks_indirect, .draw_indirect_count,
+            .clear_attachments: true
+        default: false
+    }
+}
+
+// A conditional rendering predicate's 4 bytes at `offset` within a buffer of `length` bytes, at a multiple of 4.
+func predicate_within(_ offset: u64, _ length: u64) -> Bool {
+    return offset % 4 == 0 && offset <= length && length - offset >= 4
+}
+
+// The bindings a pass's draws will have, as prepare_pass reads the pass's packets ahead: the
+// encoder's as the pass begins, then those its bind packets set. Followed apart from
+// Encoder.encode, which keeps the replay loop as its only caller: a second caller (prepare_pass
+// following binds on a copy of the encoder) made the optimizer outline it and the helpers it
+// inlines, costing every route's submission 1.5-3 µs a frame (paired).
+struct PassBindings {
+    var pipeline: *mut Void
+    var vertex_mode: u32
+    var vertices: [VertexBinding; vertex_slots]
+    var index: *mut Void
+    var index_offset: u64
+    var wide_index: u32
+    var index_valid: Bool
+    var sets: [*mut Void; argument_slots]
+    var set_offsets: [u64; argument_slots]
+    var set_dynamic: [[u32; 13]; argument_slots]
+    var push: [u32; push_words]
+    // Transform feedback's buffers (Encoder.xfb_*) and whether a session is active, its draws captured.
+    var xfb_buffers: [*mut Void; 4]
+    var xfb_offsets: [u64; 4]
+    var xfb_sizes: [u64; 4]
+    var xfb_active: Bool
+    // Each stream's open stream query (Encoder.xfb_query_pools), which captures count into, then each stream's open
+    // primitives-generated query.
+    var xfb_query_pools: [*mut Void; 8]
+    var xfb_queries: [u32; 8]
+    // The draw index the pass's draws read so far (set_draw_index), which their vertex stages' kernels take (a direct
+    // draw's sixth word for tezhip_mtl_tess_prepare and tezhip_mtl_xfb_capture).
+    var draw_index: u32 = 0
+
+    // What the pass's draws count before it: 1 while a transform feedback session is active (their captures
+    // writing), 2 while a primitives-generated query alone is open (their primitives counted alone), else 0 (Metal's
+    // tezhip_mtl_tess_prepare's `capture`).
+    func counting() -> u32 {
+        if self.xfb_active { return 1 }
+        for s in 4..<8 { if self.xfb_query_pools[s] != nil { return 2 } }
+        return 0
+    }
+}
+
+// A vertex buffer as a tessellation pipeline's kernel takes it (TzTessVertex in renderer.mm): its
+// buffer, offset, bytes bound (0 for its whole range) and stride.
+@repr("C") struct TessVertex {
+    var buffer: *mut Void
+    var offset: u64
+    var size: u32
+    var stride: u32
+}
+
+const func empty_state() -> PipelineState {
+    return PipelineState(sets: 0, dynamic_viewport: 0, dynamic_scissor: 0,
+        scissor: recording.Rect(x: 0, y: 0, width: 0, height: 0), vertex_sets: 0, vertex_base: 0, vertex_push: 0,
+        fragment_push: 0, dynamic_bindings: 0, dynamic_stages: 0, vertex_mode: 0, dynamic_starts: 0)
+}
+
+@extern("C") unsafe func tezhip_mtl_begin_pass(_ ctx: *mut Void, _ pass: *mut Void, _ load: u32, _ store: u32,
+    _ rgba: *f32, _ extent: *mut recording.Extent, _ depth_clear: u32, _ depth_ops: u32,
+    _ extra: *u32, _ extra_mask: u32, _ queries: *mut Void, _ view: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_begin_query(_ ctx: *mut Void, _ pool: *mut Void, _ query: u32, _ precise: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_end_query(_ ctx: *mut Void, _ pool: *mut Void, _ query: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_query_words(_ ctx: *mut Void, _ pool: *mut Void, _ first: u32, _ count: u32, _ reset: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_finish_queries(_ ctx: *mut Void) -> u32
+@extern("C") unsafe func tezhip_mtl_change_event(_ ctx: *mut Void, _ event: *mut Void, _ set: u32)
+@extern("C") unsafe func tezhip_mtl_wait_event(_ ctx: *mut Void, _ event: *mut Void)
+@extern("C") unsafe func tezhip_mtl_write_timestamp(_ ctx: *mut Void, _ pool: *mut Void, _ index: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_indirect_args(_ ctx: *mut Void, _ buffer: *mut Void, _ values: *u32, _ pool: *mut Void) -> u32
+@extern("C") unsafe func tezhip_mtl_push_buffer(_ ctx: *mut Void, _ buffer: *mut Void, _ offset: u64, _ vertex_bytes: u32,
+    _ fragment_bytes: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_push_buffer_mesh(_ ctx: *mut Void, _ buffer: *mut Void, _ offset: u64, _ mesh_bytes: u32,
+    _ fragment_bytes: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_land_timestamps(_ ctx: *mut Void, _ pool: *mut Void, _ first: u32, _ count: u32, _ dst: *mut Void,
+    _ offset: u64, _ host: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_copy_queries(_ ctx: *mut Void, _ pool: *mut Void, _ first: u32, _ count: u32, _ dst: *mut Void,
+    _ offset: u64, _ stride: u32, _ flags: u32) -> u32
+
+@extern("C") unsafe func tezhip_mtl_end_pass(_ ctx: *mut Void)
+@extern("C") unsafe func tezhip_mtl_clears_attachment(_ clear: *mut Void, _ next: *mut Void) -> i32
+@extern("C") unsafe func tezhip_mtl_cleared_image(_ clear: *mut Void) -> *mut Void
+@extern("C") unsafe func tezhip_mtl_clears_image(_ clear: *mut Void, _ image: *mut Void) -> u32
+@extern("C") unsafe func tezhip_mtl_same_pass(_ open: *mut Void, _ next: *mut Void) -> u32
+@extern("C") unsafe func tezhip_mtl_continue_pass(_ ctx: *mut Void)
+@extern("C") unsafe func tezhip_mtl_begin_compute(_ ctx: *mut Void) -> u32
+@extern("C") unsafe func tezhip_mtl_end_compute(_ ctx: *mut Void)
+@extern("C") unsafe func tezhip_mtl_dispatch(_ ctx: *mut Void, _ pipeline: *mut Void, _ sets: **mut Void, _ offsets: *u64,
+    _ push: *u32, _ groups: *u32, _ indirect: *mut Void, _ indirect_offset: u64, _ dynamic: *u32) -> u32
+@extern("C") unsafe func tezhip_mtl_dynamic_fits(_ set: *mut Void, _ offsets: *u32, _ count: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_dynamic_offsets(_ ctx: *mut Void, _ offsets: *u32, _ stages: u32)
+@extern("C") unsafe func tezhip_mtl_draw_indirect(_ ctx: *mut Void, _ pipeline: *mut Void, _ index: *mut Void, _ wide: u32,
+    _ index_offset: u64, _ buffer: *mut Void, _ offset: u64, _ count: u32, _ stride: u32)
+@extern("C") unsafe func tezhip_mtl_count_prepare(_ ctx: *mut Void, _ pipeline: *mut Void, _ args: *mut Void, _ offset: u64, _ counts: *mut Void,
+    _ count_offset: u64, _ most: u32, _ stride: u32, _ kind: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_count_draw(_ ctx: *mut Void, _ pipeline: *mut Void, _ index: *mut Void, _ wide: u32, _ index_offset: u64,
+    _ most: u32, _ draw: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_timestamp_words(_ ctx: *mut Void, _ pool: *mut Void, _ first: u32, _ count: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_copy_timestamp_results(_ ctx: *mut Void, _ pool: *mut Void, _ first: u32, _ count: u32, _ dst: *mut Void,
+    _ offset: u64, _ stride: u32, _ flags: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_widen_indices(_ ctx: *mut Void, _ pipeline: *mut Void, _ raster_set: u32, _ restart: u32, _ index: *mut Void,
+    _ offset: u64, _ count: u32, _ queued: u32) -> *mut Void
+@extern("C") unsafe func tezhip_mtl_mesh_count_draw(_ ctx: *mut Void, _ most: u32, _ draw: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_byte_count_prepare(_ ctx: *mut Void, _ counter: *mut Void, _ offset: u64, _ instances: u32,
+    _ first_instance: u32, _ bias: u32, _ stride: u32, _ queue: u32) -> *mut Void
+@extern("C") unsafe func tezhip_mtl_count_copy(_ ctx: *mut Void, _ args: *mut Void, _ offset: u64, _ counts: *mut Void, _ count_offset: u64,
+    _ most: u32, _ stride: u32, _ words: u32) -> *mut Void
+@extern("C") unsafe func tezhip_mtl_write_words(_ ctx: *mut Void, _ buffer: *mut Void, _ offset: u64, _ count: u64, _ value: u32,
+    _ data: *u32) -> u32
+@extern("C") unsafe func tezhip_mtl_begin_blit(_ ctx: *mut Void) -> u32
+@extern("C") unsafe func tezhip_mtl_end_blit(_ ctx: *mut Void)
+@extern("C") unsafe func tezhip_mtl_present(_ ctx: *mut Void, _ presenter: *mut Void, _ image: *mut Void) -> u32
+@extern("C") unsafe func tezhip_mtl_present_mirrored(_ ctx: *mut Void, _ presenter: *mut Void, _ image: *mut Void) -> u32
+@extern("C") unsafe func tezhip_mtl_clear_image(_ ctx: *mut Void, _ image: *mut Void, _ values: *u32, _ level: u32, _ layer: u32,
+    _ depth: u32, _ aspects: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_resolve_image(_ ctx: *mut Void, _ src: *mut Void, _ dst: *mut Void, _ rect: *u32, _ to: u32, _ format: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_blit_image(_ ctx: *mut Void, _ src: *mut Void, _ dst: *mut Void, _ rect: *u32, _ from: u32,
+    _ to: u32, _ filter: u32, _ depths: *u32, _ aspects: u32, _ flags: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_clear_attachments(_ ctx: *mut Void, _ values: *u32, _ aspects: u32, _ rect: *recording.Rect,
+    _ slot: u32, _ indirect: *mut Void) -> u32
+@extern("C") unsafe func tezhip_mtl_condition_copy(_ ctx: *mut Void, _ predicate: *mut Void, _ predicate_offset: u64, _ inverted: u32,
+    _ args: *mut Void, _ offset: u64, _ record: *u32, _ counts: *mut Void, _ count_offset: u64, _ most: u32, _ stride: u32, _ words: u32,
+    _ queue: u32) -> *mut Void
+@extern("C") unsafe func tezhip_mtl_condition_take(_ ctx: *mut Void, _ most: u32, _ words: u32) -> *mut Void
+@extern("C") unsafe func tezhip_mtl_condition_dispatch(_ ctx: *mut Void, _ pipeline: *mut Void, _ sets: **mut Void, _ offsets: *u64,
+    _ push: *u32, _ groups: *u32, _ indirect: *mut Void, _ indirect_offset: u64, _ dynamic: *u32, _ predicate: *mut Void,
+    _ predicate_offset: u64, _ inverted: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_depth_bias(_ ctx: *mut Void, _ values: *u32)
+@extern("C") unsafe func tezhip_mtl_vertex_layout(_ ctx: *mut Void, _ first: u32, _ words: *u32, _ strides: u32)
+@extern("C") unsafe func tezhip_mtl_sample_mask(_ ctx: *mut Void, _ mask: u32)
+@extern("C") unsafe func tezhip_mtl_blend_constants(_ ctx: *mut Void, _ rgba: *u32)
+@extern("C") unsafe func tezhip_mtl_stencil_reference(_ ctx: *mut Void, _ front: u32, _ back: u32)
+@extern("C") unsafe func tezhip_mtl_draw_index(_ ctx: *mut Void, _ index: u32)
+@extern("C") unsafe func tezhip_mtl_stencil_masks(_ ctx: *mut Void, _ masks: *u32)
+@extern("C") unsafe func tezhip_mtl_raster_state(_ ctx: *mut Void, _ values: *u32)
+@extern("C") unsafe func tezhip_mtl_pipeline_stride(_ pipeline: *mut Void, _ binding: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_depth_stencil_state(_ ctx: *mut Void, _ values: *u32)
+@extern("C") unsafe func tezhip_mtl_bind_vertex_strided(_ ctx: *mut Void, _ slot: u32, _ buffer: *mut Void, _ offset: u64, _ stride: u32)
+@extern("C") unsafe func tezhip_mtl_buffer_size(_ buffer: *mut Void, _ length: *mut u64) -> u32
+@extern("C") unsafe func tezhip_mtl_image_copy_texel(_ image: *mut Void, _ aspect: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_image_block(_ image: *mut Void, _ size: *mut recording.Extent)
+@extern("C") unsafe func tezhip_mtl_image_subresource(_ image: *mut Void, _ level: u32, _ layer: u32,
+    _ extent: *mut recording.Extent) -> u32
+@extern("C") unsafe func tezhip_mtl_pipeline_state(_ pipeline: *mut Void, _ state: *mut PipelineState) -> u32
+@extern("C") unsafe func tezhip_mtl_bind_pipeline(_ ctx: *mut Void, _ pipeline: *mut Void)
+@extern("C") unsafe func tezhip_mtl_bind_vertex(_ ctx: *mut Void, _ slot: u32, _ buffer: *mut Void, _ offset: u64)
+@extern("C") unsafe func tezhip_mtl_bind_vertex_bounded(_ ctx: *mut Void, _ slot: u32, _ buffer: *mut Void, _ offset: u64, _ size: u32,
+    _ stride: u32)
+@extern("C") unsafe func tezhip_mtl_bind_vertex_null(_ ctx: *mut Void, _ slot: u32)
+@extern("C") unsafe func tezhip_mtl_bind_set(_ ctx: *mut Void, _ slot: u32, _ set: *mut Void, _ offset: u64, _ stages: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_push(_ ctx: *mut Void, _ words: *u32, _ vertex_bytes: u32, _ fragment_bytes: u32)
+@extern("C") unsafe func tezhip_mtl_push_mesh(_ ctx: *mut Void, _ words: *u32, _ mesh_bytes: u32, _ fragment_bytes: u32)
+@extern("C") unsafe func tezhip_mtl_set_offset(_ ctx: *mut Void, _ slot: u32, _ set: *mut Void, _ offset: u64, _ stages: u32)
+@extern("C") unsafe func tezhip_mtl_set_range(_ set: *mut Void, _ length: *mut u64, _ available: *mut u64) -> u32
+@extern("C") unsafe func tezhip_mtl_viewport(_ ctx: *mut Void, _ pipeline: *mut Void, _ values: *f32)
+@extern("C") unsafe func tezhip_mtl_scissor(_ ctx: *mut Void, _ rect: *recording.Rect)
+@extern("C") unsafe func tezhip_mtl_draw(_ ctx: *mut Void, _ index: *mut Void,
+    _ wide: u32, _ offset: u64, _ args: *recording.Draw, _ repeats: u32)
+@extern("C") unsafe func tezhip_mtl_mesh_prepare(_ ctx: *mut Void, _ pipeline: *mut Void, _ raster_set: u32, _ topology: u32, _ restart: u32,
+    _ index: *mut Void, _ wide: u32, _ index_offset: u64, _ args: *mut Void, _ offset: u64, _ count: u32, _ stride: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_mesh_draw_indirect(_ ctx: *mut Void, _ draw: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_tess_prepare(_ ctx: *mut Void, _ pipeline: *mut Void, _ sets: **mut Void, _ offsets: *u64,
+    _ dynamic: *u32, _ push: *u32, _ vertices: *TessVertex, _ index: *mut Void, _ wide: u32, _ index_offset: u64, _ draw: *u32, _ points: u32,
+    _ layout: *u32, _ capture: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_tess_prepare_indirect(_ ctx: *mut Void, _ pipeline: *mut Void, _ sets: **mut Void, _ offsets: *u64,
+    _ dynamic: *u32, _ push: *u32, _ vertices: *TessVertex, _ index: *mut Void, _ wide: u32, _ index_offset: u64, _ args: *mut Void,
+    _ offset: u64, _ count: u32, _ stride: u32, _ points: u32, _ layout: *u32, _ capture: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_current_vertex_layout(_ ctx: *mut Void, _ out: *mut u32)
+@extern("C") unsafe func tezhip_mtl_tess_draw(_ ctx: *mut Void, _ draw: u32, _ repeats: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_viewports(_ ctx: *mut Void, _ count: u32, _ values: *f32)
+@extern("C") unsafe func tezhip_mtl_scissors(_ ctx: *mut Void, _ count: u32, _ rects: *recording.Rect)
+@extern("C") unsafe func tezhip_mtl_tess_draw_indirect(_ ctx: *mut Void, _ draw: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_mesh_draw(_ ctx: *mut Void, _ index: *mut Void, _ wide: u32, _ offset: u64, _ draw: *recording.Draw,
+    _ repeats: u32)
+@extern("C") unsafe func tezhip_mtl_mesh_tasks(_ ctx: *mut Void, _ x: u32, _ y: u32, _ z: u32, _ repeats: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_mesh_tasks_indirect(_ ctx: *mut Void, _ args: *mut Void, _ offset: u64, _ count: u32, _ stride: u32, _ draw: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_mesh_tasks_prepare(_ ctx: *mut Void, _ pipeline: *mut Void, _ args: *mut Void, _ offset: u64, _ count: u32,
+    _ stride: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_build_acceleration(_ ctx: *mut Void, _ build: *mut Void) -> u32
+@extern("C") unsafe func tezhip_mtl_copy_acceleration(_ ctx: *mut Void, _ destination: *mut Void, _ source: *mut Void, _ mode: u32, _ address: u64) -> u32
+@extern("C") unsafe func tezhip_mtl_acceleration_size(_ ctx: *mut Void, _ structure: *mut Void, _ pool: *mut Void, _ query: u32, _ kind: u32, _ buffer: *mut Void, _ offset: u64) -> u32
+@extern("C") unsafe func tezhip_mtl_trace_rays(_ ctx: *mut Void, _ pipeline: *mut Void, _ sets: **mut Void, _ offsets: *u64, _ push: *u32,
+    _ dynamic: *u32, _ launch: *mut Void) -> u32
+@extern("C") unsafe func tezhip_mtl_mesh_draw_vertices(_ ctx: *mut Void, _ vertices: u32, _ instances: u32, _ first_vertex: u32,
+    _ first_instance: u32, _ repeats: u32)
+@extern("C") unsafe func tezhip_mtl_draw_vertices(_ ctx: *mut Void, _ vertices: u32, _ instances: u32,
+    _ first_vertex: u32, _ first_instance: u32, _ repeats: u32)
+@extern("C") unsafe func tezhip_mtl_xfb_begin(_ ctx: *mut Void) -> u32
+@extern("C") unsafe func tezhip_mtl_xfb_query(_ ctx: *mut Void, _ pool: *mut Void, _ query: u32, _ begin: u32, _ words: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_xfb_counter(_ ctx: *mut Void, _ slot: u32, _ buffer: *mut Void, _ offset: u64, _ load: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_xfb_capture(_ ctx: *mut Void, _ pipeline: *mut Void, _ sets: **mut Void, _ offsets: *u64,
+    _ dynamic: *u32, _ push: *u32, _ vertices: *TessVertex, _ index: *mut Void, _ wide: u32, _ index_offset: u64, _ draw: *u32,
+    _ raster_set: u32, _ topology: u32, _ restart: u32, _ buffers: **mut Void, _ offsets_xfb: *u64, _ sizes: *u64, _ layout: *u32,
+    _ query_pools: **mut Void, _ queries: *u32, _ session: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_xfb_capture_indirect(_ ctx: *mut Void, _ pipeline: *mut Void, _ sets: **mut Void, _ offsets: *u64,
+    _ dynamic: *u32, _ push: *u32, _ vertices: *TessVertex, _ index: *mut Void, _ wide: u32, _ index_offset: u64, _ raster_set: u32,
+    _ topology: u32, _ restart: u32, _ buffers: **mut Void, _ offsets_xfb: *u64, _ sizes: *u64, _ layout: *u32, _ query_pools: **mut Void,
+    _ queries: *u32, _ args: *mut Void, _ args_offset: u64, _ count: u32, _ stride: u32, _ session: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_rotate(_ ctx: *mut Void, _ pipeline: *mut Void, _ raster_set: u32, _ topology: u32, _ restart: u32,
+    _ index: *mut Void, _ wide: u32, _ offset: u64, _ count: u32, _ first: u32, _ instances: u32, _ base_vertex: i32,
+    _ first_instance: u32) -> u32
+@extern("C") unsafe func tezhip_mtl_rotated_draw(_ ctx: *mut Void, _ index: *mut Void, _ wide: u32, _ offset: u64, _ count: u32,
+    _ first: u32, _ instances: u32, _ base_vertex: i32, _ first_instance: u32, _ repeats: u32)
+@extern("C") unsafe func tezhip_mtl_copy_buffer(_ ctx: *mut Void, _ src: *mut Void, _ dst: *mut Void,
+    _ src_offset: u64, _ dst_offset: u64, _ length: u64)
+@extern("C") unsafe func tezhip_mtl_copy_buffer_image(_ ctx: *mut Void, _ buffer: *mut Void, _ image: *mut Void,
+    _ offset: u64, _ pitch: u64, _ rect: *recording.Rect, _ upload: u32, _ aspect: u32, _ level: u32, _ layer: u32)
+@extern("C") unsafe func tezhip_mtl_copy_image(_ ctx: *mut Void, _ src: *mut Void, _ dst: *mut Void,
+    _ rect: *recording.Rect, _ x: u32, _ y: u32, _ width: u32, _ height: u32, _ from: u32, _ to: u32, _ aspect: u32) -> u32
+
+struct VertexBinding {
+    var buffer: *mut Void
+    var offset: u64
+    // The stride a vkCmdBindVertexBuffers2EXT bind gave (strided 1), which pipelines whose
+    // vertex binds give strides take.
+    var stride: u32
+    var strided: u32
+    // The bytes a vkCmdBindVertexBuffers2EXT bind gave from the offset (robustBufferAccess2's
+    // pulled vertices read none past them), 0 for the buffer's rest.
+    var size: u32
+}
+
+// Render state the open native encoder has not seen yet. Metal keeps buffer
+// bindings across pipeline changes within one render encoder, so a pipeline
+// change re-applies only the state that pipeline owns and the sets it reads.
+const pipeline_dirty: u32 = 1
+const viewport_dirty: u32 = 2
+const scissor_dirty: u32 = 4
+const all_render_state: u32 = 7
+const all_sets: u32 = (1 << 4) - 1
+// macOS requires constant-address-space buffer offsets to be multiples of 256 bytes.
+const constant_alignment: u64 = 256
+// Clearing passes held at once (Encoder.held): a pass's eight color targets and its depth.
+const held_clears = 9
+// How many packets a clear looks ahead for its image's next use (next_use), which bounds what it costs.
+const most_ahead = 4096
+// A begin_pass packet's bits that are replay's, not the native pass's.
+const pass_marks: u32 = recording.pass_targets | recording.pass_prepares | recording.pass_clears | recording.pass_waits
+
+struct Encoder<const Trace: Int> {
+    let context: *mut Void
+    var rendering: Bool = false
+    var blitting: Bool = false
+    var computing: Bool = false
+    var extent: recording.Extent = recording.Extent(width: 0, height: 0)
+    var pipeline: *mut Void
+    // Whether the pipeline bound last is one made in the background that Metal then refused (`pipeline` nil): its draws do
+    // nothing.
+    var refused: Bool = false
+    // Read once per pipeline change rather than once per draw.
+    var state: PipelineState = empty_state()
+    var index: *mut Void
+    var index_offset: u64 = 0
+    // Byte length of the bound index buffer, read when it is bound.
+    var index_length: u64 = 0
+    var index_valid: Bool = false
+    var wide_index: u32 = 0
+    // Transform feedback's buffers by slot (transform_feedback_bind packets): each one's buffer, offset and bytes
+    // from it, which passes capturing to them take (prepare_pass).
+    var xfb_buffers: [*mut Void; 4]
+    // Each stream's open transform feedback stream query: its Metal pool (nil for none) and query.
+    var xfb_query_pools: [*mut Void; 4]
+    var xfb_queries: [u32; 4] = [0; 4]
+    var xfb_offsets: [u64; 4] = [0; 4]
+    var xfb_sizes: [u64; 4] = [0; 4]
+    var viewport: [f32; 6]? = .none
+    var scissor: recording.Rect? = .none
+    // The viewports and scissors draws use: the first viewport packet's word 7, 0 for one.
+    var views: u32 = 0
+    var clipped: Bool = false
+    var dirty: u32 = all_render_state
+    // One bit per slot that needs a native bind.
+    var vertex_dirty: u32 = 0
+    // One bit per slot whose offset is not inside its buffer. Drawing fails
+    // while any bound slot is invalid, whether or not the pipeline reads it.
+    var vertex_invalid: u32 = 0
+    // One bit per slot bound to no buffer (robustness2's null vertex buffer, a nil packet), bound
+    // natively as none with no bytes (tezhip_mtl_bind_vertex_null).
+    var vertex_null: u32 = 0
+    // One bit per argument slot to check against the native binding.
+    var set_dirty: u32 = all_sets
+    var calls: recording.ReplayCounts = recording.ReplayCounts()
+    var sets: [*mut Void; argument_slots]
+    // Byte offsets into each uniform set's range; zero for other sets.
+    var set_offsets: [u64; argument_slots] = [0; argument_slots]
+    // What the open render encoder has bound at each argument slot.
+    var bound_sets: [*mut Void; argument_slots]
+    var bound_offsets: [u64; argument_slots] = [0; argument_slots]
+    // The stages (1 vertex, 2 fragment) each bound set is bound for.
+    var bound_stages: [u32; argument_slots] = [0; argument_slots]
+    // The last uniform set checked at each slot and the largest offset it allows, so
+    // a set moved by a new offset every draw is queried once.
+    var range_sets: [*mut Void; argument_slots]
+    var range_limits: [u64; argument_slots] = [0; argument_slots]
+    // Each slot's dynamic offsets: a bind_set packet's values, offsets from values[1] (and those
+    // past them from a dynamic_more packet, `more`), for a set whose dynamic uniform buffers
+    // share it with other bindings. `dynamic_dirty` until the pipeline's are sent;
+    // `dynamic_sent` holds what the open encoder last took, for the stages
+    // `dynamic_sent_stages` names.
+    var set_dynamic: [[u32; 13]; argument_slots] = [[0; 13]; argument_slots]
+    var more: [u32; 5] = [0; 5]
+    var more_count: u32 = 0
+    var dynamic_dirty: Bool = false
+    var dynamic_sent: [u32; 16] = [0; 16]
+    var dynamic_sent_stages: u32 = 0
+    // The push-constant block, and whether the encoder has yet to see it.
+    var push: [u32; push_words] = [0; push_words]
+    var push_dirty: Bool = false
+    var vertices: [VertexBinding; vertex_slots]
+    // The open pass's dynamic depth bias and stencil references, which an attachment clear
+    // overwrites and replay sets again, while `dynamic_set` has their bits (1 bias, 4
+    // references, as neutral.dynamic_* number them).
+    var dynamic_bias: [u32; 3] = [0; 3]
+    var dynamic_references: [u32; 2] = [0; 2]
+    var dynamic_set: u32 = 0
+    // Color attachments 1 to 7's clear words, load and store, six words each, from the
+    // pass_color packets before the next begin_pass; bit n of the mask for attachment n.
+    var extra_colors: [u32; 42] = [0; 42]
+    var extra_mask: u32 = 0
+    // Occlusion queries: the open pass's pool (its begin_pass names it); and a query begun
+    // outside passes (`outer_queries` its pool, nil for none), which every pass until it ends
+    // resumes.
+    var pass_queries: *mut Void
+    var outer_queries: *mut Void
+    var outer_query: u32 = 0
+    var outer_precise: u32 = 0
+    // Compute state, applied whole at each dispatch.
+    var compute_pipeline: *mut Void
+    var compute_sets: [*mut Void; argument_slots]
+    var compute_offsets: [u64; argument_slots] = [0; argument_slots]
+    var compute_dynamic: [[u32; 13]; argument_slots] = [[0; 13]; argument_slots]
+    var compute_push: [u32; push_words] = [0; push_words]
+
+    // A multiview subpass (its begin_pass packet's `length` holds the view mask) renders a pass
+    // per view, each from the encoder as the subpass began (multiview_step): `multiview` while
+    // one is replaying, `view` the view its pass renders, `views_left` those after it, and
+    // `pending` what the replay loop must do when encode returns false: 1 snapshot the encoder
+    // at a multiview begin_pass, 2 replay the subpass for the next view, 3 prepare the work a pass
+    // needs before it begins (prepare_pass; `prepared` once done, until it begins).
+    var multiview: Bool = false
+    var view: u32 = 0
+    var views_left: u32 = 0
+    var pending: u32 = 0
+    var prepared: Bool = false
+    // The span being replayed, which a pass that prepares work reads ahead (prepare_pass).
+    var span_start: *recording.Packet
+    var span_count: Int = 0
+    // Viewports and scissors past the first (multiViewport): those their packets set (the index in
+    // word 6 and 4), applied with the first while `views` is above 1 (apply_views).
+    var more_viewports: [[f32; 6]; 15] = [[0.0; 6]; 15]
+    var more_scissors: [recording.Rect; 15] = [recording.Rect(x: 0, y: 0, width: 0, height: 0); 15]
+    // Each stream's open primitives-generated query: its Metal pool (nil for none) and query, after the fields the
+    // replay loop reads.
+    var generated_pools: [*mut Void; 4]
+    var generated_queries: [u32; 4] = [0; 4]
+    // Direct3D's passes joined (pass_step). The batch and the span being replayed; clearing passes held for
+    // the next pass to clear as it loads (their begin_pass packets); whether the clearing pass at hand is not to be held;
+    // the open pass's targets, and whether it goes on as the next pass.
+    var batch: *recording.Batch
+    var span_index: Int = 0
+    var held: [*recording.Packet; held_clears]
+    var held_count: Int = 0
+    // Which of them wait past other work, for the pass that uses their image next (next_use).
+    var held_waits: [Bool; held_clears] = [false; held_clears]
+    var unheld: Bool = false
+    var open_targets: *mut Void
+    var continuing: Bool = false
+    // Conditional rendering (condition packets; VK_EXT_conditional_rendering): the active predicate's buffer (nil for none),
+    // its offset and whether it is inverted, and condition_mode while one is active (set_condition).
+    var condition: *mut Void
+    var condition_offset: u64 = 0
+    var condition_inverted: u32 = 0
+    var condition_bits: u32 = 0
+
+    // Opens a blit encoder unless one is open, ending a compute encoder first.
+    unsafe mutating func open_blit() -> Bool {
+        self.end_compute()
+        if !self.blitting { self.blitting = tezhip_mtl_begin_blit(self.context) != 0 }
+        return self.blitting
+    }
+
+    // Opens a compute encoder unless one is open, ending a blit encoder first.
+    unsafe mutating func open_compute() -> Bool {
+        self.end_blit()
+        if !self.computing { self.computing = tezhip_mtl_begin_compute(self.context) != 0 }
+        return self.computing
+    }
+
+    unsafe mutating func end_compute() {
+        if self.computing {
+            tezhip_mtl_end_compute(self.context)
+            self.computing = false
+        }
+    }
+
+    unsafe mutating func end_blit() {
+        if self.blitting {
+            tezhip_mtl_end_blit(self.context)
+            self.blitting = false
+        }
+    }
+
+    // False when the queries the pass counted could not be summed.
+    unsafe mutating func end_pass(_ packet: recording.Packet) -> Bool {
+        if self.multiview { return self.end_view() }
+        if packet.values[0] == recording.pass_list_end {
+            self.pending = 5
+            return false
+        }
+        return self.close_pass()
+    }
+
+    // A multiview subpass's pass ends: the next view's pass replays the subpass (multiview_step);
+    // after the last, rendering goes on. Out of the replay switch, as multiview is rare.
+    @cold
+    @inline(.never)
+    unsafe mutating func end_view() -> Bool {
+        if !self.rendering { return self.close_pass() }
+        if !self.close_pass() { return false }
+        if self.views_left != 0 {
+            self.pending = 2
+            return false
+        }
+        self.multiview = false
+        self.view = 0
+        return true
+    }
+
+    unsafe mutating func close_pass() -> Bool {
+        if self.rendering {
+            const if Trace != 0 {
+                self.calls.report("metal")
+                self.calls = recording.ReplayCounts()
+            }
+            tezhip_mtl_end_pass(self.context)
+            self.rendering = false
+            // The queries the pass counted are available once its fragments are done.
+            let queries = self.pass_queries
+            self.pass_queries = nil
+            if queries != nil && (!self.open_compute() || tezhip_mtl_finish_queries(self.context) == 0) { return false }
+        }
+        return true
+    }
+
+    @cold
+    @inline(.never)
+    mutating func request_views() -> Bool {
+        self.pending = 1
+        return false
+    }
+
+    unsafe mutating func start_pass(_ packet: recording.Packet) -> Bool {
+        // A multiview subpass first has the replay loop keep the encoder as it begins.
+        if packet.length != 0 && !self.multiview { return self.request_views() }
+        if packet.values[7] & recording.pass_clears != 0 && !self.unheld {
+            self.pending = 4
+            return false
+        }
+        self.unheld = false
+        self.end_blit()
+        self.end_compute()
+        if self.rendering {
+            if !self.continuing { return false }
+            self.continuing = false
+            tezhip_mtl_continue_pass(self.context)
+            self.extra_mask = 0
+            self.fresh_encoder()
+            return true
+        }
+        // Before the pass's work is prepared, which a pass ending would drop.
+        if self.held_count != 0 && !self.prepared && !self.settle_clears(packet) { return false }
+        if packet.values[7] & recording.pass_prepares != 0 && !self.prepared {
+            self.pending = 3
+            return false
+        }
+        self.prepared = false
+        if self.held_count != 0 { return self.start_cleared(packet) }
+        return self.begin_native(packet)
+    }
+
+    @inline(.always)
+    unsafe mutating func begin_native(_ packet: recording.Packet) -> Bool {
+        let rgba = packet.clear_color()
+        // A pass's targets carry their depth image in the native pass itself; color
+        // attachments after the first take the pass_color packets before this one.
+        self.rendering = tezhip_mtl_begin_pass(self.context, packet.first, packet.values[4], packet.values[5],
+                                           &rgba[0], &self.extent, packet.values[6], packet.values[7] & ~pass_marks,
+                                           raw.as_const(&self.extra_colors[0]), self.extra_mask, packet.second, self.view) != 0
+        self.pass_queries = packet.second
+        self.extra_mask = 0
+        if self.outer_queries != nil && self.rendering {
+            if packet.second != self.outer_queries { return false }
+            if tezhip_mtl_begin_query(self.context, self.outer_queries, self.outer_query, self.outer_precise) == 0 { return false }
+        }
+        self.open_targets = packet.first
+        self.fresh_encoder()
+        return self.rendering
+    }
+
+    // A new render encoder starts with no bindings and default state.
+    @inline(.always)
+    mutating func fresh_encoder() {
+        self.dynamic_set = 0
+        self.dirty = all_render_state
+        self.push_dirty = true
+        self.set_dirty = all_sets
+        self.bound_sets = [nil; argument_slots]
+        self.bound_stages = [0; argument_slots]
+        self.dynamic_dirty = true
+        self.dynamic_sent_stages = 0
+        self.vertex_dirty = self.vertex_null
+        for slot in 0..<vertex_slots {
+            if self.vertices[slot].buffer != nil { self.vertex_dirty |= u32(1) << u32(slot) }
+        }
+    }
+
+    // The begin_pass that comes next from packet `at` of span `span`, with only its other colors' actions before it (and
+    // `barriers`: barrier packets, which order nothing a clear needs); nil when other work does, or the batch ends.
+    // `keeps` false when one of those colors is not loaded and stored.
+    unsafe func next_pass(_ span: Int, _ at: Int, _ barriers: Bool, _ keeps: *mut Bool) -> *recording.Packet {
+        var i = at
+        for s in span..<self.batch.pointee.count {
+            let packets = raw.offset_const(self.batch.pointee.spans, by: s).pointee
+            while i < packets.count {
+                let packet = raw.offset_const(packets.start, by: i)
+                switch packet.pointee.opcode() {
+                    case .some(.begin_pass): return packet
+                    case .some(.pass_color):
+                        if packet.pointee.values[5] != 1 || packet.pointee.values[6] != 1 { keeps.pointee = false }
+                    case .some(.barrier): if !barriers { return nil }
+                    default: return nil
+                }
+                i += 1
+            }
+            i = 0
+        }
+        return nil
+    }
+
+    // Whether the next use of the image `clear` clears (recording.pass_waits), from packet `at` of this span on, is a pass
+    // that attaches what it clears whole. False at a barrier that names the image, a pass on part of it, and the batch's end.
+    @cold
+    @inline(.never)
+    unsafe func next_use(_ clear: *mut Void, _ at: Int) -> Bool {
+        let image = tezhip_mtl_cleared_image(clear)
+        if image == nil { return false }
+        var i = at
+        var left = most_ahead
+        for s in self.span_index..<self.batch.pointee.count {
+            let packets = raw.offset_const(self.batch.pointee.spans, by: s).pointee
+            while i < packets.count {
+                if left == 0 { return false }
+                left -= 1
+                let packet = raw.offset_const(packets.start, by: i)
+                if packet.pointee.op == recording.Opcode.begin_pass.raw_value() {
+                    if packet.pointee.length != 0 || packet.pointee.values[7] & recording.pass_targets == 0 { return false }
+                    let place = tezhip_mtl_clears_attachment(clear, packet.pointee.first)
+                    if place != -1 { return place >= 0 }
+                } else if packet.pointee.op == recording.Opcode.barrier.raw_value() {
+                    if packet.pointee.first != nil && tezhip_mtl_clears_image(clear, packet.pointee.first) != 0 { return false }
+                } else if packet.pointee.first == image || packet.pointee.second == image {
+                    return false
+                }
+                i += 1
+            }
+            i = 0
+        }
+        return false
+    }
+
+    // Holds the clearing pass `clear`, waiting for its image's next use or not. A clear held before it of the same image
+    // waits as it does, so that they stay in order.
+    unsafe mutating func hold(_ clear: *recording.Packet, _ waits: Bool) {
+        for k in 0..<self.held_count {
+            if tezhip_mtl_clears_attachment(self.held[k].pointee.first, clear.pointee.first) != -1 { self.held_waits[k] = self.held_waits[k] && waits }
+        }
+        self.held[self.held_count] = clear
+        self.held_waits[self.held_count] = waits
+        self.held_count += 1
+    }
+
+    // Asked by the replay loop at packet `index` (multiview_step), which goes on from the packet returned, -1 failing.
+    // `pending` 4, a clearing pass: held when nothing is drawn in it and another pass follows, else begun as any other.
+    // `pending` 5, a pass its command list's end ended: left open when the next list begins with a pass on the same
+    // attachments, loading and storing them all, with no work to do before it and no queries.
+    @cold
+    @inline(.never)
+    unsafe mutating func pass_step(_ index: Int) -> Int {
+        let step = self.pending
+        self.pending = 0
+        let packets = self.span_start
+        var keeps = true
+        if step == 4 {
+            let alone = index + 1 < self.span_count && raw.offset_const(packets, by: index + 1).pointee.op == recording.Opcode.end_pass.raw_value()
+            if alone && raw.offset_const(packets, by: index).pointee.second == nil && self.held_count < held_clears && self.extra_mask == 0 && self.outer_queries == nil && !self.rendering {
+                let clear = raw.offset_const(packets, by: index)
+                if clear.pointee.values[7] & recording.pass_waits != 0 && self.next_use(clear.pointee.first, index + 2) {
+                    self.hold(clear, true)
+                    return index + 2
+                }
+                let next = self.next_pass(self.span_index, index + 2, true, &keeps)
+                if next != nil && next.pointee.length == 0 && next.pointee.values[7] & recording.pass_targets != 0 {
+                    self.hold(clear, false)
+                    return index + 2
+                }
+            }
+            self.unheld = true
+            return index
+        }
+        if self.rendering && self.pass_queries == nil && self.outer_queries == nil && index + 1 == self.span_count {
+            let next = self.next_pass(self.span_index + 1, 0, false, &keeps)
+            if next != nil && keeps {
+                let p = next.pointee
+                // Color 0 loaded and stored, and depth and stencil too (recording.pass_targets' bits).
+                if p.length == 0 && p.second == nil && p.values[4] == 1 && p.values[5] == 1 && p.values[7] == recording.pass_targets | 45 &&
+                    tezhip_mtl_same_pass(self.open_targets, p.first) != 0 {
+                    self.continuing = true
+                    return index + 1
+                }
+            }
+        }
+        return if self.close_pass() { index + 1 } else { -1 }
+    }
+
+    // Before the pass of `packet` begins: the clears held that are not of its attachments run in passes of their own, in
+    // order, but for those that wait (next_use), leaving the others held for start_cleared. All of its attachments' run when
+    // one clears part of an attachment.
+    @cold
+    @inline(.never)
+    unsafe mutating func settle_clears(_ packet: recording.Packet) -> Bool {
+        let count = self.held_count
+        self.held_count = 0
+        var slots: [i32; held_clears] = [-1; held_clears]
+        var folds = true
+        for k in 0..<count {
+            slots[k] = tezhip_mtl_clears_attachment(self.held[k].pointee.first, packet.first)
+            if slots[k] == -2 || (slots[k] > 0 && slots[k] < 8 && self.extra_mask & (u32(1) << u32(slots[k])) == 0) { folds = false }
+        }
+        for k in 0..<count {
+            if (folds && slots[k] >= 0) || (slots[k] == -1 && self.held_waits[k]) {
+                self.held[self.held_count] = self.held[k]
+                self.held_waits[self.held_count] = self.held_waits[k]
+                self.held_count += 1
+                continue
+            }
+            let clear = self.held[k].pointee
+            let rgba = clear.clear_color()
+            var extent = recording.Extent(width: 0, height: 0)
+            if tezhip_mtl_begin_pass(self.context, clear.first, clear.values[4], clear.values[5], &rgba[0], &extent, clear.values[6],
+                clear.values[7] & ~pass_marks, nil, 0, nil, 0) == 0 { return false }
+            tezhip_mtl_end_pass(self.context)
+        }
+        return true
+    }
+
+    // Begins the pass of `packet`, whose attachments the clears held clear as it loads them (settle_clears).
+    @cold
+    @inline(.never)
+    unsafe mutating func start_cleared(_ packet: recording.Packet) -> Bool {
+        let count = self.held_count
+        self.held_count = 0
+        var next = packet
+        var cleared: u32 = 0
+        for k in 0..<count {
+            let clear = self.held[k].pointee
+            let place = tezhip_mtl_clears_attachment(clear.first, packet.first)
+            if place < 0 {
+                // Waiting for a later pass.
+                self.held[self.held_count] = self.held[k]
+                self.held_waits[self.held_count] = true
+                self.held_count += 1
+            } else if place == 8 {
+                // What the pass itself clears or discards stays so.
+                if clear.values[7] & 3 == recording.load_clear && packet.values[7] & 3 == 1 {
+                    next.values[7] = (next.values[7] & ~u32(3)) | recording.load_clear
+                    next.values[6] = clear.values[6]
+                }
+                if (clear.values[7] >> 3) & 3 == recording.load_clear && (packet.values[7] >> 3) & 3 == 1 {
+                    next.values[7] = (next.values[7] & ~u32(0xff18)) | (recording.load_clear << 3) | (clear.values[7] & 0xff00)
+                }
+            } else if place == 0 {
+                if packet.values[4] == 1 {
+                    for w in 0..<4 { next.values[w] = clear.values[w] }
+                    next.values[4] = recording.load_clear
+                }
+            } else {
+                // Loaded, or cleared by a clear held before this one.
+                let at = 6 * (Int(place) - 1)
+                let slot = u32(1) << u32(place)
+                if self.extra_colors[at + 4] == 1 || cleared & slot != 0 {
+                    cleared |= slot
+                    for w in 0..<4 { self.extra_colors[at + w] = clear.values[w] }
+                    self.extra_colors[at + 4] = recording.load_clear
+                }
+            }
+        }
+        return self.begin_native(next)
+    }
+
+    // D3D12's indirect arguments prepared (recording's indirect_args): an encoder of its own,
+    // ordered after the copies that fill its inputs and before the work that reads its outputs.
+    // Out of the encode loop, which it would otherwise grow; push_buffer packets come here too.
+    @cold
+    @inline(.never)
+    unsafe mutating func indirect_args(_ packet: recording.Packet) -> Bool {
+        if packet.op == recording.Opcode.push_buffer.raw_value() { return self.push_buffer(packet) }
+        // Transform feedback: its buffers kept for passes after; the rest is done before the pass (prepare_pass).
+        if packet.op == recording.Opcode.transform_feedback.raw_value() {
+            // A stream query or a primitives-generated query: outside passes its words zeroed or made available here; within
+            // a pass before it began. Its stream in the packet's offset.
+            let kind = packet.values[0]
+            let stream_query = kind == recording.transform_feedback_query_begin || kind == recording.transform_feedback_query_end
+            if stream_query || kind == recording.transform_feedback_generated_begin || kind == recording.transform_feedback_generated_end {
+                let begin = kind == recording.transform_feedback_query_begin || kind == recording.transform_feedback_generated_begin
+                let at = Int(packet.offset & 3) + (if stream_query { 0 } else { 4 })
+                if !self.rendering && (!self.open_compute() || tezhip_mtl_xfb_query(self.context, packet.first, packet.values[1],
+                    if begin { 1 } else { 0 }, if stream_query { 2 } else { 1 }) == 0) { return false }
+                if stream_query {
+                    self.xfb_query_pools[at] = if begin { packet.first } else { nil }
+                    self.xfb_queries[at] = packet.values[1]
+                } else {
+                    self.generated_pools[at - 4] = if begin { packet.first } else { nil }
+                    self.generated_queries[at - 4] = packet.values[1]
+                }
+                return true
+            }
+            if packet.values[0] != recording.transform_feedback_bind { return true }
+            let slot = Int(packet.values[1])
+            if slot > 3 { return false }
+            self.xfb_buffers[slot] = packet.first
+            self.xfb_offsets[slot] = packet.offset
+            self.xfb_sizes[slot] = packet.length
+            return true
+        }
+        if self.rendering { return false }
+        // Host Vulkan's alone.
+        if packet.op == recording.Opcode.execute_generated.raw_value() { return false }
+        // A slab of predicated draws no draw took.
+        if packet.second != nil && packet.values[4] == 0 { return true }
+        if !indirect_args_fit(packet) || (packet.second != nil && (packet.values[2] < 8 || packet.values[3] > 5)) { return false }
+        self.end_compute()
+        self.end_blit()
+        let values = packet.values
+        return tezhip_mtl_indirect_args(self.context, packet.first, &values[0], packet.second) != 0
+    }
+
+    // Draws reading their push-constant block from a buffer (recording's push_buffer) until the
+    // next push_constants: the bound pipeline's stages bind it in the block's place (a mesh
+    // function's, and an object function's, as push_mesh gives them; not a tessellation
+    // pipeline's, whose kernel before the pass reads the pushed words).
+    unsafe mutating func push_buffer(_ packet: recording.Packet) -> Bool {
+        if !self.rendering || self.state.vertex_mode & tess_mode != 0 { return false }
+        var length: u64 = 0
+        let bytes = u64(core.max(self.state.vertex_push, self.state.fragment_push))
+        if tezhip_mtl_buffer_size(packet.first, &length) == 0 || packet.offset % 4 != 0 || packet.offset > length ||
+            bytes > length - packet.offset { return false }
+        // Once the draw's state is applied, the buffer stays bound until words are pushed again.
+        if ((self.dirty | self.vertex_dirty | self.set_dirty) != 0 || self.push_dirty) && !self.apply() { return false }
+        if self.state.vertex_mode & mesh_mode != 0 {
+            return tezhip_mtl_push_buffer_mesh(self.context, packet.first, packet.offset, self.state.vertex_push, self.state.fragment_push) != 0
+        }
+        return tezhip_mtl_push_buffer(self.context, packet.first, packet.offset, self.state.vertex_push, self.state.fragment_push) != 0
+    }
+
+    // Work a pass needs done before it begins (recording.pass_prepares; the replay loop asks once
+    // its begin_pass, the packet at `at` of the span's `count` from `start`, sets `pending` 3), in
+    // a compute encoder of its own: its geometry pipelines' indirect draws converted to mesh
+    // threadgroups (tezhip_mtl_mesh_prepare), and its mesh shading pipelines' indirect draws split into
+    // parts (tezhip_mtl_mesh_tasks_prepare), found by reading the pass's packets ahead with the
+    // pipeline, index buffer and raster state each draw will have. Their draws take them in order
+    // (draw_indirect).
+    @cold
+    @inline(.never)
+    unsafe mutating func prepare_pass(_ start: *recording.Packet, _ count: Int, _ at: Int) -> Bool {
+        self.pending = 0
+        if !self.open_compute() { return false }
+        var b = PassBindings(pipeline: self.pipeline, vertex_mode: self.state.vertex_mode & ~condition_mode, vertices: self.vertices, index: self.index,
+            index_offset: self.index_offset, wide_index: self.wide_index, index_valid: self.index_valid, sets: self.sets,
+            set_offsets: self.set_offsets, set_dynamic: self.set_dynamic, push: self.push, xfb_buffers: self.xfb_buffers,
+            xfb_offsets: self.xfb_offsets, xfb_sizes: self.xfb_sizes, xfb_active: false, xfb_query_pools: [nil; 8], xfb_queries: [0; 8])
+        for s in 0..<4 {
+            b.xfb_query_pools[s] = self.xfb_query_pools[s]
+            b.xfb_queries[s] = self.xfb_queries[s]
+            b.xfb_query_pools[4 + s] = self.generated_pools[s]
+            b.xfb_queries[4 + s] = self.generated_queries[s]
+        }
+        var raster_set: u32 = 0
+        var topology: u32 = 0
+        var restart: u32 = 0
+        var points: u32 = 0
+        // The vertex layout as the pass's draws find it (dynamic vertex input), from the encoder's.
+        var layout: [u32; 80] = [0; 80]
+        tezhip_mtl_current_vertex_layout(self.context, &layout[0])
+        // The predicate the pass's draws find (conditional rendering), from the encoder's.
+        var condition = self.condition
+        var condition_offset = self.condition_offset
+        var condition_inverted = self.condition_inverted
+        var k = at + 1
+        while k < count {
+            let p = raw.offset_const(start, by: k).pointee
+            k += 1
+            guard let op = p.opcode() else { continue }
+            if condition != nil && conditional_op(op) {
+                if !self.prepare_conditional(b, p, op, condition, condition_offset, condition_inverted, raster_set, topology, restart, points,
+                    raw.as_const(&layout[0])) { return false }
+                continue
+            }
+            switch op {
+                case .end_pass: k = count
+                case .bind_pipeline:
+                    var state = empty_state()
+                    // One Metal refused (set_pipeline) prepares nothing.
+                    b.pipeline = if p.first != nil && tezhip_mtl_pipeline_state(p.first, &state) != 0 { p.first } else { nil }
+                    b.vertex_mode = state.vertex_mode
+                case .vertex:
+                    let slot = Int(p.values[0])
+                    if slot >= vertex_slots { return false }
+                    b.vertices[slot] = VertexBinding(buffer: p.first, offset: p.offset, stride: p.values[1], strided: p.values[2],
+                        size: u32(truncating: p.length))
+                case .index:
+                    b.index = p.first
+                    b.index_offset = p.offset
+                    b.wide_index = p.values[0]
+                    var length: u64 = 0
+                    b.index_valid = tezhip_mtl_buffer_size(p.first, &length) != 0
+                // A set as replay checks it (whose dynamic offsets the dynamic_more packet just
+                // before it continues; replay sets them again as it reaches them).
+                case .dynamic_more:
+                    if p.length == 0 || p.length > u64(recording.set_offsets_limit - recording.bind_packet_offsets) { return false }
+                    for i in 0..<5 { self.more[i] = p.values[i] }
+                    self.more_count = u32(p.length)
+                case .bind_set:
+                    let set = self.checked_set(p)
+                    if set == nil { return false }
+                    let slot = Int(p.values[0])
+                    b.sets[slot] = set
+                    b.set_offsets[slot] = p.offset
+                    if p.length != 0 { b.set_dynamic[slot] = self.offset_words(p) }
+                    self.more_count = 0
+                case .push_constants:
+                    if !push_fits(p) { return false }
+                    let first = Int(p.offset / 4)
+                    for i in 0..<Int(p.length / 4) { b.push[first + i] = p.values[i] }
+                case .draw, .draw_indexed:
+                    if b.pipeline == nil { continue }
+                    // Empty draws are skipped as they replay.
+                    if op == .draw_indexed && (p.draw().indices == 0 || p.draw().instances == 0) { continue }
+                    if op == .draw && (p.values[0] == 0 || p.values[1] == 0) { continue }
+                    // While transform feedback is active, the draw's capture first; a tessellated draw's after its
+                    // tessellation (below).
+                    let tessellated = b.vertex_mode & tess_mode != 0
+                    if b.counting() != 0 && !tessellated && !self.capture(b, p, op == .draw_indexed, raster_set, topology, restart, raw.as_const(&layout[0])) {
+                        return false
+                    }
+                    if b.vertex_mode & provoke_mode != 0 {
+                        if !self.prepare_rotated(b, p, op == .draw_indexed, raster_set, topology, restart) { return false }
+                        continue
+                    }
+                    if op == .draw_indexed && b.wide_index == recording.index_narrow {
+                        if !self.prepare_narrow(b, p, raster_set, restart, points, raw.as_const(&layout[0]), if tessellated { b.counting() } else { 0 }) { return false }
+                        if b.counting() != 0 && tessellated && !self.capture(b, p, true, raster_set, topology, restart, raw.as_const(&layout[0])) {
+                            return false
+                        }
+                        continue
+                    }
+                    if !tessellated { continue }
+                    if !self.prepare_tess(b, p, op == .draw_indexed, false, points, raw.as_const(&layout[0]), b.counting()) { return false }
+                    if b.counting() != 0 && !self.capture(b, p, op == .draw_indexed, raster_set, topology, restart, raw.as_const(&layout[0])) {
+                        return false
+                    }
+                case .vertex_layout:
+                    let first = Int(p.offset)
+                    if first > 14 { return false }
+                    for w in 0..<8 { layout[4 * first + w] = p.values[w] }
+                case .vertex_strides:
+                    let first = Int(p.offset)
+                    if first > 8 { return false }
+                    for w in 0..<8 { layout[64 + first + w] = p.values[w] }
+                case .raster_state:
+                    raster_set |= p.values[3]
+                    if p.values[3] & 4 != 0 { topology = p.values[2] }
+                    if p.values[3] & 32 != 0 { restart = p.values[6] }
+                    if p.values[3] & 0x200 != 0 { points = (p.values[7] >> 8) & 0x3f }
+                case .draw_indirect, .draw_indexed_indirect:
+                    if !self.prepare_indirect(b, p, op == .draw_indexed_indirect, raster_set, topology, restart, points, raw.as_const(&layout[0])) {
+                        return false
+                    }
+                // Indirect draws counted by a buffer: their parameters copied, those past the count zeroed.
+                case .draw_indirect_count:
+                    if b.pipeline == nil || p.values[0] == 0 { continue }
+                    // A draw from a transform feedback counter: its arguments made before the pass, a counted draw
+                    // of one for a plain pipeline, an indirect draw of one a geometry or tessellation pipeline converts
+                    // as its indirect draws are; captured from them while a session is active (a tessellated draw's
+                    // after its preparation).
+                    if p.values[2] == recording.counted_byte_count {
+                        let plain = b.vertex_mode & (mesh_mode | tess_mode) == 0
+                        let made = tezhip_mtl_byte_count_prepare(self.context, p.second, p.length, p.values[3], p.values[4], p.values[5],
+                            p.values[1], if plain { 1 } else { 0 })
+                        if made == nil { return false }
+                        var made_draw = p
+                        made_draw.first = made
+                        made_draw.offset = 0
+                        made_draw.values[0] = 1
+                        made_draw.values[1] = 16
+                        let made_tessellated = b.vertex_mode & tess_mode != 0
+                        if b.counting() != 0 && !made_tessellated &&
+                            !self.capture(b, made_draw, false, raster_set, topology, restart, raw.as_const(&layout[0]), true) { return false }
+                        if plain { continue }
+                        if made_tessellated {
+                            if !self.prepare_tess(b, made_draw, false, true, points, raw.as_const(&layout[0]), b.counting()) { return false }
+                            if b.counting() != 0 && !self.capture(b, made_draw, false, raster_set, topology, restart, raw.as_const(&layout[0]), true) {
+                                return false
+                            }
+                            continue
+                        }
+                        if tezhip_mtl_mesh_prepare(self.context, b.pipeline, raster_set, topology, restart, nil, b.wide_index, b.index_offset,
+                            made, 0, 1, 16) == 0 { return false }
+                        continue
+                    }
+                    // While transform feedback is active, the draws' capture first: their counted copy's, those past
+                    // the count zeroed (capturing nothing); a tessellated draw's after its preparation (below).
+                    if b.counting() != 0 && b.vertex_mode & tess_mode == 0 {
+                        if p.values[2] == recording.counted_mesh_tasks || !self.counted_check(p) { return false }
+                        let counted_indexed = p.values[2] == recording.counted_indexed
+                        let counted_words: u32 = if counted_indexed { 5 } else { 4 }
+                        let counted = tezhip_mtl_count_copy(self.context, p.first, p.offset, p.second, p.length, p.values[0], p.values[1],
+                            counted_words)
+                        if counted == nil { return false }
+                        var listed = p
+                        listed.first = counted
+                        listed.offset = 0
+                        listed.values[1] = 4 * counted_words
+                        if !self.capture(b, listed, counted_indexed, raster_set, topology, restart, raw.as_const(&layout[0]), true) { return false }
+                    }
+                    // A geometry or tessellation pipeline's draws: their counted copy converted as its
+                    // indirect draws are.
+                    if p.values[2] != recording.counted_mesh_tasks && b.vertex_mode & (mesh_mode | tess_mode) != 0 {
+                        if !self.counted_check(p) { return false }
+                        let indexed = p.values[2] == recording.counted_indexed
+                        let words: u32 = if indexed { 5 } else { 4 }
+                        let copy = tezhip_mtl_count_copy(self.context, p.first, p.offset, p.second, p.length, p.values[0], p.values[1], words)
+                        if copy == nil { return false }
+                        var converted = p
+                        converted.first = copy
+                        converted.offset = 0
+                        converted.values[1] = 4 * words
+                        let counted_tessellated = b.vertex_mode & tess_mode != 0
+                        if indexed && b.wide_index == recording.index_narrow {
+                            if !self.prepare_narrow_indirect(b, converted, raster_set, topology, restart, points, raw.as_const(&layout[0]),
+                                if counted_tessellated { b.counting() } else { 0 }) {
+                                return false
+                            }
+                            if b.counting() != 0 && counted_tessellated && !self.capture(b, converted, indexed, raster_set, topology, restart,
+                                raw.as_const(&layout[0]), true) { return false }
+                            continue
+                        }
+                        if counted_tessellated {
+                            if !self.prepare_tess(b, converted, indexed, true, points, raw.as_const(&layout[0]), b.counting()) { return false }
+                            if b.counting() != 0 && !self.capture(b, converted, indexed, raster_set, topology, restart, raw.as_const(&layout[0]), true) {
+                                return false
+                            }
+                            continue
+                        }
+                        if tezhip_mtl_mesh_prepare(self.context, b.pipeline, raster_set, topology, restart, if indexed { b.index } else { nil },
+                            b.wide_index, b.index_offset, copy, 0, p.values[0], 4 * words) == 0 { return false }
+                        continue
+                    }
+                    if !self.prepare_count(b.pipeline, p) { return false }
+                    // 8-bit indices: the binding's widened for the counted draws to take as they replay.
+                    if p.values[2] == recording.counted_indexed && b.wide_index == recording.index_narrow &&
+                        self.widen_binding(b, raster_set, restart, true) == nil { return false }
+                // Transform feedback's buffers, sessions and counters.
+                case .transform_feedback:
+                    let kind = p.values[0]
+                    // A buffer's slot (a query's packet holds its query there instead).
+                    let slot = Int(p.values[1])
+                    let slotted = kind == recording.transform_feedback_bind || kind == recording.transform_feedback_load ||
+                        kind == recording.transform_feedback_store
+                    if slotted && slot > 3 { return false }
+                    if kind == recording.transform_feedback_bind {
+                        b.xfb_buffers[slot] = p.first
+                        b.xfb_offsets[slot] = p.offset
+                        b.xfb_sizes[slot] = p.length
+                    } else if kind == recording.transform_feedback_begin {
+                        if tezhip_mtl_xfb_begin(self.context) == 0 { return false }
+                        b.xfb_active = true
+                    } else if kind == recording.transform_feedback_load || kind == recording.transform_feedback_store {
+                        if tezhip_mtl_xfb_counter(self.context, u32(slot), p.first, p.offset,
+                            if kind == recording.transform_feedback_load { 1 } else { 0 }) == 0 { return false }
+                    } else if kind == recording.transform_feedback_end {
+                        b.xfb_active = false
+                    } else if kind == recording.transform_feedback_query_begin || kind == recording.transform_feedback_query_end ||
+                        kind == recording.transform_feedback_generated_begin || kind == recording.transform_feedback_generated_end {
+                        // A stream query (two words a query) or a primitives-generated query (one, its stream's at 4 + s).
+                        let stream_query = kind == recording.transform_feedback_query_begin || kind == recording.transform_feedback_query_end
+                        let begin = kind == recording.transform_feedback_query_begin || kind == recording.transform_feedback_generated_begin
+                        let at = Int(p.offset & 3) + (if stream_query { 0 } else { 4 })
+                        if tezhip_mtl_xfb_query(self.context, p.first, p.values[1], if begin { 1 } else { 0 }, if stream_query { 2 } else { 1 }) == 0 {
+                            return false
+                        }
+                        b.xfb_query_pools[at] = if begin { p.first } else { nil }
+                        b.xfb_queries[at] = p.values[1]
+                    }
+                // A mesh shading pipeline's indirect draws, split into parts Metal draws whole.
+                case .draw_mesh_tasks_indirect: if !self.prepare_mesh_tasks_indirect(b, p) { return false }
+                case .condition:
+                    condition = p.first
+                    condition_offset = p.offset
+                    condition_inverted = p.values[0]
+                case .set_draw_index: b.draw_index = p.values[0]
+                default: ()
+            }
+        }
+        self.end_compute()
+        self.prepared = true
+        return true
+    }
+
+    // Before a pass, its indirect draws' work (prepare_pass): their capture while transform feedback is active, a geometry
+    // or tessellation pipeline's conversion, 8-bit indices widened.
+    @cold
+    @inline(.never)
+    unsafe func prepare_indirect(_ b: borrowing PassBindings, _ p: recording.Packet, _ indexed: Bool, _ raster_set: u32, _ topology: u32,
+        _ restart: u32, _ points: u32, _ layout: *u32) -> Bool {
+        if b.pipeline == nil || p.values[0] == 0 { return true }
+        // While transform feedback is active, the draws' capture: a tessellated draw's after its
+        // preparation tessellates it, any other's first.
+        let tessellated_draws = b.vertex_mode & tess_mode != 0
+        if b.counting() != 0 && !tessellated_draws && !self.capture(b, p, indexed, raster_set, topology, restart, layout, true) { return false }
+        if indexed && b.wide_index == recording.index_narrow {
+            if !self.prepare_narrow_indirect(b, p, raster_set, topology, restart, points, layout,
+                if tessellated_draws { b.counting() } else { 0 }) { return false }
+            return b.counting() == 0 || !tessellated_draws || self.capture(b, p, indexed, raster_set, topology, restart, layout, true)
+        }
+        if b.vertex_mode & (mesh_mode | tess_mode) == 0 { return true }
+        if tessellated_draws {
+            if !self.prepare_tess(b, p, indexed, true, points, layout, b.counting()) { return false }
+            return b.counting() == 0 || self.capture(b, p, indexed, raster_set, topology, restart, layout, true)
+        }
+        return tezhip_mtl_mesh_prepare(self.context, b.pipeline, raster_set, topology, restart, if indexed { b.index } else { nil },
+            b.wide_index, b.index_offset, p.first, p.offset, p.values[0], p.values[1]) != 0
+    }
+
+    // Before a pass, a mesh shading pipeline's indirect draws split into parts Metal draws whole.
+    @cold
+    @inline(.never)
+    unsafe func prepare_mesh_tasks_indirect(_ b: borrowing PassBindings, _ p: recording.Packet) -> Bool {
+        if b.pipeline == nil || p.values[0] == 0 { return true }
+        var length: u64 = 0
+        if tezhip_mtl_buffer_size(p.first, &length) == 0 ||
+            !recording.indirect_within(p.offset, p.values[0], p.values[1], recording.indirect_dispatch_bytes, length) { return false }
+        return tezhip_mtl_mesh_tasks_prepare(self.context, b.pipeline, p.first, p.offset, p.values[0], p.values[1]) != 0
+    }
+
+    // Before a pass, a draw or clear while conditional rendering is active (the predicate `condition` holds at `offset`, inverted
+    // where `inverted`): its arguments copied into the pass's scratch, zeros where the predicate fails, for it to take as it
+    // replays (conditional_draw; clear_attachments); then the copy's indirect draws prepared as any indirect draws are.
+    @cold
+    @inline(.never)
+    unsafe func prepare_conditional(_ b: borrowing PassBindings, _ p: recording.Packet, _ op: recording.Opcode, _ condition: *mut Void,
+        _ offset: u64, _ inverted: u32, _ raster_set: u32, _ topology: u32, _ restart: u32, _ points: u32, _ layout: *u32) -> Bool {
+        var record: [u32; 5] = [0; 5]
+        if op == .clear_attachments {
+            // Three vertices, as many instances as the clear's layers.
+            record = [3, (p.values[6] >> 20) + 1, 0, 0, 0]
+            return tezhip_mtl_condition_copy(self.context, condition, offset, inverted, nil, 0, raw.as_const(&record[0]), nil, 0, 1, 0, 4, 1) != nil
+        }
+        let form = conditional_form(p, op)
+        if b.pipeline == nil || form.most == 0 { return true }
+        var args: *mut Void = nil
+        var args_offset: u64 = 0
+        var stride: u32 = 0
+        var counts: *mut Void = nil
+        var count_offset: u64 = 0
+        let bytes = 4 * u64(form.words)
+        switch op {
+            case .draw: record = [p.values[0], p.values[1], p.values[2], p.values[3], 0]
+            case .draw_indexed:
+                let d = p.draw()
+                record = [d.indices, d.instances, d.first_index, u32(truncating: d.base_vertex), d.first_instance]
+            case .draw_mesh_tasks: record = [p.values[0], p.values[1], p.values[2], 0, 0]
+            case .draw_indirect_count:
+                if p.values[2] == recording.counted_byte_count {
+                    // Its arguments made from the counter first (as replay makes them for a draw of one), then copied.
+                    args = tezhip_mtl_byte_count_prepare(self.context, p.second, p.length, p.values[3], p.values[4], p.values[5], p.values[1], 0)
+                    if args == nil { return false }
+                } else {
+                    if !self.counted_check(p) { return false }
+                    args = p.first
+                    args_offset = p.offset
+                    stride = p.values[1]
+                    counts = p.second
+                    count_offset = p.length
+                }
+            default:
+                var length: u64 = 0
+                if tezhip_mtl_buffer_size(p.first, &length) == 0 || !recording.indirect_within(p.offset, form.most, p.values[1], bytes, length) {
+                    return false
+                }
+                args = p.first
+                args_offset = p.offset
+                stride = p.values[1]
+        }
+        let copy = tezhip_mtl_condition_copy(self.context, condition, offset, inverted, args, args_offset, raw.as_const(&record[0]), counts,
+            count_offset, form.most, stride, form.words, 1)
+        if copy == nil { return false }
+        var drawn = p
+        drawn.op = (if form.meshes { recording.Opcode.draw_mesh_tasks_indirect } else if form.indexed { recording.Opcode.draw_indexed_indirect }
+            else { recording.Opcode.draw_indirect }).raw_value()
+        drawn.repeats = 1
+        drawn.first = copy
+        drawn.offset = 0
+        drawn.values[0] = form.most
+        drawn.values[1] = u32(bytes)
+        if form.meshes { return self.prepare_mesh_tasks_indirect(b, drawn) }
+        return self.prepare_indirect(b, drawn, form.indexed, raster_set, topology, restart, points, layout)
+    }
+
+    // A draw with 8-bit indices, before its pass (recording.index_narrow; Metal draws take 16- and 32-bit
+    // indices alone): its indices widened to 16 bits in the pass's scratch (tezhip_mtl_widen_indices),
+    // queued for the draw to take as it replays; a tessellated draw's kernel is prepared from them
+    // instead, its first index then the copy's first. `raster_set` and `restart`: the raster state
+    // packets' so far, which decide whether 0xFF restarts strips where the pipeline takes it dynamically.
+    @cold
+    @inline(.never)
+    unsafe func prepare_narrow(_ b: borrowing PassBindings, _ p: recording.Packet, _ raster_set: u32, _ restart: u32, _ points: u32,
+        _ layout: *u32, _ capture: u32 = 0) -> Bool {
+        var length: u64 = 0
+        let d = p.draw()
+        let first = b.index_offset + u64(d.first_index)
+        if !b.index_valid || tezhip_mtl_buffer_size(b.index, &length) == 0 || first > length || u64(d.indices) > length - first { return false }
+        let tessellated = b.vertex_mode & tess_mode != 0
+        let copy = tezhip_mtl_widen_indices(self.context, b.pipeline, raster_set, restart, b.index, first, d.indices, if tessellated { 0 } else { 1 })
+        if copy == nil { return false }
+        if !tessellated { return true }
+        var narrowed = b
+        narrowed.index = copy
+        narrowed.index_offset = 0
+        narrowed.wide_index = 0
+        var from_start = p
+        from_start.values[2] = 0
+        return self.prepare_tess(narrowed, from_start, true, false, points, layout, capture)
+    }
+
+    // A draw while transform feedback is active, before its pass: its pipeline's capture kernel run over its
+    // primitives' vertices with the bindings it will have (as prepare_tess binds them), writing to the bound buffers,
+    // then each buffer's written bytes advanced by the primitives that fit (tezhip_mtl_xfb_capture). A pipeline without
+    // one (its last pre-raster stage declares no Xfb) captures nothing. While a primitives-generated query is open
+    // (PassBindings.counting), each draw's primitives are counted, without a session alone. `raster_set`, `topology` and `restart`: the
+    // raster state packets' so far. `indirect`: the packet's draws are indirect (its buffer, offset, count and stride;
+    // tezhip_mtl_xfb_capture_indirect).
+    @cold
+    @inline(.never)
+    unsafe func capture(_ b: borrowing PassBindings, _ packet: recording.Packet, _ indexed: Bool, _ raster_set: u32, _ topology: u32,
+        _ restart: u32, _ layout: *u32, _ indirect: Bool = false) -> Bool {
+        var draw: [u32; 6] = [0; 6]
+        var index_offset = b.index_offset
+        if indexed && indirect {
+            if !b.index_valid { return false }
+        } else if indexed {
+            if !b.index_valid { return false }
+            let d = packet.draw()
+            let stride: u64 = if b.wide_index == 0 { 2 } else if b.wide_index == 1 { 4 } else { 1 }
+            index_offset += u64(d.first_index) * stride
+            draw = [0, d.indices, u32(truncating: d.base_vertex), d.first_instance, d.instances, b.draw_index]
+        } else {
+            draw = [packet.values[2], packet.values[0], packet.values[2], packet.values[3], packet.values[1], b.draw_index]
+        }
+        var vertices = [TessVertex(buffer: nil, offset: 0, size: 0, stride: 0); vertex_slots]
+        for slot in 0..<vertex_slots {
+            let v = b.vertices[slot]
+            if v.buffer == nil { continue }
+            let stride = if v.strided != 0 { v.stride } else { tezhip_mtl_pipeline_stride(b.pipeline, u32(slot)) }
+            vertices[slot] = TessVertex(buffer: v.buffer, offset: v.offset, size: v.size, stride: stride)
+        }
+        var dynamic: [u32; 52] = [0; 52]
+        for n in 0..<argument_slots { for w in 0..<13 { dynamic[13 * n + w] = b.set_dynamic[n][w] } }
+        var sets = b.sets
+        var offsets = b.set_offsets
+        var push = b.push
+        var buffers = b.xfb_buffers
+        var xfb_offsets = b.xfb_offsets
+        var sizes = b.xfb_sizes
+        var query_pools = b.xfb_query_pools
+        var queries = b.xfb_queries
+        if indirect {
+            return tezhip_mtl_xfb_capture_indirect(self.context, b.pipeline, raw.as_const(&sets[0]), raw.as_const(&offsets[0]),
+                raw.as_const(&dynamic[0]), raw.as_const(&push[0]), raw.as_const(&vertices[0]), if indexed { b.index } else { nil }, b.wide_index,
+                index_offset, raster_set, topology, restart, raw.as_const(&buffers[0]), raw.as_const(&xfb_offsets[0]), raw.as_const(&sizes[0]),
+                layout, raw.as_const(&query_pools[0]), raw.as_const(&queries[0]), packet.first, packet.offset, packet.values[0], packet.values[1],
+                if b.xfb_active { 1 } else { 0 }) != 0
+        }
+        // A run of the same draw (recording's append_draw) captures, or counts, each of its draws in turn.
+        for _ in 0..<Int(core.max(packet.repeats, 1)) {
+            if tezhip_mtl_xfb_capture(self.context, b.pipeline, raw.as_const(&sets[0]), raw.as_const(&offsets[0]), raw.as_const(&dynamic[0]),
+                raw.as_const(&push[0]), raw.as_const(&vertices[0]), if indexed { b.index } else { nil }, b.wide_index, index_offset,
+                raw.as_const(&draw[0]), raster_set, topology, restart, raw.as_const(&buffers[0]), raw.as_const(&xfb_offsets[0]),
+                raw.as_const(&sizes[0]), layout, raw.as_const(&query_pools[0]), raw.as_const(&queries[0]), if b.xfb_active { 1 } else { 0 }) == 0 {
+                return false
+            }
+        }
+        return true
+    }
+
+    // A draw of a pipeline taking the last provoking vertex (provoke_mode), before its pass: its primitives rotated
+    // (tezhip_mtl_rotate), queued for the draw to take as it replays (special_draw). `raster_set`, `topology` and
+    // `restart`: the raster state packets' so far.
+    @cold
+    @inline(.never)
+    unsafe func prepare_rotated(_ b: borrowing PassBindings, _ p: recording.Packet, _ indexed: Bool, _ raster_set: u32, _ topology: u32,
+        _ restart: u32) -> Bool {
+        if !indexed {
+            let v = p.values
+            return tezhip_mtl_rotate(self.context, b.pipeline, raster_set, topology, restart, nil, 0, 0, v[0], v[2], v[1], 0, v[3]) != 0
+        }
+        var length: u64 = 0
+        let d = p.draw()
+        let stride: u64 = if b.wide_index == 0 { 2 } else if b.wide_index == 1 { 4 } else { 1 }
+        let start = b.index_offset + u64(d.first_index) * stride
+        if !b.index_valid || tezhip_mtl_buffer_size(b.index, &length) == 0 || start > length || u64(d.indices) * stride > length - start {
+            return false
+        }
+        return tezhip_mtl_rotate(self.context, b.pipeline, raster_set, topology, restart, b.index, b.wide_index, start, d.indices, 0,
+            d.instances, d.base_vertex, d.first_instance) != 0
+    }
+
+    // The binding's 8-bit indices from its offset to its buffer's end widened to 16 bits (for indirect
+    // draws, whose first indices and counts only the GPU reads), queued for a draw to take as it
+    // replays where `queued`; nil on failure.
+    @cold
+    @inline(.never)
+    unsafe func widen_binding(_ b: borrowing PassBindings, _ raster_set: u32, _ restart: u32, _ queued: Bool) -> *mut Void {
+        var length: u64 = 0
+        if !b.index_valid || tezhip_mtl_buffer_size(b.index, &length) == 0 || b.index_offset >= length ||
+            length - b.index_offset > u64(0xffff_ffff) { return nil }
+        return tezhip_mtl_widen_indices(self.context, b.pipeline, raster_set, restart, b.index, b.index_offset,
+            u32(length - b.index_offset), if queued { 1 } else { 0 })
+    }
+
+    // An indirect draw with 8-bit indices (or a counted draw's converted copy, `p`), before its pass: the
+    // binding's indices widened (widen_binding), queued for the draw to take as it replays, or for a
+    // geometry or tessellation pipeline its draws converted or its kernels prepared from them.
+    @cold
+    @inline(.never)
+    unsafe func prepare_narrow_indirect(_ b: borrowing PassBindings, _ p: recording.Packet, _ raster_set: u32, _ topology: u32,
+        _ restart: u32, _ points: u32, _ layout: *u32, _ capture: u32 = 0) -> Bool {
+        let special = b.vertex_mode & (mesh_mode | tess_mode) != 0
+        let copy = self.widen_binding(b, raster_set, restart, !special)
+        if copy == nil { return false }
+        if !special { return true }
+        var narrowed = b
+        narrowed.index = copy
+        narrowed.index_offset = 0
+        narrowed.wide_index = 0
+        if b.vertex_mode & tess_mode != 0 { return self.prepare_tess(narrowed, p, true, true, points, layout, capture) }
+        return tezhip_mtl_mesh_prepare(self.context, b.pipeline, raster_set, topology, restart, copy, 0, 0, p.first, p.offset, p.values[0],
+            p.values[1]) != 0
+    }
+
+    // Vulkan's copy of timestamps (recording.timestamp_layout): each query's value, then with
+    // WITH_AVAILABILITY its availability, 32 or 64 bits each, `values[2]` bytes apart, the last
+    // ending inside the buffer; encoders of its own (tezhip_mtl_copy_timestamp_results).
+    @cold
+    @inline(.never)
+    unsafe func copy_timestamp_results(_ packet: recording.Packet) -> Bool {
+        var length: u64 = 0
+        let flags = packet.values[3] & 0xf
+        let count = u64(packet.values[1])
+        let unit: u64 = if flags & 1 != 0 { 8 } else { 4 }
+        let words = unit * (if flags & 4 != 0 { u64(2) } else { u64(1) })
+        if count == 0 || tezhip_mtl_buffer_size(packet.second, &length) == 0 || packet.offset % 4 != 0 || packet.values[2] % 4 != 0 ||
+            packet.offset > length || (count - 1) * u64(packet.values[2]) + words > length - packet.offset { return false }
+        return tezhip_mtl_copy_timestamp_results(self.context, packet.first, packet.values[0], packet.values[1], packet.second,
+            packet.offset, packet.values[2], flags) != 0
+    }
+
+    // A viewport or scissor past the first (multiViewport), its index in word 6 or 4.
+    @cold
+    @inline(.never)
+    mutating func more_view(_ packet: recording.Packet, _ viewport: Bool) -> Bool {
+        let index = Int(if viewport { packet.values[6] } else { packet.values[4] })
+        if index > 15 { return false }
+        if viewport {
+            self.more_viewports[index - 1] = packet.viewport()
+            self.dirty |= viewport_dirty
+        } else {
+            self.more_scissors[index - 1] = packet.rect()
+            self.dirty |= scissor_dirty
+        }
+        return true
+    }
+
+    // A draw's viewports and scissors while it uses more than one (`views`): every one set again,
+    // the first as packets set it (or the pipeline's), the others as their packets did; the draw
+    // is clipped only when every scissor is.
+    @cold
+    @inline(.never)
+    unsafe mutating func apply_views() -> Bool {
+        let count = Int(core.min(self.views, u32(16)))
+        guard let first = self.viewport else { return false }
+        var viewports: [f32; 96] = [0.0; 96]
+        for c in 0..<6 { viewports[c] = first[c] }
+        for k in 1..<count { for c in 0..<6 { viewports[6 * k + c] = self.more_viewports[k - 1][c] } }
+        tezhip_mtl_viewports(self.context, u32(count), raw.as_const(&viewports[0]))
+        let rect: recording.Rect
+        if self.state.dynamic_scissor != 0 {
+            guard let dynamic_rect = self.scissor else { return false }
+            rect = dynamic_rect
+        } else {
+            rect = self.state.scissor
+        }
+        var rects = [recording.Rect(x: 0, y: 0, width: 0, height: 0); 16]
+        rects[0] = rect.clipped(to: self.extent)
+        var clipped = rects[0].empty()
+        for k in 1..<count {
+            rects[k] = self.more_scissors[k - 1].clipped(to: self.extent)
+            clipped = clipped && rects[k].empty()
+        }
+        self.clipped = clipped
+        tezhip_mtl_scissors(self.context, u32(count), raw.as_const(&rects[0]))
+        const if Trace != 0 { self.calls.viewport += 1; self.calls.scissor += 1 }
+        return true
+    }
+
+    // A tessellated draw's kernel, before its pass (prepare_pass), with the bindings `b` the draw
+    // will have: its sets, dynamic offsets, push constants, vertex buffers and index buffer; or an
+    // indirect draw command's kernels after their parameters' conversion.
+    @cold
+    @inline(.never)
+    // `points`: the patch size raster state packets set (vkCmdSetPatchControlPointsEXT), for pipelines taking it;
+    // `layout`: the vertex layout vertex_layout packets set (dynamic vertex input), 80 words.
+    unsafe func prepare_tess(_ b: borrowing PassBindings, _ packet: recording.Packet, _ indexed: Bool, _ indirect: Bool, _ points: u32,
+        _ layout: *u32, _ capture: u32 = 0) -> Bool {
+        var draw: [u32; 6] = [0; 6]
+        var index_offset = b.index_offset
+        if indexed && indirect {
+            if !b.index_valid { return false }
+        } else if indexed {
+            if !b.index_valid { return false }
+            let d = packet.draw()
+            let stride: u64 = if b.wide_index == 0 { 2 } else { 4 }
+            index_offset += u64(d.first_index) * stride
+            draw = [0, d.indices, u32(truncating: d.base_vertex), d.first_instance, d.instances, b.draw_index]
+        } else {
+            draw = [packet.values[2], packet.values[0], packet.values[2], packet.values[3], packet.values[1], b.draw_index]
+        }
+        var vertices = [TessVertex(buffer: nil, offset: 0, size: 0, stride: 0); vertex_slots]
+        for slot in 0..<vertex_slots {
+            let v = b.vertices[slot]
+            if v.buffer == nil { continue }
+            let stride = if v.strided != 0 { v.stride } else { tezhip_mtl_pipeline_stride(b.pipeline, u32(slot)) }
+            vertices[slot] = TessVertex(buffer: v.buffer, offset: v.offset, size: v.size, stride: stride)
+        }
+        var dynamic: [u32; 52] = [0; 52]
+        for n in 0..<argument_slots { for w in 0..<13 { dynamic[13 * n + w] = b.set_dynamic[n][w] } }
+        var sets = b.sets
+        var offsets = b.set_offsets
+        var push = b.push
+        if indirect {
+            return tezhip_mtl_tess_prepare_indirect(self.context, b.pipeline, raw.as_const(&sets[0]), raw.as_const(&offsets[0]),
+                raw.as_const(&dynamic[0]), raw.as_const(&push[0]), raw.as_const(&vertices[0]), if indexed { b.index } else { nil },
+                b.wide_index, index_offset, packet.first, packet.offset, packet.values[0], packet.values[1], points, layout,
+                capture) != 0
+        }
+        return tezhip_mtl_tess_prepare(self.context, b.pipeline, raw.as_const(&sets[0]), raw.as_const(&offsets[0]),
+            raw.as_const(&dynamic[0]), raw.as_const(&push[0]), raw.as_const(&vertices[0]), if indexed { b.index } else { nil },
+            b.wide_index, index_offset, raw.as_const(&draw[0]), points, layout, capture) != 0
+    }
+
+    // Each span is one command list or buffer, and none inherits another's state,
+    // so a draw that relies on state its own span never set fails instead of
+    // using the previous span's. Spans are pass-balanced, so no render encoder is
+    // open here; the next one resets the native bindings when it begins.
+    mutating func begin_span() {
+        // Queries begin and end within one command buffer.
+        self.outer_queries = nil
+        self.pipeline = nil
+        self.refused = false
+        self.state = empty_state()
+        self.condition = nil
+        self.condition_bits = 0
+        self.index = nil
+        self.index_offset = 0
+        self.index_length = 0
+        self.index_valid = false
+        self.wide_index = 0
+        self.viewport = .none
+        self.scissor = .none
+        self.views = 0
+        self.clipped = false
+        self.dirty = all_render_state
+        self.vertex_dirty = 0
+        self.vertex_invalid = 0
+        self.vertex_null = 0
+        self.set_dirty = all_sets
+        self.sets = [nil; argument_slots]
+        self.set_offsets = [0; argument_slots]
+        self.set_dynamic = [[0; 13]; argument_slots]
+        self.dynamic_dirty = true
+        self.push = [0; push_words]
+        self.push_dirty = true
+        self.vertices = [VertexBinding(buffer: nil, offset: 0, stride: 0, strided: 0, size: 0); vertex_slots]
+        self.extra_mask = 0
+        self.compute_pipeline = nil
+        self.compute_sets = [nil; argument_slots]
+        self.compute_offsets = [0; argument_slots]
+        self.compute_dynamic = [[0; 13]; argument_slots]
+        self.more_count = 0
+        self.compute_push = [0; push_words]
+    }
+
+    unsafe mutating func set_pipeline(_ pipeline: *mut Void) {
+        if pipeline == self.pipeline { return }
+        let previous = self.state
+        self.pipeline = pipeline
+        self.state = empty_state()
+        self.refused = false
+        if pipeline != nil && tezhip_mtl_pipeline_state(pipeline, &self.state) == 0 {
+            self.pipeline = nil
+            self.refused = true
+        }
+        // Inside a conditional rendering block, its draws go out of line (conditional_draw).
+        if self.condition_bits != 0 { self.state.vertex_mode |= condition_mode }
+        self.dirty |= pipeline_dirty
+        // Vertex buffers move when the new pipeline places them elsewhere, and bind again for a
+        // pipeline that pulls its attributes, with their bytes, and after one, whose binds gave strides
+        // a pipeline of static strides must not see (Metal's debug layer stops such a draw).
+        if self.state.vertex_base != previous.vertex_base || (self.state.vertex_mode | previous.vertex_mode) & special_binds != 0 {
+            for slot in 0..<vertex_slots {
+                if self.vertices[slot].buffer != nil { self.vertex_dirty |= u32(1) << u32(slot) }
+            }
+            self.vertex_dirty |= self.vertex_null
+        }
+        // A mesh function takes the vertex stage's sets, push constants and dynamic offsets as the
+        // mesh stage's (bit 2 of a stages mask, `vertex_stage`), so a switch between vertex and
+        // mesh functions binds them again (the stages differ); vertex buffers bound again above.
+        if self.state.vertex_push != 0 || self.state.fragment_push != 0 { self.push_dirty = true }
+        if self.state.dynamic_stages != 0 { self.dynamic_dirty = true }
+        // A static viewport or scissor belongs to the pipeline, so it must be set
+        // again when either pipeline uses one. Dynamic state carries over.
+        if previous.dynamic_viewport == 0 || self.state.dynamic_viewport == 0 { self.dirty |= viewport_dirty }
+        if previous.dynamic_scissor == 0 || self.state.dynamic_scissor == 0 { self.dirty |= scissor_dirty }
+        self.set_dirty |= self.state.sets | self.state.vertex_sets
+    }
+
+    // The stage the bound pipeline's vertex stage binds as: 1 vertex, or 4 for a geometry
+    // pipeline's mesh function.
+    func vertex_stage() -> u32 {
+        return if self.state.vertex_mode & mesh_mode == 0 { 1 } else if self.state.vertex_mode & object_mode != 0 { 12 } else { 4 }
+    }
+
+    // A vertex buffer for a pipeline that pulls its attributes (with the binding's bytes) or
+    // whose vertex binds give strides (with the binding's stride, else the pipeline's own).
+    @cold
+    unsafe mutating func bind_vertex_special(_ slot: Int, _ vertex: VertexBinding) {
+        let index = self.state.vertex_base + u32(slot)
+        if self.state.vertex_mode & 1 != 0 {
+            // A pulling pipeline with strides vertex binds give reads each from the bytes table.
+            let stride = if self.state.vertex_mode & 2 == 0 { u32(0) } else if vertex.strided != 0 { vertex.stride }
+                else { tezhip_mtl_pipeline_stride(self.pipeline, u32(slot)) }
+            tezhip_mtl_bind_vertex_bounded(self.context, index, vertex.buffer, vertex.offset, vertex.size, stride)
+        } else {
+            let stride = if vertex.strided != 0 { vertex.stride } else { tezhip_mtl_pipeline_stride(self.pipeline, u32(slot)) }
+            tezhip_mtl_bind_vertex_strided(self.context, index, vertex.buffer, vertex.offset, stride)
+        }
+    }
+
+    unsafe mutating func set_vertex(_ slot: Int, _ binding: VertexBinding) {
+        let bit = u32(1) << u32(slot)
+        let current = self.vertices[slot]
+        // An unbound slot's buffer is nil too, so a first null bind is a change.
+        if current.buffer == binding.buffer && current.offset == binding.offset && current.stride == binding.stride &&
+            current.strided == binding.strided && current.size == binding.size && (binding.buffer != nil || self.vertex_null & bit != 0) { return }
+        self.vertices[slot] = binding
+        self.vertex_dirty |= bit
+        if binding.buffer == nil {
+            self.vertex_null |= bit
+            self.vertex_invalid &= ~bit
+            return
+        }
+        self.vertex_null &= ~bit
+        var length: u64 = 0
+        let invalid = tezhip_mtl_buffer_size(binding.buffer, &length) == 0 || binding.offset >= length
+        if invalid { self.vertex_invalid |= bit } else { self.vertex_invalid &= ~bit }
+    }
+
+    unsafe mutating func apply() -> Bool {
+        if self.dirty & pipeline_dirty != 0 {
+            tezhip_mtl_bind_pipeline(self.context, self.pipeline)
+            const if Trace != 0 { self.calls.pipeline += 1 }
+        }
+        if self.dirty & (viewport_dirty | scissor_dirty) != 0 && self.views > 1 {
+            if !self.apply_views() { return false }
+        } else {
+        if self.dirty & viewport_dirty != 0 {
+            if self.state.dynamic_viewport != 0 {
+                guard let viewport = self.viewport else { return false }
+                tezhip_mtl_viewport(self.context, self.pipeline, &viewport[0])
+            } else {
+                tezhip_mtl_viewport(self.context, self.pipeline, nil)
+            }
+            const if Trace != 0 { self.calls.viewport += 1 }
+        }
+        if self.dirty & scissor_dirty != 0 {
+            let rect: recording.Rect
+            if self.state.dynamic_scissor != 0 {
+                guard let dynamic_rect = self.scissor else { return false }
+                rect = dynamic_rect
+            } else {
+                rect = self.state.scissor
+            }
+            let clipped = rect.clipped(to: self.extent)
+            self.clipped = clipped.empty()
+            if !self.clipped {
+                tezhip_mtl_scissor(self.context, &clipped)
+                const if Trace != 0 { self.calls.scissor += 1 }
+            }
+        }
+        }
+        self.dirty = 0
+        if self.vertex_invalid != 0 { return false }
+        if self.vertex_dirty != 0 {
+            for slot in 0..<vertex_slots {
+                let vertex = self.vertices[slot]
+                if (self.vertex_dirty & (u32(1) << u32(slot))) == 0 { continue }
+                if vertex.buffer == nil {
+                    if self.vertex_null & (u32(1) << u32(slot)) != 0 { tezhip_mtl_bind_vertex_null(self.context, self.state.vertex_base + u32(slot)) }
+                    continue
+                }
+                if self.state.vertex_mode & special_binds != 0 {
+                    self.bind_vertex_special(slot, vertex)
+                } else {
+                    tezhip_mtl_bind_vertex(self.context, self.state.vertex_base + u32(slot), vertex.buffer, vertex.offset)
+                }
+                const if Trace != 0 { self.calls.vertex += 1 }
+            }
+            self.vertex_dirty = 0
+        }
+        let needed = self.set_dirty & (self.state.sets | self.state.vertex_sets)
+        if needed != 0 {
+            for slot in 0..<argument_slots {
+                let bit = u32(1) << u32(slot)
+                if (needed & bit) == 0 { continue }
+                let set = self.sets[slot]
+                if set == nil { return false }
+                let offset = self.set_offsets[slot]
+                let stages = (if self.state.vertex_sets & bit != 0 { self.vertex_stage() } else { 0 }) |
+                    (if self.state.sets & bit != 0 { u32(2) } else { 0 })
+                let same_set = set == self.bound_sets[slot]
+                let same = same_set && offset == self.bound_offsets[slot]
+                if same && stages & ~self.bound_stages[slot] == 0 { continue }
+                if same_set && stages & ~self.bound_stages[slot] == 0 {
+                    // Only a uniform set's offset moved: keep its buffer and move the offset.
+                    tezhip_mtl_set_offset(self.context, fragment_argument_base + u32(slot), set, offset, stages)
+                    self.bound_offsets[slot] = offset
+                    const if Trace != 0 { self.calls.sets[slot] += 1 }
+                    continue
+                }
+                if tezhip_mtl_bind_set(self.context, fragment_argument_base + u32(slot), set, offset, stages) == 0 { return false }
+                self.bound_sets[slot] = set
+                self.bound_offsets[slot] = offset
+                self.bound_stages[slot] = if same { self.bound_stages[slot] | stages } else { stages }
+                const if Trace != 0 { self.calls.sets[slot] += 1 }
+            }
+        }
+        // Slots the pipeline does not read are checked when a pipeline that reads them is bound.
+        self.set_dirty = 0
+        if self.dynamic_dirty && self.state.dynamic_stages != 0 { self.send_dynamic() }
+        if self.push_dirty {
+            if self.state.vertex_mode & mesh_mode != 0 {
+                tezhip_mtl_push_mesh(self.context, raw.as_const(&self.push[0]), self.state.vertex_push, self.state.fragment_push)
+            } else if self.state.vertex_push != 0 || self.state.fragment_push != 0 {
+                tezhip_mtl_push(self.context, raw.as_const(&self.push[0]), self.state.vertex_push, self.state.fragment_push)
+            }
+            self.push_dirty = false
+        }
+        return true
+    }
+
+    // The bound pipeline's dynamic offsets, in its layout's order of dynamic bindings (by
+    // set, then binding), for the stages that read them, unless the encoder has them.
+    @cold
+    @inline(.never)
+    unsafe mutating func send_dynamic() {
+        var offsets: [u32; 16] = [0; 16]
+        var k = 0
+        var starts = self.state.dynamic_starts
+        for n in 0..<argument_slots {
+            var bits = (self.state.dynamic_bindings >> u64(16 * n)) & 0xffff
+            var j = 0
+            while bits != 0 {
+                bits &= bits - 1
+                // An array's offsets, one an element, as many as its starts give it.
+                var count = 1
+                if starts != 0 {
+                    let here = core.trailing_zeros(starts)
+                    starts &= starts - 1
+                    count = if starts != 0 { core.trailing_zeros(starts) - here } else { 1 }
+                }
+                for _ in 0..<count {
+                    if k < 16 && j < 12 { offsets[k] = self.set_dynamic[n][1 + j] }
+                    k += 1
+                    j += 1
+                }
+            }
+        }
+        self.dynamic_dirty = false
+        let vertex = self.vertex_stage()
+        let stages = if self.state.dynamic_stages & 1 != 0 && vertex != 1 { (self.state.dynamic_stages & ~u32(1)) | vertex }
+            else { self.state.dynamic_stages }
+        var same = stages & ~self.dynamic_sent_stages == 0
+        for i in 0..<16 { if offsets[i] != self.dynamic_sent[i] { same = false } }
+        if same { return }
+        tezhip_mtl_dynamic_offsets(self.context, raw.as_const(&offsets[0]), stages)
+        self.dynamic_sent = offsets
+        self.dynamic_sent_stages = stages
+    }
+
+    // A clear of the pass's attachments draws with its own pipeline and state, which the
+    // next draw replaces: the pipeline's state, viewport and scissor, the push constants
+    // and the vertex buffers, which share buffer 0 with the clear's values.
+    unsafe mutating func clear_attachments(_ packet: recording.Packet) -> Bool {
+        let rect = packet.clear_rect()
+        if !self.rendering || !rect.inside(self.extent) { return false }
+        let values = packet.values
+        // A conditional clear draws from its copy (prepare_conditional).
+        var indirect: *mut Void = nil
+        if self.condition_bits != 0 {
+            indirect = tezhip_mtl_condition_take(self.context, 1, 4)
+            if indirect == nil { return false }
+        }
+        if tezhip_mtl_clear_attachments(self.context, &values[0], packet.values[6], &rect, packet.values[7], indirect) == 0 { return false }
+        if self.dynamic_set & 1 != 0 { tezhip_mtl_depth_bias(self.context, raw.as_const(&self.dynamic_bias[0])) }
+        if self.dynamic_set & 4 != 0 { tezhip_mtl_stencil_reference(self.context, self.dynamic_references[0], self.dynamic_references[1]) }
+        self.dirty = all_render_state
+        self.push_dirty = true
+        for slot in 0..<vertex_slots {
+            if self.vertices[slot].buffer != nil { self.vertex_dirty |= u32(1) << u32(slot) }
+        }
+        self.vertex_dirty |= self.vertex_null
+        return true
+    }
+
+    unsafe mutating func draw(_ packet: recording.Packet) -> Bool {
+        let draw = packet.draw()
+        if draw.indices == 0 || draw.instances == 0 { return true }
+        if !self.rendering || self.pipeline == nil || !self.index_valid { return self.rendering && self.refused }
+        if ((self.dirty | self.vertex_dirty | self.set_dirty) != 0 || self.push_dirty) && !self.apply() { return false }
+        // A clipped tessellated draw takes its prepared kernel's output undrawn, a conditional one its copy.
+        if self.clipped { return self.state.vertex_mode & (tess_mode | condition_mode) == 0 || self.clipped_draw(packet, .draw_indexed) }
+
+        let length = self.index_length
+        // 16-bit indices, 32-bit, or 8-bit (recording.index_narrow, taken widened).
+        let stride: u64 = if self.wide_index == 0 { 2 } else if self.wide_index == 1 { 4 } else { 1 }
+        let start = u64(draw.first_index) * stride
+        let bytes = u64(draw.indices) * stride
+        if self.index_offset > length || start > length - self.index_offset ||
+            bytes > length - self.index_offset - start { return false }
+        if self.state.vertex_mode & (mesh_mode | tess_mode | provoke_mode | condition_mode) != 0 {
+            if !self.special_draw(packet, start) { return false }
+        } else {
+            tezhip_mtl_draw(self.context, self.index, self.wide_index, self.index_offset + start, &draw, packet.repeats)
+        }
+        const if Trace != 0 { self.calls.draws += u64(packet.repeats) }
+        return true
+    }
+
+    // values: vertex count, instance count, first vertex, first instance.
+    unsafe mutating func draw_vertices(_ packet: recording.Packet) -> Bool {
+        let values = packet.values
+        if values[0] == 0 || values[1] == 0 { return true }
+        if !self.rendering || self.pipeline == nil { return self.rendering && self.refused }
+        if ((self.dirty | self.vertex_dirty | self.set_dirty) != 0 || self.push_dirty) && !self.apply() { return false }
+        if self.clipped { return self.state.vertex_mode & (tess_mode | condition_mode) == 0 || self.clipped_draw(packet, .draw) }
+        if self.state.vertex_mode & (mesh_mode | tess_mode | provoke_mode | condition_mode) != 0 {
+            if !self.special_draw(packet, u64.max_value) { return false }
+        } else {
+            tezhip_mtl_draw_vertices(self.context, values[0], values[1], values[2], values[3], packet.repeats)
+        }
+        const if Trace != 0 { self.calls.draws += u64(packet.repeats) }
+        return true
+    }
+
+    // A mesh shading pipeline's draw (VK_EXT_mesh_shader): values[0..2] workgroups of its first
+    // stage, refused for another pipeline.
+    @cold
+    @inline(.never)
+    unsafe mutating func draw_mesh_tasks(_ packet: recording.Packet) -> Bool {
+        if self.condition_bits != 0 { return self.conditional_draw(packet, .draw_mesh_tasks) }
+        if !self.rendering || self.pipeline == nil { return self.rendering && self.refused }
+        if ((self.dirty | self.vertex_dirty | self.set_dirty) != 0 || self.push_dirty) && !self.apply() { return false }
+        if self.clipped { return true }
+        let values = packet.values
+        if tezhip_mtl_mesh_tasks(self.context, values[0], values[1], values[2], packet.repeats) == 0 { return false }
+        const if Trace != 0 { self.calls.draws += u64(packet.repeats) }
+        return true
+    }
+
+    // Acceleration structure work, outside passes, in encoders of its own.
+    @cold
+    @inline(.never)
+    unsafe mutating func acceleration(_ packet: recording.Packet, _ op: recording.Opcode) -> Bool {
+        if self.rendering { return false }
+        self.end_compute()
+        self.end_blit()
+        return switch op {
+            case .build_acceleration: tezhip_mtl_build_acceleration(self.context, packet.first) != 0
+            case .copy_acceleration: tezhip_mtl_copy_acceleration(self.context, packet.first, packet.second, packet.values[0],
+                u64(packet.values[1]) | (u64(packet.values[2]) << 32)) != 0
+            default: tezhip_mtl_acceleration_size(self.context, packet.first, packet.second, packet.values[0], packet.values[1],
+                if packet.length != 0 { raw.erase(raw.from_address<u8>(UInt(packet.length))) } else { nil }, packet.offset) != 0
+        }
+    }
+
+    // A ray tracing launch: the compute state's pipeline (a ray tracing pipeline's kernel) over the
+    // launch's size, its launch bytes bound.
+    @cold
+    @inline(.never)
+    unsafe mutating func trace(_ packet: recording.Packet) -> Bool {
+        if self.rendering || self.compute_pipeline == nil || packet.first == nil || !self.open_compute() { return false }
+        return tezhip_mtl_trace_rays(self.context, self.compute_pipeline, raw.as_const(&self.compute_sets[0]),
+            raw.as_const(&self.compute_offsets[0]), raw.as_const(&self.compute_push[0]), raw.as_const(&self.compute_dynamic[0][0]),
+            packet.first) != 0
+    }
+
+    // The draw index the next draws read (set_draw_index), set for the pipeline they draw with: its state applied first,
+    // as binding a pipeline sets the index 0 for stages reading it (tezhip_mtl_draw_index).
+    @cold
+    @inline(.never)
+    unsafe mutating func set_draw_index(_ packet: recording.Packet) -> Bool {
+        if !self.rendering { return false }
+        if self.pipeline == nil { return true }
+        if ((self.dirty | self.vertex_dirty | self.set_dirty) != 0 || self.push_dirty) && !self.apply() { return false }
+        tezhip_mtl_draw_index(self.context, packet.values[0])
+        return true
+    }
+
+    // A mesh shading pipeline's indirect draws: values[0] of them, their workgroup counts from the
+    // buffer, values[1] bytes apart; also draw_indirect_count's draws (draw_indirect_count).
+    @cold
+    @inline(.never)
+    unsafe mutating func draw_mesh_tasks_indirect(_ packet: recording.Packet) -> Bool {
+        if packet.op == recording.Opcode.condition.raw_value() { return self.set_condition(packet) }
+        if packet.op == recording.Opcode.set_draw_index.raw_value() { return self.set_draw_index(packet) }
+        // Host Vulkan's alone (the Vulkan frontend draws a multi-draw's draws apart on Metal).
+        if packet.op == recording.Opcode.draw_multi.raw_value() { return false }
+        if self.condition_bits != 0 {
+            return self.conditional_draw(packet, if packet.op == recording.Opcode.draw_indirect_count.raw_value() { .draw_indirect_count }
+                else { .draw_mesh_tasks_indirect })
+        }
+        if packet.op == recording.Opcode.draw_indirect_count.raw_value() { return self.draw_indirect_count(packet) }
+        let count = packet.values[0]
+        if count == 0 { return true }
+        if !self.rendering || self.pipeline == nil { return self.rendering && self.refused }
+        var length: u64 = 0
+        if tezhip_mtl_buffer_size(packet.first, &length) == 0 ||
+            !recording.indirect_within(packet.offset, count, packet.values[1], recording.indirect_dispatch_bytes, length) { return false }
+        if ((self.dirty | self.vertex_dirty | self.set_dirty) != 0 || self.push_dirty) && !self.apply() { return false }
+        // Split as the pass began (prepare_pass): taken in order, also when clipped (not drawn).
+        if tezhip_mtl_mesh_tasks_indirect(self.context, packet.first, packet.offset, count, packet.values[1], if self.clipped { 0 } else { 1 }) == 0 {
+            return false
+        }
+        const if Trace != 0 { self.calls.draws += u64(count) }
+        return true
+    }
+
+    // A geometry or tessellation pipeline's draw: a mesh function's, or a tessellated one's from its
+    // kernel's output (prepare_tess); an indexed draw's indices start `start` bytes past the bound
+    // offset (u64.max_value for a non-indexed draw).
+    @cold
+    @inline(.never)
+    unsafe mutating func special_draw(_ packet: recording.Packet, _ start: u64) -> Bool {
+        if self.state.vertex_mode & condition_mode != 0 {
+            return self.conditional_draw(packet, if start == u64.max_value { .draw } else { .draw_indexed })
+        }
+        if self.state.vertex_mode & tess_mode != 0 { return tezhip_mtl_tess_draw(self.context, 1, packet.repeats) != 0 }
+        // A pipeline taking the last provoking vertex: its rotated copy (prepare_rotated).
+        if self.state.vertex_mode & provoke_mode != 0 {
+            let v = packet.values
+            if start == u64.max_value {
+                tezhip_mtl_rotated_draw(self.context, nil, 0, 0, v[0], v[2], v[1], 0, v[3], packet.repeats)
+            } else {
+                let draw = packet.draw()
+                tezhip_mtl_rotated_draw(self.context, self.index, self.wide_index, self.index_offset + start, draw.indices, 0, draw.instances,
+                    draw.base_vertex, draw.first_instance, packet.repeats)
+            }
+            return true
+        }
+        if start == u64.max_value {
+            let values = packet.values
+            tezhip_mtl_mesh_draw_vertices(self.context, values[0], values[1], values[2], values[3], packet.repeats)
+        } else {
+            let draw = packet.draw()
+            tezhip_mtl_mesh_draw(self.context, self.index, self.wide_index, self.index_offset + start, &draw, packet.repeats)
+        }
+        return true
+    }
+
+    // values: the draw count and the stride between their parameters in buffer `first`,
+    // from `offset`. Indexed draws read the bound index buffer.
+    unsafe mutating func draw_indirect(_ packet: recording.Packet, _ indexed: Bool) -> Bool {
+        if self.state.vertex_mode & condition_mode != 0 {
+            return self.conditional_draw(packet, if indexed { .draw_indexed_indirect } else { .draw_indirect })
+        }
+        let count = packet.values[0]
+        if count == 0 { return true }
+        if !self.rendering || self.pipeline == nil || (indexed && !self.index_valid) { return self.rendering && self.refused }
+        var length: u64 = 0
+        let size = if indexed { recording.indirect_indexed_bytes } else { recording.indirect_draw_bytes }
+        if tezhip_mtl_buffer_size(packet.first, &length) == 0 ||
+            !recording.indirect_within(packet.offset, count, packet.values[1], size, length) { return false }
+        if ((self.dirty | self.vertex_dirty | self.set_dirty) != 0 || self.push_dirty) && !self.apply() { return false }
+        // A geometry or tessellation pipeline's draws, converted as the pass began (prepare_pass):
+        // taken in order, also when clipped (not drawn).
+        if self.state.vertex_mode & (mesh_mode | tess_mode) != 0 {
+            let drawn: u32 = if self.clipped { 0 } else { 1 }
+            let taken = if self.state.vertex_mode & tess_mode != 0 { tezhip_mtl_tess_draw_indirect(self.context, drawn) }
+                else { tezhip_mtl_mesh_draw_indirect(self.context, drawn) }
+            if taken == 0 { return false }
+            const if Trace != 0 { self.calls.draws += u64(count) }
+            return true
+        }
+        if self.clipped { return true }
+        tezhip_mtl_draw_indirect(self.context, self.pipeline, if indexed { self.index } else { nil }, self.wide_index,
+            self.index_offset, packet.first, packet.offset, count, packet.values[1])
+        const if Trace != 0 { self.calls.draws += u64(count) }
+        return true
+    }
+
+    // A pass's indirect draws counted by a buffer, prepared before it began (prepare_count): taken in
+    // order, also when clipped (not drawn).
+    @cold
+    @inline(.never)
+    unsafe mutating func draw_indirect_count(_ packet: recording.Packet) -> Bool {
+        let most = packet.values[0]
+        if most == 0 { return true }
+        let kind = packet.values[2]
+        let indexed = kind == recording.counted_indexed
+        let meshes = kind == recording.counted_mesh_tasks
+        if !self.rendering || self.pipeline == nil || (indexed && !self.index_valid) || kind > recording.counted_byte_count { return self.rendering && self.refused }
+        // A draw from a transform feedback counter is a counted draw of one, its arguments made before the pass; a
+        // geometry or tessellation pipeline's converted as its indirect draws are (below).
+        if ((self.dirty | self.vertex_dirty | self.set_dirty) != 0 || self.push_dirty) && !self.apply() { return false }
+        let drawn: u32 = if self.clipped { 0 } else { 1 }
+        // A mesh shading pipeline's mesh tasks draws, split before the pass; a geometry or tessellation
+        // pipeline's draws, their counted copy converted before the pass (prepare_pass), as their
+        // indirect draws are; any other pipeline's from their counted copy.
+        let converted = self.state.vertex_mode & (mesh_mode | tess_mode)
+        let taken = if meshes { tezhip_mtl_mesh_count_draw(self.context, most, drawn) }
+            else if converted & tess_mode != 0 { tezhip_mtl_tess_draw_indirect(self.context, drawn) }
+            else if converted != 0 { tezhip_mtl_mesh_draw_indirect(self.context, drawn) }
+            else { tezhip_mtl_count_draw(self.context, self.pipeline, if indexed { self.index } else { nil }, self.wide_index, self.index_offset, most, drawn) }
+        if taken == 0 { return false }
+        const if Trace != 0 { self.calls.draws += u64(most) }
+        return true
+    }
+
+    // Before a pass, a draw_indirect_count packet's copy: its records within its buffer, and its count
+    // within its count buffer.
+    @cold
+    @inline(.never)
+    unsafe func prepare_count(_ pipeline: *mut Void, _ p: recording.Packet) -> Bool {
+        if !self.counted_check(p) { return false }
+        return tezhip_mtl_count_prepare(self.context, pipeline, p.first, p.offset, p.second, p.length, p.values[0], p.values[1],
+            p.values[2]) != 0
+    }
+
+    // Conditional rendering begins (a condition packet's `first` the predicate's buffer, holding it at `offset`; values[0] 1
+    // where it is inverted) or ends (`first` nil), inside passes or outside: until it ends, draws, clears and dispatches are
+    // made from copies of their arguments, zeros where the predicate failed (prepare_conditional, conditional_draw).
+    @cold
+    @inline(.never)
+    unsafe mutating func set_condition(_ packet: recording.Packet) -> Bool {
+        if packet.first != nil {
+            var length: u64 = 0
+            if self.condition != nil || tezhip_mtl_buffer_size(packet.first, &length) == 0 || !predicate_within(packet.offset, length) {
+                return false
+            }
+        }
+        self.condition = packet.first
+        self.condition_offset = packet.offset
+        self.condition_inverted = packet.values[0]
+        self.condition_bits = if packet.first != nil { condition_mode } else { 0 }
+        self.state.vertex_mode = (self.state.vertex_mode & ~condition_mode) | self.condition_bits
+        return true
+    }
+
+    // A clipped draw of a tessellation pipeline, which takes its prepared kernel's output undrawn, or a conditional draw,
+    // which takes its copy.
+    @cold
+    @inline(.never)
+    unsafe mutating func clipped_draw(_ packet: recording.Packet, _ op: recording.Opcode) -> Bool {
+        if self.state.vertex_mode & condition_mode != 0 { return self.conditional_draw(packet, op) }
+        return tezhip_mtl_tess_draw(self.context, 0, packet.repeats) != 0
+    }
+
+    // A draw while conditional rendering is active: an indirect draw of the copy of its arguments its pass made before it
+    // began (prepare_conditional), zeros where the predicate failed, taken in order, also when clipped (not drawn). A
+    // geometry or tessellation pipeline's, as its indirect draws are, from the copy converted before the pass.
+    @cold
+    @inline(.never)
+    unsafe mutating func conditional_draw(_ packet: recording.Packet, _ op: recording.Opcode) -> Bool {
+        let form = conditional_form(packet, op)
+        if form.most == 0 { return true }
+        if !self.rendering || self.pipeline == nil || (form.indexed && !self.index_valid) { return self.rendering && self.refused }
+        if ((self.dirty | self.vertex_dirty | self.set_dirty) != 0 || self.push_dirty) && !self.apply() { return false }
+        let copy = tezhip_mtl_condition_take(self.context, form.most, form.words)
+        if copy == nil { return false }
+        let drawn: u32 = if self.clipped { 0 } else { 1 }
+        const if Trace != 0 { self.calls.draws += u64(form.most) }
+        if form.meshes { return tezhip_mtl_mesh_tasks_indirect(self.context, copy, 0, form.most, 4 * form.words, drawn) != 0 }
+        let converted = self.state.vertex_mode & (mesh_mode | tess_mode)
+        if converted & tess_mode != 0 { return tezhip_mtl_tess_draw_indirect(self.context, drawn) != 0 }
+        if converted != 0 { return tezhip_mtl_mesh_draw_indirect(self.context, drawn) != 0 }
+        if drawn != 0 {
+            tezhip_mtl_draw_indirect(self.context, self.pipeline, if form.indexed { self.index } else { nil }, self.wide_index,
+                self.index_offset, copy, 0, form.most, 4 * form.words)
+        }
+        return true
+    }
+
+    // A dispatch while conditional rendering is active, its workgroup counts copied, zeros where the predicate fails.
+    @cold
+    @inline(.never)
+    unsafe mutating func conditional_dispatch(_ packet: recording.Packet, _ indirect: Bool) -> Bool {
+        let groups = packet.values
+        return tezhip_mtl_condition_dispatch(self.context, self.compute_pipeline, raw.as_const(&self.compute_sets[0]),
+            raw.as_const(&self.compute_offsets[0]), raw.as_const(&self.compute_push[0]), &groups[0], if indirect { packet.first } else { nil },
+            packet.offset, raw.as_const(&self.compute_dynamic[0][0]), self.condition, self.condition_offset, self.condition_inverted) != 0
+    }
+
+    // A draw_indirect_count packet's records within their buffer, and its count within its count buffer.
+    unsafe func counted_check(_ p: recording.Packet) -> Bool {
+        let kind = p.values[2]
+        var length: u64 = 0
+        var count_length: u64 = 0
+        let size = if kind == recording.counted_indexed { recording.indirect_indexed_bytes }
+            else if kind == recording.counted_mesh_tasks { recording.indirect_dispatch_bytes } else { recording.indirect_draw_bytes }
+        return tezhip_mtl_buffer_size(p.first, &length) != 0 && tezhip_mtl_buffer_size(p.second, &count_length) != 0 &&
+            recording.indirect_within(p.offset, p.values[0], p.values[1], size, length) && p.length % 4 == 0 && p.length + 4 <= count_length
+    }
+
+    unsafe mutating func transfer(_ packet: recording.Packet, _ op: recording.Opcode) -> Bool {
+        if self.rendering { return false }
+        self.end_compute()
+        if !self.blitting {
+            self.blitting = tezhip_mtl_begin_blit(self.context) != 0
+            if !self.blitting { return false }
+        }
+
+        if op == .copy_image {
+            // values[6] and values[7] name the source's and destination's level | layer << 16.
+            let rect = packet.rect()
+            let from = packet.values[6]
+            let to = packet.values[7]
+            var source = recording.Extent(width: 0, height: 0)
+            var target = recording.Extent(width: 0, height: 0)
+            if tezhip_mtl_image_subresource(packet.first, from & 0xffff, from >> 16, &source) == 0 ||
+                tezhip_mtl_image_subresource(packet.second, to & 0xffff, to >> 16, &target) == 0 || rect.empty() ||
+                rect.x + rect.width > u64(source.width) || rect.y + rect.height > u64(source.height) {
+                return false
+            }
+            // The destination's extent: a block (or texel) for each of the source's, between
+            // block and color formats of one block size.
+            var from_block = recording.Extent(width: 1, height: 1)
+            var to_block = recording.Extent(width: 1, height: 1)
+            tezhip_mtl_image_block(packet.first, &from_block)
+            tezhip_mtl_image_block(packet.second, &to_block)
+            guard let width = neutral.copy_extent(packet.values[2], from_block.width, to_block.width, packet.values[4], target.width) else { return false }
+            guard let height = neutral.copy_extent(packet.values[3], from_block.height, to_block.height, packet.values[5], target.height) else { return false }
+            // length: every aspect (0), or a depth-stencil image's depth (1) or stencil (2), as
+            // conversion.neutral's copy_all, copy_depth and copy_stencil number them.
+            if packet.length > 2 { return false }
+            return tezhip_mtl_copy_image(self.context, packet.first, packet.second, &rect, packet.values[4], packet.values[5], width,
+                height, from, to, u32(packet.length)) != 0
+        }
+
+        var length: u64 = 0
+        if tezhip_mtl_buffer_size(packet.first, &length) == 0 || packet.offset > length { return false }
+        let available = length - packet.offset
+        if op == .copy_buffer {
+            var dst_length: u64 = 0
+            let dst_offset = packet.destination_offset()
+            if tezhip_mtl_buffer_size(packet.second, &dst_length) == 0 || dst_offset > dst_length ||
+                packet.length > dst_length - dst_offset || packet.length > available { return false }
+            tezhip_mtl_copy_buffer(self.context, packet.first, packet.second, packet.offset, dst_offset, packet.length)
+            return true
+        }
+
+        // values[5] and values[6] name the image's level and layer.
+        var extent: recording.Extent = recording.Extent(width: 0, height: 0)
+        if tezhip_mtl_image_subresource(packet.second, packet.values[5], packet.values[6], &extent) == 0 { return false }
+        // values[4] names the aspect; the image's format gives its texel size, or a block
+        // format's block size: the rectangle then starts on a block and ends on one or at
+        // the level's edge, and rows are rows of blocks.
+        let aspect = packet.values[4]
+        let texel = u64(tezhip_mtl_image_copy_texel(packet.second, aspect))
+        var block = recording.Extent(width: 1, height: 1)
+        tezhip_mtl_image_block(packet.second, &block)
+        let across = u64(block.width)
+        let down = u64(block.height)
+        let rect = packet.rect()
+        let row_bytes = (rect.width + across - 1) / across * texel
+        let rows = (rect.height + down - 1) / down
+        let pitch = packet.length
+        if texel == 0 || pitch % texel != 0 || rect.empty() || pitch < row_bytes ||
+            rect.x + rect.width > u64(extent.width) ||
+            rect.y + rect.height > u64(extent.height) || row_bytes > available ||
+            rows - 1 > (available - row_bytes) / pitch { return false }
+        if across != 1 && (rect.x % across != 0 || rect.y % down != 0 || (rect.width % across != 0 && rect.x + rect.width != u64(extent.width)) ||
+            (rect.height % down != 0 && rect.y + rect.height != u64(extent.height))) { return false }
+        let upload: u32 = if op == .buffer_to_image { 1 } else { 0 }
+        tezhip_mtl_copy_buffer_image(self.context, packet.first, packet.second, packet.offset, pitch, &rect, upload, aspect,
+            packet.values[5], packet.values[6])
+        return true
+    }
+
+    // Events change and are waited for between encoders; inside a pass an event waited for is
+    // set already. Out of line: no scene's replay meets them.
+    @inline(.never)
+    unsafe mutating func event(_ packet: recording.Packet, _ op: recording.Opcode) -> Bool {
+        if packet.first == nil { return false }
+        if op == .wait_event {
+            if !self.rendering {
+                self.end_blit()
+                self.end_compute()
+                tezhip_mtl_wait_event(self.context, packet.first)
+            }
+            return true
+        }
+        if self.rendering { return false }
+        self.end_blit()
+        self.end_compute()
+        tezhip_mtl_change_event(self.context, packet.first, if op == .set_event { 1 } else { 0 })
+        return true
+    }
+
+    unsafe mutating func encode(_ packet: recording.Packet) -> Bool {
+        guard let op = packet.opcode() else { return false }
+        switch op {
+            case .begin_pass: return self.start_pass(packet)
+            case .end_pass: return self.end_pass(packet)
+            case .set_event, .reset_event, .wait_event: return self.event(packet, op)
+            case .reset_queries:
+                if self.rendering || !self.open_blit() { return false }
+                if packet.values[2] == recording.timestamp_queries {
+                    return tezhip_mtl_timestamp_words(self.context, packet.first, packet.values[0], packet.values[1]) != 0
+                }
+                return tezhip_mtl_query_words(self.context, packet.first, packet.values[0], packet.values[1], 1) != 0
+            case .begin_query:
+                if packet.first == nil || self.outer_queries != nil { return false }
+                if !self.rendering {
+                    // Counted by the passes until it ends.
+                    self.outer_queries = packet.first
+                    self.outer_query = packet.values[0]
+                    self.outer_precise = packet.values[1]
+                    return true
+                }
+                if self.pass_queries == nil { return false }
+                return tezhip_mtl_begin_query(self.context, packet.first, packet.values[0], packet.values[1]) != 0
+            case .end_query:
+                if packet.first == nil { return false }
+                if !self.rendering {
+                    // Its passes added their counts; it is available now.
+                    if packet.first != self.outer_queries || packet.values[0] != self.outer_query || !self.open_blit() { return false }
+                    self.outer_queries = nil
+                    return tezhip_mtl_query_words(self.context, packet.first, packet.values[0], 1, 0) != 0
+                }
+                if self.pass_queries == nil || self.outer_queries != nil { return false }
+                return tezhip_mtl_end_query(self.context, packet.first, packet.values[0]) != 0
+            case .copy_queries:
+                // Each query's words: its result, then with WITH_AVAILABILITY its availability,
+                // 32 or 64 bits each (VK_QUERY_RESULT_64_BIT), the last ending inside the buffer.
+                var length: u64 = 0
+                let count = u64(packet.values[1])
+                let wide = packet.values[3] & 1 != 0
+                // A stream query's two values (recording.query_pairs).
+                let values: u64 = if packet.values[3] & recording.query_pairs != 0 { 2 } else { 1 }
+                let words = (if wide { u64(8) } else { u64(4) }) * (values + (if packet.values[3] & 4 != 0 { u64(1) } else { u64(0) }))
+                if self.rendering || count == 0 || tezhip_mtl_buffer_size(packet.second, &length) == 0 || packet.offset % 4 != 0 ||
+                    packet.values[2] % 4 != 0 || packet.offset > length ||
+                    (count - 1) * u64(packet.values[2]) + words > length - packet.offset || !self.open_compute() { return false }
+                return tezhip_mtl_copy_queries(self.context, packet.first, packet.values[0], packet.values[1], packet.second,
+                    packet.offset, packet.values[2], packet.values[3]) != 0
+            case .write_timestamp:
+                // An encoder of its own, after the work before it.
+                if self.rendering { return false }
+                self.end_compute()
+                self.end_blit()
+                return tezhip_mtl_write_timestamp(self.context, packet.first, packet.values[0]) != 0
+            case .copy_timestamps:
+                // Written once they land.
+                if self.rendering || packet.second == nil { return false }
+                self.end_compute()
+                self.end_blit()
+                if packet.values[3] & recording.timestamp_layout != 0 { return self.copy_timestamp_results(packet) }
+                return tezhip_mtl_land_timestamps(self.context, packet.first, packet.values[0], packet.values[1], packet.second,
+                    packet.offset, packet.values[2]) != 0
+            // One outlined target for both, so the encode loop holds one call for them.
+            case .indirect_args, .push_buffer, .transform_feedback, .execute_generated: return self.indirect_args(packet)
+            case .bind_pipeline: self.set_pipeline(packet.first)
+            case .vertex:
+                let slot = Int(packet.values[0])
+                if slot >= vertex_slots { return false }
+                self.set_vertex(slot, VertexBinding(buffer: packet.first, offset: packet.offset, stride: packet.values[1],
+                    strided: packet.values[2], size: u32(truncating: packet.length)))
+            case .index:
+                self.index = packet.first
+                self.index_offset = packet.offset
+                self.wide_index = packet.values[0]
+                var length: u64 = 0
+                self.index_valid = tezhip_mtl_buffer_size(self.index, &length) != 0
+                self.index_length = length
+            case .bind_set:
+                let set = self.checked_set(packet)
+                if set == nil { return false }
+                let slot = Int(packet.values[0])
+                self.sets[slot] = set
+                self.set_offsets[slot] = packet.offset
+                self.set_dirty |= u32(1) << u32(slot)
+                // A set with dynamic uniform buffers beside other bindings carries their offsets.
+                if packet.length != 0 {
+                    self.set_dynamic[slot] = self.offset_words(packet)
+                    self.dynamic_dirty = true
+                }
+                self.more_count = 0
+            case .viewport:
+                if packet.values[6] != 0 { return self.more_view(packet, true) }
+                self.viewport = .some(packet.viewport())
+                self.views = packet.values[7]
+                if self.state.dynamic_viewport != 0 { self.dirty |= viewport_dirty }
+            case .scissor:
+                if packet.values[4] != 0 { return self.more_view(packet, false) }
+                self.scissor = .some(packet.rect())
+                if self.state.dynamic_scissor != 0 { self.dirty |= scissor_dirty }
+            case .clear_attachments: return self.clear_attachments(packet)
+            case .depth_bias:
+                if !self.rendering { return false }
+                self.dynamic_bias = [packet.values[0], packet.values[1], packet.values[2]]
+                self.dynamic_set |= 1
+                tezhip_mtl_depth_bias(self.context, raw.as_const(&self.dynamic_bias[0]))
+            case .blend_constants:
+                if !self.rendering { return false }
+                let values = packet.values
+                tezhip_mtl_blend_constants(self.context, &values[0])
+            case .sample_mask:
+                if !self.rendering { return false }
+                tezhip_mtl_sample_mask(self.context, packet.values[0])
+            case .vertex_layout, .vertex_strides:
+                let values = packet.values
+                tezhip_mtl_vertex_layout(self.context, u32(packet.offset), &values[0], if op == .vertex_strides { 1 } else { 0 })
+            case .stencil_masks:
+                if !self.rendering { return false }
+                let values = packet.values
+                tezhip_mtl_stencil_masks(self.context, &values[0])
+            case .raster_state:
+                if !self.rendering { return false }
+                let values = packet.values
+                // Vulkan's topologies up to patch lists: Metal draws points, lines, line strips, triangles
+                // and triangle strips; fans and adjacency through a mesh function, patch lists tessellated
+                // (the recorder keeps a draw's in its pipeline's class; Metal's type is clamped to strips).
+                if values[3] & 4 != 0 && values[2] > 10 { return false }
+                tezhip_mtl_raster_state(self.context, &values[0])
+            case .depth_stencil_state:
+                if !self.rendering { return false }
+                let values = packet.values
+                tezhip_mtl_depth_stencil_state(self.context, &values[0])
+            case .stencil_reference:
+                if !self.rendering { return false }
+                self.dynamic_references = [packet.values[0], packet.values[1]]
+                self.dynamic_set |= 4
+                tezhip_mtl_stencil_reference(self.context, packet.values[0], packet.values[1])
+            case .pass_color:
+                let index = packet.values[4]
+                if (self.rendering && !self.continuing) || index == 0 || index > 7 || packet.values[5] > 2 || packet.values[6] > 1 { return false }
+                let at = Int(index - 1) * 6
+                for k in 0..<4 { self.extra_colors[at + k] = packet.values[k] }
+                self.extra_colors[at + 4] = packet.values[5]
+                self.extra_colors[at + 5] = packet.values[6]
+                self.extra_mask |= u32(1) << index
+            case .draw_indexed: return self.draw(packet)
+            case .draw: return self.draw_vertices(packet)
+            case .draw_indirect, .draw_indexed_indirect: return self.draw_indirect(packet, op == .draw_indexed_indirect)
+            case .draw_mesh_tasks: return self.draw_mesh_tasks(packet)
+            // Rare draws share one outlined target (a case of its own grows the loop).
+            case .draw_mesh_tasks_indirect, .draw_indirect_count, .condition, .set_draw_index, .draw_multi: return self.draw_mesh_tasks_indirect(packet)
+            case .build_acceleration, .copy_acceleration, .acceleration_size: return self.acceleration(packet, op)
+            case .trace_rays: return self.trace(packet)
+            case .push_constants:
+                if !push_fits(packet) { return false }
+                let first = Int(packet.offset / 4)
+                for i in 0..<Int(packet.length / 4) { self.push[first + i] = packet.values[i] }
+                self.push_dirty = true
+            case .copy_buffer, .buffer_to_image, .image_to_buffer, .copy_image: return self.transfer(packet, op)
+            case .clear_image:
+                // A pass of its own, which no other encoder may overlap.
+                if self.rendering { return false }
+                self.end_compute()
+                self.end_blit()
+                var extent = recording.Extent(width: 0, height: 0)
+                if tezhip_mtl_image_subresource(packet.first, packet.values[4], packet.values[5], &extent) == 0 { return false }
+                let values = packet.values
+                return tezhip_mtl_clear_image(self.context, packet.first, &values[0], packet.values[4], packet.values[5],
+                    packet.values[6], packet.values[7]) != 0
+            case .blit_image:
+                // A pass of its own, which no other encoder may overlap. offset: the source's
+                // level | layer << 16, and the destination's above bit 32.
+                if self.rendering || packet.length & 0xff > 1 { return false }
+                self.end_compute()
+                self.end_blit()
+                let from = u32(truncating: packet.offset)
+                let to = u32(packet.offset >> 32)
+                var source = recording.Extent(width: 0, height: 0)
+                var target = recording.Extent(width: 0, height: 0)
+                let v = packet.values
+                // Source edges in 1/256 texels (blit_subtexel) may stray a texel outside the source.
+                let subtexel = recording.blit_subtexel(packet.length)
+                let (sx0, sy0, sx1, sy1): (i64, i64, i64, i64) = if subtexel {
+                    (i64(i32(truncating: v[0])), i64(i32(truncating: v[1])), i64(i32(truncating: v[2])), i64(i32(truncating: v[3])))
+                } else { (i64(v[0]) * 256, i64(v[1]) * 256, i64(v[2]) * 256, i64(v[3]) * 256) }
+                if tezhip_mtl_image_subresource(packet.first, from & 0xffff, from >> 16, &source) == 0 ||
+                    tezhip_mtl_image_subresource(packet.second, to & 0xffff, to >> 16, &target) == 0 ||
+                    sx0 == sx1 || sy0 == sy1 || v[4] == v[6] || v[5] == v[7] ||
+                    core.max(sx0, sx1) > (i64(source.width) + 1) * 256 || core.min(sx0, sx1) < -256 ||
+                    core.max(sy0, sy1) > (i64(source.height) + 1) * 256 || core.min(sy0, sy1) < -256 ||
+                    v[4] > target.width || v[6] > target.width || v[5] > target.height || v[7] > target.height {
+                    return false
+                }
+                let from_depths = recording.blit_depths(packet.length, 0)
+                let to_depths = recording.blit_depths(packet.length, 1)
+                let depths = [from_depths[0], from_depths[1], to_depths[0], to_depths[1]]
+                return tezhip_mtl_blit_image(self.context, packet.first, packet.second, &v[0], from, to, u32(truncating: packet.length & 0xff),
+                    &depths[0], recording.blit_aspects(packet.length), (if subtexel { u32(1) } else { 0 }) |
+                    (if recording.blit_keeps_alpha(packet.length) { u32(2) } else { 0 })) != 0
+            case .resolve_image:
+                // A pass of its own, which no other encoder may overlap. offset: the
+                // destination's level | layer << 16; values[6] the source's layer.
+                if self.rendering { return false }
+                self.end_compute()
+                self.end_blit()
+                let to = u32(truncating: packet.offset)
+                var source = recording.Extent(width: 0, height: 0)
+                var target = recording.Extent(width: 0, height: 0)
+                let v = packet.values
+                if tezhip_mtl_image_subresource(packet.first, 0, v[6], &source) == 0 ||
+                    tezhip_mtl_image_subresource(packet.second, to & 0xffff, to >> 16, &target) == 0 || v[4] == 0 || v[5] == 0 ||
+                    u64(v[0]) + u64(v[4]) > u64(source.width) || u64(v[1]) + u64(v[5]) > u64(source.height) ||
+                    u64(v[2]) + u64(v[4]) > u64(target.width) || u64(v[3]) + u64(v[5]) > u64(target.height) {
+                    return false
+                }
+                return tezhip_mtl_resolve_image(self.context, packet.first, packet.second, &v[0], to, u32(truncating: packet.length)) != 0
+            case .present:
+                // A copy into the layer's next drawable, presented when the command buffer
+                // completes; a drawable the layer could not give in time drops the frame.
+                if self.rendering { return false }
+                self.end_compute()
+                // Mirrored: drawn into the drawable, in a pass of its own.
+                if packet.values[0] & recording.present_mirrored != 0 {
+                    self.end_blit()
+                    return tezhip_mtl_present_mirrored(self.context, packet.first, packet.second) != 0
+                }
+                if !self.blitting {
+                    self.blitting = tezhip_mtl_begin_blit(self.context) != 0
+                    if !self.blitting { return false }
+                }
+                return tezhip_mtl_present(self.context, packet.first, packet.second) != 0
+            case .barrier: self.end_blit()
+            // The next bind packet's offsets past its own (offset_words).
+            case .dynamic_more:
+                if packet.length == 0 || packet.length > u64(recording.set_offsets_limit - recording.bind_packet_offsets) { return false }
+                for i in 0..<5 { self.more[i] = packet.values[i] }
+                self.more_count = u32(packet.length)
+            case .bind_compute: self.compute_pipeline = packet.first
+            case .compute_set:
+                let set = self.checked_set(packet)
+                if set == nil { return false }
+                self.compute_sets[Int(packet.values[0])] = set
+                self.compute_offsets[Int(packet.values[0])] = packet.offset
+                self.compute_dynamic[Int(packet.values[0])] = self.offset_words(packet)
+                self.more_count = 0
+            case .compute_push:
+                if !push_fits(packet) { return false }
+                let first = Int(packet.offset / 4)
+                for i in 0..<Int(packet.length / 4) { self.compute_push[first + i] = packet.values[i] }
+            case .fill_buffer, .update_buffer:
+                var length: u64 = 0
+                if self.rendering || tezhip_mtl_buffer_size(packet.first, &length) == 0 || packet.offset % 4 != 0 ||
+                    packet.length % 4 != 0 || packet.length == 0 || packet.offset > length || packet.length > length - packet.offset ||
+                    (op == .update_buffer && packet.second == nil) || !self.open_compute() { return false }
+                let data = if op == .update_buffer { raw.cast_const<Void, u32>(raw.as_const(packet.second)) } else { nil }
+                return tezhip_mtl_write_words(self.context, packet.first, packet.offset, packet.length / 4, packet.values[0], data) != 0
+            case .dispatch, .dispatch_indirect:
+                if self.rendering || self.compute_pipeline == nil || !self.open_compute() { return false }
+                // An indirect dispatch's workgroup counts are in buffer `first` at `offset`.
+                let indirect = op == .dispatch_indirect
+                if indirect {
+                    var length: u64 = 0
+                    if tezhip_mtl_buffer_size(packet.first, &length) == 0 ||
+                        !recording.indirect_within(packet.offset, 1, 0, recording.indirect_dispatch_bytes, length) { return false }
+                }
+                let groups = packet.values
+                if self.condition_bits != 0 { return self.conditional_dispatch(packet, indirect) }
+                return tezhip_mtl_dispatch(self.context, self.compute_pipeline, raw.as_const(&self.compute_sets[0]),
+                    raw.as_const(&self.compute_offsets[0]), raw.as_const(&self.compute_push[0]), &groups[0],
+                    if indirect { packet.first } else { nil }, packet.offset, raw.as_const(&self.compute_dynamic[0][0])) != 0
+        }
+        return true
+    }
+
+    // A bind_set or compute_set packet's slot and dynamic offsets: its values, then those of the
+    // dynamic_more packet before it. Its taking them ends that packet's.
+    func offset_words(_ packet: recording.Packet) -> [u32; 13] {
+        let v = packet.values
+        let m = self.more
+        return [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], m[0], m[1], m[2], m[3], m[4]]
+    }
+
+    // A bind_set or compute_set packet's set, or nil to refuse it. Only a uniform set may
+    // move within its buffer, by aligned steps, and its whole range must stay inside it.
+    unsafe mutating func checked_set(_ packet: recording.Packet) -> *mut Void {
+        let slot = Int(packet.values[0])
+        if slot >= argument_slots { return nil }
+        let set = packet.first
+        // `length` dynamic offsets, from values[1], for a set's dynamic uniform buffers
+        // beside other bindings; such a set takes no offset of its own.
+        if set != nil && packet.length != 0 {
+            let words = self.offset_words(packet)
+            let past = if packet.length > u64(recording.bind_packet_offsets) { u32(packet.length) - recording.bind_packet_offsets } else { u32(0) }
+            return if packet.length > u64(recording.set_offsets_limit) || past != self.more_count || packet.offset != 0 ||
+                tezhip_mtl_dynamic_fits(set, &words[1], u32(packet.length)) == 0 { nil } else { set }
+        }
+        if set == nil || packet.offset == 0 { return set }
+        if packet.offset % constant_alignment != 0 { return nil }
+        if set != self.range_sets[slot] {
+            var length: u64 = 0
+            var available: u64 = 0
+            if tezhip_mtl_set_range(set, &length, &available) == 0 || length > available { return nil }
+            self.range_sets[slot] = set
+            self.range_limits[slot] = available - length
+        }
+        return if packet.offset > self.range_limits[slot] { nil } else { set }
+    }
+}
+
+// Push constants: whole words, at most 8 of them, inside the 256-byte block (the recorder keeps the
+// device's maxPushConstantsSize). The block's words: D3D12's root block (neutral.push_block_bytes),
+// and Vulkan's 256 bytes.
+const push_words = 64
+
+func push_fits(_ packet: recording.Packet) -> Bool {
+    let length = packet.length
+    let block = u64(4 * push_words)
+    return packet.offset % 4 == 0 && length % 4 == 0 && length <= 32 && packet.offset <= block && length <= block - packet.offset
+}
+
+// A multiview subpass's replay (Encoder.multiview): at its begin_pass, keeps the encoder as
+// the subpass begins in `saved` (allocated on first use) and starts the first view; at each
+// view's end_pass but the last, restores it for the next view. Returns the packet index to
+// encode next, or -1. Out of line, and encoding nothing itself, so replay_packets' loop stays
+// the encoder's one caller.
+@cold
+@inline(.never)
+unsafe func multiview_step<const Trace: Int>(_ encoder: inout Encoder<Trace>, _ saved: *mut *mut Encoder<Trace>, _ packet: recording.Packet,
+    _ index: Int, _ begin: *mut Int) -> Int {
+    // Direct3D's clearing passes, and passes a command list's end ended.
+    if encoder.pending >= 4 { return encoder.pass_step(index) }
+    // A begin_pass whose pass prepares work: prepared, then begun again.
+    if encoder.pending == 3 { return if encoder.prepare_pass(encoder.span_start, encoder.span_count, index) { index } else { -1 } }
+    if encoder.pending == 1 {
+        if saved.pointee == nil {
+            saved.pointee = raw.allocate<Encoder<Trace>>(count: 1, allocator: raw.system_allocator()) ?? nil
+            if saved.pointee == nil { return -1 }
+        }
+        let mask = u32(truncating: packet.length)
+        encoder.pending = 0
+        encoder.multiview = true
+        encoder.view = u32(core.trailing_zeros(mask))
+        encoder.views_left = mask & (mask - 1)
+        saved.pointee.pointee = encoder
+        begin.pointee = index
+        return index
+    }
+    if encoder.pending == 2 && saved.pointee != nil {
+        let left = encoder.views_left
+        // The view's pass may have left an encoder open (its queries summed in a compute
+        // encoder): closed before the saved state, whose flags then say none is open.
+        encoder.end_compute()
+        encoder.end_blit()
+        encoder = raw.read_copy<Encoder<Trace>>(raw.as_const(saved.pointee))
+        encoder.computing = false
+        encoder.blitting = false
+        encoder.view = u32(core.trailing_zeros(left))
+        encoder.views_left = left & (left - 1)
+        return begin.pointee
+    }
+    return -1
+}
+
+unsafe func free_saved<const Trace: Int>(_ saved: *mut Encoder<Trace>) {
+    if saved != nil { raw.deallocate(saved, count: 1, allocator: raw.system_allocator()) }
+}
+
+unsafe func replay_packets<const Trace: Int>(_ context: *mut Void, _ batch: *recording.Batch) -> i32 {
+    var encoder = Encoder<Trace>(context: context, pipeline: nil, index: nil, xfb_buffers: [nil, nil, nil, nil], xfb_query_pools: [nil, nil, nil, nil],
+        sets: [nil; argument_slots], bound_sets: [nil; argument_slots], range_sets: [nil; argument_slots],
+        vertices: [VertexBinding(buffer: nil, offset: 0, stride: 0, strided: 0, size: 0); vertex_slots], pass_queries: nil, outer_queries: nil,
+        compute_pipeline: nil, compute_sets: [nil; argument_slots], span_start: nil, generated_pools: [nil, nil, nil, nil],
+        batch: batch, held: [nil; held_clears], open_targets: nil, condition: nil)
+    // A multiview subpass's encoder as it began (multiview_step), and its begin_pass's index.
+    var saved: *mut Encoder<Trace> = nil
+    var begin_index = 0
+    for s in 0..<batch.pointee.count {
+        let span = raw.offset_const(batch.pointee.spans, by: s).pointee
+        if s != 0 { encoder.begin_span() }
+        encoder.span_start = span.start
+        encoder.span_count = span.count
+        encoder.span_index = s
+        var i = 0
+        while i < span.count {
+            let packet = raw.offset_const(span.start, by: i).pointee
+            if !encoder.encode(packet) {
+                // A multiview subpass's begin_pass and its views' end_pass, and a begin_pass whose
+                // pass prepares work, ask the loop to go on from another packet (multiview_step);
+                // anything else fails.
+                if encoder.pending != 0 {
+                    let next = multiview_step<Trace>(&encoder, &saved, packet, i, &begin_index)
+                    if next >= 0 {
+                        i = next
+                        continue
+                    }
+                }
+                encoder.multiview = false
+                _ = encoder.close_pass()
+                encoder.end_blit()
+                encoder.end_compute()
+                free_saved<Trace>(saved)
+                return -8
+            }
+            i += 1
+        }
+    }
+    free_saved<Trace>(saved)
+    encoder.end_blit()
+    encoder.end_compute()
+    return 0
+}
+
+// Encodes every span of the batch into the caller's command buffer.
+public unsafe func replay_batch(_ context: *mut Void, _ batch: *recording.Batch) -> i32 {
+    if recording.tracing(recording.trace_replay) { return replay_packets<1>(context, batch) }
+    return replay_packets<0>(context, batch)
+}
+
+// Whether an indirect_args packet's words all lie inside its buffer.
+unsafe func indirect_args_fit(_ packet: recording.Packet) -> Bool {
+    var length: u64 = 0
+    return tezhip_mtl_buffer_size(packet.first, &length) != 0 && recording.indirect_args_within(packet, length)
+}

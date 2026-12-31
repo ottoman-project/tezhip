@@ -1,0 +1,684 @@
+import conversion.d3d
+import conversion.target
+import core
+import dxgi_api as dx
+import io
+import raw
+import recording
+import sync
+
+// DXGI swap chains (IDXGISwapChain1 to 4) on Tezhip's windows (windows.yugo), for a device of another
+// library: a D3D11 device or a D3D12 command queue. The device makes the swap chain's presenter
+// (conversion/d3d/presenting.yugo), which holds the buffers and presents them; the swap chain keeps
+// what DXGI checks and answers itself, and its window's fullscreen.
+
+const swapchain_iid = dx.GUID(Data1: 0x310d36a0, Data2: 0xd2e7, Data3: 0x4c0a, Data4: [0xaa, 0x04, 0x6a, 0x9d, 0x23, 0xb8, 0x88, 0x6a])
+const swapchain1_iid = dx.GUID(Data1: 0x790a45f7, Data2: 0x0d42, Data3: 0x4876, Data4: [0x98, 0x3a, 0x0a, 0x55, 0xcf, 0xe6, 0xf4, 0xaa])
+const subobject_iid = dx.GUID(Data1: 0x3d3e0379, Data2: 0xf9de, Data3: 0x4d58, Data4: [0xbb, 0x6c, 0x18, 0xd6, 0x29, 0x92, 0xf1, 0xa6])
+// IDXGISwapChain2 to IDXGISwapChain4, which every swap chain answers.
+const swapchain_later_iids: [dx.GUID; 3] = [
+    dx.GUID(Data1: 0xa8be2ac4, Data2: 0x199f, Data3: 0x4946, Data4: [0xb3, 0x31, 0x79, 0x59, 0x9f, 0xb9, 0x8d, 0xe7]),
+    dx.GUID(Data1: 0x94d99bdb, Data2: 0xf1f8, Data3: 0x4ab0, Data4: [0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1]),
+    dx.GUID(Data1: 0x3d585d5a, Data2: 0xbd4a, Data3: 0x489e, Data4: [0xb1, 0xf4, 0x3d, 0xbc, 0xb6, 0x45, 0x2f, 0xfb])]
+
+// DXGI's swap effects and limits.
+let effect_discard: u32 = 0
+let effect_sequential: u32 = 1
+let effect_flip_sequential: u32 = 3
+let effect_flip_discard: u32 = 4
+let max_swapchain_buffers: u32 = 16
+let scaling_stretch: u32 = 0
+// The largest frame latency (SetMaximumFrameLatency).
+let maximum_frame_latency: u32 = 16
+
+@repr(ordered) struct SwapChainObject {
+    let interface: dx.IDXGISwapChain1
+    let refs: sync.Atomic<u32>
+    let factory: *mut dx.IDXGIFactory7
+    let window: *mut dx.HWND__
+    var desc: dx.DXGI_SWAP_CHAIN_DESC1
+    var mode: dx.DXGI_MODE_DESC          // the legacy description's refresh rate, scanline order and scaling
+    var background: dx.DXGI_RGBA
+    var private_data: *mut PrivateData
+    // The device's part, which the swap chain holds: its buffers, and presenting them.
+    let presenter: *mut d3d.Presenter
+    var presents: u32
+    // A waitable swap chain's object (latency.yugo; nil for others) and maximum frame latency.
+    var waitable: *mut Void
+    var frame_latency: u32
+    // SetSourceSize's region of the buffer, from its top left, presented stretched to the window.
+    var source: [u32; 2]
+    // Fullscreen: the window's state from before (fullscreen.windows.yugo) and the output covered, held; nil while windowed.
+    var fullscreen: *mut Void
+    var shown_on: *mut dx.IDXGIOutput
+    let changing: sync.Atomic<u32>
+
+    deinit {
+        unsafe {
+            // Waits on the object end before the presenter can go.
+            if self.waitable != nil { waitable_detach(self.waitable) }
+            drop_private(self.private_data)
+            // The presenter's buffers and native presenting go with it, before the window's layer.
+            let _ = d3d.presenter_release(self.presenter)
+            window_unuse(self.window)
+            let _ = factory_release(self.factory)
+        }
+    }
+}
+
+unsafe func swapchain_object(_ interface: *mut dx.IDXGISwapChain1) -> *mut SwapChainObject {
+    return raw.cast<dx.IDXGISwapChain1, SwapChainObject>(interface)
+}
+
+unsafe func swapchain_get_private<I>(_ this: *mut I, _ id: *dx.GUID, _ size: *mut u32, _ data: *mut Void) -> i32 {
+    return get_private_data(&swapchain_object(raw.cast<I, dx.IDXGISwapChain1>(this)).pointee.private_data, id, size, data)
+}
+unsafe func swapchain_set_private<I>(_ this: *mut I, _ id: *dx.GUID, _ size: u32, _ data: *Void) -> i32 {
+    return set_private_data(&swapchain_object(raw.cast<I, dx.IDXGISwapChain1>(this)).pointee.private_data, id, size, data)
+}
+unsafe func swapchain_set_private_interface<I>(_ this: *mut I, _ id: *dx.GUID, _ value: *dx.IUnknown) -> i32 {
+    return set_private_interface_data(&swapchain_object(raw.cast<I, dx.IDXGISwapChain1>(this)).pointee.private_data, id, value)
+}
+
+// DXGI_PRESENT_TEST and DXGI_PRESENT_ALLOW_TEARING.
+const present_test: u32 = 1
+const present_allow_tearing: u32 = 0x200
+
+// The swap chain formats DXGI takes, and whether one is sRGB (which flip effects refuse).
+func swapchain_format(_ format: u32) -> Bool { return d3d.display_format(format) }
+func srgb_format(_ format: u32) -> Bool { return format == dx.DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || format == dx.DXGI_FORMAT_B8G8R8A8_UNORM_SRGB }
+
+// Checks a description as DXGI does: a known swap effect; the flip effects with 2 or more buffers,
+// one sample and no sRGB format, and alone with a frame latency object; 1 to 16 buffers; a swap chain format (E_INVALIDARG else, but
+// DXGI_ERROR_INVALID_CALL for the XR_BIAS display format).
+func valid_swapchain(_ desc: dx.DXGI_SWAP_CHAIN_DESC1) -> i32 {
+    let effect = desc.SwapEffect
+    let flip = effect == effect_flip_sequential || effect == effect_flip_discard
+    if effect != effect_discard && effect != effect_sequential && !flip { return dx.DXGI_ERROR_INVALID_CALL }
+    if desc.BufferCount == 0 || desc.BufferCount > max_swapchain_buffers { return dx.DXGI_ERROR_INVALID_CALL }
+    if flip && (desc.BufferCount < 2 || desc.SampleDesc.Count != 1 || srgb_format(desc.Format)) { return dx.DXGI_ERROR_INVALID_CALL }
+    // A frame latency object comes with the flip effects alone.
+    if !flip && desc.Flags & dx.DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT != 0 { return dx.DXGI_ERROR_INVALID_CALL }
+    if desc.SampleDesc.Count == 0 || desc.Stereo != 0 { return dx.DXGI_ERROR_INVALID_CALL }
+    // R10G10B10_XR_BIAS_A2_UNORM (89), a display format DXGI's flip effects refuse, is not taken.
+    if desc.Format == 89 { return dx.DXGI_ERROR_INVALID_CALL }
+    if !swapchain_format(desc.Format) { return dx.E_INVALIDARG }
+    return 0
+}
+
+// Creates a swap chain on `window` for `unknown` (a Tezhip D3D11 device or D3D12 command queue, or an
+// interface of one), with `desc`; a width or height of 0 takes the window's layer's.
+unsafe func create_swapchain(_ factory: *mut dx.IDXGIFactory7, _ unknown: *mut dx.IUnknown, _ window: *mut dx.HWND__,
+    _ input: dx.DXGI_SWAP_CHAIN_DESC1, _ mode: dx.DXGI_MODE_DESC, _ output: *mut *mut dx.IDXGISwapChain1) -> i32 {
+    if output == nil { return dx.DXGI_ERROR_INVALID_CALL }
+    output.pointee = nil
+    if unknown == nil || window == nil { return dx.DXGI_ERROR_INVALID_CALL }
+    var queried: *mut Void = nil
+    var wanted = header_guid(d3d.presenting_device_iid)
+    if unknown.pointee.lpVtbl.pointee.QueryInterface(unknown, raw.as_const(&wanted), &queried) != 0 { return dx.E_NOINTERFACE }
+    let device = raw.from_void<d3d.PresentingDevice>(queried)
+    var desc = input
+    var status = valid_swapchain(desc)
+    // R10G10B10_XR_BIAS_A2_UNORM, in an otherwise valid description, is a Direct3D 11 device's to answer: by its level
+    // (d3d11's presenter.yugo).
+    if status == dx.DXGI_ERROR_INVALID_CALL && desc.Format == 89 && device.pointee.methods.pointee.api(device) == 11 {
+        var probe = desc
+        probe.Format = dx.DXGI_FORMAT_R8G8B8A8_UNORM
+        if valid_swapchain(probe) == 0 { status = 0 }
+    }
+    // D3D12's swap chains take the flip effects alone, and refuse an unknown format as such.
+    if device.pointee.methods.pointee.api(device) == 12 {
+        let flip = desc.SwapEffect == effect_flip_sequential || desc.SwapEffect == effect_flip_discard
+        if !flip || (status == dx.E_INVALIDARG && desc.Format == dx.DXGI_FORMAT_UNKNOWN) { status = dx.DXGI_ERROR_INVALID_CALL }
+    }
+    if status != 0 { let _ = device.pointee.methods.pointee.release(device); return status }
+    let layer = window_use(window)
+    if layer == nil { let _ = device.pointee.methods.pointee.release(device); return dx.DXGI_ERROR_INVALID_CALL }
+    if desc.Width == 0 || desc.Height == 0 {
+        var width: u32 = 0
+        var height: u32 = 0
+        if !window_extent(window, layer, &width, &height) || width == 0 || height == 0 {
+            window_unuse(window)
+            let _ = device.pointee.methods.pointee.release(device)
+            return dx.DXGI_ERROR_INVALID_CALL
+        }
+        if desc.Width == 0 { desc.Width = width }
+        if desc.Height == 0 { desc.Height = height }
+    }
+    var presenter: *mut d3d.Presenter = nil
+    status = device.pointee.methods.pointee.create_presenter(device, raw.cast_const<dx.DXGI_SWAP_CHAIN_DESC1, Void>(raw.as_const(&desc)), layer, &presenter)
+    let _ = device.pointee.methods.pointee.release(device)
+    if status != 0 {
+        window_unuse(window)
+        return status
+    }
+    var waitable: *mut Void = nil
+    if desc.Flags & dx.DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT != 0 {
+        waitable = waitable_make(presenter, 1)
+        if waitable == nil {
+            let _ = d3d.presenter_release(presenter)
+            window_unuse(window)
+            return dx.E_OUTOFMEMORY
+        }
+    }
+    let _ = factory_retain(factory)
+    let object = target.box_object(SwapChainObject(interface: dx.IDXGISwapChain1(lpVtbl: raw.cast_const<dx.IDXGISwapChain4Vtbl,
+        dx.IDXGISwapChain1Vtbl>(&swapchain_methods)), refs: sync.atomic(u32(1)), factory: factory, window: window, desc: desc, mode: mode,
+        background: dx.DXGI_RGBA(r: 0, g: 0, b: 0, a: 0), private_data: nil, presenter: presenter, presents: 0, waitable: waitable,
+        frame_latency: 1, source: [desc.Width, desc.Height], fullscreen: nil, shown_on: nil, changing: sync.atomic(u32(0))))
+    if object == nil { return dx.E_OUTOFMEMORY }
+    output.pointee = raw.cast<SwapChainObject, dx.IDXGISwapChain1>(object)
+    if recording.get_environment(raw.c_string("TEZHIP_DXGI_TRACE")) != nil {
+        io.eprint_line("tezhip_dxgi create width=\(desc.Width) height=\(desc.Height) buffers=\(desc.BufferCount) format=\(desc.Format) effect=\(desc.SwapEffect) flags=\(desc.Flags)")
+    }
+    return 0
+}
+
+unsafe func factory_swapchain(_ interface: *mut dx.IDXGIFactory7, _ device: *mut dx.IUnknown, _ input: *mut dx.DXGI_SWAP_CHAIN_DESC,
+    _ output: *mut *mut dx.IDXGISwapChain) -> i32 {
+    if input == nil || output == nil { return dx.DXGI_ERROR_INVALID_CALL }
+    let d = input.pointee
+    // Fullscreen is for system windows alone: others are refused as DXGI refuses what it cannot make.
+    if d.Windowed == 0 && !native_window(d.OutputWindow) { output.pointee = nil; return dx.DXGI_ERROR_NOT_CURRENTLY_AVAILABLE }
+    let desc = dx.DXGI_SWAP_CHAIN_DESC1(Width: d.BufferDesc.Width, Height: d.BufferDesc.Height, Format: d.BufferDesc.Format, Stereo: 0,
+        SampleDesc: d.SampleDesc, BufferUsage: d.BufferUsage, BufferCount: d.BufferCount, Scaling: scaling_stretch, SwapEffect: d.SwapEffect,
+        AlphaMode: 0, Flags: d.Flags)
+    let made = raw.cast<*mut dx.IDXGISwapChain, *mut dx.IDXGISwapChain1>(output)
+    let status = create_swapchain(interface, device, d.OutputWindow, desc, d.BufferDesc, made)
+    // One that cannot be fullscreen now stays windowed, which GetFullscreenState tells.
+    if status == 0 && d.Windowed == 0 { let _ = swapchain_set_fullscreen(made.pointee, 1, nil) }
+    return status
+}
+
+unsafe func factory_swapchain_for_window(_ interface: *mut dx.IDXGIFactory7, _ device: *mut dx.IUnknown, _ window: *mut dx.HWND__,
+    _ input: *dx.DXGI_SWAP_CHAIN_DESC1, _ fullscreen: *dx.DXGI_SWAP_CHAIN_FULLSCREEN_DESC, _ restrict: *mut dx.IDXGIOutput,
+    _ output: *mut *mut dx.IDXGISwapChain1) -> i32 {
+    if input == nil || output == nil { return dx.DXGI_ERROR_INVALID_CALL }
+    let whole = fullscreen != nil && fullscreen.pointee.Windowed == 0
+    if whole && !native_window(window) { output.pointee = nil; return dx.DXGI_ERROR_NOT_CURRENTLY_AVAILABLE }
+    let d = input.pointee
+    var mode = dx.DXGI_MODE_DESC(Width: d.Width, Height: d.Height, RefreshRate: dx.DXGI_RATIONAL(Numerator: 0, Denominator: 0),
+        Format: d.Format, ScanlineOrdering: 0, Scaling: 0)
+    if fullscreen != nil {
+        mode.RefreshRate = fullscreen.pointee.RefreshRate
+        mode.ScanlineOrdering = fullscreen.pointee.ScanlineOrdering
+        mode.Scaling = fullscreen.pointee.Scaling
+    }
+    let status = create_swapchain(interface, device, window, d, mode, output)
+    if status == 0 && whole { let _ = swapchain_set_fullscreen(output.pointee, 1, restrict) }
+    return status
+}
+
+unsafe func swapchain_retain<I>(_ object: *mut I) -> u32 {
+    let interface = raw.cast<I, dx.IDXGISwapChain1>(object)
+    return swapchain_object(interface).pointee.refs.fetch_add(1, ordering: .relaxed) + 1
+}
+
+unsafe func swapchain_release<I>(_ this: *mut I) -> u32 {
+    let interface = raw.cast<I, dx.IDXGISwapChain1>(this)
+    let object = swapchain_object(interface)
+    let count = object.pointee.refs.fetch_subtract(1, ordering: .acquiring_and_releasing) - 1
+    if count == 0 {
+        if object.pointee.fullscreen != nil {
+            // Its window first, while the swap chain can still answer the window's procedure.
+            let _ = swapchain_retain(interface)
+            let _ = leave_fullscreen(object)
+            return swapchain_release(interface)
+        }
+        target.drop_object(object)
+    }
+    return count
+}
+
+unsafe func swapchain_query<I>(_ object: *mut I, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    let interface = raw.cast<I, dx.IDXGISwapChain1>(object)
+    if output == nil { return dx.E_POINTER }
+    output.pointee = nil
+    if id == nil { return invalid }
+    let guid = id.pointee
+    var known = same_iid(guid, swapchain1_iid) || same_iid(guid, swapchain_iid) || same_iid(guid, subobject_iid) ||
+        same_iid(guid, dxgi_object_iid) || same_iid(guid, unknown_iid)
+    for k in 0..<3 { if same_iid(guid, swapchain_later_iids[k]) { known = true } }
+    if !known { return dx.E_NOINTERFACE }
+    let _ = swapchain_retain(interface)
+    output.pointee = raw.erase(interface)
+    return 0
+}
+
+unsafe func swapchain_parent<I>(_ object: *mut I, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    let interface = raw.cast<I, dx.IDXGISwapChain1>(object)
+    if output == nil { return dx.E_INVALIDARG }
+    return factory_query(swapchain_object(interface).pointee.factory, id, output)
+}
+
+// The device, or for D3D12 the command queue, the swap chain was made for.
+unsafe func swapchain_device<I>(_ object: *mut I, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    let interface = raw.cast<I, dx.IDXGISwapChain1>(object)
+    if output == nil { return dx.E_INVALIDARG }
+    let presenter = swapchain_object(interface).pointee.presenter
+    return presenter.pointee.methods.pointee.device(presenter, raw.cast_const<dx.GUID, Void>(id), output)
+}
+
+// Present: the current buffer shown in the window's layer by the presenter, with vertical sync
+// unless the interval is 0; DXGI_PRESENT_TEST presents nothing.
+unsafe func swapchain_present<I>(_ this: *mut I, _ interval: u32, _ flags: u32) -> i32 {
+    let interface = raw.cast<I, dx.IDXGISwapChain1>(this)
+    if interval > 4 { return dx.DXGI_ERROR_INVALID_CALL }
+    let object = swapchain_object(interface)
+    // Tearing: at interval 0, from a swap chain made for it.
+    if flags & present_allow_tearing != 0 &&
+        (interval != 0 || object.pointee.desc.Flags & dx.DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING == 0) { return dx.DXGI_ERROR_INVALID_CALL }
+    if flags & present_test != 0 { return 0 }
+    let presenter = object.pointee.presenter
+    window_follow(object.pointee.window)
+    let source = object.pointee.source
+    let waitable = object.pointee.waitable
+    var serial: u64 = 0
+    let signaled: *mut u64 = if waitable != nil { &serial } else { nil }
+    let status = presenter.pointee.methods.pointee.present(presenter, interval, flags, source[0], source[1], signaled)
+    if status == 0 { object.pointee.presents += 1 }
+    if waitable != nil {
+        if status == 0 { waitable_present(waitable, serial) } else if status == device_removed { waitable_lost(waitable) }
+    }
+    return status
+}
+
+unsafe func swapchain_present1<I>(_ object: *mut I, _ interval: u32, _ flags: u32, _ parameters: *dx.DXGI_PRESENT_PARAMETERS) -> i32 {
+    let interface = raw.cast<I, dx.IDXGISwapChain1>(object)
+    return swapchain_present(interface, interval, flags)
+}
+
+// A buffer below the count, as the presenter has it (D3D11 keeps buffer 0 alone).
+unsafe func swapchain_buffer<I>(_ this: *mut I, _ index: u32, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    let interface = raw.cast<I, dx.IDXGISwapChain1>(this)
+    if output == nil { return dx.E_INVALIDARG }
+    output.pointee = nil
+    let object = swapchain_object(interface)
+    if index >= object.pointee.desc.BufferCount { return dx.DXGI_ERROR_INVALID_CALL }
+    let presenter = object.pointee.presenter
+    return presenter.pointee.methods.pointee.buffer(presenter, index, raw.cast_const<dx.GUID, Void>(id), output)
+}
+
+// Fullscreen is a system window's (fullscreen.windows.yugo): without its frame, over its output's monitor, in the display mode
+// nearest the buffers when the swap chain may switch modes (DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH), else in the desktop's. An
+// embedder's window or a child window is refused, as DXGI answers when it cannot.
+const allow_mode_switch: u32 = 2
+const mode_change_in_progress: i32 = 0x087a_0008        // DXGI_STATUS_MODE_CHANGE_IN_PROGRESS
+
+unsafe func swapchain_set_fullscreen<I>(_ this: *mut I, _ fullscreen: i32, _ output: *mut dx.IDXGIOutput) -> i32 {
+    let interface = raw.cast<I, dx.IDXGISwapChain1>(this)
+    let object = swapchain_object(interface)
+    if fullscreen == 0 && output != nil { return dx.DXGI_ERROR_INVALID_CALL }
+    if fullscreen != 0 && !native_window(object.pointee.window) { return dx.DXGI_ERROR_NOT_CURRENTLY_AVAILABLE }
+    // Windows sends the window messages while it changes, and its procedure may ask again.
+    if object.pointee.changing.exchange(1, ordering: .acquiring_and_releasing) != 0 { return mode_change_in_progress }
+    let status = if fullscreen != 0 { enter_fullscreen(interface, output) } else { leave_fullscreen(object) }
+    object.pointee.changing.store(0, ordering: .releasing)
+    return status
+}
+
+unsafe func enter_fullscreen(_ interface: *mut dx.IDXGISwapChain1, _ output: *mut dx.IDXGIOutput) -> i32 {
+    let object = swapchain_object(interface)
+    var on = output
+    if object.pointee.fullscreen != nil {
+        if on == nil || output_monitor(on) == output_monitor(object.pointee.shown_on) { return 0 }
+        let _ = leave_fullscreen(object)
+    }
+    if on != nil { let _ = on.pointee.lpVtbl.pointee.AddRef(on) } else if swapchain_output(interface, &on) != 0 { return dx.DXGI_ERROR_NOT_CURRENTLY_AVAILABLE }
+    // Fullscreen from now on for the window's procedure, should it ask.
+    object.pointee.shown_on = on
+    let desc = object.pointee.desc
+    let mode = fullscreen_mode(object, on, desc.Width, desc.Height, object.pointee.mode.RefreshRate)
+    let made = fullscreen_show(object.pointee.window, output_monitor(on), mode[0], mode[1], mode[2])
+    if made == nil {
+        object.pointee.shown_on = nil
+        let _ = on.pointee.lpVtbl.pointee.Release(on)
+        return dx.DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+    }
+    object.pointee.fullscreen = made
+    // The outputs' places and sizes are the display's now.
+    native_outputs()
+    return 0
+}
+
+unsafe func leave_fullscreen(_ object: *mut SwapChainObject) -> i32 {
+    let state = object.pointee.fullscreen
+    let on = object.pointee.shown_on
+    if state == nil { return 0 }
+    object.pointee.fullscreen = nil
+    object.pointee.shown_on = nil
+    fullscreen_leave(state)
+    let _ = on.pointee.lpVtbl.pointee.Release(on)
+    native_outputs()
+    return 0
+}
+
+unsafe func output_monitor(_ output: *mut dx.IDXGIOutput) -> *mut dx.HMONITOR__ {
+    var desc = raw.zero_value<dx.DXGI_OUTPUT_DESC>()
+    return if output.pointee.lpVtbl.pointee.GetDesc(output, &desc) == 0 { desc.Monitor } else { nil }
+}
+
+// The width, height and refresh rate (0: any) of the output's mode nearest those given; zeros for the mode it has.
+unsafe func fullscreen_mode(_ object: *mut SwapChainObject, _ output: *mut dx.IDXGIOutput, _ width: u32, _ height: u32, _ rate: dx.DXGI_RATIONAL) -> [u32; 3] {
+    if object.pointee.desc.Flags & allow_mode_switch == 0 || width == 0 || height == 0 { return [0, 0, 0] }
+    let rated = rate.Numerator != 0 && rate.Denominator != 0
+    // Every size and rate is listed in this format.
+    var wanted = dx.DXGI_MODE_DESC(Width: width, Height: height, RefreshRate: if rated { rate } else { dx.DXGI_RATIONAL(Numerator: 0, Denominator: 0) },
+        Format: dx.DXGI_FORMAT_R8G8B8A8_UNORM, ScanlineOrdering: 0, Scaling: 0)
+    var found = wanted
+    if output.pointee.lpVtbl.pointee.FindClosestMatchingMode(output, raw.as_const(&wanted), &found, nil) != 0 { return [0, 0, 0] }
+    return [found.Width, found.Height, if rated { found.RefreshRate.Numerator / found.RefreshRate.Denominator } else { 0 }]
+}
+
+unsafe func swapchain_fullscreen<I>(_ this: *mut I, _ fullscreen: *mut i32, _ output: *mut *mut dx.IDXGIOutput) -> i32 {
+    let on = swapchain_object(raw.cast<I, dx.IDXGISwapChain1>(this)).pointee.shown_on
+    if fullscreen != nil { fullscreen.pointee = if on != nil { 1 } else { 0 } }
+    if output != nil {
+        output.pointee = on
+        if on != nil { let _ = on.pointee.lpVtbl.pointee.AddRef(on) }
+    }
+    return 0
+}
+
+unsafe func swapchain_desc<I>(_ this: *mut I, _ output: *mut dx.DXGI_SWAP_CHAIN_DESC) -> i32 {
+    let interface = raw.cast<I, dx.IDXGISwapChain1>(this)
+    if output == nil { return dx.E_INVALIDARG }
+    let object = swapchain_object(interface)
+    let d = object.pointee.desc
+    var mode = object.pointee.mode
+    mode.Width = d.Width
+    mode.Height = d.Height
+    mode.Format = d.Format
+    output.pointee = dx.DXGI_SWAP_CHAIN_DESC(BufferDesc: mode, SampleDesc: d.SampleDesc, BufferUsage: d.BufferUsage, BufferCount: d.BufferCount,
+        OutputWindow: object.pointee.window, Windowed: if object.pointee.shown_on != nil { 0 } else { 1 }, SwapEffect: d.SwapEffect, Flags: d.Flags)
+    return 0
+}
+
+unsafe func swapchain_desc1<I>(_ object: *mut I, _ output: *mut dx.DXGI_SWAP_CHAIN_DESC1) -> i32 {
+    let interface = raw.cast<I, dx.IDXGISwapChain1>(object)
+    if output == nil { return dx.E_INVALIDARG }
+    output.pointee = swapchain_object(interface).pointee.desc
+    return 0
+}
+
+unsafe func swapchain_fullscreen_desc<I>(_ this: *mut I, _ output: *mut dx.DXGI_SWAP_CHAIN_FULLSCREEN_DESC) -> i32 {
+    let interface = raw.cast<I, dx.IDXGISwapChain1>(this)
+    if output == nil { return dx.E_INVALIDARG }
+    let object = swapchain_object(interface)
+    let mode = object.pointee.mode
+    output.pointee = dx.DXGI_SWAP_CHAIN_FULLSCREEN_DESC(RefreshRate: mode.RefreshRate, ScanlineOrdering: mode.ScanlineOrdering,
+        Scaling: mode.Scaling, Windowed: if object.pointee.shown_on != nil { 0 } else { 1 })
+    return 0
+}
+
+unsafe func swapchain_window<I>(_ object: *mut I, _ output: *mut *mut dx.HWND__) -> i32 {
+    let interface = raw.cast<I, dx.IDXGISwapChain1>(object)
+    if output == nil { return dx.E_INVALIDARG }
+    output.pointee = swapchain_object(interface).pointee.window
+    return 0
+}
+
+// New buffers once the program releases every reference to the old ones (views included); 0 keeps
+// a count or format, and a width or height of 0 takes the layer's.
+unsafe func swapchain_resize<I>(_ this: *mut I, _ count: u32, _ width: u32, _ height: u32, _ format: u32,
+    _ flags: u32) -> i32 {
+    return resize_buffers(raw.cast<I, dx.IDXGISwapChain1>(this), count, width, height, format, flags, nil, nil)
+}
+
+unsafe func resize_buffers(_ interface: *mut dx.IDXGISwapChain1, _ count: u32, _ width: u32, _ height: u32, _ format: u32,
+    _ flags: u32, _ masks: *u32, _ queues: **mut dx.IUnknown) -> i32 {
+    let object = swapchain_object(interface)
+    let presenter = object.pointee.presenter
+    let busy = presenter.pointee.methods.pointee.busy(presenter)
+    let trace = recording.get_environment(raw.c_string("TEZHIP_DXGI_TRACE")) != nil
+    if trace {
+        io.eprint_line("tezhip_dxgi resize width=\(width) height=\(height) buffers=\(count) format=\(format) flags=\(flags) busy=\(busy)")
+    }
+    if busy != 0 { return dx.DXGI_ERROR_INVALID_CALL }
+    var desc = object.pointee.desc
+    let waitable_flag = dx.DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+    if (flags & waitable_flag) != (desc.Flags & waitable_flag) { return dx.DXGI_ERROR_INVALID_CALL }
+    if count != 0 { desc.BufferCount = count }
+    if format != dx.DXGI_FORMAT_UNKNOWN { desc.Format = format }
+    desc.Flags = flags
+    desc.Width = width
+    desc.Height = height
+    if width == 0 || height == 0 {
+        let layer = window_use(object.pointee.window)
+        var w: u32 = 0
+        var h: u32 = 0
+        let sized = layer != nil && window_extent(object.pointee.window, layer, &w, &h)
+        window_unuse(object.pointee.window)
+        if !sized || w == 0 || h == 0 { return dx.DXGI_ERROR_INVALID_CALL }
+        if width == 0 { desc.Width = w }
+        if height == 0 { desc.Height = h }
+    }
+    var status = valid_swapchain(desc)
+    // R10G10B10_XR_BIAS_A2_UNORM, in an otherwise valid description of a chain without a flip effect (a Direct3D 11
+    // device's; D3D12's flip), is the presenter's to answer, as at creation (create_swapchain).
+    let flip = desc.SwapEffect == effect_flip_sequential || desc.SwapEffect == effect_flip_discard
+    if status == dx.DXGI_ERROR_INVALID_CALL && desc.Format == 89 && !flip {
+        var probe = desc
+        probe.Format = dx.DXGI_FORMAT_R8G8B8A8_UNORM
+        if valid_swapchain(probe) == 0 { status = 0 }
+    }
+    if status != 0 { return status }
+    let made = presenter.pointee.methods.pointee.resize(presenter, raw.cast_const<dx.DXGI_SWAP_CHAIN_DESC1, Void>(raw.as_const(&desc)), masks,
+        raw.cast_const<*mut dx.IUnknown, *mut Void>(queues))
+    if made != 0 { return made }
+    object.pointee.desc = desc
+    object.pointee.source = [desc.Width, desc.Height]
+    if trace { io.eprint_line("tezhip_dxgi resized width=\(desc.Width) height=\(desc.Height)") }
+    return 0
+}
+
+// Windowed, the window's client area made the mode's size; fullscreen, the display in the mode, when the swap chain may switch
+// modes. An embedder's window is the embedder's to size.
+unsafe func swapchain_resize_target<I>(_ this: *mut I, _ mode: *dx.DXGI_MODE_DESC) -> i32 {
+    if mode == nil { return dx.DXGI_ERROR_INVALID_CALL }
+    let object = swapchain_object(raw.cast<I, dx.IDXGISwapChain1>(this))
+    if !native_window(object.pointee.window) { return dx.DXGI_ERROR_UNSUPPORTED }
+    let m = mode.pointee
+    if object.pointee.changing.exchange(1, ordering: .acquiring_and_releasing) != 0 { return mode_change_in_progress }
+    var status: i32 = 0
+    if object.pointee.fullscreen != nil {
+        let chosen = fullscreen_mode(object, object.pointee.shown_on, m.Width, m.Height, m.RefreshRate)
+        fullscreen_again(object.pointee.fullscreen, chosen[0], chosen[1], chosen[2])
+        native_outputs()
+    } else if m.Width != 0 && m.Height != 0 && !window_resize(object.pointee.window, m.Width, m.Height) {
+        status = dx.DXGI_ERROR_INVALID_CALL
+    }
+    object.pointee.changing.store(0, ordering: .releasing)
+    return status
+}
+
+// The output a window shows on: a system window's monitor's; where Tezhip does not know where windows
+// are, its device's adapter's first (or the factory's adapter's, for a device without one), when the
+// embedder describes any.
+unsafe func swapchain_output<I>(_ object: *mut I, _ output: *mut *mut dx.IDXGIOutput) -> i32 {
+    let interface = raw.cast<I, dx.IDXGISwapChain1>(object)
+    if output == nil { return dx.E_INVALIDARG }
+    output.pointee = nil
+    let swapchain = swapchain_object(interface)
+    let presenter = swapchain.pointee.presenter
+    var adapter = raw.from_void<dx.IDXGIAdapter4>(presenter.pointee.methods.pointee.adapter(presenter))
+    if adapter == nil { adapter = enumerated_adapter(swapchain.pointee.factory) }
+    if adapter == nil { return dx.DXGI_ERROR_UNSUPPORTED }
+    let status = enumerate_output(adapter, output_of(native_monitor(swapchain.pointee.window)), output)
+    let _ = adapter_release(adapter)
+    return if status == dx.DXGI_ERROR_NOT_FOUND { dx.DXGI_ERROR_UNSUPPORTED } else { status }
+}
+
+// Tezhip has no display timing, in fullscreen either.
+unsafe func swapchain_statistics<I>(_ object: *mut I, _ output: *mut dx.DXGI_FRAME_STATISTICS) -> i32 {
+    return dx.DXGI_ERROR_FRAME_STATISTICS_DISJOINT
+}
+
+unsafe func swapchain_present_count<I>(_ object: *mut I, _ output: *mut u32) -> i32 {
+    let interface = raw.cast<I, dx.IDXGISwapChain1>(object)
+    if output == nil { return dx.E_INVALIDARG }
+    output.pointee = swapchain_object(interface).pointee.presents
+    return 0
+}
+
+unsafe func swapchain_core_window<I>(_ object: *mut I, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if output != nil { output.pointee = nil }
+    return dx.DXGI_ERROR_INVALID_CALL
+}
+
+unsafe func swapchain_restrict<I>(_ object: *mut I, _ output: *mut *mut dx.IDXGIOutput) -> i32 {
+    if output == nil { return dx.E_INVALIDARG }
+    output.pointee = nil
+    return 0
+}
+
+unsafe func swapchain_set_background<I>(_ object: *mut I, _ color: *dx.DXGI_RGBA) -> i32 {
+    let interface = raw.cast<I, dx.IDXGISwapChain1>(object)
+    if color == nil { return dx.E_INVALIDARG }
+    swapchain_object(interface).pointee.background = color.pointee
+    return 0
+}
+
+unsafe func swapchain_background<I>(_ object: *mut I, _ output: *mut dx.DXGI_RGBA) -> i32 {
+    let interface = raw.cast<I, dx.IDXGISwapChain1>(object)
+    if output == nil { return dx.E_INVALIDARG }
+    output.pointee = swapchain_object(interface).pointee.background
+    return 0
+}
+
+// The identity rotation only.
+unsafe func swapchain_set_rotation<I>(_ object: *mut I, _ rotation: u32) -> i32 {
+    return if rotation == dx.DXGI_MODE_ROTATION_IDENTITY { 0 } else { dx.DXGI_ERROR_UNSUPPORTED }
+}
+
+unsafe func swapchain_rotation<I>(_ object: *mut I, _ output: *mut u32) -> i32 {
+    if output == nil { return dx.E_INVALIDARG }
+    output.pointee = dx.DXGI_MODE_ROTATION_IDENTITY
+    return 0
+}
+
+// DXGI 1.3 to 1.5 (IDXGISwapChain2 to 4).
+
+// SetSourceSize: a region of the buffer, from its top left, presented stretched to the window.
+unsafe func swapchain_set_source_size<I>(_ this: *mut I, _ width: u32, _ height: u32) -> i32 {
+    let object = swapchain_object(raw.cast<I, dx.IDXGISwapChain1>(this))
+    let desc = object.pointee.desc
+    if width == 0 || height == 0 || width > desc.Width || height > desc.Height { return dx.E_INVALIDARG }
+    object.pointee.source = [width, height]
+    return 0
+}
+
+unsafe func swapchain_source_size<I>(_ this: *mut I, _ width: *mut u32, _ height: *mut u32) -> i32 {
+    if width == nil && height == nil { return dx.E_INVALIDARG }
+    let source = swapchain_object(raw.cast<I, dx.IDXGISwapChain1>(this)).pointee.source
+    if width != nil { width.pointee = source[0] }
+    if height != nil { height.pointee = source[1] }
+    return 0
+}
+
+// A waitable swap chain's maximum frame latency, 1 to 16 (1 when made); others have none.
+unsafe func swapchain_set_frame_latency<I>(_ this: *mut I, _ latency: u32) -> i32 {
+    let object = swapchain_object(raw.cast<I, dx.IDXGISwapChain1>(this))
+    if object.pointee.waitable == nil || latency == 0 || latency > maximum_frame_latency { return dx.DXGI_ERROR_INVALID_CALL }
+    object.pointee.frame_latency = latency
+    waitable_set_latency(object.pointee.waitable, latency)
+    return 0
+}
+
+unsafe func swapchain_frame_latency<I>(_ this: *mut I, _ output: *mut u32) -> i32 {
+    let object = swapchain_object(raw.cast<I, dx.IDXGISwapChain1>(this))
+    if object.pointee.waitable == nil { return dx.DXGI_ERROR_INVALID_CALL }
+    if output == nil { return dx.E_INVALIDARG }
+    output.pointee = object.pointee.frame_latency
+    return 0
+}
+
+// A new handle of the waitable object (latency.yugo) each call, which the program closes; NULL for
+// a swap chain not made waitable.
+unsafe func swapchain_waitable_object<I>(_ this: *mut I) -> *mut Void {
+    let waitable = swapchain_object(raw.cast<I, dx.IDXGISwapChain1>(this)).pointee.waitable
+    return if waitable == nil { nil } else { waitable_handle(waitable) }
+}
+
+// Transforms are for composition swap chains, which Tezhip does not make.
+unsafe func swapchain_set_matrix<I>(_ this: *mut I, _ matrix: *dx.DXGI_MATRIX_3X2_F) -> i32 { return dx.DXGI_ERROR_INVALID_CALL }
+unsafe func swapchain_matrix<I>(_ this: *mut I, _ matrix: *mut dx.DXGI_MATRIX_3X2_F) -> i32 { return dx.DXGI_ERROR_INVALID_CALL }
+
+// The buffer the next Present shows (D3D11 renders into buffer 0, always the current one).
+unsafe func swapchain_back_buffer_index<I>(_ this: *mut I) -> u32 {
+    let presenter = swapchain_object(raw.cast<I, dx.IDXGISwapChain1>(this)).pointee.presenter
+    return presenter.pointee.methods.pointee.current(presenter)
+}
+
+// Presenting is in sRGB (DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) only.
+unsafe func swapchain_check_color_space<I>(_ this: *mut I, _ space: u32, _ output: *mut u32) -> i32 {
+    if output == nil { return dx.E_INVALIDARG }
+    output.pointee = if space == dx.DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 { dx.DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT } else { 0 }
+    return 0
+}
+
+unsafe func swapchain_set_color_space<I>(_ this: *mut I, _ space: u32) -> i32 {
+    return if space == dx.DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 { 0 } else { dx.E_INVALIDARG }
+}
+
+// ResizeBuffers1: ResizeBuffers with D3D12's queues and node masks, one of each a buffer, which a
+// presenter for D3D11 refuses before anything else.
+unsafe func swapchain_resize1<I>(_ this: *mut I, _ count: u32, _ width: u32, _ height: u32, _ format: u32, _ flags: u32,
+    _ masks: *u32, _ queues: **mut dx.IUnknown) -> i32 {
+    let interface = raw.cast<I, dx.IDXGISwapChain1>(this)
+    let presenter = swapchain_object(interface).pointee.presenter
+    if queues != nil && presenter.pointee.methods.pointee.takes_queues(presenter) == 0 { return dx.DXGI_ERROR_INVALID_CALL }
+    return resize_buffers(interface, count, width, height, format, flags, masks, queues)
+}
+
+// HDR metadata is taken and not used: presenting is SDR. HDR10's is checked for its size.
+unsafe func swapchain_set_hdr<I>(_ this: *mut I, _ kind: u32, _ size: u32, _ data: *mut Void) -> i32 {
+    if kind == dx.DXGI_HDR_METADATA_TYPE_NONE { return 0 }
+    if kind == dx.DXGI_HDR_METADATA_TYPE_HDR10 && data != nil && size == hdr10_metadata_size { return 0 }
+    return dx.E_INVALIDARG
+}
+// DXGI_HDR_METADATA_HDR10's size: eight UINT16 chromaticities, two UINT luminances, two UINT16 levels.
+let hdr10_metadata_size: u32 = 28
+
+static let swapchain_methods: dx.IDXGISwapChain4Vtbl = dx.IDXGISwapChain4Vtbl(
+    QueryInterface: swapchain_query<dx.IDXGISwapChain4>,
+    AddRef: swapchain_retain<dx.IDXGISwapChain4>,
+    Release: swapchain_release<dx.IDXGISwapChain4>,
+    SetPrivateData: swapchain_set_private<dx.IDXGISwapChain4>,
+    SetPrivateDataInterface: swapchain_set_private_interface<dx.IDXGISwapChain4>,
+    GetPrivateData: swapchain_get_private<dx.IDXGISwapChain4>,
+    GetParent: swapchain_parent<dx.IDXGISwapChain4>,
+    GetDevice: swapchain_device<dx.IDXGISwapChain4>,
+    Present: swapchain_present<dx.IDXGISwapChain4>,
+    GetBuffer: swapchain_buffer<dx.IDXGISwapChain4>,
+    SetFullscreenState: swapchain_set_fullscreen<dx.IDXGISwapChain4>,
+    GetFullscreenState: swapchain_fullscreen<dx.IDXGISwapChain4>,
+    GetDesc: swapchain_desc<dx.IDXGISwapChain4>,
+    ResizeBuffers: swapchain_resize<dx.IDXGISwapChain4>,
+    ResizeTarget: swapchain_resize_target<dx.IDXGISwapChain4>,
+    GetContainingOutput: swapchain_output<dx.IDXGISwapChain4>,
+    GetFrameStatistics: swapchain_statistics<dx.IDXGISwapChain4>,
+    GetLastPresentCount: swapchain_present_count<dx.IDXGISwapChain4>,
+    GetDesc1: swapchain_desc1<dx.IDXGISwapChain4>,
+    GetFullscreenDesc: swapchain_fullscreen_desc<dx.IDXGISwapChain4>,
+    GetHwnd: swapchain_window<dx.IDXGISwapChain4>,
+    GetCoreWindow: swapchain_core_window<dx.IDXGISwapChain4>,
+    Present1: swapchain_present1<dx.IDXGISwapChain4>,
+    IsTemporaryMonoSupported: zero_bool<dx.IDXGISwapChain4>,
+    GetRestrictToOutput: swapchain_restrict<dx.IDXGISwapChain4>,
+    SetBackgroundColor: swapchain_set_background<dx.IDXGISwapChain4>,
+    GetBackgroundColor: swapchain_background<dx.IDXGISwapChain4>,
+    SetRotation: swapchain_set_rotation<dx.IDXGISwapChain4>,
+    GetRotation: swapchain_rotation<dx.IDXGISwapChain4>,
+    SetSourceSize: swapchain_set_source_size<dx.IDXGISwapChain4>,
+    GetSourceSize: swapchain_source_size<dx.IDXGISwapChain4>,
+    SetMaximumFrameLatency: swapchain_set_frame_latency<dx.IDXGISwapChain4>,
+    GetMaximumFrameLatency: swapchain_frame_latency<dx.IDXGISwapChain4>,
+    GetFrameLatencyWaitableObject: swapchain_waitable_object<dx.IDXGISwapChain4>,
+    SetMatrixTransform: swapchain_set_matrix<dx.IDXGISwapChain4>,
+    GetMatrixTransform: swapchain_matrix<dx.IDXGISwapChain4>,
+    GetCurrentBackBufferIndex: swapchain_back_buffer_index<dx.IDXGISwapChain4>,
+    CheckColorSpaceSupport: swapchain_check_color_space<dx.IDXGISwapChain4>,
+    SetColorSpace1: swapchain_set_color_space<dx.IDXGISwapChain4>,
+    ResizeBuffers1: swapchain_resize1<dx.IDXGISwapChain4>,
+    SetHDRMetaData: swapchain_set_hdr<dx.IDXGISwapChain4>)

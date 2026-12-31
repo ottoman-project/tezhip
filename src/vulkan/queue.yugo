@@ -1,0 +1,425 @@
+import conversion.target
+import core
+import io
+import raw
+import recording
+import sync
+import vk_icd as vk
+
+// A fence is signaled when created so, or once the submission whose serial it
+// holds completes. Serial 0 means no submission signals it.
+@repr("C") struct Fence {
+    var header: Header
+    var serial: u64
+    var signaled: u32
+}
+
+// Binary semaphores order nothing on the GPU: Tezhip has one queue and Metal's
+// hazard tracking already orders its work. Submits check that every wait follows
+// a signal. A timeline semaphore (`timeline` 1) keeps its value and the signals of
+// submissions in flight (timeline.yugo).
+@repr("C") struct Semaphore {
+    var header: Header
+    var signaled: u32
+    var timeline: u32
+    var value: u64
+    var pending_count: u32
+    var pending: [TimelineSignal; 12]
+}
+
+// A submit info's timeline values (VkTimelineSemaphoreSubmitInfo in its chain), or nil.
+unsafe func timeline_values(_ info: borrowing vk.VkSubmitInfo) -> *vk.VkTimelineSemaphoreSubmitInfo {
+    var node = raw.cast_const<Void, vk.VkBaseInStructure>(info.pNext)
+    while node != nil {
+        if node.pointee.sType == vk.VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO {
+            return raw.cast_const<vk.VkBaseInStructure, vk.VkTimelineSemaphoreSubmitInfo>(node)
+        }
+        node = node.pointee.pNext
+    }
+    return nil
+}
+
+// Whether any submit info carries timeline values.
+unsafe func uses_timelines(_ count: u32, _ infos: *vk.VkSubmitInfo) -> Bool {
+    for i in 0..<Int(count) { if timeline_values(raw.offset_const(infos, by: i).pointee) != nil { return true } }
+    return false
+}
+
+unsafe func fence_serial(_ fence: *mut Fence) -> *mut sync.Atomic<u64> { return raw.cast<u64, sync.Atomic<u64>>(&fence.pointee.serial) }
+unsafe func fence_signaled(_ fence: *mut Fence) -> *mut sync.Atomic<u32> { return raw.cast<u32, sync.Atomic<u32>>(&fence.pointee.signaled) }
+
+// Every command buffer must be executable, not pending unless it allows simultaneous
+// use, and name only objects that still exist; every semaphore wait must follow a
+// signal. A refused submit records nothing on the GPU.
+unsafe func check_submit(_ device: *mut DeviceState, _ serial: u64, _ count: u32, _ infos: *vk.VkSubmitInfo) -> i32 {
+    device.pointee.spans.truncate(count: 0)
+    device.pointee.semaphore_ops.truncate(count: 0)
+    for i in 0..<Int(count) {
+        let info = raw.offset_const(infos, by: i).pointee
+        // A chain may carry timeline values: with a timeline semaphore among the waits (or
+        // signals), one for each; without, they are ignored.
+        let values = timeline_values(info)
+        // Besides timeline values, the chain may name the one device of a group.
+        var node = raw.cast_const<Void, vk.VkBaseInStructure>(info.pNext)
+        while node != nil {
+            if node.pointee.sType != vk.VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO && group_structure(node) != 1 { return unsupported }
+            node = node.pointee.pNext
+        }
+        for w in 0..<Int(info.waitSemaphoreCount) {
+            let semaphore = live<Semaphore, vk.VkSemaphore_T>(raw.offset_const(info.pWaitSemaphores, by: w).pointee, kind_semaphore)
+            if semaphore == nil { return refused }
+            // A timeline wait was reached in queue order before this submit was made.
+            if semaphore.pointee.timeline != 0 {
+                if values == nil || values.pointee.waitSemaphoreValueCount != info.waitSemaphoreCount { return refused }
+                continue
+            }
+            if case .err(_) = device.pointee.semaphore_ops.try_append(SemaphoreOp(semaphore: semaphore, signal: false)) {
+                return out_of_host_memory
+            }
+        }
+        for c in 0..<Int(info.commandBufferCount) {
+            let r = recorder(raw.offset_const(info.pCommandBuffers, by: c).pointee)
+            if r == nil || r.pointee.state != state_executable || !r.pointee.stream.ready() || r.pointee.secondary { return refused }
+            // A command buffer already in this submit has this serial.
+            let simultaneous = r.pointee.usage & vk.VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT != 0
+            if !simultaneous && (r.pointee.last_serial == serial || r.pointee.pending()) { return refused }
+            if !r.pointee.current() { return refused }
+            // Even if the submit is refused, its flight completes in order.
+            r.pointee.last_serial = serial
+            let packets = r.pointee.stream.packets()
+            if packets.count == 0 { continue }
+            if case .err(_) = device.pointee.spans.try_append(recording.PacketSpan(start: &packets[0], count: packets.count)) {
+                return out_of_host_memory
+            }
+        }
+        for s in 0..<Int(info.signalSemaphoreCount) {
+            let semaphore = live<Semaphore, vk.VkSemaphore_T>(raw.offset_const(info.pSignalSemaphores, by: s).pointee, kind_semaphore)
+            if semaphore == nil { return refused }
+            // A timeline signal is recorded once the submission is made.
+            if semaphore.pointee.timeline != 0 {
+                if values == nil || values.pointee.signalSemaphoreValueCount != info.signalSemaphoreCount { return refused }
+                continue
+            }
+            if case .err(_) = device.pointee.semaphore_ops.try_append(SemaphoreOp(semaphore: semaphore, signal: true)) {
+                return out_of_host_memory
+            }
+        }
+    }
+    // Apply the semaphore changes in order, undoing them if one is refused.
+    let ops = device.pointee.semaphore_ops.span()
+    for k in 0..<ops.count {
+        let op = ops[k]
+        let expected: u32 = if op.signal { 0 } else { 1 }
+        if op.semaphore.pointee.signaled != expected {
+            var j = k
+            while j > 0 {
+                j -= 1
+                ops[j].semaphore.pointee.signaled = if ops[j].signal { 0 } else { 1 }
+            }
+            return refused
+        }
+        op.semaphore.pointee.signaled = 1 - expected
+    }
+    return vk.VK_SUCCESS
+}
+
+// Encodes the checked command buffers into one native submission that signals
+// `serial`. A refusal marks the device lost.
+unsafe func encode(_ device: *mut DeviceState, _ serial: u64) -> *mut target.Submission {
+    if recording.tracing(recording.trace_packets) {
+        for span in device.pointee.spans.span() {
+            recording.report_packets(raw.anchored_read_span(span.start, anchor: span.start, count: span.count))
+        }
+    }
+    let spans = device.pointee.spans.span()
+    let batch = recording.Batch(spans: if spans.count == 0 { nil } else { &spans[0] }, count: spans.count)
+    let job = device.pointee.target.pointee.submit_signaled(&batch, serial)
+    if job == nil {
+        device.pointee.lost.store(1, ordering: .relaxed)
+    } else if recording.tracing(recording.trace_packets) {
+        // The frontend holds no references for a submission.
+        io.eprint_line("tezhip_owners retained=0")
+    }
+    return job
+}
+
+// Encodes the device's spans as the submission that signals `serial`, when `checked`
+// (the result of checking it) is VK_SUCCESS, and records its flight. Every reserved
+// serial gets a flight, so later ones can complete, even when it was refused.
+unsafe func queue_flight(_ device: *mut DeviceState, _ serial: u64, _ checked: i32) -> i32 {
+    var status = checked
+    var job: *mut target.Submission = nil
+    // On host Vulkan, submitting and retiring flights both use the target's command
+    // pool, so a submission is encoded under the flights lock. Metal needs no lock, so
+    // fence polls on other threads do not wait for an encode.
+    let metal = device.pointee.target.pointee.uses_metal()
+    if status == vk.VK_SUCCESS && metal {
+        job = encode(device, serial)
+        if job == nil { status = vk.VK_ERROR_DEVICE_LOST }
+    }
+    let flights = core.lock_mutex(device.pointee.flights)
+    if status == vk.VK_SUCCESS && !metal {
+        job = encode(device, serial)
+        if job == nil { status = vk.VK_ERROR_DEVICE_LOST }
+    }
+    if case .err(let flight) = flights.pointee.try_push_back(Flight(serial: serial, job: job, waiters: 0)) {
+        // Without room to track it, finish the work before returning.
+        if flight.job != nil {
+            let _ = flight.job.pointee.poll(true)
+            target.drop_box(flight.job)
+        }
+        if flights.pointee.count() == 0 { device.pointee.completed.store(serial, ordering: .releasing) }
+        else { status = vk.VK_ERROR_DEVICE_LOST }
+    }
+    drop(flights)
+    return status
+}
+
+// Encodes every command buffer of every batch into one native command buffer.
+unsafe func queue_submit(_ handle: vk.VkQueue, _ count: u32, _ infos: *vk.VkSubmitInfo, _ fence_handle: vk.VkFence) -> i32 {
+    let device = queue_state(handle)
+    if device == nil { return vk.VK_ERROR_DEVICE_LOST }
+    if device.pointee.is_lost() { return vk.VK_ERROR_DEVICE_LOST }
+    // Without timeline values or deferred submissions, one submission as before.
+    let queue = core.lock_mutex(device.pointee.queue)
+    if queue.pointee.count() == 0 && !uses_timelines(count, infos) {
+        let status = submit_now(device, count, infos, fence_handle)
+        drop(queue)
+        return status
+    }
+    // Otherwise each submit info is a submission of its own, deferred (with every one after
+    // it) when its timeline waits are not reached in queue order.
+    var status = vk.VK_SUCCESS
+    var deferred = false
+    for i in 0..<Int(core.max(count, 1)) {
+        let fence = if i + 1 >= Int(count) { fence_handle } else { nil }
+        if count == 0 {
+            if queue.pointee.count() == 0 { status = submit_now(device, 0, infos, fence) }
+            else { status = defer_submit(device, &queue.pointee, nil, fence) }
+            break
+        }
+        let info = raw.offset_const(infos, by: i)
+        let values = timeline_values(info.pointee)
+        let reached = values == nil || values.pointee.waitSemaphoreValueCount != info.pointee.waitSemaphoreCount ||
+            waits_reached(device, info.pointee.pWaitSemaphores, values.pointee.pWaitSemaphoreValues, Int(info.pointee.waitSemaphoreCount))
+        if !deferred && queue.pointee.count() == 0 && reached {
+            status = submit_now(device, 1, info, fence)
+        } else {
+            deferred = true
+            status = defer_submit(device, &queue.pointee, info, fence)
+        }
+        if status != vk.VK_SUCCESS { break }
+    }
+    drop(queue)
+    return status
+}
+
+// Copies a submit info (or none, for a fence alone) into the deferred FIFO.
+unsafe func defer_submit(_ device: *mut DeviceState, _ queue: inout core.Deque<Deferred>, _ info: *vk.VkSubmitInfo,
+    _ fence: vk.VkFence) -> i32 {
+    let system = core.system_allocator()
+    guard var commands = core.try_buffer<vk.VkCommandBuffer>(capacity: 0, allocator: system),
+        var waits = core.try_buffer<vk.VkSemaphore>(capacity: 0, allocator: system),
+        var wait_values = core.try_buffer<u64>(capacity: 0, allocator: system),
+        var stages = core.try_buffer<u32>(capacity: 0, allocator: system),
+        var signals = core.try_buffer<vk.VkSemaphore>(capacity: 0, allocator: system),
+        var signal_values = core.try_buffer<u64>(capacity: 0, allocator: system) else { return out_of_host_memory }
+    if info != nil {
+        let i = info.pointee
+        let values = timeline_values(i)
+        for k in 0..<Int(i.commandBufferCount) { if case .err(_) = commands.try_append(raw.offset_const(i.pCommandBuffers, by: k).pointee) { return out_of_host_memory } }
+        for k in 0..<Int(i.waitSemaphoreCount) {
+            if case .err(_) = waits.try_append(raw.offset_const(i.pWaitSemaphores, by: k).pointee) { return out_of_host_memory }
+            if case .err(_) = stages.try_append(if i.pWaitDstStageMask == nil { vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT }
+                else { raw.offset_const(i.pWaitDstStageMask, by: k).pointee }) { return out_of_host_memory }
+            let value = if values == nil || u32(k) >= values.pointee.waitSemaphoreValueCount { u64(0) } else { raw.offset_const(values.pointee.pWaitSemaphoreValues, by: k).pointee }
+            if case .err(_) = wait_values.try_append(value) { return out_of_host_memory }
+        }
+        for k in 0..<Int(i.signalSemaphoreCount) {
+            if case .err(_) = signals.try_append(raw.offset_const(i.pSignalSemaphores, by: k).pointee) { return out_of_host_memory }
+            let value = if values == nil || u32(k) >= values.pointee.signalSemaphoreValueCount { u64(0) } else { raw.offset_const(values.pointee.pSignalSemaphoreValues, by: k).pointee }
+            if case .err(_) = signal_values.try_append(value) { return out_of_host_memory }
+        }
+    }
+    let item = Deferred(commands: consume commands, waits: consume waits, wait_values: consume wait_values, stages: consume stages,
+        signals: consume signals, signal_values: consume signal_values, fence: fence)
+    if case .err(_) = queue.try_push_back(consume item) { return out_of_host_memory }
+    return vk.VK_SUCCESS
+}
+
+// One submission of `count` submit infos, made now, and the timeline signals it makes. The
+// caller holds the queue lock.
+unsafe func submit_now(_ device: *mut DeviceState, _ count: u32, _ infos: *vk.VkSubmitInfo, _ fence_handle: vk.VkFence) -> i32 {
+    var fence: *mut Fence = nil
+    if fence_handle != nil {
+        fence = live<Fence, vk.VkFence_T>(fence_handle, kind_fence)
+        // The fence must be unsignaled and not already waiting on a submission.
+        if fence == nil || fence_signaled(fence).pointee.load(ordering: .relaxed) != 0 ||
+            fence_serial(fence).pointee.load(ordering: .relaxed) != 0 { return refused }
+    }
+    // Reserve the serial before checking objects; see `remove`.
+    let serial = device.pointee.reserved.load(ordering: .relaxed) + 1
+    device.pointee.reserved.store(serial, ordering: .sequentially_consistent)
+    let status = queue_flight(device, serial, check_submit(device, serial, count, infos))
+    if status != vk.VK_SUCCESS { return status }
+    for i in 0..<Int(count) {
+        let info = raw.offset_const(infos, by: i).pointee
+        for c in 0..<Int(info.commandBufferCount) {
+            let r = recorder(raw.offset_const(info.pCommandBuffers, by: c).pointee)
+            if r.pointee.usage & vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT != 0 { r.pointee.state = state_invalid }
+        }
+    }
+    if fence != nil { fence_serial(fence).pointee.store(serial, ordering: .releasing) }
+    for i in 0..<Int(count) {
+        let info = raw.offset_const(infos, by: i).pointee
+        let values = timeline_values(info)
+        if values == nil || values.pointee.signalSemaphoreValueCount != info.signalSemaphoreCount { continue }
+        for s in 0..<Int(info.signalSemaphoreCount) {
+            let semaphore = raw.cast<vk.VkSemaphore_T, Semaphore>(raw.offset_const(info.pSignalSemaphores, by: s).pointee)
+            if semaphore.pointee.timeline != 0 {
+                timeline_signal_at(device, semaphore, serial, raw.offset_const(values.pointee.pSignalSemaphoreValues, by: s).pointee)
+            }
+        }
+    }
+    return vk.VK_SUCCESS
+}
+
+unsafe func create_fence(_ handle: vk.VkDevice, _ input: *vk.VkFenceCreateInfo, _ callbacks: *vk.VkAllocationCallbacks,
+    _ output: *mut vk.VkFence) -> i32 {
+    output.pointee = nil
+    let device = device_state(handle)
+    if device == nil { return vk.VK_ERROR_INITIALIZATION_FAILED }
+    if !external_chain(input.pointee.pNext) || input.pointee.flags & ~vk.VK_FENCE_CREATE_SIGNALED_BIT != 0 { return unsupported }
+    let signaled = flag(input.pointee.flags & vk.VK_FENCE_CREATE_SIGNALED_BIT != 0)
+    let fence = place(device, Fence(header: Header(kind: kind_fence, generation: 0), serial: 0, signaled: signaled))
+    if fence == nil { return out_of_host_memory }
+    output.pointee = raw.cast<Fence, vk.VkFence_T>(fence)
+    return vk.VK_SUCCESS
+}
+
+unsafe func destroy_fence(_ handle: vk.VkDevice, _ value: vk.VkFence, _ callbacks: *vk.VkAllocationCallbacks) {
+    let device = device_state(handle)
+    let fence = live<Fence, vk.VkFence_T>(value, kind_fence)
+    if device != nil && fence != nil { remove(device, fence) }
+}
+
+// 1 signaled, 0 not yet, 2 the device was lost. Polls the queue only when the
+// fence's submission is not already known complete.
+unsafe func fence_state(_ device: *mut DeviceState, _ fence: *mut Fence, _ poll: Bool) -> u32 {
+    if device.pointee.is_lost() { return 2 }
+    if fence_signaled(fence).pointee.load(ordering: .relaxed) != 0 { return 1 }
+    let serial = fence_serial(fence).pointee.load(ordering: .acquiring)
+    if serial == 0 { return 0 }
+    if serial <= device.pointee.completed.load(ordering: .acquiring) { return 1 }
+    if !poll { return 0 }
+    device.pointee.advance(0)
+    if device.pointee.is_lost() { return 2 }
+    return if serial <= device.pointee.completed.load(ordering: .acquiring) { 1 } else { 0 }
+}
+
+unsafe func get_fence_status(_ handle: vk.VkDevice, _ value: vk.VkFence) -> i32 {
+    let device = device_state(handle)
+    let fence = live<Fence, vk.VkFence_T>(value, kind_fence)
+    if device == nil || fence == nil { return vk.VK_ERROR_DEVICE_LOST }
+    let status = fence_state(device, fence, true)
+    return if status == 1 { vk.VK_SUCCESS } else if status == 0 { vk.VK_NOT_READY } else { vk.VK_ERROR_DEVICE_LOST }
+}
+
+unsafe func reset_fences(_ handle: vk.VkDevice, _ count: u32, _ fences: *vk.VkFence) -> i32 {
+    let device = device_state(handle)
+    if device == nil { return vk.VK_ERROR_DEVICE_LOST }
+    for i in 0..<Int(count) {
+        let fence = live<Fence, vk.VkFence_T>(raw.offset_const(fences, by: i).pointee, kind_fence)
+        if fence == nil { return refused }
+        // A fence its submission has yet to signal cannot be reset.
+        if fence_signaled(fence).pointee.load(ordering: .relaxed) == 0 && fence_serial(fence).pointee.load(ordering: .relaxed) != 0 &&
+            fence_state(device, fence, true) == 0 { return refused }
+    }
+    for i in 0..<Int(count) {
+        let fence = live<Fence, vk.VkFence_T>(raw.offset_const(fences, by: i).pointee, kind_fence)
+        fence_serial(fence).pointee.store(0, ordering: .relaxed)
+        fence_signaled(fence).pointee.store(0, ordering: .relaxed)
+    }
+    return vk.VK_SUCCESS
+}
+
+unsafe func wait_for_fences(_ handle: vk.VkDevice, _ count: u32, _ fences: *vk.VkFence, _ all: u32, _ timeout: u64) -> i32 {
+    let device = device_state(handle)
+    if device == nil { return vk.VK_ERROR_DEVICE_LOST }
+    if count == 0 { return refused }
+    for i in 0..<Int(count) {
+        if live<Fence, vk.VkFence_T>(raw.offset_const(fences, by: i).pointee, kind_fence) == nil { return refused }
+    }
+    let start = sync.monotonic_nanoseconds()
+    var polled = false
+    while true {
+        var done = 0
+        // The submission to wait for: the newest unsignaled one when waiting for all,
+        // the oldest when waiting for any (completions arrive in order).
+        var wanted: u64 = 0
+        var unsubmitted = false
+        for i in 0..<Int(count) {
+            let fence = raw.cast<vk.VkFence_T, Fence>(raw.offset_const(fences, by: i).pointee)
+            let status = fence_state(device, fence, polled)
+            if status == 2 { return vk.VK_ERROR_DEVICE_LOST }
+            if status == 1 {
+                done += 1
+                continue
+            }
+            let serial = fence_serial(fence).pointee.load(ordering: .acquiring)
+            if serial == 0 { unsubmitted = true }
+            else if wanted == 0 || (all != 0 && serial > wanted) || (all == 0 && serial < wanted) { wanted = serial }
+        }
+        if (all != 0 && done == Int(count)) || (all == 0 && done > 0) { return vk.VK_SUCCESS }
+        if !polled {
+            polled = true
+            continue
+        }
+        let elapsed = u64(core.max(0, sync.monotonic_nanoseconds() - start))
+        if elapsed >= timeout { return vk.VK_TIMEOUT }
+        let remaining = timeout - elapsed
+        if wanted != 0 && !(all != 0 && unsubmitted) {
+            if device.pointee.wait_serial(wanted, remaining) == 2 { return vk.VK_ERROR_DEVICE_LOST }
+        } else {
+            // Another thread has yet to submit the fence: wait a moment for any work.
+            let _ = device.pointee.target.pointee.wait_timeline(device.pointee.reserved.load(ordering: .relaxed) + 1,
+                core.min(remaining, u64(1_000_000)))
+        }
+    }
+}
+
+unsafe func create_semaphore(_ handle: vk.VkDevice, _ input: *vk.VkSemaphoreCreateInfo, _ callbacks: *vk.VkAllocationCallbacks,
+    _ output: *mut vk.VkSemaphore) -> i32 {
+    output.pointee = nil
+    let device = device_state(handle)
+    if device == nil { return vk.VK_ERROR_INITIALIZATION_FAILED }
+    if input.pointee.flags != 0 { return unsupported }
+    // A chained VkSemaphoreTypeCreateInfo may make it a timeline, with VK_KHR_timeline_semaphore.
+    var timeline: u32 = 0
+    var initial: u64 = 0
+    // An export of no external handle types (VK_KHR_external_semaphore) asks nothing.
+    var node = raw.cast_const<Void, vk.VkBaseInStructure>(input.pointee.pNext)
+    while node != nil {
+        if node.pointee.sType == vk.VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO {
+            let chained = raw.cast_const<vk.VkBaseInStructure, vk.VkSemaphoreTypeCreateInfo>(node)
+            if chained.pointee.semaphoreType > vk.VK_SEMAPHORE_TYPE_TIMELINE ||
+                (chained.pointee.semaphoreType == vk.VK_SEMAPHORE_TYPE_TIMELINE && !device.pointee.timelines_enabled) { return unsupported }
+            timeline = flag(chained.pointee.semaphoreType == vk.VK_SEMAPHORE_TYPE_TIMELINE)
+            initial = u64(chained.pointee.initialValue)
+        } else if external_structure(node) != 1 {
+            return unsupported
+        }
+        node = node.pointee.pNext
+    }
+    let semaphore = place(device, Semaphore(header: Header(kind: kind_semaphore, generation: 0), signaled: 0, timeline: timeline,
+        value: initial, pending_count: 0, pending: [TimelineSignal(serial: 0, value: 0); 12]))
+    if semaphore == nil { return out_of_host_memory }
+    output.pointee = raw.cast<Semaphore, vk.VkSemaphore_T>(semaphore)
+    return vk.VK_SUCCESS
+}
+
+unsafe func destroy_semaphore(_ handle: vk.VkDevice, _ value: vk.VkSemaphore, _ callbacks: *vk.VkAllocationCallbacks) {
+    let device = device_state(handle)
+    let semaphore = live<Semaphore, vk.VkSemaphore_T>(value, kind_semaphore)
+    if device != nil && semaphore != nil { remove(device, semaphore) }
+}

@@ -1,0 +1,213 @@
+import conversion.target
+import core
+import raw
+import sync
+import vk_icd as vk
+
+// Kind words. A dispatchable object keeps the loader's word first and its kind
+// second; every other object starts with a Header. Calls check the kind once, so a
+// handle of the wrong type, or one whose object was destroyed, is refused.
+let kind_free: u32 = 0
+let kind_instance: u32 = 0x6b760001
+let kind_physical: u32 = 0x6b760002
+let kind_device: u32 = 0x6b760003
+let kind_queue: u32 = 0x6b760004
+let kind_command_buffer: u32 = 0x6b760005
+let kind_memory: u32 = 0x6b760010
+let kind_buffer: u32 = 0x6b760011
+let kind_image: u32 = 0x6b760012
+let kind_view: u32 = 0x6b760013
+let kind_sampler: u32 = 0x6b760014
+let kind_set_layout: u32 = 0x6b760015
+let kind_pipeline_layout: u32 = 0x6b760016
+let kind_descriptor_pool: u32 = 0x6b760017
+let kind_descriptor_set: u32 = 0x6b760018
+let kind_shader: u32 = 0x6b760019
+let kind_render_pass: u32 = 0x6b76001a
+let kind_framebuffer: u32 = 0x6b76001b
+let kind_pipeline: u32 = 0x6b76001c
+let kind_command_pool: u32 = 0x6b76001d
+let kind_fence: u32 = 0x6b76001e
+let kind_semaphore: u32 = 0x6b76001f
+let kind_pipeline_cache: u32 = 0x6b760020
+
+// Results Tezhip reports. Unsupported use is FEATURE_NOT_PRESENT. Invalid use that
+// Tezhip refuses, such as submitting a command buffer that names a destroyed object,
+// is INITIALIZATION_FAILED, as the earlier Tezhip driver reported it.
+let refused: i32 = vk.VK_ERROR_INITIALIZATION_FAILED
+let unsupported: i32 = vk.VK_ERROR_FEATURE_NOT_PRESENT
+let out_of_host_memory: i32 = vk.VK_ERROR_OUT_OF_HOST_MEMORY
+
+// The first word of every non-dispatchable object. The generation changes each time
+// a cell is freed, so a command buffer that recorded (cell, generation) can tell at
+// submission whether the object it named still exists.
+@repr("C") struct Header {
+    var kind: u32
+    var generation: u32
+}
+
+unsafe func header<T>(_ object: *mut T) -> *mut Header { return raw.cast<T, Header>(object) }
+
+// Headers are read by submitting threads while other threads destroy objects.
+unsafe func load_kind(_ cell: *mut Header) -> u32 {
+    return raw.cast<u32, sync.Atomic<u32>>(&cell.pointee.kind).pointee.load(ordering: .relaxed)
+}
+unsafe func load_generation(_ cell: *mut Header) -> u32 {
+    return raw.cast<u32, sync.Atomic<u32>>(&cell.pointee.generation).pointee.load(ordering: .relaxed)
+}
+unsafe func store_header(_ cell: *mut Header, _ kind: u32, _ generation: u32) {
+    raw.cast<u32, sync.Atomic<u32>>(&cell.pointee.generation).pointee.store(generation, ordering: .relaxed)
+    raw.cast<u32, sync.Atomic<u32>>(&cell.pointee.kind).pointee.store(kind, ordering: .relaxed)
+}
+
+// The object a non-dispatchable handle names when it has kind `kind`, else nil.
+unsafe func live<T, H: ?Sized & Thin>(_ handle: *mut H, _ kind: u32) -> *mut T {
+    if handle == nil { return nil }
+    let object = raw.cast<H, T>(handle)
+    return if load_kind(header(object)) == kind { object } else { nil }
+}
+
+// Storage for non-dispatchable objects. Cells come from chunks that live as long as
+// the device, so reading a destroyed object's header never reads freed memory.
+// Different kinds reuse a cell; its generation keeps rising across them.
+let cell_bytes: Int = 320
+let chunk_cells: Int = 64
+
+struct Cells {
+    var chunks: core.Buffer<*mut u64>
+    // Capacity covers every carved cell, so freeing one never allocates.
+    var free: core.Buffer<*mut Header>
+    var carved: Int
+
+    deinit {
+        unsafe {
+            for chunk in self.chunks.span() {
+                raw.deallocate(chunk, count: chunk_cells * cell_bytes / 8, allocator: raw.system_allocator())
+            }
+        }
+    }
+
+    unsafe mutating func take() -> *mut Header {
+        let spare = self.free.count()
+        if spare != 0 {
+            let cell = self.free.span()[spare - 1]
+            self.free.truncate(count: spare - 1)
+            return cell
+        }
+        if self.chunks.count() == 0 || self.carved == chunk_cells {
+            let total = (self.chunks.count() + 1) * chunk_cells
+            if !self.free.try_reserve(capacity: total) || !self.chunks.try_reserve(capacity: self.chunks.count() + 1) { return nil }
+            guard let chunk = raw.allocate<u64>(count: chunk_cells * cell_bytes / 8, allocator: raw.system_allocator())
+                else { return nil }
+            self.chunks.append(chunk)
+            self.carved = 0
+        }
+        let chunk = self.chunks.span()[self.chunks.count() - 1]
+        let cell = raw.cast<u64, Header>(raw.offset(chunk, by: self.carved * cell_bytes / 8))
+        raw.initialize(cell, to: Header(kind: kind_free, generation: 0))
+        self.carved += 1
+        return cell
+    }
+
+    unsafe mutating func give(_ cell: *mut Header) { self.free.append(cell) }
+
+    // Cells ever carved, live or free, numbered from 0.
+    func total() -> Int {
+        let chunks = self.chunks.count()
+        return if chunks == 0 { 0 } else { (chunks - 1) * chunk_cells + self.carved }
+    }
+    unsafe func cell_or_nil(_ index: Int) -> *mut Header {
+        if index >= self.total() { return nil }
+        let chunk = self.chunks.span()[index / chunk_cells]
+        return raw.cast<u64, Header>(raw.offset(chunk, by: (index % chunk_cells) * cell_bytes / 8))
+    }
+}
+
+func empty_cells() -> Cells? {
+    let system = core.system_allocator()
+    guard let chunks = core.try_buffer<*mut u64>(capacity: 4, allocator: system),
+        let free = core.try_buffer<*mut Header>(capacity: chunk_cells, allocator: system) else { return .none }
+    return .some(Cells(chunks: consume chunks, free: consume free, carved: 0))
+}
+
+// Places `value`, whose header names its kind, in a new cell of the device.
+unsafe func place<T>(_ device: *mut DeviceState, _ value: T) -> *mut T {
+    if raw.size_of<T>() > cell_bytes || raw.alignment_of<T>() > 8 {
+        drop(value)
+        return nil
+    }
+    let cell = core.lock_mutex(device.pointee.cells).pointee.take()
+    if cell == nil {
+        drop(value)
+        return nil
+    }
+    let generation = cell.pointee.generation
+    let object = raw.cast<Header, T>(cell)
+    raw.initialize(object, to: consume value)
+    let kind = cell.pointee.kind
+    store_header(cell, kind, generation)
+    return object
+}
+
+// Destroys an object and frees its cell. Its generation moves on and the device's
+// destroy epoch advances before the caller retires any native object, so a submit
+// either sees the change or reserved its serial before the retirement was tagged.
+unsafe func remove<T>(_ device: *mut DeviceState, _ object: *mut T) {
+    let cell = header(object)
+    let generation = load_generation(cell)
+    raw.destroy(object)
+    store_header(cell, kind_free, u32(truncating: u64(generation) + 1))
+    let _ = device.pointee.destroy_epoch.fetch_add(1, ordering: .sequentially_consistent)
+    core.lock_mutex(device.pointee.cells).pointee.give(cell)
+}
+
+// A native object waiting for the submissions that may use it to finish.
+struct Retired {
+    let serial: u64
+    let native: *mut target.ResourceHandle
+}
+
+// Releases `native` once every submission reserved so far has completed. Work
+// reserved later cannot use it: its objects were destroyed first (see `remove`).
+unsafe func retire(_ device: *mut DeviceState, _ native: *mut target.ResourceHandle) {
+    if native == nil { return }
+    let pending = core.lock_mutex(device.pointee.retired)
+    let serial = device.pointee.reserved.load(ordering: .sequentially_consistent)
+    if serial <= device.pointee.completed.load(ordering: .acquiring) {
+        target.drop_box(native)
+        return
+    }
+    if case .err(_) = pending.pointee.try_push_back(Retired(serial: serial, native: native)) {
+        // Without room to defer it, wait for the work that may use it.
+        drop(pending)
+        let _ = device.pointee.wait_serial(serial, u64.max_value)
+        target.drop_box(native)
+    }
+}
+
+extension DeviceState {
+    // Releases retired natives whose submissions have all completed.
+    unsafe func release_retired() {
+        let completed = self.completed.load(ordering: .acquiring)
+        let pending = core.lock_mutex(self.retired)
+        while true {
+            guard let first = pending.pointee.front(), first.pointee.serial <= completed else { return }
+            guard let entry = pending.pointee.pop_front() else { return }
+            target.drop_box(entry.native)
+        }
+    }
+}
+
+// Host allocations for dispatchable objects and frontend-owned arrays. Tezhip does
+// not use the application's allocation callbacks.
+unsafe func boxed<T>(_ value: T) -> *mut T { return target.box(consume value) }
+
+unsafe func array<T>(_ count: Int) -> *mut T {
+    if count <= 0 { return nil }
+    return raw.allocate<T>(count: count, allocator: raw.system_allocator()) ?? nil
+}
+unsafe func free_array<T>(_ items: *mut T, _ count: Int) {
+    if items != nil { raw.deallocate(items, count: count, allocator: raw.system_allocator()) }
+}
+
+func flag(_ value: Bool) -> u32 { return if value { 1 } else { 0 } }

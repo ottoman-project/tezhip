@@ -1,0 +1,196 @@
+import core
+import raw
+import sync
+import vk
+
+const page_size: u32 = 128
+
+struct DescriptorPage {
+    let device: vk.VkDevice
+    let fns: *vk.TezhipHostDevice
+    let pool: vk.VkDescriptorPool
+    let live: Mutex<u32>
+
+    deinit {
+        unsafe { self.fns.pointee.vkDestroyDescriptorPool(self.device, self.pool, nil) }
+    }
+}
+
+struct DescriptorState {
+    let device: vk.VkDevice
+    let fns: *vk.TezhipHostDevice
+    // The stages its layouts name: the device's (Device.stages), as its pipelines' layouts do.
+    let stages: u32
+    var layouts: [vk.VkDescriptorSetLayout; register_sets]
+    var page: sync.Shared<DescriptorPage>? = .none
+
+    deinit {
+        unsafe {
+            self.page = .none
+            for layout in self.layouts {
+                if layout != nil { self.fns.pointee.vkDestroyDescriptorSetLayout(self.device, layout, nil) }
+            }
+        }
+    }
+}
+
+// A listed binding's element's image, and whether shaders write it (a storage image or
+// buffer).
+public struct ElementImage { var image: *mut Image; var writable: Bool }
+
+// Sets element `slot` (from 16) of `pool`'s `set`, counting the elements shaders write. Sets updated after binding take their
+// elements from any thread, and submissions read them meanwhile (Device.tables).
+unsafe func put_element(_ pool: *mut SetPool, _ set: *mut Set, _ slot: u32, _ value: ElementImage) {
+    if set.pointee.after_bind {
+        let held = core.lock_mutex(pool.pointee.owner.pointee.tables)
+        held.pointee += 1
+        store_element(set, slot, value)
+        if value.image != nil { value.image.pointee.tabled = true }
+        set.pointee.version += 1
+        return
+    }
+    store_element(set, slot, value)
+}
+
+unsafe func store_element(_ set: *mut Set, _ slot: u32, _ value: ElementImage) {
+    let at = Int(slot) - 16
+    while set.pointee.elements.count() <= at { set.pointee.elements.append(ElementImage(image: nil, writable: false)) }
+    let old = set.pointee.elements.span()[at]
+    if old.writable { set.pointee.writable_elements -= 1 }
+    if old.writable && old.image != nil { set.pointee.writable_images -= 1 }
+    if value.writable { set.pointee.writable_elements += 1 }
+    if value.writable && value.image != nil { set.pointee.writable_images += 1 }
+    set.pointee.elements.mutable_span()[at] = value
+}
+
+// A descriptor set. Direct3D's sets own a slot of a page and, for samplers, the
+// sampler. A frontend pool's sets belong to the pool (frontend.yugo).
+public struct Set {
+    var page: sync.Shared<DescriptorPage>?
+    var handle: vk.VkDescriptorSet
+    var sampler: vk.VkSampler
+    // The images the set samples, by binding, which replay moves to a shader-read
+    // layout before the pass; `images` has a bit per binding that holds one.
+    var images: [*mut Image; 16]
+    var image_mask: u32 = 0
+    // Bindings below 16 shaders may write: storage buffers, and storage images (in
+    // `image_mask` too), which stay in the general layout.
+    var writable_mask: u32 = 0
+    // Elements in `elements` shaders may write (put_element).
+    var writable_elements: u32 = 0
+    // Those of them that are images.
+    var writable_images: u32 = 0
+    // Whether it is updated after binding and partially bound (neutral.SetLayoutDesc.update_after_bind), so elements may name images
+    // no shader uses, attachments of the pass among them; how often its elements were written; and what a submission had moved
+    // and written when it last found every element in its layout, for draws' stages and for compute's (Encoder.move_elements).
+    var after_bind: Bool = false
+    var version: u32 = 0
+    var settled: [u64; 2] = [0; 2]
+    var settled_version: [u32; 2] = [0; 2]
+    // For a dynamic uniform set, the largest dynamic offset that keeps its range
+    // inside the buffer. Other sets take offset 0.
+    var limit: u64 = 0
+    // Dynamic offsets the set takes when bound: 1 for Direct3D's uniform sets, else one per
+    // dynamic buffer of its layout, whose bindings `dynamic_bindings` lists in binding order,
+    // each with the largest offset that keeps its range inside its buffer (`limits`, by place;
+    // offsets are 32-bit, so no limit exceeds u32's largest).
+    var dynamic: u32 = 0
+    var dynamic_bindings: [u8; 12] = [0; 12]
+    var limits: [u32; 12] = [0; 12]
+    // A pool set's layout key (neutral.SetLayoutDesc.key); its layout's counts are its pool's
+    // (SetPool.shapes), so Direct3D's many sets carry none.
+    var key: u64 = 0
+    // The images of a pool set's listed bindings (listed: arrays, and single bindings from 16),
+    // by slot from 16 (neutral.SetLayoutDesc.slot), which replay moves to their layouts as it
+    // does `images`; nil where none is written. Buffers' entries say only whether shaders write
+    // them.
+    var elements: core.Buffer<ElementImage>
+    // The host's own descriptor heap it stands for, where it has no handle (heap_memory.yugo).
+    var heap: HeapRange = HeapRange()
+    // A failed R64ui alias must prevent submission until that descriptor is replaced.
+    let failed_aliases: sync.Atomic<u32>
+
+    deinit {
+        unsafe {
+            guard case .some(let page) = inout self.page else { return }
+            let handle = self.handle
+            let lock = core.lock_mutex(page.pointee.pointee.live)
+            _ = page.pointee.pointee.fns.pointee.vkFreeDescriptorSets(page.pointee.pointee.device, page.pointee.pointee.pool, 1, &handle)
+            lock.pointee -= 1
+            if self.sampler != nil { page.pointee.pointee.fns.pointee.vkDestroySampler(page.pointee.pointee.device, self.sampler, nil) }
+        }
+    }
+}
+
+unsafe func create_page(_ device: vk.VkDevice, _ fns: *vk.TezhipHostDevice) -> sync.Shared<DescriptorPage>? {
+    let sizes = [
+        vk.VkDescriptorPoolSize(type_c: descriptor_types[0], descriptorCount: page_size),
+        vk.VkDescriptorPoolSize(type_c: descriptor_types[1], descriptorCount: page_size),
+        vk.VkDescriptorPoolSize(type_c: descriptor_types[2], descriptorCount: page_size)
+    ]
+    let info = vk.VkDescriptorPoolCreateInfo(sType: vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        pNext: nil, flags: vk.VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, maxSets: page_size,
+        poolSizeCount: u32(register_sets), pPoolSizes: &sizes[0])
+    let allocator = core.system_allocator()
+    guard case .ok(let live) = core.try_mutex<u32>(0, allocator: allocator) else { return .none }
+    var pool: vk.VkDescriptorPool = nil
+    if fns.pointee.vkCreateDescriptorPool(device, &info, nil, &pool) != vk.VK_SUCCESS { return .none }
+    switch sync.try_shared(DescriptorPage(device: device, fns: fns, pool: pool, live: consume live), allocator: allocator) {
+        case .ok(let page): return .some(page)
+        case .err(_): return .none
+    }
+}
+
+unsafe func allocate_set(_ state: inout DescriptorState, _ slot: Int) -> Set? {
+    if state.layouts[slot] == nil {
+        let binding = vk.VkDescriptorSetLayoutBinding(binding: 0, descriptorType: descriptor_types[slot],
+            descriptorCount: 1, stageFlags: state.stages, pImmutableSamplers: nil)
+        let info = vk.VkDescriptorSetLayoutCreateInfo(sType: vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            pNext: nil, flags: 0, bindingCount: 1, pBindings: &binding)
+        if state.fns.pointee.vkCreateDescriptorSetLayout(state.device, &info, nil, &state.layouts[slot]) != vk.VK_SUCCESS { return .none }
+    }
+    let layout = state.layouts[slot]
+    for _ in 0..<2 {
+        if case .none = state.page { state.page = create_page(state.device, state.fns) }
+        guard let page = state.page else { return .none }
+        let info = vk.VkDescriptorSetAllocateInfo(sType: vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            pNext: nil, descriptorPool: page.pointee.pool, descriptorSetCount: 1, pSetLayouts: &layout)
+        var handle: vk.VkDescriptorSet = nil
+        let lock = core.lock_mutex(page.pointee.live)
+        let status = if lock.pointee < page_size { state.fns.pointee.vkAllocateDescriptorSets(state.device, &info, &handle) }
+            else { vk.VK_ERROR_OUT_OF_POOL_MEMORY }
+        if status == vk.VK_SUCCESS {
+            lock.pointee += 1
+            return .some(Set(page: .some(page), handle: handle, sampler: nil, images: [nil; 16],
+                elements: core.buffer<ElementImage>(capacity: 0), failed_aliases: sync.atomic(u32(0))))
+        }
+        if status != vk.VK_ERROR_OUT_OF_POOL_MEMORY && status != vk.VK_ERROR_FRAGMENTED_POOL { return .none }
+        state.page = .none
+    }
+    return .none
+}
+
+unsafe func update_descriptor(_ fns: *vk.TezhipHostDevice, _ device: vk.VkDevice, _ handle: vk.VkDescriptorSet, _ kind: u32,
+    _ buffer: *vk.VkDescriptorBufferInfo, _ image: *vk.VkDescriptorImageInfo) {
+    var write = zero<vk.VkWriteDescriptorSet>()
+    write.sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+    write.dstSet = handle
+    write.descriptorCount = 1
+    write.descriptorType = kind
+    write.pImageInfo = image
+    write.pBufferInfo = buffer
+    fns.pointee.vkUpdateDescriptorSets(device, 1, raw.as_const(&write), 0, nil)
+}
+
+// Uniform sets are dynamic, so one set can follow its range through the buffer.
+public unsafe func uniform(_ target: *mut Device, _ buffer: *Buffer, _ offset: u64, _ count: u32) -> *mut Set {
+    let size = buffer.pointee.size
+    if offset > size || u64(count) > size - offset { return nil }
+    guard case .some(let descriptors) = inout target.pointee.descriptors,
+          var set = allocate_set(&descriptors.pointee, 0) else { return nil }
+    set.limit = size - offset - u64(count)
+    set.dynamic = 1
+    let info = vk.VkDescriptorBufferInfo(buffer: buffer.pointee.handle, offset: UInt(offset), range: UInt(count))
+    update_descriptor(raw.as_const(&target.pointee.fns), target.pointee.handle, set.handle, descriptor_types[0], &info, nil)
+    return host_object(consume set)
+}

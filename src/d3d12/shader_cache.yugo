@@ -1,0 +1,203 @@
+import core
+import d3d12_api as dx
+import raw
+import sync
+
+// Shader cache sessions: ID3D12Device9::CreateShaderCacheSession's caches of
+// an application's own keys and values, kept in memory.
+// - Sessions of one identifier share its cache while any of them is open (the device's `caches`
+//   hold weak references); its description is the first session's. Another version of an open
+//   identifier is DXGI_ERROR_ALREADY_EXISTS. The last session's release frees the cache.
+// - A cache holds at most MaximumInMemoryCacheEntries entries and MaximumInMemoryCacheSizeBytes
+//   bytes of keys and values. A store past either evicts the oldest entries first, as Windows
+//   does (finding an entry does not keep it, vkd3d's test shows). A key and value larger than the
+//   whole cache is refused with DXGI_ERROR_CACHE_FULL.
+// - Disk caches are kept in memory too: Tezhip writes no files, so they last as memory caches do.
+
+let dxgi_error_already_exists: i32 = -2005270474     // 0x887a0036
+let dxgi_error_cache_full: i32 = -2005270476         // 0x887a0034
+
+// A description's defaults and limits, as Direct3D gives them.
+let cache_entries_default: u32 = 128
+let cache_bytes_default: u32 = 1048576
+let cache_file_default: u32 = 134217728
+let cache_file_limit: u32 = 1073741824
+// D3D12_SHADER_CACHE_MODE (MEMORY 0, DISK 1), and D3D12_SHADER_CACHE_FLAGS (DRIVER_VERSIONED 1,
+// USE_WORKING_DIR 2).
+let cache_mode_last: u32 = 1
+let cache_flags_known: u32 = 3
+
+// An entry: its key's hash, and its key's bytes then its value's.
+struct CacheEntry {
+    let hash: u64
+    let key_size: Int
+    let payload: core.Buffer<u8>
+}
+
+struct ShaderCache {
+    // The description its first session gave, defaults filled in.
+    let desc: dx.D3D12_SHADER_CACHE_SESSION_DESC
+    // Oldest first, and their keys' and values' bytes.
+    var entries: core.Deque<CacheEntry>
+    var bytes: u64
+
+    // The entry of `key`, or -1.
+    unsafe func find(_ hash: u64, _ key: *u8, _ size: Int) -> Int {
+        for at in 0..<self.entries.count() {
+            let entry = self.entries.at(at)
+            if entry.pointee.hash != hash || entry.pointee.key_size != size { continue }
+            let payload = entry.pointee.payload.span()
+            var same = true
+            for k in 0..<size { if payload[k] != raw.offset_const(key, by: k).pointee { same = false; break } }
+            if same { return at }
+        }
+        return -1
+    }
+}
+
+typealias SharedCache = sync.Shared<Mutex<ShaderCache>>
+
+// A device's open cache of an identifier.
+struct OpenCache {
+    let identifier: dx.GUID
+    let cache: sync.Weak<Mutex<ShaderCache>>
+}
+
+// FNV-1a over a key's bytes.
+unsafe func cache_hash(_ key: *u8, _ size: Int) -> u64 {
+    var hash: u64 = 0xcbf2_9ce4_8422_2325
+    for k in 0..<size { hash = (hash ^ u64(raw.offset_const(key, by: k).pointee)) &* 0x0000_0100_0000_01b3 }
+    return hash
+}
+
+public struct PublishedSession {
+    let cache: SharedCache
+}
+
+typealias SessionObject = ChildObject<dx.ID3D12ShaderCacheSession, PublishedSession>
+
+unsafe func session_query(_ interface: *mut dx.ID3D12ShaderCacheSession, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return child_query<dx.ID3D12ShaderCacheSession, PublishedSession>(interface, id, output, dx.IID_ID3D12ShaderCacheSession,
+        dx.IID_ID3D12DeviceChild)
+}
+
+unsafe func session_cache(_ interface: *mut dx.ID3D12ShaderCacheSession) -> *SharedCache {
+    return &raw.cast<dx.ID3D12ShaderCacheSession, SessionObject>(interface).pointee.data.cache
+}
+
+// FindValue: the value of `key`, copied when `value` has room; its size in `value_size` (left as
+// it was when there is no such entry).
+unsafe func session_find(_ interface: *mut dx.ID3D12ShaderCacheSession, _ key: *Void, _ key_size: u32, _ value: *mut Void,
+    _ value_size: *mut u32) -> i32 {
+    if value_size == nil || key == nil || key_size == 0 { return dx.E_INVALIDARG }
+    let bytes = raw.cast_const<Void, u8>(key)
+    let size = Int(key_size)
+    let hash = cache_hash(bytes, size)
+    let held = core.lock_mutex(session_cache(interface).pointee.pointee)
+    let at = held.pointee.find(hash, bytes, size)
+    if at < 0 { return dx.DXGI_ERROR_NOT_FOUND }
+    let entry = held.pointee.entries.at(at)
+    let stored = entry.pointee.payload.count() - size
+    let room = value_size.pointee
+    value_size.pointee = u32(stored)
+    if value == nil { return 0 }
+    if Int(room) < stored { return dx.DXGI_ERROR_MORE_DATA }
+    let payload = entry.pointee.payload.span()
+    let out = raw.cast<Void, u8>(value)
+    for k in 0..<stored { raw.offset(out, by: k).pointee = payload[size + k] }
+    return 0
+}
+
+// StoreValue: a new entry (an existing key's is kept, DXGI_ERROR_ALREADY_EXISTS), the oldest
+// evicted to make room.
+unsafe func session_store(_ interface: *mut dx.ID3D12ShaderCacheSession, _ key: *Void, _ key_size: u32, _ value: *Void,
+    _ value_size: u32) -> i32 {
+    if key == nil || key_size == 0 || value == nil || value_size == 0 { return dx.E_INVALIDARG }
+    let bytes = raw.cast_const<Void, u8>(key)
+    let size = Int(key_size)
+    let hash = cache_hash(bytes, size)
+    let total = u64(key_size) + u64(value_size)
+    let held = core.lock_mutex(session_cache(interface).pointee.pointee)
+    if held.pointee.find(hash, bytes, size) >= 0 { return dxgi_error_already_exists }
+    let limit = u64(held.pointee.desc.MaximumInMemoryCacheSizeBytes)
+    let most = Int(held.pointee.desc.MaximumInMemoryCacheEntries)
+    if total > limit { return dxgi_error_cache_full }
+    guard var payload = core.try_buffer<u8>(capacity: Int(total), allocator: core.system_allocator()),
+        core.try_append_bytes(&payload, raw.anchored_read_span(bytes, anchor: bytes, count: size)),
+        core.try_append_bytes(&payload, raw.anchored_read_span(raw.cast_const<Void, u8>(value), anchor: bytes, count: Int(value_size)))
+        else { return dx.E_OUTOFMEMORY }
+    while held.pointee.entries.count() > 0 && (held.pointee.bytes + total > limit || held.pointee.entries.count() >= most) {
+        guard let oldest = held.pointee.entries.pop_front() else { break }
+        held.pointee.bytes -= u64(oldest.payload.count())
+    }
+    if case .err(_) = held.pointee.entries.try_push_back(CacheEntry(hash: hash, key_size: size, payload: consume payload)) {
+        return dx.E_OUTOFMEMORY
+    }
+    held.pointee.bytes += total
+    return 0
+}
+
+// SetDeleteOnDestroy: a cache in memory goes with its last session already.
+unsafe func session_delete_on_destroy(_ interface: *mut dx.ID3D12ShaderCacheSession) {}
+
+unsafe func session_desc(_ interface: *mut dx.ID3D12ShaderCacheSession) -> dx.D3D12_SHADER_CACHE_SESSION_DESC {
+    let held = core.lock_mutex(session_cache(interface).pointee.pointee)
+    return held.pointee.desc
+}
+
+static var session_methods: dx.ID3D12ShaderCacheSessionVtbl = dx.ID3D12ShaderCacheSessionVtbl(QueryInterface: session_query,
+    AddRef: child_add_ref<dx.ID3D12ShaderCacheSession, PublishedSession>,
+    Release: child_release<dx.ID3D12ShaderCacheSession, PublishedSession>,
+    GetPrivateData: get_private<dx.ID3D12ShaderCacheSession>, SetPrivateData: set_private<dx.ID3D12ShaderCacheSession>,
+    SetPrivateDataInterface: set_private_interface<dx.ID3D12ShaderCacheSession>, SetName: set_name<dx.ID3D12ShaderCacheSession>,
+    GetDevice: child_device<dx.ID3D12ShaderCacheSession, PublishedSession>, FindValue: session_find, StoreValue: session_store,
+    SetDeleteOnDestroy: session_delete_on_destroy, GetDesc: session_desc_method)
+
+// CreateShaderCacheSession: a description with an identifier, a known mode and flags, and value
+// files of 1 GiB at most (E_INVALIDARG otherwise, the output untouched); S_FALSE for a valid
+// description without an output; then a session of the identifier's open cache or a new one.
+unsafe func create_cache_session(_ owner: *mut dx.ID3D12Device, _ desc: *dx.D3D12_SHADER_CACHE_SESSION_DESC, _ id: *dx.GUID,
+    _ output: *mut *mut Void) -> i32 {
+    if desc == nil { return dx.E_INVALIDARG }
+    var d = desc.pointee
+    let none = dx.GUID(Data1: 0, Data2: 0, Data3: 0, Data4: [0; 8])
+    if equal_guid(d.Identifier, none) || d.Mode > cache_mode_last || d.Flags & ~cache_flags_known != 0 ||
+        d.MaximumValueFileSizeBytes > cache_file_limit {
+        return dx.E_INVALIDARG
+    }
+    if output == nil { return 1 }   // S_FALSE
+    if id == nil { return dx.E_INVALIDARG }
+    output.pointee = nil
+    if !create_iid(id, dx.IID_ID3D12ShaderCacheSession) { return dx.E_NOINTERFACE }
+    if d.MaximumInMemoryCacheEntries == 0 { d.MaximumInMemoryCacheEntries = cache_entries_default }
+    if d.MaximumInMemoryCacheSizeBytes == 0 { d.MaximumInMemoryCacheSizeBytes = cache_bytes_default }
+    if d.MaximumValueFileSizeBytes == 0 { d.MaximumValueFileSizeBytes = cache_file_default }
+    let object = device_object(owner)
+    let held = core.lock_mutex(object.pointee.state)
+    var found: SharedCache? = .none
+    // An entry of the identifier whose last session has gone, which the new cache takes.
+    var stale = -1
+    for at in 0..<held.pointee.caches.count() {
+        if !equal_guid(held.pointee.caches.span()[at].identifier, d.Identifier) { continue }
+        guard let open = sync.upgrade(held.pointee.caches.span()[at].cache) else { stale = at; continue }
+        if core.lock_mutex(open.pointee).pointee.desc.Version != d.Version { return dxgi_error_already_exists }
+        found = .some(consume open)
+        break
+    }
+    if case .none = found {
+        guard let entries = core.try_deque<CacheEntry>(capacity: 0, allocator: core.system_allocator()),
+            case .ok(let locked) = core.try_mutex(ShaderCache(desc: d, entries: consume entries, bytes: 0), allocator: core.system_allocator()),
+            case .ok(let made) = sync.try_shared(consume locked, allocator: core.system_allocator()) else { return dx.E_OUTOFMEMORY }
+        let entry = OpenCache(identifier: d.Identifier, cache: sync.downgrade(made))
+        if stale >= 0 {
+            held.pointee.caches.mutable_span()[stale] = consume entry
+        } else if case .err(_) = held.pointee.caches.try_append(consume entry) {
+            return dx.E_OUTOFMEMORY
+        }
+        found = .some(consume made)
+    }
+    guard let cache = consume found else { return dx.E_OUTOFMEMORY }
+    drop(held)
+    return publish_child(new_child(dx.ID3D12ShaderCacheSession(lpVtbl: &session_methods), owner, PublishedSession(cache: consume cache)),
+        output)
+}

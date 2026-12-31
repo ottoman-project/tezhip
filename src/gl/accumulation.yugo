@@ -1,0 +1,197 @@
+import conversion.target
+import core
+import raw
+
+// The accumulation buffer (GL 4.6's compatibility profile, 17.4.5): the default framebuffer's, an image of half floats
+// made when it is first used. Each operation is a quadrilateral over the scissor's rectangle with a program of its own, blending where
+// what is there counts, so nothing is read back.
+//
+// The image is the context's, for the surface it draws to: another surface, or another size, starts one of zeros.
+
+let accum_bits: i32 = 16                      // GL_ACCUM_*_BITS
+let accum_vertex: StaticString = "#version 330 core\nin vec2 p;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); }\n"
+// t's texel where the fragment is, less `o`, by a scale; and values added.
+let accum_fragment: StaticString = "#version 330 core\nuniform sampler2D t;\nuniform vec4 o;\nuniform vec4 a;\nout vec4 c;\nvoid main() { c = a; if (o.z != 0.0) c += texelFetch(t, ivec2(gl_FragCoord.xy - o.xy), 0) * o.z; }\n"
+
+public struct AccumState {
+    var clear: [f32; 4]                       // glClearAccum's
+    var program: *mut GlCode
+    var target_: *mut GlFramebuffer           // whose color attachment is the image
+    var image: *mut GlTexture
+    var surface: *mut Surface                 // compared, never followed
+    var width: u32
+    var height: u32
+}
+
+func no_accumulation() -> AccumState { return AccumState(clear: [0; 4], program: nil, target_: nil, image: nil, surface: nil, width: 0, height: 0) }
+
+// Share lock held.
+unsafe func free_accumulation(_ m: *mut CompatState) {
+    let a = &m.pointee.accumulation
+    if a.pointee.program != nil { drop_stages(a.pointee.program); target.drop_box(a.pointee.program) }
+    if a.pointee.target_ != nil { free_framebuffer(a.pointee.target_) }
+    if a.pointee.image != nil { release_texture(a.pointee.image) }
+}
+
+// Whether the framebuffer has the buffer: the default one alone.
+unsafe func accumulates(_ c: *mut Context) -> Bool { return c.pointee.framebuffer == nil && c.pointee.read_framebuffer == nil && c.pointee.draw != nil }
+
+public unsafe func clear_accum(_ c: *mut Context, _ r: GLfloat, _ g: GLfloat, _ b: GLfloat, _ a: GLfloat) {
+    let m = old_state(c)
+    if m == nil { return }
+    let v: [f32; 4] = [r, g, b, a]
+    for k in 0..<4 { m.pointee.accumulation.clear[k] = core.min(core.max(v[k], -1), 1) }
+}
+
+public unsafe func accum(_ c: *mut Context, _ op: GLenum, _ value: GLfloat) {
+    let m = old_state(c)
+    if m == nil { return }
+    if op != GL_ACCUM && op != GL_LOAD && op != GL_RETURN && op != GL_MULT && op != GL_ADD { record_error(c, GL_INVALID_ENUM); return }
+    if !accumulates(c) { record_error(c, GL_INVALID_OPERATION); return }
+    if c.pointee.draw_checks & (draw_check_skip | draw_check_select) != 0 { return }
+    let error = accumulate(c, m, op, [value; 4])
+    if error != 0 { record_error(c, error) }
+}
+
+// glClear's GL_ACCUM_BUFFER_BIT.
+unsafe func clear_accumulation(_ c: *mut Context, _ m: *mut CompatState) {
+    if !accumulates(c) || c.pointee.draw_checks & (draw_check_skip | draw_check_select) != 0 { return }
+    let error = accumulate(c, m, GL_ACCUM_BUFFER_BIT, m.pointee.accumulation.clear)
+    if error != 0 { record_error(c, error) }
+}
+
+// The image for the surface drawn to, its program and its framebuffer. 0, or the GL error. Share lock held.
+unsafe func accum_ready(_ c: *mut Context, _ m: *mut CompatState, _ width: u32, _ height: u32) -> GLenum {
+    let a = &m.pointee.accumulation
+    if !clear_tools(c) { return GL_OUT_OF_MEMORY }
+    if a.pointee.program == nil {
+        a.pointee.program = make_clear_program(c, core.string_bytes(accum_vertex), core.string_bytes(accum_fragment), language_of(api_core), core.string_bytes(""))
+        if a.pointee.program == nil { return GL_OUT_OF_MEMORY }
+    }
+    if a.pointee.image == nil {
+        let t = target.box(blank_texture(0, false))
+        if t == nil { return GL_OUT_OF_MEMORY }
+        t.pointee.kind = texture_kind_2d
+        t.pointee.params.min_filter = GL_NEAREST
+        t.pointee.params.mag_filter = GL_NEAREST
+        a.pointee.image = t
+    }
+    if a.pointee.target_ == nil {
+        let f = target.box(blank_framebuffer(0))
+        if f == nil { return GL_OUT_OF_MEMORY }
+        a.pointee.image.pointee.refs += 1
+        f.pointee.points[0].texture = a.pointee.image
+        a.pointee.target_ = f
+    }
+    if a.pointee.surface == c.pointee.draw && a.pointee.width == width && a.pointee.height == height { return 0 }
+    let error = define_level(c, a.pointee.image, 0, 0, width, height, 1, GL_RGBA16F, nil)
+    if error != 0 { return error }
+    a.pointee.target_.pointee.dirty = true
+    images_changed()
+    a.pointee.surface = c.pointee.draw
+    a.pointee.width = width
+    a.pointee.height = height
+    return accum_draw(c, m, GL_ACCUM_BUFFER_BIT, [0; 4], [0, 0, i32(width), i32(height)], nil)
+}
+
+// `op` (GL_ACCUM_BUFFER_BIT: the buffer made `values`) over the scissor's rectangle. 0, or the GL error.
+unsafe func accumulate(_ c: *mut Context, _ m: *mut CompatState, _ op: GLenum, _ values: [f32; 4]) -> GLenum {
+    let g = c.pointee.share
+    let copies = op == GL_ACCUM || op == GL_LOAD
+    var t = no_destination()
+    var from = no_destination()
+    lock_share(g)
+    var error = destination(c, false, &t)
+    if error == 0 { error = accum_ready(c, m, t.width, t.height) }
+    if error == 0 && copies { error = destination(c, true, &from) }
+    unlock_share(g)
+    if error != 0 { return error }
+    let full: [i32; 4] = [0, 0, i32(t.width), i32(t.height)]
+    var rect = if c.pointee.state.caps & cap_scissor_test != 0 { clip_to(c.pointee.state.scissor, t.width, t.height) } else { full }
+    if copies {
+        if c.pointee.default_read_buffer == GL_NONE { return GL_INVALID_OPERATION }
+        rect = clip_to(rect, from.width, from.height)
+    }
+    if rect[2] <= 0 || rect[3] <= 0 { return 0 }
+    // The colors read, copied to the image glCopyPixels has.
+    if copies { error = pixel_image(c, m, from, rect) }
+    if error != 0 { return error }
+    lock_share(g)
+    error = accum_draw(c, m, op, values, rect, if copies { m.pointee.pixel_texture } else if op == GL_RETURN { m.pointee.accumulation.image } else { nil })
+    unlock_share(g)
+    return error
+}
+
+// Share lock held.
+unsafe func accum_draw(_ c: *mut Context, _ m: *mut CompatState, _ op: GLenum, _ values: [f32; 4], _ rect: [i32; 4], _ source: *mut GlTexture) -> GLenum {
+    if c.pointee.counting_open != 0 { count_close(c) }
+    let a = &m.pointee.accumulation
+    let p = a.pointee.program
+    let returns = op == GL_RETURN
+    let copied = op == GL_ACCUM || op == GL_LOAD
+    let saved = c.pointee.state
+    let saved_core = c.pointee.core_state
+    let saved_extras = c.pointee.stage_extras
+    let saved_old = c.pointee.old_stage
+    let saved_program = c.pointee.program
+    let saved_mask = c.pointee.client_mask
+    let arrays = &c.pointee.vertex_array.pointee.attribs
+    let saved_array = arrays.pointee[0]
+    let slot = Int(texture_kind_2d) - 1
+    let saved_texture = c.pointee.units[slot][0]
+    let saved_sampler = c.pointee.sampler_units[0]
+    let none = core.bit_pattern32(f32(0))
+    var o: [u32; 4] = [none; 4]
+    var added: [u32; 4] = [none; 4]
+    if copied { o[0] = core.bit_pattern32(f32(rect[0])); o[1] = core.bit_pattern32(f32(rect[1])) }
+    if copied || returns { o[2] = core.bit_pattern32(values[0]) } else { for k in 0..<4 { added[k] = core.bit_pattern32(values[k]) } }
+    set_clear_uniform(p, "o", o, 4)
+    set_clear_uniform(p, "a", added, 4)
+    var s = saved
+    s.viewport = [0, 0, f64(a.pointee.width), f64(a.pointee.height)]
+    s.depth_range = [0, 1]
+    s.scissor = rect
+    s.caps = cap_scissor_test | (saved.caps & (cap_dither | cap_framebuffer_srgb))
+    s.depth_mask = false
+    let r = &c.pointee.core_state
+    r.pointee.blend_enables = 0
+    r.pointee.polygon_mode = GL_FILL
+    r.pointee.clip_upper = false
+    r.pointee.clip_zero_one = false
+    if !returns {
+        s.color_mask = [true; 4]
+        r.pointee.color_masks = [15; 8]
+        r.pointee.masks_split = false
+        if op == GL_ACCUM || op == GL_ADD || op == GL_MULT {
+            s.caps |= cap_blend
+            r.pointee.blend_enables = 1
+            s.blend_equations = [GL_FUNC_ADD, GL_FUNC_ADD]
+            s.blend_factors = if op == GL_MULT { [GL_DST_COLOR, GL_ZERO, GL_DST_ALPHA, GL_ZERO] } else { [GL_ONE, GL_ONE, GL_ONE, GL_ONE] }
+        }
+        c.pointee.framebuffer = a.pointee.target_
+    }
+    c.pointee.stage_extras &= ~(stage_extra_depth | stage_extra_old | stage_extra_unclamped | stage_extra_blend | stage_extra_logic | stage_extra_samples)
+    c.pointee.old_stage = 0
+    c.pointee.state = s
+    c.pointee.program = p
+    arrays.pointee[0] = AttribArray(enabled: true, size: 2, type_: GL_FLOAT, normalized: false, integer: false, bgra: false, stride: 0, pointer: 0,
+        buffer: c.pointee.clear_quad, divisor: 0)
+    c.pointee.client_mask &= ~u32(1)
+    // (Where no texel is read any texture will do, but the image drawn to.)
+    c.pointee.units[slot][0] = if source != nil { source } else { c.pointee.default_textures[slot] }
+    c.pointee.sampler_units[0] = nil
+    mark_draw(c, dirty_all)
+    let error = record_draw(c, GL_TRIANGLE_STRIP, 0, 4, nil, 0, false, 0, 3)
+    c.pointee.framebuffer = nil
+    c.pointee.state = saved
+    c.pointee.core_state = saved_core
+    c.pointee.stage_extras = saved_extras
+    c.pointee.old_stage = saved_old
+    c.pointee.program = saved_program
+    c.pointee.client_mask = saved_mask
+    arrays.pointee[0] = saved_array
+    c.pointee.units[slot][0] = saved_texture
+    c.pointee.sampler_units[0] = saved_sampler
+    mark_draw(c, dirty_all)
+    return error
+}

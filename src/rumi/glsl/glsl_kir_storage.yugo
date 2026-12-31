@@ -1,0 +1,473 @@
+import core
+import rumi.kir
+
+// GLSL ES 3.10's storage as KIR: blocks as buffers, images, atomic counters and their builtin functions.
+//
+// Everything written is in descriptor set glsl_storage_set at the bindings GlslInterface gives: storage blocks first, then
+// a buffer of words for each atomic counter binding, then images. A storage block is a BufferBlock struct in Uniform
+// storage, as SPIR-V 1.0 has it. A counter is a word of its binding's buffer, reached by its index: counters are passed to
+// functions as that index, the function lowered for the buffer, and images by lowering the function for the image, whose
+// variable's type has its format.
+
+public let glsl_storage_set: Int = 3
+
+// SPIR-V's memory scope Device, and a barrier's semantics: AcquireRelease with the memory it orders.
+let glsl_scope_device: u32 = 1
+let glsl_scope_workgroup: u32 = 2
+let glsl_order: u32 = 0x8
+let glsl_memory_uniform: u32 = 0x40
+let glsl_memory_workgroup: u32 = 0x100
+let glsl_memory_counter: u32 = 0x400
+let glsl_memory_image: u32 = 0x800
+
+func glsl_io_qualifier(_ q: u8) -> Bool { return q == glsl_q_shader_in || q == glsl_q_shader_out }
+
+// Whether a block's struct is laid out as std430.
+func glsl_is_std430(_ g: borrowing GlslTree, _ record: i32) -> Bool { return g.types.records.span()[Int(record)].packing == glsl_packing_std430 }
+
+// The elements of an array (of arrays), 1 for another type.
+func glsl_elements(_ g: borrowing GlslTree, _ t: i32) -> Int {
+    var count = 1
+    var at = t
+    while g.types.is_array(at) { count *= Int(g.types.get(at).array); at = g.types.element_of(at) }
+    return count
+}
+
+// Once per declaration that needs it: SPIR-V capability `c`.
+func glsl_need(_ k: inout GlslLower, _ c: u32) {
+    for have in k.s.capabilities.span() { if have == c { return } }
+    k.s.capabilities.append(c)
+}
+
+func glsl_decorate(_ k: inout GlslLower, _ target: kir.KirTarget, _ index: Int, _ member: Int, _ memory: u8) {
+    // Coherent 23, Volatile 21, NonWritable 24, NonReadable 25.
+    let bits: [u8; 4] = [glsl_m_coherent, glsl_m_volatile, glsl_m_readonly, glsl_m_writeonly]
+    let decorations: [u32; 4] = [23, 21, 24, 25]
+    for b in 0..<4 {
+        if memory & bits[b] != 0 { k.s.decorations.append(kir.KirDecoration(target: target, index: index, member: member, decoration: decorations[b], value: 0)) }
+    }
+}
+
+// A uniform or storage block's instance: a buffer at the binding the link gave its block (in set glsl_block_set or
+// glsl_storage_set), an array's elements at the bindings after it.
+func glsl_declare_block(_ k: inout GlslLower, _ shader: borrowing GlslShader, _ symbol: i32, _ s: GlslSymbol, _ interface: borrowing GlslInterface)
+    -> Result<(), kir.ShaderError> {
+    let storage = s.qualifier == glsl_q_buffer
+    let block_type = shader.tree.types.innermost(s.type_)
+    let index = shader.tree.types.get(block_type).record
+    let record = shader.tree.types.records.span()[Int(index)]
+    let first = glsl_slot(interface.names.span(), if storage { interface.storage.span() } else { interface.blocks.span() },
+        shader.unit.names.text(Int(record.name)))
+    if first < 0 { return .err(glsl_fail(&k, "a block the link did not place")) }
+    let kt = glsl_kir_type(&k, shader.tree, block_type, true, std430: glsl_is_std430(shader.tree, index))?
+    if storage {
+        k.s.types.mutable_span()[kt].block = false
+        k.s.types.mutable_span()[kt].buffer_block = true
+        for m in 0..<Int(record.count) { glsl_decorate(&k, .member, kt, m, s.memory | shader.tree.types.member(index, m).memory) }
+    }
+    let pointer = glsl_pointer(&k, 2, kt)?
+    k.block_first.mutable_span()[Int(symbol)] = i32(k.block_vars.count())
+    for e in 0..<glsl_elements(shader.tree, s.type_) {
+        let v = kir.kir_make_variable(&k.s, pointer, set: if storage { glsl_storage_set } else { glsl_block_set }, binding: Int(first) + e)?
+        k.block_vars.append(v)
+        if !shader.tree.types.is_array(s.type_) { k.pointers.mutable_span()[Int(symbol)] = v }
+    }
+    return .ok(())
+}
+
+// The block instance an index path from its array names an element of, -1 for another expression.
+func glsl_block_of(_ g: borrowing GlslTree, _ e: i32) -> i32 {
+    if g.types.is_array(g.expr(e).type_) || !g.types.is_struct(g.expr(e).type_) { return -1 }
+    var at = e
+    while g.expr(at).kind == glsl_e_index { at = g.expr(at).a }
+    let x = g.expr(at)
+    return if x.kind == glsl_e_symbol && g.symbol(x.a).block { x.a } else { -1 }
+}
+
+// The element, counted through every dimension, an index path names, -1 when an index is neither constant nor picked.
+func glsl_block_element(_ k: borrowing GlslLower, _ g: borrowing GlslTree, _ e: i32) -> Int {
+    let x = g.expr(e)
+    if x.kind != glsl_e_index { return 0 }
+    let number = glsl_index_number(k, g, x.b)
+    let before = glsl_block_element(k, g, x.a)
+    if number < 0 || before < 0 { return -1 }
+    return before + number * glsl_elements(g, x.type_)
+}
+
+// An image's or atomic counter's uniform: the image's variables by number, or its counter binding's buffer.
+func glsl_declare_storage(_ k: inout GlslLower, _ shader: borrowing GlslShader, _ symbol: i32, _ s: GlslSymbol, _ name: ReadSpan<u8>,
+    _ interface: borrowing GlslInterface) -> Result<(), kir.ShaderError> {
+    if glsl_is_counter(shader.tree, s.type_) {
+        var position = -1
+        for c in 0..<interface.counters.count() { if interface.counters.span()[c] == s.binding { position = c } }
+        if position < 0 { return .err(glsl_fail(&k, "an atomic counter the link did not place")) }
+        while k.counter_vars.count() <= Int(s.binding) { k.counter_vars.append(kir.kir_none()) }
+        if !glsl_is_none(k.counter_vars.span()[Int(s.binding)]) { return .ok(()) }
+        var words = kir.kir_empty_type(.runtime_array)
+        words.element = k.uint_type
+        words.stride = 4
+        let array = kir.kir_add_type(&k.s, words)?
+        let block = kir.kir_make_struct(&k.s, core.read_span([array]), core.read_span([0]), block: false, buffer_block: true)?
+        k.counter_vars.mutable_span()[Int(s.binding)] = glsl_global_variable(&k, 2, block, set: glsl_storage_set,
+            binding: Int(interface.storage_count) + position)?
+        return .ok(())
+    }
+    let first = Int(glsl_slot(interface.names.span(), interface.images.span(), name))
+    if first < 0 { return .err(glsl_fail(&k, "an image the link did not place")) }
+    if shader.tree.types.get(s.type_).sampler & glsl_s_multisample != 0 {
+        // GL_MAX_IMAGE_SAMPLES is 0 (Metal writes no multisample texture): no texture is ever a multisample image's, whose reads
+        // are zeros and whose writes do nothing (glsl_no_image_call).
+        k.pointers.mutable_span()[Int(symbol)] = kir.KirRef(kind: .none, index: first)
+        return .ok(())
+    }
+    let words = first < 32 && interface.image_words >> u32(first) & 1 != 0
+    let t = glsl_image_type(&k, shader.tree.types.get(s.type_).sampler, if words { glsl_f_r32ui } else { s.format }, words: words)?
+    // StorageImageWriteWithoutFormat.
+    if s.format == 0 { glsl_need(&k, 56) }
+    let base = Int(interface.storage_count) + interface.counters.count()
+    for e in 0..<glsl_elements(shader.tree, s.type_) {
+        while k.image_vars.count() <= first + e { k.image_vars.append(kir.kir_none()) }
+        let v = glsl_global_variable(&k, 0, t, set: glsl_storage_set, binding: base + first + e)?
+        glsl_decorate(&k, .variable, v.index, -1, s.memory)
+        k.image_vars.mutable_span()[first + e] = v
+    }
+    let atomic_format = words || s.format == glsl_f_r32i || s.format == glsl_f_r32ui
+    if k.policy.store_by_exchange && atomic_format && s.memory & glsl_m_writeonly == 0 && (s.atomic || shader.tree.atomic_parameters) {
+        for e in 0..<glsl_elements(shader.tree, s.type_) { if first + e < 32 { k.image_atomics |= u32(1) << u32(first + e) } }
+    }
+    // glsl_sampler_binding's form of an array of handles: no pointer, its first number.
+    k.pointers.mutable_span()[Int(symbol)] = kir.KirRef(kind: .none, index: first)
+    return .ok(())
+}
+
+// The storage image type of kind `kind` (its samplers' bits) in format `format` (glsl_f_*); `words`: a float image's texels
+// as uints (GlslInterface.image_words).
+func glsl_image_type(_ k: inout GlslLower, _ kind: u8, _ format: u8, words: Bool = false) -> Result<Int, kir.ShaderError> {
+    // SPIR-V's Image Format of each glsl_f_*, 0 (Unknown) for none.
+    let formats: [u8; 40] = [0, 1, 2, 3, 4, 5, 21, 22, 23, 24, 30, 31, 32, 33, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 25, 26, 27, 28, 29,
+        34, 35, 36, 37, 38, 39]
+    var image = kir.kir_empty_type(.image)
+    let base = glsl_kind_base(kind)
+    image.element = if words { k.uint_type } else if base == glsl_int { k.int_type } else if base == glsl_uint { k.uint_type } else { k.float_type }
+    let dimension = kind & glsl_s_dimension
+    image.dim = if dimension == glsl_s_2d || dimension == glsl_s_rect { 1 } else if dimension == glsl_s_3d { 2 } else if dimension == glsl_s_cube { 1 }
+        else if dimension == glsl_s_1d { 0 } else { 5 }
+    if format > 13 { glsl_need(&k, 49) }                     // StorageImageExtendedFormats
+    if dimension == glsl_s_1d { glsl_need(&k, 44) }          // Image1D
+    if dimension == glsl_s_buffer { glsl_need(&k, 47) }      // ImageBuffer
+    // Cubes are arrays of their six faces, whose coordinates are the same: Metal's cubes take no atomics.
+    image.arrayed = if kind & glsl_s_array != 0 || dimension == glsl_s_cube { 1 } else { 0 }
+    image.multisampled = if kind & glsl_s_multisample != 0 { 1 } else { 0 }
+    image.sampled = 2
+    image.format = Int(formats[Int(format)])
+    return kir.kir_intern_type(&k.s, image)
+}
+
+// The GL counter binding of the counter (or array of them) `e` names.
+func glsl_counter_binding(_ k: borrowing GlslLower, _ g: borrowing GlslTree, _ e: i32) -> Int {
+    var at = e
+    while g.expr(at).kind == glsl_e_index { at = g.expr(at).a }
+    let symbol = g.expr(at).a
+    let bound = k.sampler_bases.span()[Int(symbol)]
+    return Int(if bound >= 0 { bound } else { g.symbol(symbol).binding })
+}
+
+// The index of the word in its binding's buffer of the counter `e` names (an array's first).
+func glsl_counter_word(_ k: inout GlslLower, _ shader: borrowing GlslShader, _ e: i32) -> Result<kir.KirRef, kir.ShaderError> {
+    let x = shader.tree.expr(e)
+    if x.kind == glsl_e_symbol {
+        if k.sampler_bases.span()[Int(x.a)] >= 0 { return .ok(k.pointers.span()[Int(x.a)]) }
+        return glsl_constant_bits(&k, k.int_type, u32(shader.tree.symbol(x.a).offset / 4))
+    }
+    let base = glsl_counter_word(&k, shader, x.a)?
+    var index = glsl_rvalue(&k, shader, x.b)?
+    if shader.tree.types.get(shader.tree.expr(x.b).type_).base == glsl_uint { index = glsl_make(&k, .alu(.bitcast), k.int_type, core.read_span([index]))? }
+    let each = glsl_elements(shader.tree, x.type_)
+    if each > 1 {
+        let scale = glsl_constant_bits(&k, k.int_type, u32(each))?
+        index = glsl_make(&k, .alu(.imul), k.int_type, core.read_span([index, scale]))?
+    }
+    return glsl_make(&k, .alu(.iadd), k.int_type, core.read_span([base, index]))
+}
+
+// a.length() of a storage block's runtime-sized last member.
+func glsl_runtime_length(_ k: inout GlslLower, _ shader: borrowing GlslShader, _ x: GlslExpr) -> Result<kir.KirRef, kir.ShaderError> {
+    let array = shader.tree.expr(x.a)
+    var block = kir.kir_none()
+    var member = 0
+    if array.kind == glsl_e_field {
+        let (pointer, _) = glsl_lvalue(&k, shader, array.a)?
+        block = pointer
+        member = Int(array.aux)
+    } else if array.kind == glsl_e_symbol && shader.tree.symbol(array.a).block_instance >= 0 {
+        block = k.pointers.span()[Int(shader.tree.symbol(array.a).block_instance)]
+        member = Int(shader.tree.symbol(array.a).block_member)
+    }
+    if glsl_is_none(block) { return .err(glsl_fail(&k, "the length of an array that is not a storage block's member")) }
+    let length = glsl_make(&k, .intrinsic(.array_length), k.uint_type, core.read_span([block, kir.kir_literal(u32(member))]))?
+    return glsl_make(&k, .alu(.bitcast), k.int_type, core.read_span([length]))
+}
+
+// Stores `value` of type `t` through `pointer`; into a block, bools go as integers and structs and arrays member by member
+// (the block's types are not the values'), as glsl_load reads them.
+func glsl_store_value(_ k: inout GlslLower, _ g: borrowing GlslTree, _ pointer: kir.KirRef, _ t: i32, _ value: kir.KirRef, _ in_block: Bool)
+    -> Result<(), kir.ShaderError> {
+    let x = g.types.get(t)
+    if in_block && x.array == 0 && x.base == glsl_double { return glsl_double_store(&k, g, pointer, t, value) }
+    if !in_block || (x.array == 0 && x.base != glsl_struct && x.base != glsl_bool) { return kir.kir_make_store(&k.s, k.block, pointer, value) }
+    if x.array > 0 || x.base == glsl_struct {
+        let count = if x.array > 0 { Int(x.array) } else { Int(g.types.records.span()[Int(x.record)].count) }
+        for j in 0..<count {
+            let part_type = if x.array > 0 { x.element } else { g.types.member(x.record, j).type_ }
+            let kt = glsl_kir_type(&k, g, part_type, false)?
+            let part = kir.kir_make_extract(&k.s, k.block, kt, value, j)?
+            let index = glsl_constant_bits(&k, k.int_type, u32(j))?
+            let to = kir.kir_make_chain(&k.s, k.block, pointer, core.read_span([index]))?
+            glsl_store_value(&k, g, to, part_type, part, true)?
+        }
+        return .ok(())
+    }
+    let bt = glsl_kir_type(&k, g, t, true)?
+    var one = glsl_constant_bits(&k, k.uint_type, 1)?
+    var zero = glsl_constant_bits(&k, k.uint_type, 0)?
+    if x.lanes > 1 {
+        one = glsl_splat(&k, one, bt, Int(x.lanes))?
+        zero = glsl_splat(&k, zero, bt, Int(x.lanes))?
+    }
+    let raw = glsl_make(&k, .alu(.select), bt, core.read_span([value, one, zero]))?
+    return kir.kir_make_store(&k.s, k.block, pointer, raw)
+}
+
+// An atomic's operand of type `t`, computed (plus 0) rather than loaded: SPIRV-Cross (MoltenVK 1.4.1) hands an atomic a
+// load from a std140 array of scalars as the 16-byte vector it pads the element to, which Metal's compiler refuses.
+func glsl_atomic_operand(_ k: inout GlslLower, _ t: Int, _ value: kir.KirRef) -> Result<kir.KirRef, kir.ShaderError> {
+    if value.kind == .constant { return .ok(value) }
+    let zero = glsl_constant_bits(&k, t, 0)?
+    return glsl_make(&k, .alu(.iadd), t, core.read_span([value, zero]))
+}
+
+// Whether builtin `name` works on storage: images, counters, buffers' and shared variables' atomics, and barriers.
+func glsl_storage_builtin(_ name: ReadSpan<u8>) -> Bool {
+    return glsl_starts(name, "image") || glsl_starts(name, "atomic") || glsl_starts(name, "memoryBarrier") || glsl_is(name, "barrier") ||
+        glsl_is(name, "groupMemoryBarrier")
+}
+
+func glsl_starts(_ name: ReadSpan<u8>, _ part: StaticString) -> Bool {
+    let p = core.string_bytes(part)
+    if p.count > name.count { return false }
+    for j in 0..<p.count { if name[j] != p[j] { return false } }
+    return true
+}
+
+// The pointer atomics take to image `variable`'s texel `at`, of type `scalar`.
+func glsl_texel_pointer(_ k: inout GlslLower, _ scalar: Int, _ variable: kir.KirRef, _ at: kir.KirRef) -> Result<kir.KirRef, kir.ShaderError> {
+    let texels = glsl_pointer(&k, 11, scalar)?       // Image
+    let sample = glsl_constant_bits(&k, k.uint_type, 0)?
+    return glsl_make(&k, .intrinsic(.texel_pointer), texels, core.read_span([variable, at, sample]))
+}
+
+// An image function of a multisample image: its arguments' effects, and zeros.
+func glsl_no_image_call(_ k: inout GlslLower, _ shader: borrowing GlslShader, _ x: GlslExpr, _ t: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    for a in 1..<Int(x.count) { _ = glsl_rvalue(&k, shader, shader.tree.arg(x, a))? }
+    if t < 0 { return .ok(kir.kir_none()) }
+    let none = kir.kir_simple_constant(&k.s, .null, t)?
+    return .ok(kir.kir_constant_ref(none))
+}
+
+func glsl_storage_call(_ k: inout GlslLower, _ shader: borrowing GlslShader, _ e: i32, _ name: ReadSpan<u8>, _ t: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    let x = shader.tree.expr(e)
+    if x.count == 0 { return glsl_barrier_call(&k, name) }
+    let first = shader.tree.arg(x, 0)
+    let device = glsl_constant_bits(&k, k.uint_type, glsl_scope_device)?
+    let relaxed = glsl_constant_bits(&k, k.uint_type, 0)?
+    if glsl_starts(name, "image") && shader.tree.types.get(shader.tree.expr(first).type_).sampler & glsl_s_multisample != 0 {
+        return glsl_no_image_call(&k, shader, x, t)
+    }
+    if glsl_starts(name, "image") {
+        let number = glsl_sampler_binding(&k, shader.tree, first)?
+        let variable = k.image_vars.span()[number]
+        let image_type = k.s.types.span()[kir.kir_ref_type(k.s, variable)].element
+        let image = kir.kir_make_load(&k.s, k.block, image_type, variable)?
+        if glsl_is(name, "imageSize") {
+            glsl_need(&k, 50)        // ImageQuery
+            let kind = shader.tree.types.get(shader.tree.expr(first).type_).sampler
+            let cube = kind & glsl_s_dimension == glsl_s_cube
+            if !cube { return kir.kir_make_texture(&k.s, k.block, .query_size, t, core.read_span([image])) }
+            let ivec3 = glsl_kir_type(&k, shader.tree, glsl_vector_type(glsl_int, 3), false)?
+            let size = kir.kir_make_texture(&k.s, k.block, .query_size, ivec3, core.read_span([image]))?
+            let width = kir.kir_make_extract(&k.s, k.block, k.int_type, size, 0)?
+            let height = kir.kir_make_extract(&k.s, k.block, k.int_type, size, 1)?
+            if kind & glsl_s_array != 0 {
+                // A cube array's layers are its cubes, six faces each.
+                let slices = kir.kir_make_extract(&k.s, k.block, k.int_type, size, 2)?
+                let six = glsl_constant_bits(&k, k.int_type, 6)?
+                let count = glsl_make(&k, .alu(.sdiv), k.int_type, core.read_span([slices, six]))?
+                return glsl_make(&k, .alu(.construct), t, core.read_span([width, height, count]))
+            }
+            return glsl_make(&k, .alu(.construct), t, core.read_span([width, height]))
+        }
+        let at = glsl_rvalue(&k, shader, shader.tree.arg(x, 1))?
+        let words = shader.tree.types.get(shader.tree.expr(first).type_).sampler
+        let bits = glsl_kind_base(words) == glsl_float && k.s.types.span()[image_type].element == k.uint_type
+        let uvec4 = if bits { glsl_kir_type(&k, shader.tree, glsl_vector_type(glsl_uint, 4), false)? } else { t }
+        if glsl_is(name, "imageLoad") {
+            let read = kir.kir_make_texture(&k.s, k.block, .read, uvec4, core.read_span([image, at]))?
+            if !bits { return .ok(read) }
+            // The red's bits, and the alpha's 1 (0 outside the image) as a number.
+            let red = kir.kir_make_extract(&k.s, k.block, k.uint_type, read, 0)?
+            let alpha = kir.kir_make_extract(&k.s, k.block, k.uint_type, read, 3)?
+            let r = glsl_make(&k, .alu(.bitcast), k.float_type, core.read_span([red]))?
+            let a = glsl_make(&k, .alu(.u2f), k.float_type, core.read_span([alpha]))?
+            let zero = glsl_float_constant(&k, 0)?
+            return glsl_make(&k, .alu(.construct), t, core.read_span([r, zero, zero, a]))
+        }
+        if glsl_is(name, "imageStore") {
+            let texel = glsl_rvalue(&k, shader, shader.tree.arg(x, 2))?
+            let stored = if bits { glsl_make(&k, .alu(.bitcast), uvec4, core.read_span([texel]))? } else { texel }
+            if number < 32 && k.image_atomics >> u32(number) & 1 != 0 {
+                let scalar = k.s.types.span()[image_type].element
+                let data = kir.kir_make_extract(&k.s, k.block, scalar, stored, 0)?
+                let pointer = glsl_texel_pointer(&k, scalar, variable, at)?
+                return glsl_make(&k, .intrinsic(.atomic(.exchange)), scalar, core.read_span([pointer, device, relaxed, data]))
+            }
+            return kir.kir_make_texture(&k.s, k.block, .write, -1, core.read_span([image, at, stored]))
+        }
+        // imageAtomic* (GL_OES_shader_image_atomic): the texel's pointer, of its image's own type.
+        let scalar = k.s.types.span()[image_type].element
+        let texel = glsl_texel_pointer(&k, scalar, variable, at)?
+        if !bits { return glsl_atomic_call(&k, shader, x, name[5 ..< name.count], scalar, texel, 2) }
+        let loaded = glsl_rvalue(&k, shader, shader.tree.arg(x, 2))?
+        let data = glsl_make(&k, .alu(.bitcast), scalar, core.read_span([loaded]))?
+        let old = glsl_make(&k, .intrinsic(.atomic(.exchange)), scalar, core.read_span([texel, device, relaxed, data]))?
+        return glsl_make(&k, .alu(.bitcast), t, core.read_span([old]))
+    }
+    if glsl_starts(name, "atomicCounter") {
+        let buffer = k.counter_vars.span()[glsl_counter_binding(k, shader.tree, first)]
+        let word = glsl_counter_word(&k, shader, first)?
+        let zero = glsl_constant_bits(&k, k.int_type, 0)?
+        let pointer = kir.kir_make_chain(&k.s, k.block, buffer, core.read_span([zero, word]))?
+        let zero_u = glsl_constant_bits(&k, k.uint_type, 0)?
+        if glsl_is(name, "atomicCounter") { return glsl_make(&k, .intrinsic(.atomic(.load)), t, core.read_span([pointer, device, relaxed])) }
+        if glsl_is(name, "atomicCounterIncrement") {
+            return glsl_make(&k, .intrinsic(.atomic(.increment)), t, core.read_span([pointer, device, relaxed]))
+        }
+        if !glsl_is(name, "atomicCounterDecrement") {
+            // 4.60's others (and GL_ARB_shader_atomic_counter_ops', ending in ARB), as a buffer's word's: the name glsl_atomic_call
+            // takes has the operation from its seventh character.
+            let end = if name[name.count - 1] == 66 { name.count - 3 } else { name.count }
+            if !glsl_is(name[13 ..< end], "Subtract") { return glsl_atomic_call(&k, shader, x, name[7 ..< end], t, pointer, 1) }
+            let less = glsl_rvalue(&k, shader, shader.tree.arg(x, 1))?
+            let data = glsl_make(&k, .alu(.isub), k.uint_type, core.read_span([zero_u, less]))?
+            return glsl_make(&k, .intrinsic(.atomic(.add)), t, core.read_span([pointer, device, relaxed, data]))
+        }
+        // The decrement gives the counter's value after it, the increment the one before.
+        let before = glsl_make(&k, .intrinsic(.atomic(.decrement)), t, core.read_span([pointer, device, relaxed]))?
+        let one = glsl_constant_bits(&k, k.uint_type, 1)?
+        return glsl_make(&k, .alu(.isub), t, core.read_span([before, one]))
+    }
+    // atomicAdd(mem, data) and the others, on a buffer's or shared variable's int or uint, a vector's component too.
+    let target = shader.tree.expr(first)
+    var pointer = kir.kir_none()
+    if target.kind == glsl_e_swizzle {
+        let (vector, _) = glsl_lvalue(&k, shader, target.a)?
+        let lane = glsl_constant_bits(&k, k.int_type, u32(target.aux & 3))?
+        pointer = kir.kir_make_chain(&k.s, k.block, vector, core.read_span([lane]))?
+    } else {
+        let (scalar, _) = glsl_lvalue(&k, shader, first)?
+        pointer = scalar
+    }
+    return glsl_atomic_call(&k, shader, x, name, t, pointer, 1)
+}
+
+// The atomic `name` (atomicAdd, or an image's after its `image`, AtomicAdd) of type `t` on `pointer`, its data (a
+// comparison before it) from argument `from` on.
+func glsl_atomic_call(_ k: inout GlslLower, _ shader: borrowing GlslShader, _ x: GlslExpr, _ name: ReadSpan<u8>, _ t: Int, _ pointer: kir.KirRef,
+    _ from: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    let device = glsl_constant_bits(&k, k.uint_type, glsl_scope_device)?
+    let relaxed = glsl_constant_bits(&k, k.uint_type, 0)?
+    let operation = name[6 ..< name.count]
+    let loaded = glsl_rvalue(&k, shader, shader.tree.arg(x, from))?
+    let data = glsl_atomic_operand(&k, t, loaded)?
+    if glsl_is(operation, "CompSwap") {
+        // (mem, compare, data): KIR takes the value, then what it compares with.
+        let replacing = glsl_rvalue(&k, shader, shader.tree.arg(x, from + 1))?
+        let value = glsl_atomic_operand(&k, t, replacing)?
+        return glsl_make(&k, .intrinsic(.atomic(.compare_exchange)), t, core.read_span([pointer, device, relaxed, relaxed, value, data]))
+    }
+    let operands: [kir.KirRef; 4] = [pointer, device, relaxed, data]
+    if glsl_is(operation, "Or") { return glsl_make(&k, .intrinsic(.atomic_or), t, core.read_span(operands)) }
+    let unsigned = shader.tree.types.get(x.type_).base == glsl_uint
+    var op: kir.KirAtomic = .add
+    if glsl_is(operation, "Min") { op = if unsigned { .umin } else { .smin } }
+    else if glsl_is(operation, "Max") { op = if unsigned { .umax } else { .smax } }
+    else if glsl_is(operation, "And") { op = .and_ }
+    else if glsl_is(operation, "Xor") { op = .xor }
+    else if glsl_is(operation, "Exchange") { op = .exchange }
+    else if !glsl_is(operation, "Add") { return .err(glsl_fail(&k, "an atomic function the lowering does not know")) }
+    return glsl_make(&k, .intrinsic(.atomic(op)), t, core.read_span(operands))
+}
+
+// barrier() of a compute stage, which also orders its shared variables (as glslang has it), and the memory barriers.
+func glsl_barrier_call(_ k: inout GlslLower, _ name: ReadSpan<u8>) -> Result<kir.KirRef, kir.ShaderError> {
+    let group = glsl_constant_bits(&k, k.uint_type, glsl_scope_workgroup)?
+    if glsl_is(name, "barrier") && k.stage == 5 {
+        // A control stage's (as glslang has it): it orders the patch's outputs, whatever its semantics say.
+        let invocation = glsl_constant_bits(&k, k.uint_type, 4)?
+        let none = glsl_constant_bits(&k, k.uint_type, 0)?
+        return glsl_make(&k, .intrinsic(.barrier), -1, core.read_span([group, invocation, none]))
+    }
+    if glsl_is(name, "barrier") {
+        let semantics = glsl_constant_bits(&k, k.uint_type, glsl_order | glsl_memory_workgroup)?
+        return glsl_make(&k, .intrinsic(.barrier), -1, core.read_span([group, group, semantics]))
+    }
+    var memory = glsl_memory_uniform | glsl_memory_counter | glsl_memory_image | (if k.stage == 4 { glsl_memory_workgroup } else { 0 })
+    if glsl_is(name, "memoryBarrierAtomicCounter") { memory = glsl_memory_uniform | glsl_memory_counter }     // counters are words of buffers
+    else if glsl_is(name, "memoryBarrierBuffer") { memory = glsl_memory_uniform }
+    else if glsl_is(name, "memoryBarrierImage") { memory = glsl_memory_image }
+    else if glsl_is(name, "memoryBarrierShared") { memory = glsl_memory_workgroup }
+    let device = glsl_constant_bits(&k, k.uint_type, glsl_scope_device)?
+    let semantics = glsl_constant_bits(&k, k.uint_type, glsl_order | memory)?
+    return glsl_make(&k, .intrinsic(.memory_barrier), -1, core.read_span([if glsl_is(name, "groupMemoryBarrier") { group } else { device }, semantics]))
+}
+
+// GLSL ES 3.10's functions of two results (frexp, uaddCarry, usubBorrow, umulExtended, imulExtended): KIR's structs of
+// both, the first returned (umulExtended's low bits last), the others written to their out arguments.
+func glsl_two_results(_ name: ReadSpan<u8>) -> Bool {
+    return glsl_is(name, "frexp") || glsl_is(name, "uaddCarry") || glsl_is(name, "usubBorrow") || glsl_is(name, "umulExtended") || glsl_is(name, "imulExtended")
+}
+
+func glsl_two_result_call(_ k: inout GlslLower, _ shader: borrowing GlslShader, _ e: i32, _ name: ReadSpan<u8>) -> Result<kir.KirRef, kir.ShaderError> {
+    let x = shader.tree.expr(e)
+    let frexp = glsl_is(name, "frexp")
+    let inputs = if frexp { 1 } else { 2 }
+    let vt = glsl_kir_type(&k, shader.tree, shader.tree.expr(shader.tree.arg(x, 0)).type_, false)?
+    var operands = core.buffer<kir.KirRef>(capacity: 2)
+    for j in 0..<inputs { operands.append(glsl_rvalue(&k, shader, shader.tree.arg(x, j))?) }
+    let second = if frexp { glsl_kir_type(&k, shader.tree, shader.tree.expr(shader.tree.arg(x, 1)).type_, false)? } else { vt }
+    let pair = kir.kir_make_struct(&k.s, core.read_span([vt, second]), core.read_span([0, 16]), block: false, buffer_block: false)?
+    let multiply = glsl_is(name, "umulExtended") || glsl_is(name, "imulExtended")
+    let op: kir.KirOp = if frexp { .glsl(.frexp_struct) } else if glsl_is(name, "uaddCarry") { .alu(.iadd_carry) } else if glsl_is(name, "usubBorrow") { .alu(.isub_borrow) }
+        else if glsl_is(name, "umulExtended") { .alu(.umul_extended) } else { .alu(.smul_extended) }
+    let both = glsl_make(&k, op, pair, operands.span())?
+    let low = kir.kir_make_extract(&k.s, k.block, vt, both, 0)?
+    let other = kir.kir_make_extract(&k.s, k.block, second, both, 1)?
+    // The high bits, the carry or the exponent; then a multiplication's low bits.
+    for j in 0..<(if multiply { 2 } else { 1 }) {
+        let argument = shader.tree.arg(x, inputs + j)
+        let (target, in_block) = glsl_lvalue_for_write(&k, shader, argument)?
+        glsl_write_target(&k, shader, argument, target, if j == 0 { other } else { low }, in_block)?
+    }
+    return .ok(low)
+}
+
+// GLSL ES 3.10's functions of an integer's bits; .none for another.
+func glsl_bits_call(_ k: inout GlslLower, _ name: ReadSpan<u8>, _ t: Int, _ a: ReadSpan<kir.KirRef>, _ unsigned: Bool) -> Result<kir.KirRef, kir.ShaderError> {
+    if glsl_is(name, "bitfieldExtract") { return glsl_make(&k, .alu(if unsigned { .bitfield_uextract } else { .bitfield_sextract }), t, a) }
+    if glsl_is(name, "bitfieldInsert") { return glsl_make(&k, .alu(.bitfield_insert), t, a) }
+    if glsl_is(name, "bitfieldReverse") { return glsl_make(&k, .alu(.bit_reverse), t, a) }
+    if glsl_is(name, "bitCount") { return glsl_make(&k, .alu(.bit_count), t, a) }
+    if glsl_is(name, "findLSB") { return glsl_make(&k, .glsl(.find_lsb), t, a) }
+    if glsl_is(name, "findMSB") { return glsl_make(&k, .glsl(if unsigned { .find_umsb } else { .find_smsb }), t, a) }
+    if glsl_is(name, "ldexp") { return glsl_make(&k, .glsl(.ldexp), t, a) }
+    return .ok(kir.kir_none())
+}

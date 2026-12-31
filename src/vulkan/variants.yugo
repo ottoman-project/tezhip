@@ -1,0 +1,314 @@
+import conversion.neutral
+import conversion.target
+import core
+import raw
+import sync
+import vk_icd as vk
+
+// Native pipeline variants: extended dynamic state 3's color write masks, blend enables and
+// equations, rasterization samples, and alpha to coverage and to one (VK_EXT_extended_dynamic_state3),
+// and color write enables (VK_EXT_color_write_enable), on Metal, which bakes all of them into a
+// render pipeline state. A pipeline taking any of them (neutral.dynamic_variant) keeps its stages'
+// translations, description and set layouts (PipelineVariants); commands set the state into the draw
+// state (DrawState.variant_state, in VariantKey's form, and write_enables), and a draw binds the
+// native variant of the pipeline for the state it then has, made the first time that state is drawn
+// (compiled synchronously, which can stall the first draw) and kept with the
+// pipeline. The pipeline's own native pipeline is its static state's.
+
+// A variant's state, as words: 0 the color write masks (4 bits an attachment), 1 the blend enables
+// (a bit an attachment), 2-9 each attachment's blend equation (source and destination color factors
+// at bits 0 and 5, color operation at 10, alpha factors at 13 and 18, alpha operation at 23), 10 the
+// rasterization samples, 11 alpha to coverage (bit 0) and to one (bit 1), and whether the pipeline's
+// mask stage draws (bit 2: the draw's sample mask leaves out samples it rasterizes).
+let variant_words: Int = 12
+
+struct VariantTable {
+    var keys: core.Buffer<[u32; 12]>
+    var natives: core.Buffer<*mut target.ResourceHandle>
+}
+
+struct PipelineVariants {
+    // The stages (retained): vertex (or mesh), fragment, tessellation control and evaluation, task,
+    // and for a pipeline without a fragment stage whose sample mask commands set, the empty one applying
+    // it (make_pipeline's mask stage), else nil.
+    let stages: [*mut target.ShaderHandle; 6]
+    let desc: neutral.PipelineDesc
+    // The key of the pipeline's own native pipeline (static_variant_key, plain_key), which a draw of
+    // that state binds without a variant.
+    let own: [u32; 12]
+    let layouts: [neutral.SetLayoutDesc; 4]
+    let sets: u32
+    let table: Mutex<VariantTable>
+    // The pipeline's transform feedback capture kernel (retained), which each variant takes too (attach_capture),
+    // else nil.
+    var capture: *mut target.ShaderHandle
+}
+
+// The variants of a pipeline made from these stages (each retained here) and description; nil when
+// memory runs out.
+unsafe func make_variants(_ stages: [*mut target.ShaderHandle; 6], _ desc: borrowing neutral.PipelineDesc,
+    _ layouts: [neutral.SetLayoutDesc; 4], _ sets: u32) -> *mut PipelineVariants {
+    var kept: [*mut target.ShaderHandle; 6] = [nil; 6]
+    for k in 0..<6 {
+        if stages[k] == nil { continue }
+        kept[k] = target.retain_shader(stages[k].pointee)
+        if kept[k] == nil {
+            for j in 0..<k { target.drop_box(kept[j]) }
+            return nil
+        }
+    }
+    let table = VariantTable(keys: core.buffer<[u32; 12]>(capacity: 2), natives: core.buffer<*mut target.ResourceHandle>(capacity: 2))
+    guard case .ok(let locked) = core.try_mutex(consume table, allocator: core.system_allocator()) else {
+        for k in 0..<6 { target.drop_box(kept[k]) }
+        return nil
+    }
+    let variants = boxed(PipelineVariants(stages: kept, desc: desc, own: plain_key(static_variant_key(desc)), layouts: layouts, sets: sets,
+        table: consume locked, capture: nil))
+    if variants == nil { for k in 0..<6 { target.drop_box(kept[k]) } }
+    return variants
+}
+
+unsafe func drop_variants(_ device: *mut DeviceState, _ variants: *mut PipelineVariants) {
+    retire_variants(device, variants)
+    for k in 0..<6 { target.drop_box(variants.pointee.stages[k]) }
+    target.drop_box(variants.pointee.capture)
+    target.drop_box(variants)
+}
+
+// Its natives, retired as a pipeline's are (the table's lock released before the table goes).
+unsafe func retire_variants(_ device: *mut DeviceState, _ variants: *mut PipelineVariants) {
+    let table = core.lock_mutex(variants.pointee.table)
+    for native in table.pointee.natives.span() { retire(device, native) }
+    table.pointee.natives.clear()
+}
+
+// The packed blend equation of one attachment (VariantKey's), from its six values.
+func blend_equation_word(_ src_color: u32, _ dst_color: u32, _ color_op: u32, _ src_alpha: u32, _ dst_alpha: u32, _ alpha_op: u32) -> u32 {
+    return src_color | (dst_color << 5) | (color_op << 10) | (src_alpha << 13) | (dst_alpha << 18) | (alpha_op << 23)
+}
+
+// The state the pipeline's static description gives, as a VariantKey.
+func static_variant_key(_ desc: borrowing neutral.PipelineDesc) -> [u32; 12] {
+    var key: [u32; 12] = [0; 12]
+    for i in 0..<Int(core.min(desc.color_count, 8)) {
+        let c = desc.colors[i]
+        key[0] |= (c.mask & 15) << u32(4 * i)
+        if c.blend != 0 { key[1] |= u32(1) << u32(i) }
+        key[2 + i] = blend_equation_word(c.blend_color[0], c.blend_color[1], c.blend_color[2], c.blend_alpha[0], c.blend_alpha[1], c.blend_alpha[2])
+    }
+    key[10] = desc.samples
+    key[11] = desc.alpha_to_coverage | (desc.alpha_to_one << 1)
+    return key
+}
+
+// A key with each blending-off attachment's equation cleared, which then changes nothing, so keys
+// of the same native pipeline match (a shader objects' link's own key and its draws' among them).
+func plain_key(_ key: [u32; 12]) -> [u32; 12] {
+    var plain = key
+    for i in 0..<8 { if (key[1] >> u32(i)) & 1 == 0 { plain[2 + i] = 0 } }
+    return plain
+}
+
+// The key of the state a draw has for a pipeline whose `dynamic` states (neutral.dynamic_variant bits)
+// commands set (`state`, `enables`), the rest its own.
+func draw_variant_key(_ desc: borrowing neutral.PipelineDesc, _ dynamic: u32, _ state: [u32; 12], _ enables: u32, _ mask: u32,
+    _ mask_stage: Bool) -> [u32; 12] {
+    var key = static_variant_key(desc)
+    if dynamic & neutral.dynamic_write_mask != 0 { key[0] = state[0] }
+    if dynamic & neutral.dynamic_blend_enable != 0 { key[1] = state[1] }
+    if dynamic & neutral.dynamic_blend_equation != 0 { for i in 0..<8 { key[2 + i] = state[2 + i] } }
+    // Samples commands left unset (a shader objects' draw needs them only where they matter, as with
+    // rasterizer discard off) are the pass's, which the description has.
+    if dynamic & neutral.dynamic_samples != 0 && state[10] != 0 { key[10] = state[10] }
+    if dynamic & neutral.dynamic_alpha_coverage != 0 { key[11] = (key[11] & ~u32(1)) | (state[11] & 1) }
+    if dynamic & neutral.dynamic_alpha_one != 0 { key[11] = (key[11] & ~u32(2)) | (state[11] & 2) }
+    // A disabled attachment writes nothing.
+    if dynamic & neutral.dynamic_write_enable != 0 {
+        for i in 0..<8 { if (enables >> u32(i)) & 1 == 0 { key[0] &= ~(u32(15) << u32(4 * i)) } }
+    }
+    // Attachments past the pipeline's take no state.
+    let colors = Int(core.min(desc.color_count, 8))
+    if colors < 8 {
+        key[0] &= (u32(1) << u32(4 * colors)) - 1
+        key[1] &= (u32(1) << u32(colors)) - 1
+        for i in colors..<8 { key[2 + i] = 0 }
+    }
+    if mask_stage {
+        let samples = if key[10] != 0 { key[10] } else { 1 }
+        let all = if samples >= 32 { u32.max_value } else { (u32(1) << samples) - 1 }
+        if mask & all != all { key[11] |= 4 }
+    }
+    return plain_key(key)
+}
+
+// The description of the variant for `key`.
+func variant_desc(_ desc: borrowing neutral.PipelineDesc, _ key: [u32; 12]) -> neutral.PipelineDesc {
+    var made = desc
+    for i in 0..<Int(core.min(desc.color_count, 8)) {
+        made.colors[i].mask = (key[0] >> u32(4 * i)) & 15
+        let e = key[2 + i]
+        made.colors[i].blend = (key[1] >> u32(i)) & 1
+        made.colors[i].blend_color = [e & 31, (e >> 5) & 31, (e >> 10) & 7]
+        made.colors[i].blend_alpha = [(e >> 13) & 31, (e >> 18) & 31, (e >> 23) & 7]
+    }
+    made.samples = key[10]
+    made.alpha_to_coverage = key[11] & 1
+    made.alpha_to_one = (key[11] >> 1) & 1
+    return made
+}
+
+// The native packet of `pipeline`'s variant for the draw state: found among those made, else made
+// now. Nil when commands have yet to set a state the pipeline leaves to them, or the variant cannot
+// be made (a blend of a format that takes none). Cold: kept out of Recorder.apply, whose other
+// pipelines' binds should not carry it.
+@cold
+@inline(.never)
+unsafe func variant_packet(_ r: *mut Recorder, _ pipeline: *mut Pipeline) -> *mut Void {
+    return variant_packet_of(r, pipeline.pointee.variants, pipeline.pointee.packet, pipeline.pointee.rare)
+}
+
+// The native packet of the variant in `variants` for the draw state (`own` that of their own state, `rare` the
+// pipeline's dynamic states): variant_packet's, for a pipeline's own variants or its indirect form's
+// (Pipeline.indirect_variants).
+@cold
+@inline(.never)
+unsafe func variant_packet_of(_ r: *mut Recorder, _ variants: *mut PipelineVariants, _ own_packet: *mut Void, _ rare: u32) -> *mut Void {
+    let draw = r.pointee.draw
+    // Variant states commands left unset are the draw state's first values (Recorder.apply_rare).
+    let dynamic = rare & neutral.dynamic_variant
+    let key = draw_variant_key(variants.pointee.desc, dynamic, draw.variant_state, draw.write_enables, draw.sample_mask, variants.pointee.stages[5] != nil)
+    // The pipeline's own state: its own native pipeline.
+    var own = true
+    for w in 0..<variant_words { if key[w] != variants.pointee.own[w] { own = false } }
+    if own { return own_packet }
+    let table = core.lock_mutex(variants.pointee.table)
+    let keys = table.pointee.keys.span()
+    for k in 0..<keys.count {
+        var same = true
+        for w in 0..<variant_words { if keys[k][w] != key[w] { same = false } }
+        if same { return table.pointee.natives.span()[k].pointee.packet() }
+    }
+    var desc = variant_desc(variants.pointee.desc, key)
+    // The mask stage writes no colors, as the pipeline's own silent fragment function (make_pipeline).
+    if key[11] & 4 != 0 { for i in 0..<Int(core.min(desc.color_count, 8)) { desc.colors[i].mask = 0 } }
+    for i in 0..<Int(core.min(desc.color_count, 8)) {
+        if desc.colors[i].blend == 0 || desc.colors[i].format == 0 { continue }
+        guard let entry = neutral.color_format(desc.colors[i].format) else { return nil }
+        if !entry.blend { return nil }
+    }
+    if desc.samples != 1 && desc.samples != 2 && desc.samples != 4 { return nil }
+    let stages = variants.pointee.stages
+    let layouts = variants.pointee.layouts
+    let fragment = if key[11] & 4 != 0 { stages[5] } else { stages[1] }
+    let native = r.pointee.device.pointee.target.pointee.described_pipeline(stages[0].pointee, fragment, raw.as_const(&desc), &layouts[0],
+        variants.pointee.sets, stages[2], stages[3], stages[4])
+    if native == nil { return nil }
+    if variants.pointee.capture != nil && !r.pointee.device.pointee.target.pointee.attach_capture(native, variants.pointee.capture.pointee) {
+        target.drop_box(native)
+        return nil
+    }
+    table.pointee.keys.append(key)
+    table.pointee.natives.append(native)
+    return native.pointee.packet()
+}
+
+// The variant states a pipeline's dynamic states name, of those the device enabled.
+unsafe func variant_dynamic_bit(_ value: u32, _ extended3: Bool, _ write_enable: Bool) -> u32 {
+    if write_enable && value == vk.VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT { return neutral.dynamic_write_enable }
+    if !extended3 { return 0 }
+    return if value == vk.VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT { neutral.dynamic_write_mask }
+        else if value == vk.VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT { neutral.dynamic_blend_enable }
+        else if value == vk.VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT { neutral.dynamic_blend_equation }
+        else if value == vk.VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT { neutral.dynamic_samples }
+        else if value == vk.VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT { neutral.dynamic_alpha_coverage }
+        else if value == vk.VK_DYNAMIC_STATE_ALPHA_TO_ONE_ENABLE_EXT { neutral.dynamic_alpha_one } else { 0 }
+}
+
+unsafe func variant_dynamic_bits(_ info: borrowing vk.VkGraphicsPipelineCreateInfo, _ extended3: Bool, _ write_enable: Bool) -> u32 {
+    if info.pDynamicState == nil { return 0 }
+    var bits: u32 = 0
+    let dynamic = info.pDynamicState.pointee
+    for i in 0..<Int(dynamic.dynamicStateCount) {
+        bits |= variant_dynamic_bit(raw.offset_const(dynamic.pDynamicStates, by: i).pointee, extended3, write_enable)
+    }
+    return bits
+}
+
+// A command's change to the draw's variant state: the state it now gives, and a new pipeline bind.
+unsafe func set_variant_state(_ r: *mut Recorder, _ bit: u32) {
+    r.pointee.draw.rare_set |= bit
+    r.pointee.draw.dirty |= pipeline_dirty | rare_dirty
+}
+
+unsafe func cmd_set_color_write_mask(_ handle: vk.VkCommandBuffer, _ first: u32, _ count: u32, _ masks: *u32) {
+    let r = recorder(handle)
+    if r == nil { return }
+    if first >= 8 || count > 8 - first { r.pointee.refuse(unsupported); return }
+    for k in 0..<Int(count) {
+        let shift = u32(4) * (first + u32(k))
+        r.pointee.draw.variant_state[0] = (r.pointee.draw.variant_state[0] & ~(u32(15) << shift)) | ((raw.offset_const(masks, by: k).pointee & 15) << shift)
+    }
+    set_variant_state(r, neutral.dynamic_write_mask)
+}
+
+unsafe func cmd_set_color_blend_enable(_ handle: vk.VkCommandBuffer, _ first: u32, _ count: u32, _ enables: *u32) {
+    let r = recorder(handle)
+    if r == nil { return }
+    if first >= 8 || count > 8 - first { r.pointee.refuse(unsupported); return }
+    for k in 0..<Int(count) {
+        let bit = u32(1) << (first + u32(k))
+        if raw.offset_const(enables, by: k).pointee != 0 { r.pointee.draw.variant_state[1] |= bit } else { r.pointee.draw.variant_state[1] &= ~bit }
+    }
+    set_variant_state(r, neutral.dynamic_blend_enable)
+}
+
+// vkCmdSetColorBlendEquationEXT: factors up to SRC_ALPHA_SATURATE (dual-source blending is off) and the
+// five basic operations, as pipelines take them (blend_factor, blend_op).
+unsafe func cmd_set_color_blend_equation(_ handle: vk.VkCommandBuffer, _ first: u32, _ count: u32, _ equations: *vk.VkColorBlendEquationEXT) {
+    let r = recorder(handle)
+    if r == nil { return }
+    if first >= 8 || count > 8 - first { r.pointee.refuse(unsupported); return }
+    for k in 0..<Int(count) {
+        let e = raw.offset_const(equations, by: k).pointee
+        if !blend_factor(e.srcColorBlendFactor) || !blend_factor(e.dstColorBlendFactor) || !blend_factor(e.srcAlphaBlendFactor) ||
+            !blend_factor(e.dstAlphaBlendFactor) || !blend_op(e.colorBlendOp) || !blend_op(e.alphaBlendOp) {
+            r.pointee.refuse(unsupported)
+            return
+        }
+        r.pointee.draw.variant_state[2 + Int(first) + k] = blend_equation_word(e.srcColorBlendFactor, e.dstColorBlendFactor, e.colorBlendOp,
+            e.srcAlphaBlendFactor, e.dstAlphaBlendFactor, e.alphaBlendOp)
+    }
+    set_variant_state(r, neutral.dynamic_blend_equation)
+}
+
+unsafe func cmd_set_rasterization_samples(_ handle: vk.VkCommandBuffer, _ samples: u32) {
+    let r = recorder(handle)
+    if r == nil { return }
+    r.pointee.draw.variant_state[10] = samples
+    set_variant_state(r, neutral.dynamic_samples)
+}
+
+// vkCmdSetAlphaToCoverageEnableEXT and vkCmdSetAlphaToOneEnableEXT.
+unsafe func cmd_set_alpha_to_coverage(_ handle: vk.VkCommandBuffer, _ enable: u32) {
+    let r = recorder(handle)
+    if r == nil { return }
+    r.pointee.draw.variant_state[11] = (r.pointee.draw.variant_state[11] & ~u32(1)) | (if enable != 0 { u32(1) } else { 0 })
+    set_variant_state(r, neutral.dynamic_alpha_coverage)
+}
+unsafe func cmd_set_alpha_to_one(_ handle: vk.VkCommandBuffer, _ enable: u32) {
+    let r = recorder(handle)
+    if r == nil { return }
+    r.pointee.draw.variant_state[11] = (r.pointee.draw.variant_state[11] & ~u32(2)) | (if enable != 0 { u32(2) } else { 0 })
+    set_variant_state(r, neutral.dynamic_alpha_one)
+}
+
+// vkCmdSetColorWriteEnableEXT: attachments past `count` keep writing.
+unsafe func cmd_set_color_write_enable(_ handle: vk.VkCommandBuffer, _ count: u32, _ enables: *u32) {
+    let r = recorder(handle)
+    if r == nil { return }
+    if count > 8 { r.pointee.refuse(unsupported); return }
+    var bits: u32 = 0xff
+    for k in 0..<Int(count) { if raw.offset_const(enables, by: k).pointee == 0 { bits &= ~(u32(1) << u32(k)) } }
+    r.pointee.draw.write_enables = bits
+    set_variant_state(r, neutral.dynamic_write_enable)
+}

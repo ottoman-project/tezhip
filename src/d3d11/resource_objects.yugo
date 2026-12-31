@@ -1,0 +1,1451 @@
+import conversion.sharing
+import conversion.d3d
+import conversion.neutral
+import conversion.target
+import core
+import d3d11_api as dx
+import raw
+import recording
+import sync
+import rumi
+import rumi.dxbc
+
+// Ids of the views and samplers tables name (TableKey), unique for the life of the process so a
+// cached table never matches an object made later at a released one's address.
+let next_binding_id: sync.Atomic<u64> = sync.atomic(u64(1))
+
+// The public interface is the first field. Its address is the COM identity.
+@repr(ordered) struct ChildObject<Interface, Data> {
+    let interface: Interface
+    let owner: *mut dx.ID3D11Device
+    // Public references (AddRef and Release) in the low 32 bits, and the references views and
+    // contexts hold in the high 32, which applications do not see: the object lives while either
+    // has any.
+    let refs: sync.Atomic<u64>
+    // Its private data (private.yugo), at the same place in every ChildObject, then its Direct3D 10
+    // face (d3d10_faces.yugo; a nil vtable where it has none).
+    var private_data: *mut PrivateData
+    var face10: Face10
+    var data: Data
+
+    deinit { unsafe { drop_private(self.private_data) } }
+}
+
+struct OwnedResource<T> {
+    var handle: *mut T
+    // Its IDXGIResource and, for a 2D texture of one subresource, IDXGISurface (resource_faces.yugo).
+    var dxgi_resource: ResourceFace
+    var dxgi_surface: SurfaceFace
+    // A texture made with MISC_SHARED_KEYEDMUTEX's IDXGIKeyedMutex (sharing.yugo).
+    var dxgi_keyed: KeyedFace
+
+    deinit { unsafe { target.drop_box(self.handle) } }
+}
+
+typealias BufferObject = ChildObject<dx.ID3D11Buffer, OwnedResource<BufferData>>
+typealias TextureObject = ChildObject<dx.ID3D11Texture2D, OwnedResource<TextureData>>
+
+// A view of a texture, or (a shader resource view) of a buffer.
+struct View<Desc> {
+    let desc: Desc
+    let texture: *mut dx.ID3D11Texture2D
+    let binding: *mut target.ResourceHandle
+    let id: u64
+    // What the view covers: its levels, layers, format and aspect.
+    let plan: ViewPlan
+    // The table slot a draw last bound this view in (TableCache.find's hint).
+    var table: u32 = no_table
+    // A buffer view's buffer, nil for a texture's, and what it reads: `bytes` from byte `first`,
+    // as `texels` texels of neutral format `format` for a typed view, else as raw or structured
+    // words. A typed view reads through a texel view of the buffer's current contents, made again
+    // after a rename moves them.
+    let buffer: *mut dx.ID3D11Buffer
+    let first: u64
+    let bytes: u64
+    let format: u32
+    let texels: u32
+    var texel: *mut target.ResourceHandle
+    var texel_backing: u64
+    var texel_base: u64
+    // The texel views before it, most recent first: a buffer renaming among versions of its storage
+    // comes back to one (BufferData.versions).
+    var older: [TexelView; older_texels]
+    // A UAV's: whether shaders write its texels, and an append or counter UAV's hidden counter
+    // (a 4-byte buffer).
+    var storage: Bool = false
+    var counter: *mut target.ResourceHandle
+    // A render target or depth-stencil view of an 8x texture's: targets on the odd layers, the second
+    // four of D3D's 8x positions, which an 8x pass's repeat renders through (ImmediateBindings.repeat_pass); nil for others.
+    var odd: *mut target.ResourceHandle
+
+    deinit {
+        unsafe {
+            target.drop_box(self.binding)
+            target.drop_box(self.odd)
+            target.drop_box(self.texel)
+            for k in 0..<older_texels { target.drop_box(self.older[k].texel) }
+            target.drop_box(self.counter)
+            if self.texture != nil { release_binding(child_object<dx.ID3D11Texture2D, OwnedResource<TextureData>>(self.texture)) }
+            if self.buffer != nil { release_binding(child_object<dx.ID3D11Buffer, OwnedResource<BufferData>>(self.buffer)) }
+        }
+    }
+
+    // The texel view of a typed buffer view over the buffer's current contents; nil when it cannot
+    // be made.
+    unsafe mutating func texels_of(_ device: *target.Device, _ data: *mut BufferData) -> *mut target.ResourceHandle {
+        let backing = data.pointee.backing()
+        let id = data.pointee.backing_id()
+        let base = data.pointee.base
+        if self.texel != nil && self.texel_backing == id && self.texel_base == base { return self.texel }
+        // An older one of the same contents becomes current again, the current taking its place.
+        let current = TexelView(texel: self.texel, backing: self.texel_backing, base: self.texel_base)
+        for k in 0..<older_texels {
+            let entry = self.older[k]
+            if entry.texel != nil && entry.backing == id && entry.base == base {
+                self.older[k] = current
+                self.texel = entry.texel
+                self.texel_backing = id
+                self.texel_base = base
+                return self.texel
+            }
+        }
+        // A new one; the current goes first among the older, the oldest dropped (a submission that
+        // reads it holds it).
+        if current.texel != nil {
+            target.drop_box(self.older[older_texels - 1].texel)
+            var k = older_texels - 1
+            while k > 0 { self.older[k] = self.older[k - 1]; k -= 1 }
+            self.older[0] = current
+        }
+        self.texel = device.pointee.buffer_view(raw.as_const(backing), base + self.first, self.texels, self.format, self.storage)
+        self.texel_backing = id
+        self.texel_base = base
+        return self.texel
+    }
+}
+
+struct TexelView {
+    let texel: *mut target.ResourceHandle
+    let backing: u64
+    let base: u64
+}
+const older_texels = 7
+
+// A texture view's fields past its plan.
+func texture_view<Desc: Copyable>(_ desc: Desc, _ texture: *mut dx.ID3D11Texture2D, _ binding: *mut target.ResourceHandle, _ plan: ViewPlan) -> View<Desc> {
+    return View(desc: desc, texture: texture, binding: binding, id: next_binding_id.fetch_add(1, ordering: .relaxed), plan: plan,
+        buffer: nil, first: 0, bytes: 0, format: 0, texels: 0, texel: nil, texel_backing: 0, texel_base: 0, older: [TexelView(texel: nil, backing: 0, base: 0); older_texels], counter: nil, odd: nil)
+}
+
+struct Sampler {
+    let desc: dx.D3D11_SAMPLER_DESC
+    let binding: *mut target.ResourceHandle
+    let id: u64
+    // Its description's entry in the device's state table (samplers are interned like states).
+    var entry: StateEntry? = .none
+
+    deinit { unsafe { target.drop_box(self.binding) } }
+}
+
+typealias SampleView = ChildObject<dx.ID3D11ShaderResourceView, View<dx.D3D11_SHADER_RESOURCE_VIEW_DESC>>
+typealias ColorView = ChildObject<dx.ID3D11RenderTargetView, View<dx.D3D11_RENDER_TARGET_VIEW_DESC>>
+typealias SamplerObject = ChildObject<dx.ID3D11SamplerState, Sampler>
+typealias RasterObject = ChildObject<dx.ID3D11RasterizerState, RasterState>
+typealias BlendObject = ChildObject<dx.ID3D11BlendState, BlendState>
+typealias DepthStateObject = ChildObject<dx.ID3D11DepthStencilState, DepthState>
+typealias DepthView = ChildObject<dx.ID3D11DepthStencilView, View<dx.D3D11_DEPTH_STENCIL_VIEW_DESC>>
+typealias LayoutObject = ChildObject<dx.ID3D11InputLayout, InputLayout>
+typealias VertexShader = ChildObject<dx.ID3D11VertexShader, ShaderData>
+typealias PixelShader = ChildObject<dx.ID3D11PixelShader, ShaderData>
+typealias ComputeShader = ChildObject<dx.ID3D11ComputeShader, ShaderData>
+typealias GeometryShader = ChildObject<dx.ID3D11GeometryShader, ShaderData>
+typealias HullShader = ChildObject<dx.ID3D11HullShader, ShaderData>
+typealias DomainShader = ChildObject<dx.ID3D11DomainShader, ShaderData>
+typealias UnorderedView = ChildObject<dx.ID3D11UnorderedAccessView, View<dx.D3D11_UNORDERED_ACCESS_VIEW_DESC>>
+
+// Interface identities from the public D3D11 header.
+const unknown_iid = dx.GUID(Data1: 0x00000000, Data2: 0x0000, Data3: 0x0000,
+    Data4: [0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46])
+const child_iid = dx.GUID(Data1: 0x1841e5c8, Data2: 0x16b0, Data3: 0x489b,
+    Data4: [0xbc, 0xc8, 0x44, 0xcf, 0xb0, 0xd5, 0xde, 0xae])
+const resource_iid = dx.GUID(Data1: 0xdc8e63f3, Data2: 0xd12b, Data3: 0x4952,
+    Data4: [0xb4, 0x7b, 0x5e, 0x45, 0x02, 0x6a, 0x86, 0x2d])
+const buffer_iid = dx.GUID(Data1: 0x48570b85, Data2: 0xd1ee, Data3: 0x4fcd,
+    Data4: [0xa2, 0x50, 0xeb, 0x35, 0x07, 0x22, 0xb0, 0x37])
+const texture_iid = dx.GUID(Data1: 0x6f15aaf2, Data2: 0xd208, Data3: 0x4e89,
+    Data4: [0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c])
+const texture1d_iid = dx.GUID(Data1: 0xf8fb5c27, Data2: 0xc6b3, Data3: 0x4f75,
+    Data4: [0xa4, 0xc8, 0x43, 0x9a, 0xf2, 0xef, 0x56, 0x4c])
+const texture3d_iid = dx.GUID(Data1: 0x037e866e, Data2: 0xf56d, Data3: 0x4357,
+    Data4: [0xa8, 0xaf, 0x9d, 0xab, 0xbe, 0x6e, 0x25, 0x0e])
+
+const shader_resource_view_iid = dx.GUID(Data1: 0xb0e06fe0, Data2: 0x8192, Data3: 0x4e1a,
+    Data4: [0xb1, 0xca, 0x36, 0xd7, 0x41, 0x47, 0x10, 0xb2])
+const render_target_view_iid = dx.GUID(Data1: 0xdfdba067, Data2: 0x0b8d, Data3: 0x4865,
+    Data4: [0x87, 0x5b, 0xd7, 0xb4, 0x51, 0x6c, 0xc1, 0x64])
+const sampler_iid = dx.GUID(Data1: 0xda6fea51, Data2: 0x564c, Data3: 0x4487,
+    Data4: [0x98, 0x10, 0xf0, 0xd0, 0xf9, 0xb4, 0xe3, 0xa5])
+const raster_iid = dx.GUID(Data1: 0x9bb4ab81, Data2: 0xab1a, Data3: 0x4d8f,
+    Data4: [0xb5, 0x06, 0xfc, 0x04, 0x20, 0x0b, 0x6e, 0xe7])
+const blend_iid = dx.GUID(Data1: 0x75b68faa, Data2: 0x347d, Data3: 0x4159,
+    Data4: [0x8f, 0x45, 0xa0, 0x64, 0x0f, 0x01, 0xcd, 0x9a])
+const depth_state_iid = dx.GUID(Data1: 0x03823efb, Data2: 0x8d8f, Data3: 0x4e1c,
+    Data4: [0x9a, 0xa2, 0xf6, 0x4b, 0xb2, 0xcb, 0xfd, 0xf1])
+const depth_view_iid = dx.GUID(Data1: 0x9fdac92a, Data2: 0x1876, Data3: 0x48c3,
+    Data4: [0xaf, 0xad, 0x25, 0xb9, 0x4f, 0x84, 0xa9, 0xb6])
+const unordered_view_iid = dx.GUID(Data1: 0x28acf509, Data2: 0x7f5c, Data3: 0x48f6,
+    Data4: [0x86, 0x11, 0xf3, 0x16, 0x01, 0x0a, 0x63, 0x80])
+const compute_iid = dx.GUID(Data1: 0x4f5b196e, Data2: 0xc2bd, Data3: 0x495e,
+    Data4: [0xbd, 0x01, 0x1f, 0xde, 0xd3, 0x8e, 0x49, 0x69])
+const layout_iid = dx.GUID(Data1: 0xe4819ddc, Data2: 0x4cf0, Data3: 0x4025,
+    Data4: [0xbd, 0x26, 0x5d, 0xe8, 0x2a, 0x3e, 0x07, 0xb7])
+const query_iid = dx.GUID(Data1: 0xd6c00747, Data2: 0x87b7, Data3: 0x425e,
+    Data4: [0xb8, 0x4d, 0x44, 0xd1, 0x08, 0x56, 0x0a, 0xfd])
+const vertex_iid = dx.GUID(Data1: 0x3b301d64, Data2: 0xd678, Data3: 0x4289,
+    Data4: [0x88, 0x97, 0x22, 0xf8, 0x92, 0x8b, 0x72, 0xf3])
+const geometry_iid = dx.GUID(Data1: 0x38325b96, Data2: 0xeffb, Data3: 0x4022,
+    Data4: [0xba, 0x02, 0x2e, 0x79, 0x5b, 0x70, 0x27, 0x5c])
+const hull_iid = dx.GUID(Data1: 0x8e5c6061, Data2: 0x628a, Data3: 0x4c8e,
+    Data4: [0x82, 0x64, 0xbb, 0xe4, 0x5c, 0xb3, 0xd5, 0xdd])
+const domain_iid = dx.GUID(Data1: 0xf582c508, Data2: 0x0f36, Data3: 0x490c,
+    Data4: [0x99, 0x77, 0x31, 0xee, 0xce, 0x26, 0x8c, 0xfa])
+const pixel_iid = dx.GUID(Data1: 0xea82e40d, Data2: 0x51dc, Data3: 0x4f33,
+    Data4: [0x93, 0xd4, 0xdb, 0x7c, 0x91, 0x25, 0xae, 0x8c])
+const view_iid = dx.GUID(Data1: 0x839d1216, Data2: 0xbb2e, Data3: 0x412b,
+    Data4: [0xb7, 0xf4, 0xa9, 0xdb, 0xeb, 0xe0, 0x8e, 0xd1])
+const predicate_iid = dx.GUID(Data1: 0x9eb576dd, Data2: 0x9f77, Data3: 0x4d86,
+    Data4: [0x81, 0xaa, 0x8b, 0xab, 0x5f, 0xe4, 0x90, 0xe2])
+const context1_iid = dx.GUID(Data1: 0xbb2c6faa, Data2: 0xb5fb, Data3: 0x4082,
+    Data4: [0x8e, 0x6b, 0x38, 0x8b, 0x8c, 0xfa, 0x90, 0xe1])
+const asynchronous_iid = dx.GUID(Data1: 0x4b35d0cd, Data2: 0x1e15, Data3: 0x4258,
+    Data4: [0x9c, 0x98, 0x1b, 0x13, 0x33, 0xf6, 0xdd, 0x3b])
+
+func same_iid(_ left: dx.GUID, _ right: dx.GUID) -> Bool {
+    return left.Data1 == right.Data1 && left.Data2 == right.Data2 && left.Data3 == right.Data3 &&
+        left.Data4 == right.Data4
+}
+
+unsafe func device_add_ref(_ owner: *mut dx.ID3D11Device) {
+    let _ = owner.pointee.lpVtbl.pointee.AddRef(owner)
+}
+
+let public_ref: u64 = 1
+let held_ref: u64 = 1 << 32
+
+unsafe func add_ref<I, D>(_ object: *mut ChildObject<I, D>) -> u32 {
+    device_add_ref(object.pointee.owner)
+    return u32(truncating: object.pointee.refs.fetch_add(public_ref, ordering: .relaxed) + public_ref)
+}
+
+unsafe func release_ref<I, D>(_ object: *mut ChildObject<I, D>) -> u32 {
+    let owner = object.pointee.owner
+    // A Release past the public references releases nothing: D3D11's bindings hold references,
+    // which applications count on (Wine's sample_attached_rtv releases a bound sampler twice), and
+    // the object's bindings (held_ref) keep it until unbound. It answers the bindings' count.
+    var current = object.pointee.refs.load(ordering: .relaxed)
+    while true {
+        if current & (held_ref - 1) == 0 { return u32(truncating: current >> 32) }
+        if case .ok(_) = object.pointee.refs.compare_exchange(expected: current, desired: current - public_ref,
+            ordering: .acquiring_and_releasing, failure_ordering: .relaxed) { break }
+        current = object.pointee.refs.load(ordering: .relaxed)
+    }
+    let count = current - public_ref
+    if count == 0 { target.drop_object(object) }
+    let _ = owner.pointee.lpVtbl.pointee.Release(owner)
+    return u32(truncating: count)
+}
+
+unsafe func hold_binding<I, D>(_ object: *mut ChildObject<I, D>) {
+    let _ = object.pointee.refs.fetch_add(held_ref, ordering: .relaxed)
+}
+
+unsafe func release_binding<I, D>(_ object: *mut ChildObject<I, D>) {
+    let count = object.pointee.refs.fetch_subtract(held_ref, ordering: .acquiring_and_releasing) - held_ref
+    if count == 0 { target.drop_object(object) }
+}
+
+// `newer`: the D3D11.3 interface the object's vtable is (ID3D11Texture2D1, ID3D11ShaderResourceView1 and the like).
+unsafe func query<I, D>(_ object: *mut ChildObject<I, D>, _ id: *dx.GUID, _ output: *mut *mut Void,
+    _ identity: dx.GUID, _ parent: dx.GUID, _ null_status: i32 = dx.E_NOINTERFACE, newer: dx.GUID? = .none) -> i32 {
+    if output == nil { return dx.E_POINTER }
+    output.pointee = nil
+    if id == nil { return null_status }
+    let guid = id.pointee
+    var known = same_iid(guid, identity) || same_iid(guid, unknown_iid) || same_iid(guid, child_iid) || same_iid(guid, parent)
+    if case .some(let iid) = newer, same_iid(guid, iid) { known = true }
+    if !known { return face10_query(&object.pointee.face10, guid, output) }
+    let _ = add_ref(object)
+    output.pointee = raw.erase(object)
+    return 0
+}
+
+unsafe func get_device<I, D>(_ object: *ChildObject<I, D>, _ output: *mut *mut dx.ID3D11Device) {
+    if output == nil { return }
+    let owner = object.pointee.owner
+    device_add_ref(owner)
+    output.pointee = owner
+}
+
+
+unsafe func as_buffer(_ buffer: *mut dx.ID3D11Buffer) -> *mut BufferObject {
+    return raw.cast<dx.ID3D11Buffer, BufferObject>(buffer)
+}
+unsafe func buffer_query(_ buffer: *mut dx.ID3D11Buffer, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if id != nil && output != nil && resource_faces_query(&as_buffer(buffer).pointee.data.dxgi_resource, nil, id.pointee, output, no_keyed()) == 0 { return 0 }
+    return query(as_buffer(buffer), id, output, buffer_iid, resource_iid, dx.E_INVALIDARG)
+}
+unsafe func buffer_add_ref(_ buffer: *mut dx.ID3D11Buffer) -> u32 { return add_ref(as_buffer(buffer)) }
+unsafe func buffer_release(_ buffer: *mut dx.ID3D11Buffer) -> u32 { return release_ref(as_buffer(buffer)) }
+unsafe func buffer_device(_ buffer: *mut dx.ID3D11Buffer, _ output: *mut *mut dx.ID3D11Device) {
+    get_device(raw.as_const(as_buffer(buffer)), output)
+}
+unsafe func buffer_type(_ buffer: *mut dx.ID3D11Buffer, _ output: *mut u32) {
+    if output != nil { output.pointee = dx.D3D11_RESOURCE_DIMENSION_BUFFER }
+}
+unsafe func buffer_set_priority(_ buffer: *mut dx.ID3D11Buffer, _ value: u32) {}
+unsafe func buffer_get_priority(_ buffer: *mut dx.ID3D11Buffer) -> u32 { return 0 }
+unsafe func buffer_desc(_ buffer: *mut dx.ID3D11Buffer, _ output: *mut dx.D3D11_BUFFER_DESC) {
+    if output != nil {
+        let desc = as_buffer(buffer).pointee.data.handle.pointee.desc
+        // A stride is reported for a structured buffer alone (Wine's d3d11 tests, test_create_buffer).
+        output.pointee = dx.D3D11_BUFFER_DESC(ByteWidth: desc.bytes, Usage: desc.usage, BindFlags: desc.bind,
+            CPUAccessFlags: desc.cpu, MiscFlags: desc.misc, StructureByteStride: if desc.misc & misc_structured != 0 { desc.stride } else { 0 })
+    }
+}
+
+static let buffer_methods: dx.ID3D11BufferVtbl = dx.ID3D11BufferVtbl(QueryInterface: buffer_query, AddRef: buffer_add_ref,
+    Release: buffer_release, GetDevice: buffer_device, GetPrivateData: get_private<dx.ID3D11Buffer>,
+    SetPrivateData: set_private<dx.ID3D11Buffer>, SetPrivateDataInterface: set_private_interface<dx.ID3D11Buffer>,
+    GetType: buffer_type, SetEvictionPriority: buffer_set_priority, GetEvictionPriority: buffer_get_priority, GetDesc: buffer_desc)
+
+unsafe func local_buffer(_ buffer: *mut dx.ID3D11Buffer, _ owner: *mut dx.ID3D11Device) -> Bool {
+    return buffer != nil && target.is_table(buffer.pointee.lpVtbl, &buffer_methods) && as_buffer(buffer).pointee.owner == owner
+}
+
+unsafe func buffer_data(_ buffer: *mut dx.ID3D11Buffer) -> *mut BufferData {
+    return if buffer == nil { nil } else { as_buffer(buffer).pointee.data.handle }
+}
+
+public unsafe func resolve_buffer(_ resource: *mut dx.ID3D11Resource, _ owner: *mut dx.ID3D11Device) -> *mut BufferData {
+    let buffer = raw.cast<dx.ID3D11Resource, dx.ID3D11Buffer>(resource)
+    return if local_buffer(buffer, owner) { buffer_data(buffer) } else { nil }
+}
+
+public unsafe func create_buffer_object(_ owner: *mut dx.ID3D11Device, _ queue: *mut ImmediateQueue, _ device: *target.Device,
+    _ desc: *BufferDesc, _ initial: *dx.D3D11_SUBRESOURCE_DATA, _ output: *mut *mut dx.ID3D11Buffer) -> i32 {
+    if output == nil { return create_buffer(raw.as_const(queue), device, desc, initial, nil) }
+    output.pointee = nil
+    let object = target.box_object(BufferObject(interface: dx.ID3D11Buffer(lpVtbl: &buffer_methods), owner: owner,
+        refs: sync.atomic(public_ref), private_data: nil, face10: face10(buffer_face10(desc.pointee.misc)),
+        data: OwnedResource<BufferData>(handle: nil, dxgi_resource: resource_face(), dxgi_surface: surface_face(), dxgi_keyed: keyed_face())))
+    if object == nil { return dx.E_OUTOFMEMORY }
+    object.pointee.face10.owner = raw.cast<BufferObject, dx.IUnknown>(object)
+    object.pointee.data.dxgi_resource.owner = raw.cast<BufferObject, dx.IUnknown>(object)
+    object.pointee.data.dxgi_surface.owner = raw.cast<BufferObject, dx.IUnknown>(object)
+    let sharing = sharing_of(owner, device, desc.pointee.misc, desc.pointee.usage)
+    if sharing < 0 { target.drop_object(object); return invalid }
+    let status = create_buffer(raw.as_const(queue), device, desc, initial, &object.pointee.data.handle)
+    if status != 0 { target.drop_object(object); return status }
+    // A shared buffer's submissions keep its order with other devices' (sharing.yugo).
+    if sharing > 0 && (!register_buffer(object.pointee.data.handle) || !queue.pointee.add_share(object.pointee.data.handle.pointee.share)) {
+        target.drop_object(object)
+        return dx.E_OUTOFMEMORY
+    }
+    device_add_ref(owner)
+    output.pointee = raw.cast<BufferObject, dx.ID3D11Buffer>(object)
+    return 0
+}
+
+unsafe func as_texture(_ texture: *mut dx.ID3D11Texture2D) -> *mut TextureObject {
+    return raw.cast<dx.ID3D11Texture2D, TextureObject>(texture)
+}
+unsafe func texture_query<I>(_ texture: *mut I, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    let object = as_texture(raw.cast<I, dx.ID3D11Texture2D>(texture))
+    let surface: *mut SurfaceFace = if surface_texture_shape(raw.as_const(object.pointee.data.handle)) { &object.pointee.data.dxgi_surface } else { nil }
+    if id != nil && output != nil &&
+        resource_faces_query(&object.pointee.data.dxgi_resource, surface, id.pointee, output, keyed_face_of(object)) == 0 { return 0 }
+    return query(object, id, output, texture_iid, resource_iid, newer: .some(texture2d1_iid))
+}
+unsafe func texture_add_ref<I>(_ texture: *mut I) -> u32 { return add_ref(as_texture(raw.cast<I, dx.ID3D11Texture2D>(texture))) }
+unsafe func texture_release<I>(_ texture: *mut I) -> u32 { return release_ref(as_texture(raw.cast<I, dx.ID3D11Texture2D>(texture))) }
+unsafe func texture_device<I>(_ texture: *mut I, _ output: *mut *mut dx.ID3D11Device) {
+    get_device(raw.as_const(as_texture(raw.cast<I, dx.ID3D11Texture2D>(texture))), output)
+}
+unsafe func texture_type<I>(_ texture: *mut I, _ output: *mut u32) {
+    if output != nil { output.pointee = dx.D3D11_RESOURCE_DIMENSION_TEXTURE2D }
+}
+unsafe func texture_set_priority<I>(_ texture: *mut I, _ value: u32) { as_texture(raw.cast<I, dx.ID3D11Texture2D>(texture)).pointee.data.handle.pointee.priority = value }
+unsafe func texture_get_priority<I>(_ texture: *mut I) -> u32 { return as_texture(raw.cast<I, dx.ID3D11Texture2D>(texture)).pointee.data.handle.pointee.priority }
+unsafe func texture_desc<I>(_ texture: *mut I, _ output: *mut dx.D3D11_TEXTURE2D_DESC) {
+    if output != nil { output.pointee = as_texture(raw.cast<I, dx.ID3D11Texture2D>(texture)).pointee.data.handle.pointee.desc }
+}
+
+// ID3D11Texture2D1's GetDesc1 (D3D11.3): the description, and its layout, UNDEFINED (CreateTexture2D1 takes no other).
+unsafe func texture_desc1<I>(_ texture: *mut I, _ output: *mut dx.D3D11_TEXTURE2D_DESC1) {
+    if output == nil { return }
+    let d = as_texture(raw.cast<I, dx.ID3D11Texture2D>(texture)).pointee.data.handle.pointee.desc
+    output.pointee = dx.D3D11_TEXTURE2D_DESC1(Width: d.Width, Height: d.Height, MipLevels: d.MipLevels, ArraySize: d.ArraySize, Format: d.Format,
+        SampleDesc: d.SampleDesc, Usage: d.Usage, BindFlags: d.BindFlags, CPUAccessFlags: d.CPUAccessFlags, MiscFlags: d.MiscFlags, TextureLayout: 0)
+}
+
+static let texture_methods: dx.ID3D11Texture2D1Vtbl = dx.ID3D11Texture2D1Vtbl(QueryInterface: texture_query<dx.ID3D11Texture2D1>,
+    AddRef: texture_add_ref<dx.ID3D11Texture2D1>, Release: texture_release<dx.ID3D11Texture2D1>, GetDevice: texture_device<dx.ID3D11Texture2D1>,
+    GetPrivateData: get_private<dx.ID3D11Texture2D1>, SetPrivateData: set_private<dx.ID3D11Texture2D1>,
+    SetPrivateDataInterface: set_private_interface<dx.ID3D11Texture2D1>, GetType: texture_type<dx.ID3D11Texture2D1>,
+    SetEvictionPriority: texture_set_priority<dx.ID3D11Texture2D1>, GetEvictionPriority: texture_get_priority<dx.ID3D11Texture2D1>,
+    GetDesc: texture_desc<dx.ID3D11Texture2D1>, GetDesc1: texture_desc1<dx.ID3D11Texture2D1>)
+
+// 1D and 3D textures are texture records too, behind interfaces of their own.
+unsafe func as_texture1d(_ texture: *mut dx.ID3D11Texture1D) -> *mut TextureObject { return raw.cast<dx.ID3D11Texture1D, TextureObject>(texture) }
+unsafe func as_texture3d(_ texture: *mut dx.ID3D11Texture3D) -> *mut TextureObject { return raw.cast<dx.ID3D11Texture3D, TextureObject>(texture) }
+
+unsafe func texture1d_query(_ texture: *mut dx.ID3D11Texture1D, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    // A 1D texture of one subresource is a surface too.
+    let object = as_texture1d(texture)
+    let surface: *mut SurfaceFace = if surface_texture_shape(raw.as_const(object.pointee.data.handle)) { &object.pointee.data.dxgi_surface } else { nil }
+    if id != nil && output != nil &&
+        resource_faces_query(&object.pointee.data.dxgi_resource, surface, id.pointee, output, keyed_face_of(object)) == 0 { return 0 }
+    return query(as_texture1d(texture), id, output, texture1d_iid, resource_iid)
+}
+unsafe func texture1d_add_ref(_ texture: *mut dx.ID3D11Texture1D) -> u32 { return add_ref(as_texture1d(texture)) }
+unsafe func texture1d_release(_ texture: *mut dx.ID3D11Texture1D) -> u32 { return release_ref(as_texture1d(texture)) }
+unsafe func texture1d_device(_ texture: *mut dx.ID3D11Texture1D, _ output: *mut *mut dx.ID3D11Device) {
+    get_device(raw.as_const(as_texture1d(texture)), output)
+}
+unsafe func texture1d_type(_ texture: *mut dx.ID3D11Texture1D, _ output: *mut u32) {
+    if output != nil { output.pointee = dx.D3D11_RESOURCE_DIMENSION_TEXTURE1D }
+}
+unsafe func texture1d_set_priority(_ texture: *mut dx.ID3D11Texture1D, _ value: u32) { as_texture1d(texture).pointee.data.handle.pointee.priority = value }
+unsafe func texture1d_get_priority(_ texture: *mut dx.ID3D11Texture1D) -> u32 { return as_texture1d(texture).pointee.data.handle.pointee.priority }
+unsafe func texture1d_desc(_ texture: *mut dx.ID3D11Texture1D, _ output: *mut dx.D3D11_TEXTURE1D_DESC) {
+    if output == nil { return }
+    let d = as_texture1d(texture).pointee.data.handle.pointee.desc
+    output.pointee = dx.D3D11_TEXTURE1D_DESC(Width: d.Width, MipLevels: d.MipLevels, ArraySize: d.ArraySize, Format: d.Format, Usage: d.Usage,
+        BindFlags: d.BindFlags, CPUAccessFlags: d.CPUAccessFlags, MiscFlags: d.MiscFlags)
+}
+static let texture1d_methods: dx.ID3D11Texture1DVtbl = dx.ID3D11Texture1DVtbl(QueryInterface: texture1d_query, AddRef: texture1d_add_ref,
+    Release: texture1d_release, GetDevice: texture1d_device, GetPrivateData: get_private<dx.ID3D11Texture1D>,
+    SetPrivateData: set_private<dx.ID3D11Texture1D>, SetPrivateDataInterface: set_private_interface<dx.ID3D11Texture1D>,
+    GetType: texture1d_type, SetEvictionPriority: texture1d_set_priority, GetEvictionPriority: texture1d_get_priority, GetDesc: texture1d_desc)
+
+unsafe func texture3d_query<I>(_ texture: *mut I, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if id != nil && output != nil && resource_faces_query(&as_texture3d(raw.cast<I, dx.ID3D11Texture3D>(texture)).pointee.data.dxgi_resource, nil, id.pointee, output,
+        keyed_face_of(as_texture3d(raw.cast<I, dx.ID3D11Texture3D>(texture)))) == 0 { return 0 }
+    return query(as_texture3d(raw.cast<I, dx.ID3D11Texture3D>(texture)), id, output, texture3d_iid, resource_iid, newer: .some(texture3d1_iid))
+}
+unsafe func texture3d_add_ref<I>(_ texture: *mut I) -> u32 { return add_ref(as_texture3d(raw.cast<I, dx.ID3D11Texture3D>(texture))) }
+unsafe func texture3d_release<I>(_ texture: *mut I) -> u32 { return release_ref(as_texture3d(raw.cast<I, dx.ID3D11Texture3D>(texture))) }
+unsafe func texture3d_device<I>(_ texture: *mut I, _ output: *mut *mut dx.ID3D11Device) {
+    get_device(raw.as_const(as_texture3d(raw.cast<I, dx.ID3D11Texture3D>(texture))), output)
+}
+unsafe func texture3d_type<I>(_ texture: *mut I, _ output: *mut u32) {
+    if output != nil { output.pointee = dx.D3D11_RESOURCE_DIMENSION_TEXTURE3D }
+}
+unsafe func texture3d_set_priority<I>(_ texture: *mut I, _ value: u32) { as_texture3d(raw.cast<I, dx.ID3D11Texture3D>(texture)).pointee.data.handle.pointee.priority = value }
+unsafe func texture3d_get_priority<I>(_ texture: *mut I) -> u32 { return as_texture3d(raw.cast<I, dx.ID3D11Texture3D>(texture)).pointee.data.handle.pointee.priority }
+unsafe func texture3d_desc<I>(_ texture: *mut I, _ output: *mut dx.D3D11_TEXTURE3D_DESC) {
+    if output == nil { return }
+    let data = as_texture3d(raw.cast<I, dx.ID3D11Texture3D>(texture)).pointee.data.handle
+    let d = data.pointee.desc
+    output.pointee = dx.D3D11_TEXTURE3D_DESC(Width: d.Width, Height: d.Height, Depth: data.pointee.shape.depth, MipLevels: d.MipLevels,
+        Format: d.Format, Usage: d.Usage, BindFlags: d.BindFlags, CPUAccessFlags: d.CPUAccessFlags, MiscFlags: d.MiscFlags)
+}
+// ID3D11Texture3D1's GetDesc1 (D3D11.3), as texture_desc1's.
+unsafe func texture3d_desc1<I>(_ texture: *mut I, _ output: *mut dx.D3D11_TEXTURE3D_DESC1) {
+    if output == nil { return }
+    let data = as_texture3d(raw.cast<I, dx.ID3D11Texture3D>(texture)).pointee.data.handle
+    let d = data.pointee.desc
+    output.pointee = dx.D3D11_TEXTURE3D_DESC1(Width: d.Width, Height: d.Height, Depth: data.pointee.shape.depth, MipLevels: d.MipLevels,
+        Format: d.Format, Usage: d.Usage, BindFlags: d.BindFlags, CPUAccessFlags: d.CPUAccessFlags, MiscFlags: d.MiscFlags, TextureLayout: 0)
+}
+
+static let texture3d_methods: dx.ID3D11Texture3D1Vtbl = dx.ID3D11Texture3D1Vtbl(QueryInterface: texture3d_query<dx.ID3D11Texture3D1>,
+    AddRef: texture3d_add_ref<dx.ID3D11Texture3D1>, Release: texture3d_release<dx.ID3D11Texture3D1>, GetDevice: texture3d_device<dx.ID3D11Texture3D1>,
+    GetPrivateData: get_private<dx.ID3D11Texture3D1>, SetPrivateData: set_private<dx.ID3D11Texture3D1>,
+    SetPrivateDataInterface: set_private_interface<dx.ID3D11Texture3D1>, GetType: texture3d_type<dx.ID3D11Texture3D1>,
+    SetEvictionPriority: texture3d_set_priority<dx.ID3D11Texture3D1>, GetEvictionPriority: texture3d_get_priority<dx.ID3D11Texture3D1>,
+    GetDesc: texture3d_desc<dx.ID3D11Texture3D1>, GetDesc1: texture3d_desc1<dx.ID3D11Texture3D1>)
+
+// Whether `texture` is a texture of `owner`'s, of any dimension.
+unsafe func local_texture(_ texture: *mut dx.ID3D11Texture2D, _ owner: *mut dx.ID3D11Device) -> Bool {
+    if texture == nil { return false }
+    let table = raw.cast_const<dx.ID3D11Texture2DVtbl, u8>(target.own_table(texture.pointee.lpVtbl))
+    let known = table == raw.cast_const<dx.ID3D11Texture2D1Vtbl, u8>(&texture_methods) ||
+        table == raw.cast_const<dx.ID3D11Texture1DVtbl, u8>(&texture1d_methods) ||
+        table == raw.cast_const<dx.ID3D11Texture3D1Vtbl, u8>(&texture3d_methods)
+    return known && as_texture(texture).pointee.owner == owner
+}
+
+unsafe func texture_data(_ texture: *mut dx.ID3D11Texture2D) -> *mut TextureData {
+    return if texture == nil { nil } else { as_texture(texture).pointee.data.handle }
+}
+
+public unsafe func resolve_texture(_ resource: *mut dx.ID3D11Resource, _ owner: *mut dx.ID3D11Device) -> *mut TextureData {
+    let texture = raw.cast<dx.ID3D11Resource, dx.ID3D11Texture2D>(resource)
+    return if local_texture(texture, owner) { texture_data(texture) } else { nil }
+}
+
+// A texture of `dims` dimensions behind its interface (ID3D11Texture1D, 2D or 3D), returned as the
+// 2D interface's pointer.
+public unsafe func create_texture_object(_ owner: *mut dx.ID3D11Device, _ draw: *mut ImmediateBindings, _ queue: *mut ImmediateQueue,
+    _ stream: *mut recording.Stream, _ device: *target.Device, _ desc: *dx.D3D11_TEXTURE2D_DESC, _ dims: u32, _ depth: u32,
+    _ initial: *dx.D3D11_SUBRESOURCE_DATA, _ output: *mut *mut dx.ID3D11Texture2D) -> i32 {
+    let none: *mut target.ResourceHandle = nil
+    if output == nil { return create_texture(draw, queue, stream, device, desc, dims, depth, initial, nil, none) }
+    output.pointee = nil
+    let table: *dx.ID3D11Texture2DVtbl = if dims == 1 { raw.cast_const<dx.ID3D11Texture1DVtbl, dx.ID3D11Texture2DVtbl>(&texture1d_methods) }
+        else if dims == 3 { raw.cast_const<dx.ID3D11Texture3D1Vtbl, dx.ID3D11Texture2DVtbl>(&texture3d_methods) } else { raw.cast_const<dx.ID3D11Texture2D1Vtbl, dx.ID3D11Texture2DVtbl>(&texture_methods) }
+    let object = target.box_object(TextureObject(interface: dx.ID3D11Texture2D(lpVtbl: table), owner: owner,
+        refs: sync.atomic(public_ref), private_data: nil, face10: face10(texture_face10(dims, desc.pointee.MiscFlags)),
+        data: OwnedResource<TextureData>(handle: nil, dxgi_resource: resource_face(), dxgi_surface: surface_face(), dxgi_keyed: keyed_face())))
+    if object == nil { return dx.E_OUTOFMEMORY }
+    object.pointee.face10.owner = raw.cast<TextureObject, dx.IUnknown>(object)
+    object.pointee.data.dxgi_resource.owner = raw.cast<TextureObject, dx.IUnknown>(object)
+    object.pointee.data.dxgi_surface.owner = raw.cast<TextureObject, dx.IUnknown>(object)
+    object.pointee.data.dxgi_keyed.owner = raw.cast<TextureObject, dx.IUnknown>(object)
+    let sharing: i32 = if desc == nil { 0 } else { sharing_of(owner, device, desc.pointee.MiscFlags, desc.pointee.Usage) }
+    if sharing < 0 { target.drop_object(object); return invalid }
+    let status = create_texture(draw, queue, stream, device, desc, dims, depth, initial, &object.pointee.data.handle, none)
+    if status != 0 { target.drop_object(object); return status }
+    if sharing > 0 && (!register_texture(object, dims, depth) || !queue.pointee.add_share(object.pointee.data.handle.pointee.share)) {
+        target.drop_object(object)
+        return dx.E_OUTOFMEMORY
+    }
+    device_add_ref(owner)
+    output.pointee = raw.cast<TextureObject, dx.ID3D11Texture2D>(object)
+    return 0
+}
+
+// A shared texture opened on `owner` (sharing.yugo's open_shared): a texture object of `dims` dimensions over
+// `image`, the creator's, with its description, holding the registry's reference `token`. The image is
+// dropped and the reference released on failure.
+unsafe func open_texture_object(_ owner: *mut dx.ID3D11Device, _ device: *target.Device, _ desc: *dx.D3D11_TEXTURE2D_DESC, _ dims: u32,
+    _ depth: u32, _ image: *mut target.ResourceHandle, _ token: u64, _ output: *mut *mut dx.ID3D11Texture2D) -> i32 {
+    // The creator's description, checked again as this device takes it.
+    let unused: *mut target.ResourceHandle = nil
+    if create_texture(nil, nil, nil, device, desc, dims, depth, nil, nil, unused) != 1 {
+        target.drop_box(image)
+        sharing.dxgi_share_release(token, 0)
+        return invalid
+    }
+    let table: *dx.ID3D11Texture2DVtbl = if dims == 1 { raw.cast_const<dx.ID3D11Texture1DVtbl, dx.ID3D11Texture2DVtbl>(&texture1d_methods) }
+        else if dims == 3 { raw.cast_const<dx.ID3D11Texture3D1Vtbl, dx.ID3D11Texture2DVtbl>(&texture3d_methods) } else { raw.cast_const<dx.ID3D11Texture2D1Vtbl, dx.ID3D11Texture2DVtbl>(&texture_methods) }
+    let object = target.box_object(TextureObject(interface: dx.ID3D11Texture2D(lpVtbl: table), owner: owner,
+        refs: sync.atomic(public_ref), private_data: nil, face10: face10(texture_face10(dims, desc.pointee.MiscFlags)),
+        data: OwnedResource<TextureData>(handle: nil, dxgi_resource: resource_face(), dxgi_surface: surface_face(), dxgi_keyed: keyed_face())))
+    if object == nil { target.drop_box(image); sharing.dxgi_share_release(token, 0); return dx.E_OUTOFMEMORY }
+    object.pointee.face10.owner = raw.cast<TextureObject, dx.IUnknown>(object)
+    object.pointee.data.dxgi_resource.owner = raw.cast<TextureObject, dx.IUnknown>(object)
+    object.pointee.data.dxgi_surface.owner = raw.cast<TextureObject, dx.IUnknown>(object)
+    object.pointee.data.dxgi_keyed.owner = raw.cast<TextureObject, dx.IUnknown>(object)
+    let status = create_texture(nil, nil, nil, device, desc, dims, depth, nil, &object.pointee.data.handle, image)
+    if status != 0 { target.drop_object(object); sharing.dxgi_share_release(token, 0); return status }
+    object.pointee.data.handle.pointee.share = token
+    object.pointee.data.handle.pointee.share_holder = u64(raw.distance(raw.as_const(raw.cast<TextureObject, u8>(object)), from: nil))
+    device_add_ref(owner)
+    output.pointee = raw.cast<TextureObject, dx.ID3D11Texture2D>(object)
+    return 0
+}
+
+// A texture object's keyed mutex face, for a texture made with MISC_SHARED_KEYEDMUTEX; nil otherwise.
+unsafe func keyed_face_of(_ object: *mut TextureObject) -> *mut KeyedFace {
+    let texture = object.pointee.data.handle
+    if texture == nil || texture.pointee.share == 0 || texture.pointee.desc.MiscFlags & misc_shared_keyed_mutex == 0 { return nil }
+    return &object.pointee.data.dxgi_keyed
+}
+
+
+unsafe func child_object<I, D>(_ object: *mut I) -> *mut ChildObject<I, D> {
+    return raw.cast<I, ChildObject<I, D>>(object)
+}
+
+unsafe func child_add_ref<I, D>(_ object: *mut I) -> u32 { return add_ref(child_object<I, D>(object)) }
+unsafe func child_release<I, D>(_ object: *mut I) -> u32 { return release_ref(child_object<I, D>(object)) }
+unsafe func child_device<I, D>(_ object: *mut I, _ output: *mut *mut dx.ID3D11Device) {
+    get_device(raw.as_const(child_object<I, D>(object)), output)
+}
+
+unsafe func publish_child<I, D>(_ interface: I, _ owner: *mut dx.ID3D11Device, _ data: D, _ output: *mut *mut I) -> i32 {
+    let object = target.box_object(ChildObject(interface: consume interface, owner: owner, refs: sync.atomic(public_ref), private_data: nil,
+        face10: face10(nil), data: consume data))
+    if object == nil { return dx.E_OUTOFMEMORY }
+    // Its Direct3D 10 face, by its D3D11 vtable (d3d10_faces.yugo).
+    object.pointee.face10 = Face10(lpVtbl: face10_for(raw.cast<ChildObject<I, D>, ChildHeader>(object).pointee.interface),
+        owner: raw.cast<ChildObject<I, D>, dx.IUnknown>(object))
+    device_add_ref(owner)
+    output.pointee = raw.cast<ChildObject<I, D>, I>(object)
+    return 0
+}
+
+unsafe func view_desc<I, D: Copyable>(_ object: *mut I, _ output: *mut D) {
+    if output != nil { output.pointee = child_object<I, View<D>>(object).pointee.data.desc }
+}
+// A view's D3D11.3 description: its description's bytes, the rest zero (D3D11.3's 2D and 2D array views add a
+// PlaneSlice after the base's fields, 0 for Tezhip's formats, none planar).
+unsafe func view_desc1<I, D: Copyable, D1>(_ object: *mut I, _ output: *mut D1) {
+    if output == nil { return }
+    var desc = child_object<I, View<D>>(object).pointee.data.desc
+    let to = raw.cast<D1, u8>(output)
+    for k in 0..<raw.size_of<D1>() { raw.offset(to, by: k).pointee = 0 }
+    let from = raw.cast_const<D, u8>(raw.as_const(&desc))
+    for k in 0..<raw.size_of<D>() { raw.offset(to, by: k).pointee = raw.offset_const(from, by: k).pointee }
+}
+unsafe func view_resource<I, D>(_ object: *mut I, _ output: *mut *mut dx.ID3D11Resource) {
+    if output == nil { return }
+    let view = child_object<I, View<D>>(object)
+    if view.pointee.data.buffer != nil {
+        let _ = add_ref(child_object<dx.ID3D11Buffer, OwnedResource<BufferData>>(view.pointee.data.buffer))
+        output.pointee = raw.cast<dx.ID3D11Buffer, dx.ID3D11Resource>(view.pointee.data.buffer)
+        return
+    }
+    let texture = view.pointee.data.texture
+    let _ = texture_add_ref(texture)
+    output.pointee = raw.cast<dx.ID3D11Texture2D, dx.ID3D11Resource>(texture)
+}
+unsafe func sampler_desc(_ object: *mut dx.ID3D11SamplerState, _ output: *mut dx.D3D11_SAMPLER_DESC) {
+    if output != nil { output.pointee = raw.cast<dx.ID3D11SamplerState, SamplerObject>(object).pointee.data.desc }
+}
+unsafe func raster_desc(_ object: *mut dx.ID3D11RasterizerState, _ output: *mut dx.D3D11_RASTERIZER_DESC) {
+    if output != nil { output.pointee = raw.cast<dx.ID3D11RasterizerState, RasterObject>(object).pointee.data.desc }
+}
+unsafe func blend_desc(_ object: *mut dx.ID3D11BlendState, _ output: *mut dx.D3D11_BLEND_DESC) {
+    if output != nil { output.pointee = raw.cast<dx.ID3D11BlendState, BlendObject>(object).pointee.data.desc }
+}
+unsafe func depth_state_desc(_ object: *mut dx.ID3D11DepthStencilState, _ output: *mut dx.D3D11_DEPTH_STENCIL_DESC) {
+    if output != nil { output.pointee = raw.cast<dx.ID3D11DepthStencilState, DepthStateObject>(object).pointee.data.desc }
+}
+
+unsafe func query_shader_resource_view<I>(_ object: *mut I, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return query(raw.cast<I, SampleView>(object), id, output, shader_resource_view_iid, view_iid, newer: .some(sample_view1_iid))
+}
+static let shader_resource_view_methods: dx.ID3D11ShaderResourceView1Vtbl = dx.ID3D11ShaderResourceView1Vtbl(QueryInterface: query_shader_resource_view<dx.ID3D11ShaderResourceView1>,
+    AddRef: child_add_ref<dx.ID3D11ShaderResourceView1, View<dx.D3D11_SHADER_RESOURCE_VIEW_DESC>>, Release: child_release<dx.ID3D11ShaderResourceView1, View<dx.D3D11_SHADER_RESOURCE_VIEW_DESC>>,
+    GetDevice: child_device<dx.ID3D11ShaderResourceView1, View<dx.D3D11_SHADER_RESOURCE_VIEW_DESC>>, GetPrivateData: get_private<dx.ID3D11ShaderResourceView1>,
+    SetPrivateData: set_private<dx.ID3D11ShaderResourceView1>, SetPrivateDataInterface: set_private_interface<dx.ID3D11ShaderResourceView1>,
+    GetResource: view_resource<dx.ID3D11ShaderResourceView1, dx.D3D11_SHADER_RESOURCE_VIEW_DESC>,
+    GetDesc: view_desc<dx.ID3D11ShaderResourceView1, dx.D3D11_SHADER_RESOURCE_VIEW_DESC>,
+    GetDesc1: view_desc1<dx.ID3D11ShaderResourceView1, dx.D3D11_SHADER_RESOURCE_VIEW_DESC, dx.D3D11_SHADER_RESOURCE_VIEW_DESC1>)
+// The shader resource views' vtable, ID3D11ShaderResourceView1s (D3D11.3), as the base interface's.
+@inline(.always)
+unsafe func shader_resource_view_vtable() -> *dx.ID3D11ShaderResourceViewVtbl { return raw.cast_const<dx.ID3D11ShaderResourceView1Vtbl, dx.ID3D11ShaderResourceViewVtbl>(&shader_resource_view_methods) }
+
+unsafe func query_render_target_view<I>(_ object: *mut I, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return query(raw.cast<I, ColorView>(object), id, output, render_target_view_iid, view_iid, newer: .some(color_view1_iid))
+}
+static let render_target_view_methods: dx.ID3D11RenderTargetView1Vtbl = dx.ID3D11RenderTargetView1Vtbl(QueryInterface: query_render_target_view<dx.ID3D11RenderTargetView1>,
+    AddRef: child_add_ref<dx.ID3D11RenderTargetView1, View<dx.D3D11_RENDER_TARGET_VIEW_DESC>>, Release: child_release<dx.ID3D11RenderTargetView1, View<dx.D3D11_RENDER_TARGET_VIEW_DESC>>,
+    GetDevice: child_device<dx.ID3D11RenderTargetView1, View<dx.D3D11_RENDER_TARGET_VIEW_DESC>>, GetPrivateData: get_private<dx.ID3D11RenderTargetView1>,
+    SetPrivateData: set_private<dx.ID3D11RenderTargetView1>, SetPrivateDataInterface: set_private_interface<dx.ID3D11RenderTargetView1>,
+    GetResource: view_resource<dx.ID3D11RenderTargetView1, dx.D3D11_RENDER_TARGET_VIEW_DESC>,
+    GetDesc: view_desc<dx.ID3D11RenderTargetView1, dx.D3D11_RENDER_TARGET_VIEW_DESC>,
+    GetDesc1: view_desc1<dx.ID3D11RenderTargetView1, dx.D3D11_RENDER_TARGET_VIEW_DESC, dx.D3D11_RENDER_TARGET_VIEW_DESC1>)
+// The render target views' vtable, ID3D11RenderTargetView1s (D3D11.3), as the base interface's.
+@inline(.always)
+unsafe func render_target_view_vtable() -> *dx.ID3D11RenderTargetViewVtbl { return raw.cast_const<dx.ID3D11RenderTargetView1Vtbl, dx.ID3D11RenderTargetViewVtbl>(&render_target_view_methods) }
+
+unsafe func query_sampler(_ object: *mut dx.ID3D11SamplerState, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return query(raw.cast<dx.ID3D11SamplerState, SamplerObject>(object), id, output, sampler_iid, child_iid)
+}
+static let sampler_methods: dx.ID3D11SamplerStateVtbl = dx.ID3D11SamplerStateVtbl(QueryInterface: query_sampler,
+    AddRef: child_add_ref<dx.ID3D11SamplerState, Sampler>, Release: child_release<dx.ID3D11SamplerState, Sampler>,
+    GetDevice: child_device<dx.ID3D11SamplerState, Sampler>, GetPrivateData: get_private<dx.ID3D11SamplerState>,
+    SetPrivateData: set_private<dx.ID3D11SamplerState>, SetPrivateDataInterface: set_private_interface<dx.ID3D11SamplerState>,
+    GetDesc: sampler_desc)
+
+unsafe func query_raster(_ object: *mut dx.ID3D11RasterizerState, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return query(raw.cast<dx.ID3D11RasterizerState, RasterObject>(object), id, output, raster_iid, child_iid)
+}
+unsafe func query_blend(_ object: *mut dx.ID3D11BlendState, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return query(raw.cast<dx.ID3D11BlendState, BlendObject>(object), id, output, blend_iid, child_iid)
+}
+unsafe func query_depth_state(_ object: *mut dx.ID3D11DepthStencilState, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return query(raw.cast<dx.ID3D11DepthStencilState, DepthStateObject>(object), id, output, depth_state_iid, child_iid)
+}
+static let depth_state_methods: dx.ID3D11DepthStencilStateVtbl = dx.ID3D11DepthStencilStateVtbl(QueryInterface: query_depth_state,
+    AddRef: child_add_ref<dx.ID3D11DepthStencilState, DepthState>, Release: child_release<dx.ID3D11DepthStencilState, DepthState>,
+    GetDevice: child_device<dx.ID3D11DepthStencilState, DepthState>, GetPrivateData: get_private<dx.ID3D11DepthStencilState>,
+    SetPrivateData: set_private<dx.ID3D11DepthStencilState>, SetPrivateDataInterface: set_private_interface<dx.ID3D11DepthStencilState>,
+    GetDesc: depth_state_desc)
+
+unsafe func query_depth_view(_ object: *mut dx.ID3D11DepthStencilView, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return query(raw.cast<dx.ID3D11DepthStencilView, DepthView>(object), id, output, depth_view_iid, view_iid)
+}
+static let depth_view_methods: dx.ID3D11DepthStencilViewVtbl = dx.ID3D11DepthStencilViewVtbl(QueryInterface: query_depth_view,
+    AddRef: child_add_ref<dx.ID3D11DepthStencilView, View<dx.D3D11_DEPTH_STENCIL_VIEW_DESC>>,
+    Release: child_release<dx.ID3D11DepthStencilView, View<dx.D3D11_DEPTH_STENCIL_VIEW_DESC>>,
+    GetDevice: child_device<dx.ID3D11DepthStencilView, View<dx.D3D11_DEPTH_STENCIL_VIEW_DESC>>, GetPrivateData: get_private<dx.ID3D11DepthStencilView>,
+    SetPrivateData: set_private<dx.ID3D11DepthStencilView>, SetPrivateDataInterface: set_private_interface<dx.ID3D11DepthStencilView>,
+    GetResource: view_resource<dx.ID3D11DepthStencilView, dx.D3D11_DEPTH_STENCIL_VIEW_DESC>,
+    GetDesc: view_desc<dx.ID3D11DepthStencilView, dx.D3D11_DEPTH_STENCIL_VIEW_DESC>)
+
+unsafe func query_layout(_ object: *mut dx.ID3D11InputLayout, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return query(raw.cast<dx.ID3D11InputLayout, LayoutObject>(object), id, output, layout_iid, child_iid)
+}
+static let layout_methods: dx.ID3D11InputLayoutVtbl = dx.ID3D11InputLayoutVtbl(QueryInterface: query_layout,
+    AddRef: child_add_ref<dx.ID3D11InputLayout, InputLayout>, Release: child_release<dx.ID3D11InputLayout, InputLayout>,
+    GetDevice: child_device<dx.ID3D11InputLayout, InputLayout>, GetPrivateData: get_private<dx.ID3D11InputLayout>,
+    SetPrivateData: set_private<dx.ID3D11InputLayout>, SetPrivateDataInterface: set_private_interface<dx.ID3D11InputLayout>)
+
+unsafe func query_vertex(_ object: *mut dx.ID3D11VertexShader, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return query(raw.cast<dx.ID3D11VertexShader, VertexShader>(object), id, output, vertex_iid, child_iid)
+}
+static let vertex_methods: dx.ID3D11VertexShaderVtbl = dx.ID3D11VertexShaderVtbl(QueryInterface: query_vertex,
+    AddRef: child_add_ref<dx.ID3D11VertexShader, ShaderData>, Release: child_release<dx.ID3D11VertexShader, ShaderData>,
+    GetDevice: child_device<dx.ID3D11VertexShader, ShaderData>, GetPrivateData: get_private<dx.ID3D11VertexShader>,
+    SetPrivateData: set_private<dx.ID3D11VertexShader>, SetPrivateDataInterface: set_private_interface<dx.ID3D11VertexShader>)
+
+unsafe func query_pixel(_ object: *mut dx.ID3D11PixelShader, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return query(raw.cast<dx.ID3D11PixelShader, PixelShader>(object), id, output, pixel_iid, child_iid)
+}
+static let pixel_methods: dx.ID3D11PixelShaderVtbl = dx.ID3D11PixelShaderVtbl(QueryInterface: query_pixel,
+    AddRef: child_add_ref<dx.ID3D11PixelShader, ShaderData>, Release: child_release<dx.ID3D11PixelShader, ShaderData>,
+    GetDevice: child_device<dx.ID3D11PixelShader, ShaderData>, GetPrivateData: get_private<dx.ID3D11PixelShader>,
+    SetPrivateData: set_private<dx.ID3D11PixelShader>, SetPrivateDataInterface: set_private_interface<dx.ID3D11PixelShader>)
+
+// A shader resource view of a buffer: typed (BUFFER, or BUFFEREX without RAW) in a format the
+// target reads as texels, structured (format UNKNOWN, over a structured buffer, elements its
+// stride), or raw (BUFFEREX with RAW, R32_TYPELESS, over a buffer allowing raw views). Its first
+// byte is aligned to 16, which the targets' buffer bindings need.
+unsafe func create_buffer_view(_ owner: *mut dx.ID3D11Device, _ resource: *mut dx.ID3D11Resource,
+    _ requested: *dx.D3D11_SHADER_RESOURCE_VIEW_DESC, _ output: *mut *mut dx.ID3D11ShaderResourceView) -> i32 {
+    let object = raw.cast<dx.ID3D11Resource, dx.ID3D11Buffer>(resource)
+    let data = buffer_data(object)
+    let buffer = data.pointee.desc
+    if buffer.bind & bind_shader_resource == 0 { return invalid }
+    // Without a description, a view of a whole structured buffer.
+    var whole = raw.assume_init(raw.zeroed<dx.D3D11_SHADER_RESOURCE_VIEW_DESC>())
+    if requested == nil {
+        whole.Format = dx.DXGI_FORMAT_UNKNOWN
+        whole.ViewDimension = dx.D3D11_SRV_DIMENSION_BUFFER
+        if buffer.misc & misc_structured == 0 || buffer.stride == 0 { return invalid }
+        whole.anonymous_2.Buffer.anonymous_0.FirstElement = 0
+        whole.anonymous_2.Buffer.anonymous_1.NumElements = buffer.bytes / buffer.stride
+    }
+    let desc = if requested == nil { whole } else { requested.pointee }
+    var first: u32 = 0
+    var count: u32 = 0
+    var raw_view = false
+    if desc.ViewDimension == dx.D3D11_SRV_DIMENSION_BUFFER {
+        first = desc.anonymous_2.Buffer.anonymous_0.FirstElement
+        count = desc.anonymous_2.Buffer.anonymous_1.NumElements
+    } else if desc.ViewDimension == dx.D3D11_SRV_DIMENSION_BUFFEREX {
+        let v = desc.anonymous_2.BufferEx
+        if v.Flags & ~u32(1) != 0 { return invalid }
+        first = v.FirstElement
+        count = v.NumElements
+        raw_view = v.Flags & 1 != 0
+    } else {
+        return invalid
+    }
+    var stride: u32 = 0
+    var format: u32 = 0
+    if raw_view {
+        if desc.Format != dx.DXGI_FORMAT_R32_TYPELESS || buffer.misc & misc_raw == 0 { return invalid }
+        stride = 4
+    } else if buffer.misc & misc_structured != 0 {
+        if desc.Format != dx.DXGI_FORMAT_UNKNOWN { return invalid }
+        stride = buffer.stride
+    } else {
+        guard let entry = d3d.dxgi_format(desc.Format), entry.view != 0, let _ = neutral.color_format(entry.view),
+            entry.swizzle == 0x0605_0403 else { return invalid }
+        format = entry.view
+        stride = neutral.copy_texel_bytes(format, neutral.copy_color)
+        data.pointee.typed = true
+    }
+    if count == 0 || u64(first) + u64(count) > u64(buffer.bytes / stride) { return invalid }
+    let start = u64(first) * u64(stride)
+    if start % 16 != 0 { return unsupported }
+    if output == nil { return 1 }
+    hold_binding(child_object<dx.ID3D11Buffer, OwnedResource<BufferData>>(object))
+    let plan = ViewPlan(type_: 0, base_mip: 0, mips: 0, base_layer: 0, layers: 0, format: 0, stencil: false, swizzle: 0)
+    return publish_child(dx.ID3D11ShaderResourceView(lpVtbl: shader_resource_view_vtable()), owner,
+        View(desc: desc, texture: nil, binding: nil, id: next_binding_id.fetch_add(1, ordering: .relaxed), plan: plan,
+            buffer: object, first: start, bytes: u64(count) * u64(stride), format: format, texels: if format != 0 { count } else { 0 },
+            texel: nil, texel_backing: 0, texel_base: 0, older: [TexelView(texel: nil, backing: 0, base: 0); older_texels], counter: nil, odd: nil), output)
+}
+
+unsafe func query_unordered_view<I>(_ object: *mut I, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return query(raw.cast<I, UnorderedView>(object), id, output, unordered_view_iid, view_iid, newer: .some(unordered_view1_iid))
+}
+static let unordered_view_methods: dx.ID3D11UnorderedAccessView1Vtbl = dx.ID3D11UnorderedAccessView1Vtbl(QueryInterface: query_unordered_view<dx.ID3D11UnorderedAccessView1>,
+    AddRef: child_add_ref<dx.ID3D11UnorderedAccessView1, View<dx.D3D11_UNORDERED_ACCESS_VIEW_DESC>>,
+    Release: child_release<dx.ID3D11UnorderedAccessView1, View<dx.D3D11_UNORDERED_ACCESS_VIEW_DESC>>,
+    GetDevice: child_device<dx.ID3D11UnorderedAccessView1, View<dx.D3D11_UNORDERED_ACCESS_VIEW_DESC>>,
+    GetPrivateData: get_private<dx.ID3D11UnorderedAccessView1>, SetPrivateData: set_private<dx.ID3D11UnorderedAccessView1>,
+    SetPrivateDataInterface: set_private_interface<dx.ID3D11UnorderedAccessView1>,
+    GetResource: view_resource<dx.ID3D11UnorderedAccessView1, dx.D3D11_UNORDERED_ACCESS_VIEW_DESC>,
+    GetDesc: view_desc<dx.ID3D11UnorderedAccessView1, dx.D3D11_UNORDERED_ACCESS_VIEW_DESC>,
+    GetDesc1: view_desc1<dx.ID3D11UnorderedAccessView1, dx.D3D11_UNORDERED_ACCESS_VIEW_DESC, dx.D3D11_UNORDERED_ACCESS_VIEW_DESC1>)
+// The unordered views' vtable, ID3D11UnorderedAccessView1s (D3D11.3), as the base interface's.
+@inline(.always)
+unsafe func unordered_view_vtable() -> *dx.ID3D11UnorderedAccessViewVtbl { return raw.cast_const<dx.ID3D11UnorderedAccessView1Vtbl, dx.ID3D11UnorderedAccessViewVtbl>(&unordered_view_methods) }
+
+unsafe func query_compute(_ object: *mut dx.ID3D11ComputeShader, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return query(raw.cast<dx.ID3D11ComputeShader, ComputeShader>(object), id, output, compute_iid, child_iid)
+}
+static let compute_methods: dx.ID3D11ComputeShaderVtbl = dx.ID3D11ComputeShaderVtbl(QueryInterface: query_compute,
+    AddRef: child_add_ref<dx.ID3D11ComputeShader, ShaderData>, Release: child_release<dx.ID3D11ComputeShader, ShaderData>,
+    GetDevice: child_device<dx.ID3D11ComputeShader, ShaderData>, GetPrivateData: get_private<dx.ID3D11ComputeShader>,
+    SetPrivateData: set_private<dx.ID3D11ComputeShader>, SetPrivateDataInterface: set_private_interface<dx.ID3D11ComputeShader>)
+
+unsafe func query_geometry(_ object: *mut dx.ID3D11GeometryShader, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return query(raw.cast<dx.ID3D11GeometryShader, GeometryShader>(object), id, output, geometry_iid, child_iid)
+}
+static let geometry_methods: dx.ID3D11GeometryShaderVtbl = dx.ID3D11GeometryShaderVtbl(QueryInterface: query_geometry,
+    AddRef: child_add_ref<dx.ID3D11GeometryShader, ShaderData>, Release: child_release<dx.ID3D11GeometryShader, ShaderData>,
+    GetDevice: child_device<dx.ID3D11GeometryShader, ShaderData>, GetPrivateData: get_private<dx.ID3D11GeometryShader>,
+    SetPrivateData: set_private<dx.ID3D11GeometryShader>, SetPrivateDataInterface: set_private_interface<dx.ID3D11GeometryShader>)
+
+unsafe func query_hull(_ object: *mut dx.ID3D11HullShader, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return query(raw.cast<dx.ID3D11HullShader, HullShader>(object), id, output, hull_iid, child_iid)
+}
+static let hull_methods: dx.ID3D11HullShaderVtbl = dx.ID3D11HullShaderVtbl(QueryInterface: query_hull,
+    AddRef: child_add_ref<dx.ID3D11HullShader, ShaderData>, Release: child_release<dx.ID3D11HullShader, ShaderData>,
+    GetDevice: child_device<dx.ID3D11HullShader, ShaderData>, GetPrivateData: get_private<dx.ID3D11HullShader>,
+    SetPrivateData: set_private<dx.ID3D11HullShader>, SetPrivateDataInterface: set_private_interface<dx.ID3D11HullShader>)
+
+unsafe func query_domain(_ object: *mut dx.ID3D11DomainShader, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return query(raw.cast<dx.ID3D11DomainShader, DomainShader>(object), id, output, domain_iid, child_iid)
+}
+static let domain_methods: dx.ID3D11DomainShaderVtbl = dx.ID3D11DomainShaderVtbl(QueryInterface: query_domain,
+    AddRef: child_add_ref<dx.ID3D11DomainShader, ShaderData>, Release: child_release<dx.ID3D11DomainShader, ShaderData>,
+    GetDevice: child_device<dx.ID3D11DomainShader, ShaderData>, GetPrivateData: get_private<dx.ID3D11DomainShader>,
+    SetPrivateData: set_private<dx.ID3D11DomainShader>, SetPrivateDataInterface: set_private_interface<dx.ID3D11DomainShader>)
+
+public unsafe func create_compute_object(_ owner: *mut dx.ID3D11Device, _ device: *target.Device, _ bytes: *u8, _ length: UInt,
+    _ linkage: *mut dx.ID3D11ClassLinkage, _ output: *mut *mut dx.ID3D11ComputeShader) -> i32 {
+    return shader_object(dx.ID3D11ComputeShader(lpVtbl: &compute_methods), owner, device, bytes, length, linkage, 3, output)
+}
+
+// An unordered access view of a buffer: typed (in a format shaders write as texels), raw (RAW,
+// R32_TYPELESS, over a buffer allowing raw views) or structured (format UNKNOWN; with APPEND or
+// COUNTER, a hidden counter), its first byte aligned to 16.
+unsafe func create_unordered_buffer(_ owner: *mut dx.ID3D11Device, _ device: *target.Device, _ resource: *mut dx.ID3D11Resource,
+    _ requested: *dx.D3D11_UNORDERED_ACCESS_VIEW_DESC, _ output: *mut *mut dx.ID3D11UnorderedAccessView) -> i32 {
+    let object = raw.cast<dx.ID3D11Resource, dx.ID3D11Buffer>(resource)
+    let buffer = buffer_data(object).pointee.desc
+    if buffer.bind & bind_unordered_access == 0 { return invalid }
+    // Without a description, a view of a whole structured buffer.
+    var whole = raw.assume_init(raw.zeroed<dx.D3D11_UNORDERED_ACCESS_VIEW_DESC>())
+    if requested == nil {
+        whole.Format = dx.DXGI_FORMAT_UNKNOWN
+        whole.ViewDimension = dx.D3D11_UAV_DIMENSION_BUFFER
+        if buffer.misc & misc_structured == 0 || buffer.stride == 0 { return invalid }
+        whole.anonymous_2.Buffer = dx.D3D11_BUFFER_UAV(FirstElement: 0, NumElements: buffer.bytes / buffer.stride, Flags: 0)
+    }
+    let desc = if requested == nil { whole } else { requested.pointee }
+    if desc.ViewDimension != dx.D3D11_UAV_DIMENSION_BUFFER { return invalid }
+    let v = desc.anonymous_2.Buffer
+    if v.Flags & ~u32(7) != 0 { return invalid }
+    let raw_view = v.Flags & 1 != 0
+    let counted = v.Flags & 6 != 0
+    var stride: u32 = 0
+    var format: u32 = 0
+    if raw_view {
+        if counted || desc.Format != dx.DXGI_FORMAT_R32_TYPELESS || buffer.misc & misc_raw == 0 { return invalid }
+        stride = 4
+    } else if buffer.misc & misc_structured != 0 {
+        if desc.Format != dx.DXGI_FORMAT_UNKNOWN || v.Flags & 6 == 6 { return invalid }
+        stride = buffer.stride
+    } else {
+        if counted { return invalid }
+        guard let entry = d3d.dxgi_format(desc.Format), entry.view != 0, let _ = neutral.color_format(entry.view),
+            entry.swizzle == 0x0605_0403 else { return invalid }
+        format = entry.view
+        stride = neutral.copy_texel_bytes(format, neutral.copy_color)
+        buffer_data(object).pointee.typed = true
+    }
+    if v.NumElements == 0 || u64(v.FirstElement) + u64(v.NumElements) > u64(buffer.bytes / stride) { return invalid }
+    let start = u64(v.FirstElement) * u64(stride)
+    if start % 16 != 0 { return unsupported }
+    if output == nil { return 1 }
+    var counter: *mut target.ResourceHandle = nil
+    if counted {
+        counter = device.pointee.general_buffer(4)
+        if counter == nil { return submission_failed }
+        raw.from_void<u32>(counter.pointee.mapping()).pointee = 0
+    }
+    hold_binding(child_object<dx.ID3D11Buffer, OwnedResource<BufferData>>(object))
+    let plan = ViewPlan(type_: 0, base_mip: 0, mips: 0, base_layer: 0, layers: 0, format: 0, stencil: false, swizzle: 0)
+    return publish_child(dx.ID3D11UnorderedAccessView(lpVtbl: unordered_view_vtable()), owner,
+        View(desc: desc, texture: nil, binding: nil, id: next_binding_id.fetch_add(1, ordering: .relaxed), plan: plan,
+            buffer: object, first: start, bytes: u64(v.NumElements) * u64(stride), format: format,
+            texels: if format != 0 { v.NumElements } else { 0 }, texel: nil, texel_backing: 0, texel_base: 0, older: [TexelView(texel: nil, backing: 0, base: 0); older_texels], storage: true,
+            counter: counter, odd: nil), output)
+}
+
+// An unordered access view of a 2D texture: one level of it or of a range of its layers, in its
+// family's typed format.
+public unsafe func create_unordered_object(_ owner: *mut dx.ID3D11Device, _ device: *target.Device, _ resource: *mut dx.ID3D11Resource,
+    _ requested: *dx.D3D11_UNORDERED_ACCESS_VIEW_DESC, _ output: *mut *mut dx.ID3D11UnorderedAccessView) -> i32 {
+    if output != nil { output.pointee = nil }
+    if resolve_buffer(resource, owner) != nil { return create_unordered_buffer(owner, device, resource, requested, output) }
+    let texture = resolve_texture(resource, owner)
+    if texture == nil || texture.pointee.staging || texture.pointee.desc.BindFlags & dx.D3D11_BIND_UNORDERED_ACCESS == 0 ||
+        texture.pointee.shape.samples != 1 { return invalid }
+    var desc = if requested != nil { requested.pointee } else { raw.assume_init(raw.zeroed<dx.D3D11_UNORDERED_ACCESS_VIEW_DESC>()) }
+    let shape = texture.pointee.shape
+    if requested == nil {
+        desc.Format = texture.pointee.desc.Format
+        if shape.dims == 1 {
+            desc.ViewDimension = if shape.layers > 1 { dx.D3D11_UAV_DIMENSION_TEXTURE1DARRAY } else { dx.D3D11_UAV_DIMENSION_TEXTURE1D }
+            desc.anonymous_2.Texture1DArray = dx.D3D11_TEX1D_ARRAY_UAV(MipSlice: 0, FirstArraySlice: 0, ArraySize: shape.layers)
+        } else if shape.dims == 3 {
+            desc.ViewDimension = dx.D3D11_UAV_DIMENSION_TEXTURE3D
+            desc.anonymous_2.Texture3D = dx.D3D11_TEX3D_UAV(MipSlice: 0, FirstWSlice: 0, WSize: shape.depth)
+        } else if shape.layers > 1 {
+            desc.ViewDimension = dx.D3D11_UAV_DIMENSION_TEXTURE2DARRAY
+            desc.anonymous_2.Texture2DArray = dx.D3D11_TEX2D_ARRAY_UAV(MipSlice: 0, FirstArraySlice: 0, ArraySize: shape.layers)
+        } else {
+            desc.ViewDimension = dx.D3D11_UAV_DIMENSION_TEXTURE2D
+        }
+    }
+    guard let format = view_format(texture.pointee, desc.Format), format.aspect == d3d.aspect_whole, format.swizzle == 0x0605_0403,
+        neutral.depth_slot(format.view) == .none else { return invalid }
+    if desc.Format == dx.DXGI_FORMAT_UNKNOWN { desc.Format = texture.pointee.desc.Format }
+    var level: u32 = 0
+    var layers: [u32; 2] = [0, 1]
+    var type_ = neutral.view_2d
+    let one = desc.ViewDimension == dx.D3D11_UAV_DIMENSION_TEXTURE1D || desc.ViewDimension == dx.D3D11_UAV_DIMENSION_TEXTURE1DARRAY
+    let three = desc.ViewDimension == dx.D3D11_UAV_DIMENSION_TEXTURE3D
+    if (shape.dims == 1) != one || (shape.dims == 3) != three { return invalid }
+    if desc.ViewDimension == dx.D3D11_UAV_DIMENSION_TEXTURE1D {
+        level = desc.anonymous_2.Texture1D.MipSlice
+        type_ = neutral.view_1d
+    } else if desc.ViewDimension == dx.D3D11_UAV_DIMENSION_TEXTURE1DARRAY {
+        let a = desc.anonymous_2.Texture1DArray
+        guard let l = layer_range(a.FirstArraySlice, a.ArraySize, shape.layers) else { return invalid }
+        level = a.MipSlice
+        layers = l
+        type_ = neutral.view_1d_array
+        desc.anonymous_2.Texture1DArray = dx.D3D11_TEX1D_ARRAY_UAV(MipSlice: level, FirstArraySlice: l[0], ArraySize: l[1])
+    } else if desc.ViewDimension == dx.D3D11_UAV_DIMENSION_TEXTURE3D {
+        // The level's every slice: 3D image views take no slice range.
+        let a = desc.anonymous_2.Texture3D
+        level = a.MipSlice
+        if level >= shape.mips { return invalid }
+        guard let w = layer_range(a.FirstWSlice, a.WSize, texture.pointee.depth_at(level)) else { return invalid }
+        type_ = neutral.view_3d
+        desc.anonymous_2.Texture3D = dx.D3D11_TEX3D_UAV(MipSlice: level, FirstWSlice: w[0], WSize: w[1])
+    } else if desc.ViewDimension == dx.D3D11_UAV_DIMENSION_TEXTURE2D {
+        level = desc.anonymous_2.Texture2D.MipSlice
+    } else if desc.ViewDimension == dx.D3D11_UAV_DIMENSION_TEXTURE2DARRAY {
+        let a = desc.anonymous_2.Texture2DArray
+        guard let l = layer_range(a.FirstArraySlice, a.ArraySize, shape.layers) else { return invalid }
+        level = a.MipSlice
+        layers = l
+        type_ = neutral.view_2d_array
+        desc.anonymous_2.Texture2DArray = dx.D3D11_TEX2D_ARRAY_UAV(MipSlice: level, FirstArraySlice: l[0], ArraySize: l[1])
+    } else {
+        return invalid
+    }
+    if level >= shape.mips { return invalid }
+    if output == nil { return 1 }
+    let view_format = if format.view == texture.pointee.native { u32(0) } else { format.view }
+    let binding = device.pointee.view(texture.pointee.image().pointee, type_, level, 1, layers[0], layers[1], false, 0x0605_0403, view_format)
+    if binding == nil { return submission_failed }
+    let image = raw.cast<dx.ID3D11Resource, dx.ID3D11Texture2D>(resource)
+    hold_binding(as_texture(image))
+    let plan = ViewPlan(type_: type_, base_mip: level, mips: 1, base_layer: layers[0], layers: layers[1], format: view_format, stencil: false,
+        swizzle: 0x0605_0403)
+    var view = texture_view(desc, image, binding, plan)
+    view.storage = true
+    return publish_child(dx.ID3D11UnorderedAccessView(lpVtbl: unordered_view_vtable()), owner, consume view, output)
+}
+
+public unsafe func create_sample_object(_ owner: *mut dx.ID3D11Device, _ device: *target.Device, _ resource: *mut dx.ID3D11Resource,
+    _ requested: *dx.D3D11_SHADER_RESOURCE_VIEW_DESC, _ output: *mut *mut dx.ID3D11ShaderResourceView) -> i32 {
+    if output != nil { output.pointee = nil }
+    if resolve_buffer(resource, owner) != nil { return create_buffer_view(owner, resource, requested, output) }
+    let texture = resolve_texture(resource, owner)
+    if texture == nil || texture.pointee.staging { return invalid }
+    var desc = raw.assume_init(raw.zeroed<dx.D3D11_SHADER_RESOURCE_VIEW_DESC>())
+    guard let plan = sample_plan(texture.pointee, requested, &desc) else { return invalid }
+    if output == nil { return 1 }
+    // On Metal every multisampled view is a multisampled array, as shaders read them (stage_policy's 16); an 8x
+    // texture's takes both layers of each it covers, its split telling shaders so.
+    let split = texture.pointee.split
+    let arrayed = split == 2 || (texture.pointee.native_samples() > 1 && device.pointee.uses_metal())
+    let binding = device.pointee.view(texture.pointee.image().pointee, if arrayed { neutral.view_2d_array } else { plan.type_ }, plan.base_mip,
+        plan.mips, plan.base_layer * split, plan.layers * split, plan.stencil, plan.swizzle, plan.format)
+    if binding == nil { return submission_failed }
+    if split == 2 { target.set_split(binding.pointee, 1) }
+    // A view of a texture of one sample, for shaders' multisampled reads: its kind (rumi's kir_msl_one_kind).
+    else if texture.pointee.native_samples() == 1 && plan.type_ == neutral.view_2d { target.set_split(binding.pointee, 1 << 8) }
+    else if texture.pointee.native_samples() == 1 && plan.type_ == neutral.view_2d_array { target.set_split(binding.pointee, 2 << 8) }
+    let image = raw.cast<dx.ID3D11Resource, dx.ID3D11Texture2D>(resource)
+    hold_binding(as_texture(image))
+    return publish_child(dx.ID3D11ShaderResourceView(lpVtbl: shader_resource_view_vtable()), owner,
+        texture_view(desc, image, binding, plan), output)
+}
+
+// A render target view renders through targets of its own: its texture's level and layers in the
+// view's format.
+public unsafe func create_color_object(_ owner: *mut dx.ID3D11Device, _ device: *target.Device, _ resource: *mut dx.ID3D11Resource,
+    _ requested: *dx.D3D11_RENDER_TARGET_VIEW_DESC, _ output: *mut *mut dx.ID3D11RenderTargetView) -> i32 {
+    if output != nil { output.pointee = nil }
+    let buffer = resolve_buffer(resource, owner)
+    if buffer != nil {
+        if buffer.pointee.desc.bind & bind_render_target == 0 { return invalid }
+        return create_buffer_color_object(owner, device, raw.cast<dx.ID3D11Resource, dx.ID3D11Buffer>(resource), buffer, requested, output)
+    }
+    let texture = resolve_texture(resource, owner)
+    // A swap chain's buffers past 0 are no render targets (DXGI renders to buffer 0 alone: Wine's test_swapchain_flip).
+    if texture == nil || texture.pointee.staging || texture.pointee.further { return invalid }
+    var desc = raw.assume_init(raw.zeroed<dx.D3D11_RENDER_TARGET_VIEW_DESC>())
+    guard let plan = color_plan(texture.pointee, requested, &desc) else { return invalid }
+    if output == nil { return 1 }
+    let extent = texture.pointee.extent(plan.base_mip)
+    let colors: [*mut target.ResourceHandle; 1] = [texture.pointee.image()]
+    let none: [*mut target.ResourceHandle; 9] = [nil; 9]
+    var levels: [u32; 9] = [0; 9]
+    var layers: [u32; 9] = [0; 9]
+    levels[0] = plan.base_mip
+    // An 8x texture's view covers both layers of each (split), which a clear clears.
+    layers[0] = plan.base_layer * texture.pointee.split
+    var formats: [u32; neutral.color_targets] = [0; neutral.color_targets]
+    formats[0] = plan.format
+    // Layered over the view's layers, so a clear clears each; draws land on the first.
+    let binding = device.pointee.attachments(&colors[0], 1, nil, levels, layers, extent[0], extent[1], &none[0], [0; 9], [0; 9], 0,
+        plan.layers * texture.pointee.split, formats, [0; neutral.color_targets], 0)
+    if binding == nil { return submission_failed }
+    // An 8x texture's: the first four of D3D's 8x positions here, and targets on the odd layers with the rest.
+    var odd: *mut target.ResourceHandle = nil
+    if texture.pointee.split == 2 {
+        binding.pointee.set_sample_positions(1)
+        layers[0] = plan.base_layer * 2 + 1
+        odd = device.pointee.attachments(&colors[0], 1, nil, levels, layers, extent[0], extent[1], &none[0], [0; 9], [0; 9], 0, 1, formats,
+            [0; neutral.color_targets], 0)
+        if odd == nil { target.drop_box(binding); return submission_failed }
+        odd.pointee.set_sample_positions(2)
+    }
+    let image = raw.cast<dx.ID3D11Resource, dx.ID3D11Texture2D>(resource)
+    hold_binding(as_texture(image))
+    var view = texture_view(desc, image, binding, plan)
+    view.odd = odd
+    return publish_child(dx.ID3D11RenderTargetView(lpVtbl: render_target_view_vtable()), owner, consume view, output)
+}
+
+// A render target view of a buffer (D3D11_RTV_DIMENSION_BUFFER): NumElements texels of its format from element
+// FirstElement, rendered as one row through an image over the buffer's storage (target.Device.buffer_image), which a
+// hidden texture of the view holds (its targets are the hidden texture's, its resource the buffer). The buffer keeps
+// its storage (BufferData.rename) and is never written in place (update_buffer). A start Metal's linear textures cannot
+// take (16 bytes' alignment) is DXGI_ERROR_UNSUPPORTED there, as for buffer shader resource views.
+unsafe func create_buffer_color_object(_ owner: *mut dx.ID3D11Device, _ device: *target.Device, _ object: *mut dx.ID3D11Buffer,
+    _ buffer: *mut BufferData, _ requested: *dx.D3D11_RENDER_TARGET_VIEW_DESC, _ output: *mut *mut dx.ID3D11RenderTargetView) -> i32 {
+    if requested == nil || requested.pointee.ViewDimension != dx.D3D11_RTV_DIMENSION_BUFFER { return invalid }
+    let desc = requested.pointee
+    guard let entry = d3d.dxgi_format(desc.Format), entry.view != 0, let color = neutral.color_format(entry.view) else { return invalid }
+    if entry.swizzle != 0x0605_0403 && entry.swizzle != 0x0205_0403 && entry.swizzle != alpha_only_swizzle { return invalid }
+    if neutral.is_block(entry.view) || color.bytes == 0 { return invalid }
+    let first = desc.anonymous_2.Buffer.anonymous_0.FirstElement
+    let count = desc.anonymous_2.Buffer.anonymous_1.NumElements
+    if count == 0 || count > 16384 || (u64(first) + u64(count)) * u64(color.bytes) > u64(buffer.pointee.desc.bytes) { return invalid }
+    if device.pointee.uses_metal() && (buffer.pointee.base + u64(first) * u64(color.bytes)) % 16 != 0 { return unsupported }
+    if output == nil { return 1 }
+    let image = device.pointee.buffer_image(buffer.pointee.backing().pointee, buffer.pointee.base + u64(first) * u64(color.bytes), count, entry.view)
+    if image == nil { return unsupported }
+    // The hidden texture: one row of the view's texels, a render target alone.
+    var texture_desc = dx.D3D11_TEXTURE2D_DESC(Width: count, Height: 1, MipLevels: 1, ArraySize: 1, Format: desc.Format,
+        SampleDesc: dx.DXGI_SAMPLE_DESC(Count: 1, Quality: 0), Usage: dx.D3D11_USAGE_DEFAULT, BindFlags: bind_render_target, CPUAccessFlags: 0,
+        MiscFlags: 0)
+    var hidden: *mut dx.ID3D11Texture2D = nil
+    let opened = open_texture_object(owner, device, raw.as_const(&texture_desc), 2, 1, image, 0, &hidden)
+    if opened != 0 { return opened }
+    let texture = texture_of(hidden)
+    var plan_desc = raw.assume_init(raw.zeroed<dx.D3D11_RENDER_TARGET_VIEW_DESC>())
+    plan_desc.Format = desc.Format
+    plan_desc.ViewDimension = dx.D3D11_RTV_DIMENSION_TEXTURE2D
+    var planned = plan_desc
+    guard let plan = color_plan(texture.pointee, raw.as_const(&plan_desc), &planned) else { let _ = texture_release(hidden); return invalid }
+    let colors: [*mut target.ResourceHandle; 1] = [texture.pointee.image()]
+    let none: [*mut target.ResourceHandle; 9] = [nil; 9]
+    var formats: [u32; neutral.color_targets] = [0; neutral.color_targets]
+    formats[0] = plan.format
+    let binding = device.pointee.attachments(&colors[0], 1, nil, [0; 9], [0; 9], count, 1, &none[0], [0; 9], [0; 9], 0, 1, formats,
+        [0; neutral.color_targets], 0)
+    if binding == nil { let _ = texture_release(hidden); return submission_failed }
+    // The view holds the hidden texture and the buffer as bindings; the hidden texture's own reference goes.
+    hold_binding(as_texture(hidden))
+    hold_binding(child_object<dx.ID3D11Buffer, OwnedResource<BufferData>>(object))
+    let _ = texture_release(hidden)
+    return publish_child(dx.ID3D11RenderTargetView(lpVtbl: render_target_view_vtable()), owner,
+        View(desc: desc, texture: hidden, binding: binding, id: next_binding_id.fetch_add(1, ordering: .relaxed), plan: plan,
+            buffer: object, first: u64(first) * u64(color.bytes), bytes: u64(count) * u64(color.bytes), format: entry.view, texels: count,
+            texel: nil, texel_backing: 0, texel_base: 0, older: [TexelView(texel: nil, backing: 0, base: 0); older_texels], counter: nil, odd: nil), output)
+}
+
+// A sampler state: the live one with the same description if there is one, as D3D11 returns.
+public unsafe func create_sampler_object(_ owner: *mut dx.ID3D11Device, _ device: *target.Device, _ table: *mut StateTable,
+    _ input: *dx.D3D11_SAMPLER_DESC, _ output: *mut *mut dx.ID3D11SamplerState) -> i32 {
+    if output != nil { output.pointee = nil }
+    if input == nil { return invalid }
+    let desc = sampler_as_applied(input.pointee)
+    // An anisotropic filter's MaxAnisotropy of 0 is taken (and reported) as given, and samples as 1.
+    var checked = desc
+    if checked.Filter & anisotropic_filter != 0 && checked.MaxAnisotropy == 0 { checked.MaxAnisotropy = 1 }
+    // MINIMUM_ and MAXIMUM_ filters where samplers reduce (tiles.yugo's minmax_filtering, whose self-test only they run).
+    let reducing = (checked.Filter >> 7) & 3 >= 2 && minmax_filtering(device)
+    guard var state = neutral_sampler(checked, minmax: reducing) else { return invalid }
+    if output == nil { return 1 }
+    let key = sampler_key(desc)
+    let existing = revive_state<dx.ID3D11SamplerState, Sampler>(table, key)
+    if existing != nil { output.pointee = existing; return 0 }
+    let binding = device.pointee.sampler_state(raw.as_const(&state))
+    if binding == nil { return submission_failed }
+    let serial = next_binding_id.fetch_add(1, ordering: .relaxed)
+    let status = publish_state(dx.ID3D11SamplerState(lpVtbl: &sampler_methods), owner, table, key, serial,
+        Sampler(desc: desc, binding: binding, id: serial), output)
+    if status == 0 {
+        child_object<dx.ID3D11SamplerState, Sampler>(output.pointee).pointee.data.entry = .some(StateEntry(owner: owner, key: key, serial: serial))
+    }
+    return status
+}
+
+// The live object `table` holds for `key`, given another public reference; nil when there is
+// none, or it is being destroyed.
+unsafe func revive_state<I, D>(_ table: *mut StateTable, _ key: borrowing StateKey) -> *mut I {
+    guard let live = table.pointee.live(key) else { return nil }
+    let object = raw.from_void<ChildObject<I, D>>(live.object)
+    var count = object.pointee.refs.load(ordering: .relaxed)
+    while count != 0 {
+        switch object.pointee.refs.compare_exchange_weak(expected: count, desired: count + public_ref, ordering: .acquiring_and_releasing,
+            failure_ordering: .relaxed) {
+            case .ok(_):
+                device_add_ref(object.pointee.owner)
+                return raw.cast<ChildObject<I, D>, I>(object)
+            case .err(let seen): count = seen
+        }
+    }
+    return nil
+}
+
+// Publishes a state object and records it as its description's in `table`, under `serial`, which
+// the caller then gives the object's entry. (An entry set before publishing would take the table's
+// lock, which the caller holds, if publishing failed.)
+unsafe func publish_state<I, D>(_ interface: I, _ owner: *mut dx.ID3D11Device, _ table: *mut StateTable, _ key: StateKey, _ serial: u64,
+    _ data: D, _ output: *mut *mut I) -> i32 {
+    let status = publish_child(consume interface, owner, consume data, output)
+    if status != 0 { return status }
+    table.pointee.set_live(key, LiveState(object: raw.erase(child_object<I, D>(output.pointee)), serial: serial))
+    return 0
+}
+
+public unsafe func create_raster_object(_ owner: *mut dx.ID3D11Device, _ table: *mut StateTable, _ input: *dx.D3D11_RASTERIZER_DESC,
+    _ output: *mut *mut dx.ID3D11RasterizerState, forced: u32 = 0, conservative: u32 = 0) -> i32 {
+    if output != nil { output.pointee = nil }
+    if input == nil { return invalid }
+    guard let state = raster_state(input.pointee, table, forced: forced, conservative: conservative) else { return invalid }
+    if output == nil { return 1 }
+    let existing = revive_state<dx.ID3D11RasterizerState, RasterState>(table, state.key)
+    if existing != nil { output.pointee = existing; return 0 }
+    let key = state.key
+    let serial = next_binding_id.fetch_add(1, ordering: .relaxed)
+    let status = publish_state(dx.ID3D11RasterizerState(lpVtbl: raster_vtable()), owner, table, key, serial, consume state, output)
+    if status == 0 { child_object<dx.ID3D11RasterizerState, RasterState>(output.pointee).pointee.data.entry = .some(StateEntry(owner: owner, key: key, serial: serial)) }
+    return status
+}
+
+public unsafe func create_blend_object(_ owner: *mut dx.ID3D11Device, _ table: *mut StateTable, _ input: *dx.D3D11_BLEND_DESC,
+    _ output: *mut *mut dx.ID3D11BlendState, logic: u32 = 0) -> i32 {
+    if output != nil { output.pointee = nil }
+    if input == nil { return invalid }
+    guard let state = blend_state(input.pointee, table, logic: logic) else { return invalid }
+    if output == nil { return 1 }
+    let existing = revive_state<dx.ID3D11BlendState, BlendState>(table, state.key)
+    if existing != nil { output.pointee = existing; return 0 }
+    let key = state.key
+    let serial = next_binding_id.fetch_add(1, ordering: .relaxed)
+    let status = publish_state(dx.ID3D11BlendState(lpVtbl: blend_vtable()), owner, table, key, serial, consume state, output)
+    if status == 0 { child_object<dx.ID3D11BlendState, BlendState>(output.pointee).pointee.data.entry = .some(StateEntry(owner: owner, key: key, serial: serial)) }
+    return status
+}
+
+public unsafe func create_depth_state_object(_ owner: *mut dx.ID3D11Device, _ table: *mut StateTable, _ input: *dx.D3D11_DEPTH_STENCIL_DESC,
+    _ output: *mut *mut dx.ID3D11DepthStencilState) -> i32 {
+    if output != nil { output.pointee = nil }
+    if input == nil { return invalid }
+    guard let state = depth_state(input.pointee, table) else { return invalid }
+    if output == nil { return 1 }
+    let existing = revive_state<dx.ID3D11DepthStencilState, DepthState>(table, state.key)
+    if existing != nil { output.pointee = existing; return 0 }
+    let key = state.key
+    let serial = next_binding_id.fetch_add(1, ordering: .relaxed)
+    let status = publish_state(dx.ID3D11DepthStencilState(lpVtbl: &depth_state_methods), owner, table, key, serial, consume state, output)
+    if status == 0 { child_object<dx.ID3D11DepthStencilState, DepthState>(output.pointee).pointee.data.entry = .some(StateEntry(owner: owner, key: key, serial: serial)) }
+    return status
+}
+
+// A depth-stencil view renders through targets of its own, its depth alone: its texture's level
+// and layer in the family's depth format.
+public unsafe func create_depth_object(_ owner: *mut dx.ID3D11Device, _ device: *target.Device, _ resource: *mut dx.ID3D11Resource,
+    _ requested: *dx.D3D11_DEPTH_STENCIL_VIEW_DESC, _ output: *mut *mut dx.ID3D11DepthStencilView) -> i32 {
+    if output != nil { output.pointee = nil }
+    let texture = resolve_texture(resource, owner)
+    if texture == nil || texture.pointee.staging { return invalid }
+    var desc = raw.assume_init(raw.zeroed<dx.D3D11_DEPTH_STENCIL_VIEW_DESC>())
+    guard let plan = depth_plan(texture.pointee, requested, &desc) else { return invalid }
+    if output == nil { return 1 }
+    let extent = texture.pointee.extent(plan.base_mip)
+    let none: [*mut target.ResourceHandle; 9] = [nil; 9]
+    var levels: [u32; 9] = [0; 9]
+    var layers: [u32; 9] = [0; 9]
+    levels[8] = plan.base_mip
+    layers[8] = plan.base_layer * texture.pointee.split
+    let binding = device.pointee.attachments(&none[0], 0, texture.pointee.image(), levels, layers, extent[0], extent[1], &none[0], [0; 9], [0; 9],
+        0, plan.layers * texture.pointee.split, [0; neutral.color_targets], [0; neutral.color_targets], 0, read_only: desc.Flags)
+    if binding == nil { return submission_failed }
+    var odd: *mut target.ResourceHandle = nil
+    if texture.pointee.split == 2 {
+        binding.pointee.set_sample_positions(1)
+        layers[8] = plan.base_layer * 2 + 1
+        odd = device.pointee.attachments(&none[0], 0, texture.pointee.image(), levels, layers, extent[0], extent[1], &none[0], [0; 9], [0; 9],
+            0, 1, [0; neutral.color_targets], [0; neutral.color_targets], 0)
+        if odd == nil { target.drop_box(binding); return submission_failed }
+        odd.pointee.set_sample_positions(2)
+    }
+    let image = raw.cast<dx.ID3D11Resource, dx.ID3D11Texture2D>(resource)
+    hold_binding(as_texture(image))
+    var view = texture_view(desc, image, binding, plan)
+    view.odd = odd
+    return publish_child(dx.ID3D11DepthStencilView(lpVtbl: &depth_view_methods), owner, consume view, output)
+}
+
+public unsafe func create_layout_object(_ owner: *mut dx.ID3D11Device, _ elements: *dx.D3D11_INPUT_ELEMENT_DESC, _ count: u32,
+    _ bytes: *u8, _ length: UInt, _ output: *mut *mut dx.ID3D11InputLayout) -> i32 {
+    if output != nil { output.pointee = nil }
+    if length > UInt(Int.max_value) { return invalid }
+    switch link_layout(elements, count, bytes, Int(length), device_object(owner).pointee.platform.pointee.fetches_packed()) {
+        case .err(let status): return status
+        case .ok(let layout):
+            if output == nil { return 1 }
+            return publish_child(dx.ID3D11InputLayout(lpVtbl: &layout_methods), owner, layout, output)
+    }
+}
+
+// Whether a device keeping `rules` takes a program for `stage`: at 9_x, vertex and pixel
+// programs of Shader Model 4.0 that carry their Direct3D 9 form (an Aon9 chunk: the *_4_0_level_9_x profiles); at
+// 10_0, Shader Model 4.0's vertex, geometry and pixel programs; at 10_1, 4.1's too (Wine's d3d11 tests,
+// test_create_shader). A container that does not parse is left to translation to refuse.
+let aon9_tag: u32 = 0x396e6f41
+func level_takes_shader(_ rules: u32, _ input: ReadSpan<u8>, _ stage: u32) -> Bool {
+    guard case .ok(let container) = dxbc.dxbc_parse(input) else { return true }
+    let model = (container.major << 4) | container.minor
+    if rules < 0xa000 {
+        if stage != 1 && stage != 2 { return false }
+        if model != 0x40 { return false }
+        for k in 0..<container.chunks.count() { if container.chunks.span()[k].tag == aon9_tag { return true } }
+        return false
+    }
+    if stage != 1 && stage != 2 && stage != rumi.spirv_geometry { return false }
+    if model != 0x40 && !(rules >= 0xa100 && model == 0x41) { return false }
+    // At 10_x Tezhip reports no ComputeShaders_Plus_RawAndStructuredBuffers_Via_Shader_4_x
+    // (D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS), so raw and structured resources and UAVs are refused (Wine's d3d11
+    // tests, test_unaligned_raw_buffer_access).
+    guard case .ok(let program) = dxbc.dxbc_decode(input, container) else { return true }
+    for i in program.instructions.span() {
+        let o = i.opcode
+        if o == dxbc.dxbc_op_dcl_resource_raw || o == dxbc.dxbc_op_dcl_resource_structured || o == dxbc.dxbc_op_dcl_uav_typed ||
+            o == dxbc.dxbc_op_dcl_uav_raw || o == dxbc.dxbc_op_dcl_uav_structured { return false }
+    }
+    return true
+}
+
+unsafe func shader_object<I>(_ interface: I, _ owner: *mut dx.ID3D11Device, _ device: *target.Device,
+    _ bytes: *u8, _ length: UInt, _ linkage: *mut dx.ID3D11ClassLinkage, _ stage: u32, _ output: *mut *mut I,
+    stream: StreamOutput? = .none) -> i32 {
+    if output != nil { output.pointee = nil }
+    if bytes == nil || length == 0 || length > 1048576 { return invalid }
+    if linkage != nil { return unsupported }
+    let rules = rules_level(owner)
+    if rules < 0xb000 && !level_takes_shader(rules, raw.anchored_read_span(bytes, anchor: bytes, count: Int(length)), stage) { return invalid }
+    // Vertex and domain stages choose a layer or viewport where the device has it, from 10_0 (OPTIONS3's
+    // VPAndRTArrayIndexFromAnyShaderFeedingRasterizer); elsewhere only a geometry stage may.
+    if (stage == 1 || stage == rumi.spirv_tess_evaluation) && (rules < 0xa000 || !device_object(owner).pointee.platform.pointee.raster_traits().layers) &&
+        writes_layer_or_viewport(raw.anchored_read_span(bytes, anchor: bytes, count: Int(length))) {
+        return invalid
+    }
+    // Geometry, hull and domain stages run with the vertex stage's (Metal's one module of them, or
+    // host Vulkan's pipeline stages), translated again for each pipeline that binds them: they keep
+    // their bytecode, and their plan comes from a layout of their own.
+    if stage == rumi.spirv_geometry || stage == rumi.spirv_tess_control || stage == rumi.spirv_tess_evaluation {
+        let input = raw.anchored_read_span(bytes, anchor: bytes, count: Int(length))
+        // A stream output declaration of vertex shader bytecode is a geometry shader object of a vertex program.
+        var reflected_stage = stage
+        var declared: dxbc.DxbcStreamOutput? = .none
+        var rasterized = 0
+        if let so = stream {
+            if so.vertex { reflected_stage = 1 }
+            declared = .some(so.declared)
+            rasterized = so.rasterized
+        }
+        let reflected = rumi.d3d_layout_stage(input, reflected_stage, false, rumi.D3DLayoutPolicy(constants: 0, table: 2, dynamic_first: 0),
+            core.system_allocator(), stream_output: declared, rasterized_stream: if reflected_stage == stage { rasterized } else { 0 })
+        guard case .ok(let laid) = consume reflected else { return invalid }
+        var plan = stage_plan_of(laid.stage.resources.span(), laid.registers.span(), laid.stage.push_bytes, 0, 2)
+        plan.robust = device.pointee.uses_metal()
+        guard var kept = core.try_buffer<u8>(capacity: Int(length), allocator: core.system_allocator()) else { return dx.E_OUTOFMEMORY }
+        if !core.try_append_bytes(&kept, input) { return dx.E_OUTOFMEMORY }
+        var resource = ShaderData(handle: nil, plan: plan, compute: nil, code: consume kept,
+            serial: next_shader_serial.fetch_add(1, ordering: .relaxed), stream_output: nil)
+        resource.culls = cull_distances(input)
+        if let so = stream {
+            resource.stream_output = target.box(so)
+            if resource.stream_output == nil { return dx.E_OUTOFMEMORY }
+        }
+        if output == nil { return 1 }
+        return publish_child(consume interface, owner, consume resource, output)
+    }
+    var shader: *mut target.ShaderHandle = nil
+    var policy = stage_policy(stage, device)
+    // Host Vulkan's vertex stage hands on its cull distances as kept flags (MoltenVK takes no CullDistance).
+    let culls = if stage == 1 { cull_distances(raw.anchored_read_span(bytes, anchor: bytes, count: Int(length))) } else { u32(0) }
+    let cull_location = if culls != 0 && !device.pointee.uses_metal() { flags_location(raw.anchored_read_span(bytes, anchor: bytes, count: Int(length)), culls) }
+        else { -1 }
+    if cull_location >= 0 { policy.culls = culls | (u32(cull_location) << 8) }
+    switch device.pointee.d3d_layout_shader(bytes, Int(length), stage, policy, &shader, nil) {
+        case 0: {}
+        case 3: return unsupported
+        case 5: return submission_failed
+        default: return invalid
+    }
+    var plan = stage_plan(shader.pointee, policy.constants, policy.table)
+    // Bits 7 to 9 (host Vulkan's ordered views, residency and bounds) add no checks, and leave constants their direct binding.
+    plan.robust = policy.robust & ~u32(896) != 0
+    // A robust vertex stage compiles again for each pipeline, pulling its attributes, and a pixel stage
+    // for a pipeline whose targets take its outputs otherwise (an A8_UNORM target, another scalar kind)
+    // or, on Metal, a vertex stage writing wider outputs than it reads: they keep their bytecode.
+    var code = core.buffer<u8>(capacity: 0)
+    // A vertex stage under hull, domain or geometry stages compiles again too, for host Vulkan (side_stages).
+    if stage == 1 || stage == 2 {
+        guard let kept = core.try_buffer<u8>(capacity: Int(length), allocator: core.system_allocator()) else { target.drop_box(shader); return dx.E_OUTOFMEMORY }
+        code = consume kept
+        if !core.try_append_bytes(&code, raw.anchored_read_span(bytes, anchor: bytes, count: Int(length))) {
+            target.drop_box(shader)
+            return dx.E_OUTOFMEMORY
+        }
+    }
+    var resource = ShaderData(handle: shader, plan: plan, compute: nil, code: consume code,
+        serial: next_shader_serial.fetch_add(1, ordering: .relaxed), stream_output: nil)
+    if stage == 2 { resource.reads_viewport = reads_viewport_index(raw.anchored_read_span(bytes, anchor: bytes, count: Int(length))) }
+    resource.culls = culls
+    resource.cull_location = cull_location
+    if output == nil { return 1 }
+    return publish_child(consume interface, owner, consume resource, output)
+}
+
+// The cull distances a stage writes: SV_CullDistance's (D3D_NAME_CULL_DISTANCE, 3) components in its output signature.
+func cull_distances(_ bytes: ReadSpan<u8>) -> u32 {
+    guard case .ok(let signature) = rumi.output_signature(bytes) else { return 0 }
+    var count: u32 = 0
+    for e in signature.elements.span() {
+        if e.system_value != 3 { continue }
+        for c in 0..<4 { if e.mask & (u32(1) << u32(c)) != 0 { count += 1 } }
+    }
+    return core.min(count, 8)
+}
+
+// The location a host Vulkan vertex stage hands its `culls` cull distances' kept flags on at (four a location): one past
+// its output signature's registers, where it fits below 31 (MoltenVK's 124 output components); -1 otherwise.
+func flags_location(_ bytes: ReadSpan<u8>, _ culls: u32) -> Int {
+    guard case .ok(let signature) = rumi.output_signature(bytes) else { return -1 }
+    var next = 0
+    for e in signature.elements.span() { next = core.max(next, Int(e.register) + 1) }
+    // The flags, then the distances themselves (a pixel stage reading them: rumi's kir_cull_inputs).
+    let needed = if culls > 4 { 4 } else { 2 }
+    return if next + needed <= 31 { next } else { -1 }
+}
+
+// Whether a pixel shader's input signature has SV_ViewportArrayIndex (D3D_NAME_VIEWPORT_ARRAY_INDEX, 5).
+func reads_viewport_index(_ bytes: ReadSpan<u8>) -> Bool {
+    guard case .ok(let signature) = rumi.vertex_signature(bytes) else { return false }
+    for e in signature.elements.span() { if e.system_value == 5 { return true } }
+    return false
+}
+
+public unsafe func create_vertex_object(_ owner: *mut dx.ID3D11Device, _ device: *target.Device, _ bytes: *u8, _ length: UInt,
+    _ linkage: *mut dx.ID3D11ClassLinkage, _ output: *mut *mut dx.ID3D11VertexShader) -> i32 {
+    return shader_object(dx.ID3D11VertexShader(lpVtbl: &vertex_methods), owner, device, bytes, length, linkage, 1, output)
+}
+
+public unsafe func create_pixel_object(_ owner: *mut dx.ID3D11Device, _ device: *target.Device, _ bytes: *u8, _ length: UInt,
+    _ linkage: *mut dx.ID3D11ClassLinkage, _ output: *mut *mut dx.ID3D11PixelShader) -> i32 {
+    return shader_object(dx.ID3D11PixelShader(lpVtbl: &pixel_methods), owner, device, bytes, length, linkage, 2, output)
+}
+
+// Where a stage's constant buffers and table go: the vertex and
+// compute stages' in sets 0 and 2, the pixel stage's in sets 1 and 3 with its dynamic offsets
+// after the vertex stage's.
+// On Metal every stage is robust: its buffer and image
+// accesses are bounded and null descriptors read zeros; host Vulkan's device bounds them itself.
+// Metal's stages also add their samplers' LOD bias, as Apple 8 GPUs drop Metal's own; host Vulkan's samplers apply
+// it. Vertex and compute stages sample at explicit levels, where
+// the bias costs nothing measurable, so they always add it; a pixel stage's implicit samples slow by a
+// tenth in a sampling-bound stage when biased, even by 0, so pixel stages add it in a variant of their own
+// that pipelines take while a sampler with a bias is bound to the stage (widen_pixel).
+// A vertex stage reading SV_VertexID or SV_InstanceID reads them less the draw's bases: the
+// draw parameters where the device reads them (indirect draws' too), else bases the draw pushes.
+unsafe func stage_policy(_ stage: u32, _ device: *target.Device) -> rumi.D3DLayoutPolicy {
+    // Vertex and compute stages on Metal add samplers' LOD bias (4) and keep textures' minimum LOD (8) always (explicit
+    // levels: no measurable cost); a pixel stage takes each in a variant (widen_pixel). Every Metal stage reads
+    // multisampled textures as arrays, 8x ones split (16; create_sample_object). A Metal pixel stage writes memory once a
+    // pixel (32), where Metal would run its writes once a sample.
+    // 64 where the GPU bounds texel accesses itself. Host Vulkan's pixel stages order rasterizer-ordered views (128), and
+    // its stages read tiled resources' residency where it has them (256) and leave buffers' bounds to a host whose are exact (512).
+    let robust: u32 = if !device.pointee.uses_metal() { (if stage == 2 && device.pointee.raster_traits().ordered { u32(128) } else { 0 }) | (if device.pointee.tile_support() & 1 != 0 { 256 } else { 0 }) |
+        (if device.pointee.bounds_buffers() { 512 } else { 0 }) } else { (if stage == 2 { u32(51) } else { 31 }) | (if device.pointee.bounds_texels() { 64 } else { 0 }) }
+    let bases: u32 = if stage == 1 && device.pointee.reads_draw_parameters() { 1 } else { 0 }
+    return if stage == 2 { rumi.D3DLayoutPolicy(constants: 1, table: 3, dynamic_first: u32(rumi.d3d_dynamic_constants), robust: robust) }
+        else { rumi.D3DLayoutPolicy(constants: 0, table: 2, dynamic_first: 0, robust: robust, bases: bases) }
+}
+
+// A sampler description as D3D11 keeps and reports it (Wine's d3d11 tests, test_create_sampler_state): only
+// what its filter and address modes use. MaxAnisotropy is 0 unless the filter is anisotropic,
+// ComparisonFunc NEVER unless it compares, and the border colour 0 unless an address mode is BORDER.
+// Descriptions that differ only in the rest are one sampler, as their samplers are the same.
+let anisotropic_filter: u32 = 0x40
+let comparison_filter: u32 = 0x80
+func sampler_as_applied(_ given: dx.D3D11_SAMPLER_DESC) -> dx.D3D11_SAMPLER_DESC {
+    var desc = given
+    if desc.Filter & anisotropic_filter == 0 { desc.MaxAnisotropy = 0 }
+    if desc.Filter & comparison_filter == 0 { desc.ComparisonFunc = 1 }
+    let border: u32 = 4
+    if desc.AddressU != border && desc.AddressV != border && desc.AddressW != border { desc.BorderColor = [0.0, 0.0, 0.0, 0.0] }
+    return desc
+}
+
+// A D3D11 sampler state as a neutral one (d3d.neutral_sampler).
+func neutral_sampler(_ desc: dx.D3D11_SAMPLER_DESC, minmax: Bool = false) -> neutral.SamplerDesc? {
+    return d3d.neutral_sampler(desc.Filter, [desc.AddressU, desc.AddressV, desc.AddressW], desc.MipLODBias, desc.MaxAnisotropy,
+        desc.ComparisonFunc, desc.BorderColor, desc.MinLOD, desc.MaxLOD, minmax: minmax)
+}
+
+// D3D11's default sampler state, which an unbound sampler register reads: trilinear, clamped,
+// over every level, its border opaque white (4, as neutral numbers it).
+func default_sampler_desc() -> neutral.SamplerDesc {
+    return neutral.SamplerDesc(min_filter: 1, mag_filter: 1, mip_filter: 1, address: [2, 2, 2], min_lod: 0, max_lod: 3.4e38,
+        border: 4, anisotropy: 1, compare: 0, unnormalized: 0)
+}
+
+public unsafe func create_geometry_object(_ owner: *mut dx.ID3D11Device, _ device: *target.Device, _ bytes: *u8, _ length: UInt,
+    _ linkage: *mut dx.ID3D11ClassLinkage, _ output: *mut *mut dx.ID3D11GeometryShader) -> i32 {
+    return shader_object(dx.ID3D11GeometryShader(lpVtbl: &geometry_methods), owner, device, bytes, length, linkage, rumi.spirv_geometry, output)
+}
+
+// A geometry shader object with a stream output declaration: of geometry or vertex shader bytecode.
+public unsafe func create_streaming_object(_ owner: *mut dx.ID3D11Device, _ device: *target.Device, _ bytes: *u8, _ length: UInt,
+    _ linkage: *mut dx.ID3D11ClassLinkage, _ stream: StreamOutput, _ output: *mut *mut dx.ID3D11GeometryShader) -> i32 {
+    return shader_object(dx.ID3D11GeometryShader(lpVtbl: &geometry_methods), owner, device, bytes, length, linkage, rumi.spirv_geometry, output,
+        stream: .some(stream))
+}
+
+public unsafe func create_hull_object(_ owner: *mut dx.ID3D11Device, _ device: *target.Device, _ bytes: *u8, _ length: UInt,
+    _ linkage: *mut dx.ID3D11ClassLinkage, _ output: *mut *mut dx.ID3D11HullShader) -> i32 {
+    return shader_object(dx.ID3D11HullShader(lpVtbl: &hull_methods), owner, device, bytes, length, linkage, rumi.spirv_tess_control, output)
+}
+
+public unsafe func create_domain_object(_ owner: *mut dx.ID3D11Device, _ device: *target.Device, _ bytes: *u8, _ length: UInt,
+    _ linkage: *mut dx.ID3D11ClassLinkage, _ output: *mut *mut dx.ID3D11DomainShader) -> i32 {
+    return shader_object(dx.ID3D11DomainShader(lpVtbl: &domain_methods), owner, device, bytes, length, linkage, rumi.spirv_tess_evaluation,
+        output)
+}

@@ -1,0 +1,596 @@
+import core
+import rumi.kir
+
+// The instructions of one block, phis first.
+func kir_spv_translate_block(_ fe: inout KirSpv, _ s: inout kir.KirShader, _ b: Int, _ block: Int, _ fresh: Bool) -> Result<(), kir.ShaderError> {
+    fe.blocks.mutable_span()[b].visited = true
+    fe.blocks.mutable_span()[b].kir = block
+    let k = fe.blocks.span()[b]
+    if fresh { s.nodes.mutable_span()[block].label = k.label }
+    var at = k.start + 2
+    while at < k.terminator {
+        let count = Int(fe.words[at] >> 16); let op = Int(fe.words[at] & 0xffff)
+        if count < 1 || at + count > k.terminator { return .err(kir.spv_error(.malformed, .instruction, at)) }
+        switch op {
+            case 245: kir_spv_phi(&fe, &s, block, at, count, fresh, k.label)?
+            case 246, 247, 59, 0, 8, 317, 1: {}  // merges (recorded), variables (declared), no-ops, undefined values (constants)
+            default: kir_spv_instruction(&fe, &s, block, at, op, count)?
+        }
+        at += count
+    }
+    return .ok(())
+}
+
+// The result type and a fresh result id.
+func kir_spv_result_id(_ fe: borrowing KirSpv, _ at: Int) -> Result<Int, kir.ShaderError> {
+    let id = kir_spv_ref(fe, at + 2)?
+    if fe.ids.span()[id].kind != kir_id_none { return .err(kir.spv_error(.malformed, .definition, at, id)) }
+    return .ok(id)
+}
+
+func kir_spv_define(_ fe: inout KirSpv, _ s: inout kir.KirShader, _ id: Int, _ instruction: Int, _ at: Int) {
+    var entry = fe.ids.span()[id]
+    entry.kind = kir_id_value; entry.ref = kir.kir_instruction_ref(instruction); entry.word = at
+    if entry.exact {
+        let flags = s.instructions.span()[instruction].flags
+        s.instructions.mutable_span()[instruction].flags = flags | kir.kir_flag_exact
+    }
+    if entry.nonuniform { s.instructions.mutable_span()[instruction].flags |= kir.kir_flag_nonuniform }
+    fe.ids.mutable_span()[id] = entry
+}
+
+// An instruction taking the operands pushed since `first`.
+// OpCopyLogical's copy of `value` (of type `from`) into type `to`, logically matching it:
+// structs and arrays rebuilt from their members' copies (their layouts may differ), any other
+// type copied as it is.
+func kir_copy_logical(_ s: inout kir.KirShader, _ block: Int, _ value: kir.KirRef, _ from: Int, _ to: Int, _ at: Int,
+    _ id: Int) -> Result<Int, kir.ShaderError> {
+    if from < 0 || to < 0 { return .err(kir.spv_error(.malformed, .instruction, at, id)) }
+    let t = s.types.span()[to]
+    let u = s.types.span()[from]
+    if from == to || (t.kind != .struct_ && t.kind != .array) { return kir.kir_append(&s, block, .alu(.copy), to, core.read_span([value]), at, id) }
+    if t.kind != u.kind || t.count != u.count { return .err(kir.spv_error(.malformed, .instruction, at, id)) }
+    var parts = core.buffer<kir.KirRef>(capacity: t.count)
+    for k in 0..<t.count {
+        let from_member = if u.kind == .struct_ { s.members.span()[u.first + k].type_ } else { u.element }
+        let to_member = if t.kind == .struct_ { s.members.span()[t.first + k].type_ } else { t.element }
+        let part = kir.kir_append(&s, block, .alu(.extract), from_member, core.read_span([value, kir.kir_literal(u32(k))]), at, 0)?
+        let copied = kir_copy_logical(&s, block, kir.kir_instruction_ref(part), from_member, to_member, at, 0)?
+        parts.append(kir.kir_instruction_ref(copied))
+    }
+    return kir.kir_append(&s, block, .alu(.construct), to, parts.span(), at, id)
+}
+
+func kir_append_pushed(_ s: inout kir.KirShader, _ block: Int, _ op: kir.KirOp, _ type_: Int, _ first: Int, _ word: Int, _ id: Int) -> Result<Int, kir.ShaderError> {
+    if s.instructions.count() >= kir.kir_max_instructions || s.operands.count() > kir.kir_max_operands { return .err(kir.spv_error(.budget, .instruction, word, id)) }
+    s.instructions.append(kir.KirInstruction(op: op, type_: type_, first: first, count: s.operands.count() - first, aux: 0, flags: 0, block: -1,
+        prev: -1, next: -1, word: word, id: id))
+    let at = s.instructions.count() - 1
+    let tail = s.nodes.span()[block].tail
+    kir.kir_link_after(&s, block, tail, at)
+    return .ok(at)
+}
+
+func kir_spv_phi(_ fe: inout KirSpv, _ s: inout kir.KirShader, _ block: Int, _ at: Int, _ count: Int, _ fresh: Bool, _ label: Int) -> Result<(), kir.ShaderError> {
+    if count < 5 || (count - 3) % 2 != 0 { return .err(kir.spv_error(.malformed, .control_flow, at)) }
+    let type_ = kir_spv_type_of(fe, at + 1)?; let id = kir_spv_result_id(fe, at)?
+    if fresh {
+        // Sources wait for the function's edges.
+        let instruction = kir_append_pushed(&s, block, .phi, type_, s.operands.count(), at, id)?
+        kir_spv_define(&fe, &s, id, instruction, at)
+        var k = 3
+        while k < count {
+            fe.phis.append(KirSpvPhi(instruction: instruction, value: at + k, parent: kir_spv_label_of(fe, at + k + 1)?, target: label, word: at))
+            k += 2
+        }
+        return .ok(())
+    }
+    // A block continuing straight from its only predecessor: the phi is a copy.
+    if count != 5 { return .err(kir.spv_error(.malformed, .control_flow, at)) }
+    let first = s.operands.count()
+    s.operands.append(kir_spv_value_of(fe, at + 3)?)
+    let instruction = kir_append_pushed(&s, block, .alu(.copy), type_, first, at, id)?
+    kir_spv_define(&fe, &s, id, instruction, at)
+    return .ok(())
+}
+
+func kir_spv_instruction(_ fe: inout KirSpv, _ s: inout kir.KirShader, _ block: Int, _ at: Int, _ op: Int, _ count: Int) -> Result<(), kir.ShaderError> {
+    if case .some(let alu) = kir_spv_alu(op) {
+        // FConvert decorated to round toward zero.
+        if op == 115 && count == 4 && fe.ids.span()[kir_spv_ref(fe, at + 2)?].rounding == 2 {
+            return kir_spv_value_instruction(&fe, &s, block, at, count, .alu(.fconvert_rtz), 3, 0)
+        }
+        return kir_spv_value_instruction(&fe, &s, block, at, count, .alu(alu), 3, kir_alu_literals_from(alu))
+    }
+    if case .some(let tex) = kir_spv_tex(op) { return kir_spv_texture(&fe, &s, block, at, count, tex) }
+    if case .some(let derivative) = kir_spv_derivative(op) {
+        if count != 4 { return .err(kir.spv_error(.malformed, .instruction, at)) }
+        return kir_spv_value_instruction(&fe, &s, block, at, count, .intrinsic(derivative), 3, 0)
+    }
+    switch op {
+        // OpExtInstWithForwardRefsKHR (SPV_KHR_relaxed_extended_instruction), of non-semantic sets
+        // alone: dropped.
+        case 4433:
+            if count >= 5 && fe.ids.span()[kir_spv_ref(fe, at + 3)?].kind == kir_id_non_semantic { return .ok(()) }
+            return .err(kir.spv_error(.unsupported, .instruction, at))
+        // OpAssumeTrueKHR, a hint (dropped), and OpExpectKHR, its value (SPV_KHR_expect_assume).
+        case 5630: if count != 2 { return .err(kir.spv_error(.malformed, .instruction, at)) }; return .ok(())
+        case 5631:
+            if count != 5 { return .err(kir.spv_error(.malformed, .instruction, at)) }
+            let type_ = kir_spv_type_of(fe, at + 1)?; let id = kir_spv_result_id(fe, at)?
+            let first = s.operands.count()
+            s.operands.append(kir_spv_value_of(fe, at + 3)?)
+            let instruction = kir_append_pushed(&s, block, .alu(.copy), type_, first, at, id)?
+            kir_spv_define(&fe, &s, id, instruction, at)
+            return .ok(())
+        case 12: // OpExtInst GLSL.std.450; a non-semantic set's is dropped (its result feeds only others of its kind)
+            if count >= 5 && fe.ids.span()[kir_spv_ref(fe, at + 3)?].kind == kir_id_non_semantic { return .ok(()) }
+            if count < 6 || fe.ids.span()[kir_spv_ref(fe, at + 3)?].kind != kir_id_import { return .err(kir.spv_error(.unsupported, .instruction, at)) }
+            // OpenGL's PackDouble2x32 and UnpackDouble2x32: a double's bits as two words, a bitcast.
+            if s.gl && (kir_spv_word(fe, at + 4)? == 59 || kir_spv_word(fe, at + 4)? == 65) {
+                return kir_spv_value_instruction(&fe, &s, block, at, count, .alu(.bitcast), 5, 0)
+            }
+            guard let glsl = kir_spv_glsl(Int(kir_spv_word(fe, at + 4)?)) else { return .err(kir.spv_error(.unsupported, .instruction, at)) }
+            return kir_spv_value_instruction(&fe, &s, block, at, count, .glsl(glsl), 5, 0)
+        case 400: // OpCopyLogical (SPIR-V 1.4): the value rebuilt in its result type, member by member
+            if count != 4 { return .err(kir.spv_error(.malformed, .instruction, at)) }
+            let id = kir_spv_result_id(fe, at)?
+            let to = kir_spv_type_of(fe, at + 1)?
+            let source = kir_spv_value_of(fe, at + 3)?
+            let from = kir.kir_ref_type(s, source)
+            let made = kir_copy_logical(&s, block, source, from, to, at, id)?
+            kir_spv_define(&fe, &s, id, made, at)
+            return .ok(())
+        case 83: // OpCopyObject: a pointer copy aliases its source
+            if count != 4 { return .err(kir.spv_error(.malformed, .instruction, at)) }
+            let source = kir_spv_value_of(fe, at + 3)?
+            let source_type = kir.kir_ref_type(s, source)
+            if source_type >= 0 && s.types.span()[source_type].kind == .pointer {
+                let id = kir_spv_result_id(fe, at)?
+                if kir_spv_type_of(fe, at + 1)? != source_type { return .err(kir.spv_error(.malformed, .instruction, at, id)) }
+                var entry = fe.ids.span()[id]; entry.kind = kir_id_value; entry.ref = source; entry.word = at
+                fe.ids.mutable_span()[id] = entry
+                fe.aliases += 1
+                return .ok(())
+            }
+            return kir_spv_value_instruction(&fe, &s, block, at, count, .alu(.copy), 3, 0)
+        case 61: // OpLoad (memory access operands have no effect in Tezhip but the Vulkan memory model's visibility)
+            if count < 4 { return .err(kir.spv_error(.malformed, .instruction, at)) }
+            let type_ = kir_spv_type_of(fe, at + 1)?; let id = kir_spv_result_id(fe, at)?
+            let pointer = kir_spv_value_of(fe, at + 3)?
+            let pointer_type = kir.kir_ref_type(s, pointer)
+            if pointer_type < 0 || s.types.span()[pointer_type].kind != .pointer || s.types.span()[pointer_type].element != type_ {
+                return .err(kir.spv_error(.malformed, .access, at, id))
+            }
+            // HelperInvocation in a module that demotes: read where it is loaded (is_helper).
+            if s.demotes && pointer.kind == .variable && s.variables.span()[pointer.index].builtin == 23 {
+                let helper = kir_append_pushed(&s, block, .intrinsic(.is_helper), type_, s.operands.count(), at, id)?
+                kir_spv_define(&fe, &s, id, helper, at)
+                return .ok(())
+            }
+            let first = s.operands.count()
+            s.operands.append(pointer)
+            let instruction = kir_append_pushed(&s, block, .intrinsic(.load), type_, first, at, id)?
+            // Aligned (0x2), which physical pointers' accesses have: kept for Rumi's SPIR-V (kir_out_aligned).
+            if count > 5 && kir_spv_word(fe, at + 4)? & 2 != 0 { s.instructions.mutable_span()[instruction].aux = Int(kir_spv_word(fe, at + 5)?) }
+            // MakePointerVisible (0x10): a fence before the load (kir_flag_visible).
+            if count > 4 && kir_spv_word(fe, at + 4)? & 0x10 != 0 { s.instructions.mutable_span()[instruction].flags |= kir.kir_flag_visible }
+            kir_spv_define(&fe, &s, id, instruction, at)
+        case 62: // OpStore
+            if count < 3 { return .err(kir.spv_error(.malformed, .instruction, at)) }
+            let pointer = kir_spv_value_of(fe, at + 1)?; let value = kir_spv_value_of(fe, at + 2)?
+            let pointer_type = kir.kir_ref_type(s, pointer)
+            if pointer_type < 0 || s.types.span()[pointer_type].kind != .pointer || s.types.span()[pointer_type].element != kir.kir_ref_type(s, value) {
+                return .err(kir.spv_error(.malformed, .access, at))
+            }
+            let first = s.operands.count()
+            s.operands.append(pointer); s.operands.append(value)
+            let instruction = kir_append_pushed(&s, block, .intrinsic(.store), -1, first, at, 0)?
+            if count > 4 && kir_spv_word(fe, at + 3)? & 2 != 0 { s.instructions.mutable_span()[instruction].aux = Int(kir_spv_word(fe, at + 4)?) }   // Aligned
+            // MakePointerAvailable (0x8): a fence after the store (kir_flag_available).
+            if count > 3 && kir_spv_word(fe, at + 3)? & 0x8 != 0 { s.instructions.mutable_span()[instruction].flags |= kir.kir_flag_available }
+        case 63: // OpCopyMemory (an admission change): a load of the source and a store to the
+                 // target, of one pointee type, as OpLoad and OpStore; vkd3d writes it for whole-register moves
+            if count < 3 { return .err(kir.spv_error(.malformed, .instruction, at)) }
+            let target = kir_spv_value_of(fe, at + 1)?; let source = kir_spv_value_of(fe, at + 2)?
+            let target_type = kir.kir_ref_type(s, target); let source_type = kir.kir_ref_type(s, source)
+            if target_type < 0 || source_type < 0 || s.types.span()[target_type].kind != .pointer || s.types.span()[source_type].kind != .pointer ||
+                s.types.span()[target_type].element != s.types.span()[source_type].element {
+                return .err(kir.spv_error(.malformed, .access, at))
+            }
+            let first = s.operands.count()
+            s.operands.append(source)
+            let loaded = kir_append_pushed(&s, block, .intrinsic(.load), s.types.span()[source_type].element, first, at, 0)?
+            let second = s.operands.count()
+            s.operands.append(target); s.operands.append(kir.kir_instruction_ref(loaded))
+            _ = kir_append_pushed(&s, block, .intrinsic(.store), -1, second, at, 0)?
+        case 65, 66, 67: kir_spv_access_chain(&fe, &s, block, at, count, op == 67)?
+        case 60: // OpImageTexelPointer: a texel of a global storage image or storage texel buffer,
+                 // or of an element of an array of them, single-sample and not a cube, of 32-bit
+                 // integers, at sample 0, for atomics; the texture rewrite bounds its coordinate
+            if count != 6 { return .err(kir.spv_error(.malformed, .instruction, at)) }
+            let type_ = kir_spv_type_of(fe, at + 1)?
+            let image = kir_spv_value_of(fe, at + 3)?
+            let pointer_type = kir.kir_ref_type(s, image)
+            if pointer_type < 0 || s.types.span()[pointer_type].kind != .pointer || s.types.span()[pointer_type].storage != 0 {
+                return .err(kir.spv_error(.malformed, .access, at))
+            }
+            let t = s.types.span()[s.types.span()[pointer_type].element]
+            let result = s.types.span()[type_]
+            if t.kind != .image || result.kind != .pointer || result.storage != 11 || result.element != t.element {
+                return .err(kir.spv_error(.malformed, .access, at))
+            }
+            let scalar = s.types.span()[t.element]
+            // Not of cube images: Metal (M2 Pro, macOS 26) has no atomics on cube textures. MSL
+            // 3.0 to 3.2 name no such member, and the default version compiles them but the
+            // pipeline fails to lower air.atomic_fetch_add_explicit_texture_cube (probed). Taking
+            // them would mean binding storage cubes as 2D arrays.
+            // (OpenGL's name them as GLSL does, whatever the target then takes; and any sample.)
+            if s.gl {
+                if (image.kind != .variable && !kir.kir_is_deref(s, image)) || t.sampled != 2 { return .err(kir.spv_error(.unsupported, .access, at)) }
+                return kir_spv_value_instruction(&fe, &s, block, at, count, .intrinsic(.texel_pointer), 3, 0)
+            }
+            if (image.kind != .variable && !kir.kir_is_deref(s, image)) || t.sampled != 2 || t.multisampled != 0 || (t.dim > 2 && t.dim != 5) ||
+                scalar.kind != .int_ || scalar.bits != 32 {
+                return .err(kir.spv_error(.unsupported, .access, at))
+            }
+            guard let sample = kir.kir_plain_constant(s, kir_spv_value_of(fe, at + 5)?) else { return .err(kir.spv_error(.unsupported, .instruction, at)) }
+            if sample != 0 { return .err(kir.spv_error(.unsupported, .instruction, at)) }
+            return kir_spv_value_instruction(&fe, &s, block, at, count, .intrinsic(.texel_pointer), 3, 0)
+        case 68: // OpArrayLength
+            if count != 5 { return .err(kir.spv_error(.malformed, .instruction, at)) }
+            let type_ = kir_spv_type_of(fe, at + 1)?; let id = kir_spv_result_id(fe, at)?
+            let first = s.operands.count()
+            s.operands.append(kir_spv_value_of(fe, at + 3)?); s.operands.append(kir.kir_literal(kir_spv_word(fe, at + 4)?))
+            let instruction = kir_append_pushed(&s, block, .intrinsic(.array_length), type_, first, at, id)?
+            kir_spv_define(&fe, &s, id, instruction, at)
+        case 241: // OpAtomicOr
+            if count != 7 { return .err(kir.spv_error(.malformed, .instruction, at)) }
+            kir_spv_atomic_checks(fe, s, at, count, 1, false)?
+            return kir_spv_value_instruction(&fe, &s, block, at, count, .intrinsic(.atomic_or), 3, 0)
+        case 227, 228, 229, 230, 232, 233, 234, 235, 236, 237, 238, 239, 240, 242, 6035: return kir_spv_atomic(&fe, &s, block, at, count, op)
+        case 224: // OpControlBarrier: workgroup execution scope; Device, Workgroup or Invocation memory scope;
+                  // Or in compute and fragment stages the Subgroup execution scope (Metal's simdgroup_barrier), and the Subgroup memory scope
+            if count != 4 { return .err(kir.spv_error(.malformed, .instruction, at)) }
+            let execution = kir_spv_constant_word(fe, s, at + 1)?; let memory = kir_spv_constant_word(fe, s, at + 2)?
+            _ = kir_spv_constant_word(fe, s, at + 3)?
+            let simd_stage = s.entry.stage == .compute || s.entry.stage == .fragment
+            let subgroup = execution == 3 && simd_stage
+            // QueueFamily (5, the Vulkan memory model's) orders as Device does.
+            if (execution != 2 && !subgroup) || (memory != 1 && memory != 2 && memory != 4 && memory != 5 && !(memory == 3 && simd_stage)) {
+                return .err(kir.spv_error(.unsupported, .instruction, at))
+            }
+            return kir_spv_effect(&fe, &s, block, at, count, .intrinsic(.barrier), 1)
+        // Ray queries (SPV_KHR_ray_query, KirRay): OpRayQueryInitializeKHR, TerminateKHR,
+        // GenerateIntersectionKHR, ConfirmIntersectionKHR (no result); ProceedKHR, the intersection's
+        // type, and the getters (a result; their Intersection operand a constant).
+        case 4473: if count != 9 { return .err(kir.spv_error(.malformed, .instruction, at)) }; return kir_spv_effect(&fe, &s, block, at, count, .ray(.initialize), 1)
+        // OpTraceRayKHR (SPV_KHR_ray_tracing): the structure, flags, mask, binding table offset and
+        // stride, miss index, origin, minimum, direction, maximum, and the payload's pointer.
+        case 4445: if count != 12 { return .err(kir.spv_error(.malformed, .instruction, at)) }; return kir_spv_effect(&fe, &s, block, at, count, .ray(.trace), 1)
+        // OpExecuteCallableKHR: the callable record's index and the callable data's pointer.
+        case 4446: if count != 3 { return .err(kir.spv_error(.malformed, .instruction, at)) }; return kir_spv_effect(&fe, &s, block, at, count, .ray(.call), 1)
+        // OpRayQueryGetIntersectionTriangleVertexPositionsKHR: the query and the intersection
+        // (0 candidate, 1 committed).
+        case 5340:
+            if count != 5 || kir_spv_constant_word(fe, s, at + 4)? > 1 { return .err(kir.spv_error(.malformed, .instruction, at)) }
+            return kir_spv_value_instruction(&fe, &s, block, at, count, .ray(.positions), 3, 0)
+        // OpConvertUToAccelerationStructureKHR: result type, result, the address.
+        case 4447: if count != 4 { return .err(kir.spv_error(.malformed, .instruction, at)) }; return kir_spv_value_instruction(&fe, &s, block, at, count, .ray(.from_address), 3, 0)
+        // OpReportIntersectionKHR: an intersection stage's hit (its distance and kind), whether accepted.
+        case 5334: if count != 5 { return .err(kir.spv_error(.malformed, .instruction, at)) }; return kir_spv_value_instruction(&fe, &s, block, at, count, .ray(.report), 3, 0)
+        case 4474: if count != 2 { return .err(kir.spv_error(.malformed, .instruction, at)) }; return kir_spv_effect(&fe, &s, block, at, count, .ray(.terminate), 1)
+        case 4475: if count != 3 { return .err(kir.spv_error(.malformed, .instruction, at)) }; return kir_spv_effect(&fe, &s, block, at, count, .ray(.generate), 1)
+        case 4476: if count != 2 { return .err(kir.spv_error(.malformed, .instruction, at)) }; return kir_spv_effect(&fe, &s, block, at, count, .ray(.confirm), 1)
+        case 4477: if count != 4 { return .err(kir.spv_error(.malformed, .instruction, at)) }; return kir_spv_value_instruction(&fe, &s, block, at, count, .ray(.proceed), 3, 0)
+        case 4479, 6016, 6017, 6018, 6019, 6020, 6021, 6022, 6023, 6024, 6025, 6026, 6027, 6028, 6029, 6030, 6031, 6032:
+            let ray: kir.KirRay = switch op {
+                case 4479: .intersection_type; case 6016: .t_min; case 6017: .flags; case 6018: .t; case 6019: .custom_index
+                case 6020: .instance_id; case 6021: .sbt_offset; case 6022: .geometry_index; case 6023: .primitive_index
+                case 6024: .barycentrics; case 6025: .front_face; case 6026: .aabb_opaque; case 6027: .object_direction
+                case 6028: .object_origin; case 6029: .world_direction; case 6030: .world_origin; case 6031: .object_to_world
+                default: .world_to_object
+            }
+            // The getters without an Intersection operand.
+            let plain = op == 6016 || op == 6017 || op == 6026 || op == 6029 || op == 6030
+            if count != (if plain { 4 } else { 5 }) { return .err(kir.spv_error(.malformed, .instruction, at)) }
+            if !plain && kir_spv_constant_word(fe, s, at + 4)? > 1 { return .err(kir.spv_error(.malformed, .instruction, at)) }
+            return kir_spv_value_instruction(&fe, &s, block, at, count, .ray(ray), 3, 0)
+        case 5295: // OpSetMeshOutputsEXT: a mesh stage's vertex and primitive counts
+            if count != 3 || s.entry.stage != .mesh { return .err(kir.spv_error(.malformed, .instruction, at)) }
+            return kir_spv_effect(&fe, &s, block, at, count, .intrinsic(.set_mesh_outputs), 1)
+        case 225: // OpMemoryBarrier: folded into an OpControlBarrier following at once, which
+                  // then also orders what this one names; a standalone barrier uses MSL 3.2's fence
+                  // (shader program.fences), which Metal compiles on macOS 15 and later
+            if count != 3 { return .err(kir.spv_error(.malformed, .instruction, at)) }
+            let memory = kir_spv_constant_word(fe, s, at + 1)?
+            _ = kir_spv_constant_word(fe, s, at + 2)?
+            // ShaderCallKHR (6), in ray tracing stages: a stage and the stages it calls run in one
+            // thread of Rumi's kernel, so a threadgroup fence (kir_msl_fence) more than orders them.
+            if memory != 1 && memory != 2 && memory != 4 && memory != 5 && !(memory == 3 && (s.entry.stage == .compute || s.entry.stage == .fragment)) &&
+                !(memory == 6 && kir_spv_ray_stage(s)) {   // Subgroup, in compute and fragment stages; 5 QueueFamily
+                return .err(kir.spv_error(.unsupported, .instruction, at))
+            }
+            return kir_spv_effect(&fe, &s, block, at, count, .intrinsic(.memory_barrier), 1)
+        // The group non-uniform operations, in compute and fragment stages (supportedStages).
+        case 333, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356,
+            357, 358, 359, 360, 361, 362, 363, 364, 365, 366, 4431: return kir_spv_group(&fe, &s, block, at, count, op)
+        // OpDemoteToHelperInvocation and OpIsHelperInvocationEXT (SPV_EXT_demote_to_helper_invocation).
+        case 5380: if count != 1 { return .err(kir.spv_error(.malformed, .instruction, at)) }; return kir_spv_effect(&fe, &s, block, at, count, .intrinsic(.demote), 1)
+        case 5381:
+            if count != 3 { return .err(kir.spv_error(.malformed, .instruction, at)) }
+            return kir_spv_value_instruction(&fe, &s, block, at, count, .intrinsic(.is_helper), 3, 0)
+        // A geometry program's emits and cuts, and their stream forms (the stream a constant).
+        case 218: if count != 1 { return .err(kir.spv_error(.malformed, .instruction, at)) }; return kir_spv_effect(&fe, &s, block, at, count, .intrinsic(.emit), 1)
+        case 219: if count != 1 { return .err(kir.spv_error(.malformed, .instruction, at)) }; return kir_spv_effect(&fe, &s, block, at, count, .intrinsic(.cut), 1)
+        case 220, 221:
+            if count != 2 { return .err(kir.spv_error(.malformed, .instruction, at)) }
+            _ = kir_spv_constant_word(fe, s, at + 1)?
+            return kir_spv_effect(&fe, &s, block, at, count, .intrinsic(if op == 220 { .emit_stream } else { .cut_stream }), 1)
+        case 57: // OpFunctionCall
+            if count < 4 { return .err(kir.spv_error(.malformed, .instruction, at)) }
+            let callee = kir_spv_value_of(fe, at + 3)?
+            if callee.kind != .function { return .err(kir.spv_error(.malformed, .instruction, at)) }
+            return kir_spv_value_instruction(&fe, &s, block, at, count, .call, 3, 0)
+        default: return .err(kir.spv_error(.unsupported, .instruction, at))
+    }
+    return .ok(())
+}
+
+// Whether the module is a ray tracing stage (SPV_KHR_ray_tracing's execution models).
+func kir_spv_ray_stage(_ s: borrowing kir.KirShader) -> Bool {
+    switch s.entry.stage {
+        case .ray_generation, .intersection, .any_hit, .closest_hit, .miss, .callable: return true
+        default: return false
+    }
+}
+
+// A scope or semantics operand: an OpConstant's value.
+func kir_spv_constant_word(_ fe: borrowing KirSpv, _ s: borrowing kir.KirShader, _ at: Int) -> Result<u32, kir.ShaderError> {
+    guard let value = kir.kir_plain_constant(s, kir_spv_value_of(fe, at)?) else { return .err(kir.spv_error(.unsupported, .instruction, at)) }
+    return .ok(value)
+}
+
+// An instruction without a result whose operands are the values from word `from` on.
+func kir_spv_effect(_ fe: inout KirSpv, _ s: inout kir.KirShader, _ block: Int, _ at: Int, _ count: Int, _ op: kir.KirOp, _ from: Int)
+    -> Result<(), kir.ShaderError> {
+    let first = s.operands.count()
+    for k in from..<count { s.operands.append(kir_spv_value_of(fe, at + k)?) }
+    _ = kir_append_pushed(&s, block, op, -1, first, at, 0)?
+    return .ok(())
+}
+
+// The checks every atomic takes: a pointer to a 32-bit integer in a buffer, in
+// workgroup memory or in an image's texel, a result (`stores`: the value) of that
+// type, Device, Workgroup or Subgroup scope (Metal's device-coherent atomics hold for the narrower
+// scopes too), and constant semantics. Metal's atomics are relaxed; Rumi's MSL keeps acquire and
+// release orderings with fences around them (kir_msl_order). `pointer` is the pointer's word.
+func kir_spv_atomic_checks(_ fe: borrowing KirSpv, _ s: borrowing kir.KirShader, _ at: Int, _ count: Int, _ semantics: Int, _ stores: Bool)
+    -> Result<(), kir.ShaderError> {
+    let pointer_at = if stores { at + 1 } else { at + 3 }
+    let pointer_type = kir.kir_ref_type(s, kir_spv_value_of(fe, pointer_at)?)
+    if pointer_type < 0 || s.types.span()[pointer_type].kind != .pointer { return .err(kir.spv_error(.malformed, .access, at)) }
+    let pointer = s.types.span()[pointer_type]
+    let pointee = s.types.span()[pointer.element]
+    // 32-bit integers; or 32-bit floats in buffers (Metal's atomic_float, device memory alone) for
+    // loads, stores, exchanges and float adds (the caller checks the operation).
+    let float_buffer = pointee.kind == .float_ && pointee.bits == 32 && ((s.gl && pointer.storage == 11) || pointer.storage == 2 || pointer.storage == 12 || pointer.storage == 5349)
+    if (pointee.kind != .int_ || pointee.bits != 32) && !float_buffer { return .err(kir.spv_error(.unsupported, .access, at)) }
+    // Buffers (Uniform, StorageBuffer, PhysicalStorageBuffer), workgroup memory and image texels.
+    if pointer.storage != 2 && pointer.storage != 12 && pointer.storage != 4 && pointer.storage != 11 && pointer.storage != 5349 &&
+        !(s.gl && pointer.storage == 10) {   // OpenGL's atomic counters
+        return .err(kir.spv_error(.unsupported, .access, at))
+    }
+    if !stores && kir_spv_type_of(fe, at + 1)? != pointer.element { return .err(kir.spv_error(.malformed, .instruction, at)) }
+    let scope = kir_spv_constant_word(fe, s, pointer_at + 1)?
+    // ShaderCallKHR (6) in ray tracing stages, as narrow as Invocation there (OpMemoryBarrier's note).
+    if scope != 1 && scope != 2 && scope != 3 && scope != 5 && !(scope == 6 && kir_spv_ray_stage(s)) { return .err(kir.spv_error(.unsupported, .instruction, at)) }
+    // Orderings (Acquire, Release, AcquireRelease, SequentiallyConsistent) and MakeAvailable and
+    // MakeVisible: fences around Metal's relaxed atomic (kir_msl_atomic_order).
+    for k in 0..<semantics { _ = kir_spv_constant_word(fe, s, pointer_at + 2 + k)? }
+    _ = count
+    return .ok(())
+}
+
+// The atomics after OpAtomicOr, with their operand types checked.
+func kir_spv_atomic(_ fe: inout KirSpv, _ s: inout kir.KirShader, _ block: Int, _ at: Int, _ count: Int, _ op: Int) -> Result<(), kir.ShaderError> {
+    guard let a = kir.kir_atomic_from_opcode(op) else { return .err(kir.spv_error(.unsupported, .instruction, at)) }
+    let stores = kir.kir_atomic_stores(a)
+    let operands = kir.kir_atomic_operands(a)
+    if count != operands + (if stores { 1 } else { 3 }) { return .err(kir.spv_error(.malformed, .instruction, at)) }
+    let semantics = if operands == 6 { 2 } else { 1 }
+    kir_spv_atomic_checks(fe, s, at, count, semantics, stores)?
+    let from = if stores { 1 } else { 3 }
+    let element = s.types.span()[kir.kir_ref_type(s, kir_spv_value_of(fe, at + from)?)].element
+    // Floats take loads, stores, exchanges and float adds; a float add takes floats alone.
+    let float_pointee = s.types.span()[element].kind == .float_
+    switch a {
+        case .load, .store, .exchange: {}
+        case .fadd: if !float_pointee { return .err(kir.spv_error(.malformed, .instruction, at)) }
+        default: if float_pointee { return .err(kir.spv_error(.unsupported, .instruction, at)) }
+    }
+    if float_pointee { s.float_atomics = true }
+    // Values (and a comparator) of the pointee's type.
+    for k in (2 + semantics)..<operands {
+        if kir.kir_ref_type(s, kir_spv_value_of(fe, at + from + k)?) != element { return .err(kir.spv_error(.malformed, .instruction, at)) }
+    }
+    if stores { return kir_spv_effect(&fe, &s, block, at, count, .intrinsic(.atomic(a)), 1) }
+    return kir_spv_value_instruction(&fe, &s, block, at, count, .intrinsic(.atomic(a)), 3, 0)
+}
+
+// A group operation, whose execution scope must be Subgroup (Vulkan's rule; malformed
+// otherwise), in a compute or fragment module (Metal's SIMD functions run in both; a fragment's
+// quads are its 2x2 pixels). Operands: the scope, then the operation's values; an
+// arithmetic operation's or a ballot count's GroupOperation goes to the instruction's aux
+// (reduce, inclusive or exclusive scan, or clustered reduce, whose cluster size, a constant
+// power of two up to the subgroup's 32, follows the value).
+func kir_spv_group(_ fe: inout KirSpv, _ s: inout kir.KirShader, _ block: Int, _ at: Int, _ count: Int, _ op: Int) -> Result<(), kir.ShaderError> {
+    guard let group = kir.kir_group_from_opcode(op) else { return .err(kir.spv_error(.unsupported, .instruction, at)) }
+    if s.entry.stage != .compute && s.entry.stage != .fragment { return .err(kir.spv_error(.unsupported, .instruction, at)) }
+    if count < 4 { return .err(kir.spv_error(.malformed, .instruction, at)) }
+    if kir_spv_constant_word(fe, s, at + 3)? != 3 { return .err(kir.spv_error(.malformed, .instruction, at)) }
+    let arithmetic = op >= 349 && op <= 364
+    let operated = arithmetic || op == 342   // a GroupOperation literal at word 4
+    let rotate = op == 4431
+    // The words of each shape: Elect 4; one value 5; a value and an index, id, mask, delta or
+    // direction 6; an operation and a value 6, a clustered one 7; a rotation 6, a clustered one 7.
+    let words = if op == 333 { 4 } else if op == 337 || op == 341 || (op >= 345 && op <= 348) || op == 365 || op == 366 { 6 }
+        else if operated || rotate { if count == 7 { 7 } else { 6 } } else { 5 }
+    if count != words { return .err(kir.spv_error(.malformed, .instruction, at)) }
+    var operation = 0
+    if operated {
+        operation = Int(fe.words[at + 4])
+        // Reduce, InclusiveScan, ExclusiveScan, and ClusteredReduce (arithmetic alone, with a
+        // cluster size); the partitioned operations are unsupported.
+        if operation > 3 || (operation == 3) != (count == 7) || (op == 342 && operation == 3) {
+            return .err(kir.spv_error(.unsupported, .instruction, at))
+        }
+    }
+    let value_at = if operated { at + 5 } else { at + 4 }
+    let type_ = kir_spv_type_of(fe, at + 1)?; let id = kir_spv_result_id(fe, at)?
+    let first = s.operands.count()
+    s.operands.append(kir_spv_value_of(fe, at + 3)?)
+    if count > 4 {
+        let value = kir_spv_value_of(fe, value_at)?
+        // Values of a type group operations take; ballots' are uvec4s, read alike.
+        if op != 340 && op != 341 && op != 342 && op != 343 && op != 344 && op != 339 &&
+            !kir.kir_group_value_type(s, kir.kir_ref_type(s, value)) { return .err(kir.spv_error(.unsupported, .instruction, at)) }
+        s.operands.append(value)
+    }
+    if (count == 6 || rotate) && !operated { s.operands.append(kir_spv_value_of(fe, at + 5)?) }
+    if count == 7 {
+        // A cluster size: a constant power of two, at most 128 (Vulkan's largest subgroup; code
+        // asking more than Tezhip's 32 lanes guards it by gl_SubgroupSize, and the lane walk takes
+        // such a cluster as the whole subgroup).
+        guard let size = kir.kir_plain_constant(s, kir_spv_value_of(fe, at + 6)?) else { return .err(kir.spv_error(.unsupported, .instruction, at)) }
+        if size == 0 || size > 128 || (size & (size - 1)) != 0 { return .err(kir.spv_error(.unsupported, .instruction, at)) }
+        s.operands.append(kir_spv_value_of(fe, at + 6)?)
+    }
+    // QuadSwap's direction: a constant 0 (horizontal), 1 (vertical) or 2 (diagonal).
+    if op == 366 {
+        guard let direction = kir.kir_plain_constant(s, kir_spv_value_of(fe, at + 5)?) else { return .err(kir.spv_error(.unsupported, .instruction, at)) }
+        if direction > 2 { return .err(kir.spv_error(.malformed, .instruction, at)) }
+    }
+    // Every operation beyond votes may read the invocation's lane (kir_msl_group_other: inverse
+    // ballots, ballot counts' scans, shuffles' source lanes, and the lane walks of scans,
+    // clusters and 64-bit values).
+    if op > 336 { s.needs_lane = true }
+    let instruction = kir_append_pushed(&s, block, .group(group), type_, first, at, id)?
+    s.instructions.mutable_span()[instruction].aux = operation
+    kir_spv_define(&fe, &s, id, instruction, at)
+    return .ok(())
+}
+
+// An instruction with a result whose operands are the words from `from` on: values, then
+// literals from operand `literals` on (0: none).
+func kir_spv_value_instruction(_ fe: inout KirSpv, _ s: inout kir.KirShader, _ block: Int, _ at: Int, _ count: Int, _ op: kir.KirOp, _ from: Int,
+    _ literals: Int) -> Result<(), kir.ShaderError> {
+    if count < 3 { return .err(kir.spv_error(.malformed, .instruction, at)) }
+    let type_ = kir_spv_type_of(fe, at + 1)?; let id = kir_spv_result_id(fe, at)?
+    let first = s.operands.count()
+    for k in from..<count {
+        if literals > 0 && k - from >= literals { s.operands.append(kir.kir_literal(fe.words[at + k])) }
+        else { s.operands.append(kir_spv_value_of(fe, at + k)?) }
+    }
+    let instruction = kir_append_pushed(&s, block, op, type_, first, at, id)?
+    kir_spv_define(&fe, &s, id, instruction, at)
+    return .ok(())
+}
+
+// OpAccessChain: one deref per index, from the base pointer. OpPtrAccessChain (`element`, physical
+// storage buffer pointers alone) first steps the base by whole pointees (KirDeref.element).
+func kir_spv_access_chain(_ fe: inout KirSpv, _ s: inout kir.KirShader, _ block: Int, _ at: Int, _ count: Int,
+    _ element: Bool) -> Result<(), kir.ShaderError> {
+    if count < (if element { 5 } else { 4 }) { return .err(kir.spv_error(.malformed, .access, at)) }
+    let result_type = kir_spv_type_of(fe, at + 1)?; let id = kir_spv_result_id(fe, at)?
+    var current = kir_spv_value_of(fe, at + 3)?
+    let base_type = kir.kir_ref_type(s, current)
+    if base_type < 0 || s.types.span()[base_type].kind != .pointer { return .err(kir.spv_error(.malformed, .access, at, id)) }
+    let storage = s.types.span()[base_type].storage
+    var pointee = s.types.span()[base_type].element
+    var pointer_type = base_type
+    if element {
+        if storage != 5349 || s.types.span()[base_type].stride <= 0 { return .err(kir.spv_error(.unsupported, .access, at, id)) }
+        let index = kir_spv_value_of(fe, at + 4)?
+        let index_type = kir.kir_ref_type(s, index)
+        if index_type < 0 || s.types.span()[index_type].kind != .int_ { return .err(kir.spv_error(.malformed, .access, at, id)) }
+        let first = s.operands.count()
+        s.operands.append(current); s.operands.append(index)
+        let instruction = kir_append_pushed(&s, block, .deref(.element), base_type, first, at, if count == 5 { id } else { 0 })?
+        current = kir.kir_instruction_ref(instruction)
+    }
+    for k in (if element { 5 } else { 4 })..<count {
+        let index = kir_spv_value_of(fe, at + k)?
+        let index_type = kir.kir_ref_type(s, index)
+        if index_type < 0 || s.types.span()[index_type].kind != .int_ { return .err(kir.spv_error(.malformed, .access, at, id)) }
+        let t = s.types.span()[pointee]
+        var deref = kir.KirDeref.array
+        var next = -1
+        if t.kind == .struct_ {
+            guard let member = kir.kir_ref_bits(s, index) else { return .err(kir.spv_error(.malformed, .access, at, id)) }
+            if Int(member) >= t.count { return .err(kir.spv_error(.malformed, .access, at, id)) }
+            next = s.members.span()[t.first + Int(member)].type_
+            deref = .struct_
+        } else if t.kind == .array || t.kind == .runtime_array || t.kind == .vector || t.kind == .matrix {
+            next = t.element
+        } else { return .err(kir.spv_error(.malformed, .access, at, id)) }
+        pointer_type = kir.kir_pointer_type(&s, storage, next)?
+        let first = s.operands.count()
+        s.operands.append(current); s.operands.append(index)
+        let instruction = kir_append_pushed(&s, block, .deref(deref), pointer_type, first, at, if k == count - 1 { id } else { 0 })?
+        current = kir.kir_instruction_ref(instruction)
+        pointee = next
+    }
+    // A physical pointer's result type may carry an ArrayStride the chain's own type lacks.
+    let made = s.types.span()[pointer_type]; let wanted = s.types.span()[result_type]
+    if pointer_type != result_type && !(made.kind == .pointer && wanted.kind == .pointer && made.storage == 5349 && wanted.storage == 5349 &&
+        made.element == wanted.element) { return .err(kir.spv_error(.malformed, .access, at, id)) }
+    if pointer_type != result_type && current.kind == .instruction { s.instructions.mutable_span()[current.index].type_ = result_type }
+    if fe.ids.span()[id].nonuniform && current.kind == .instruction { s.instructions.mutable_span()[current.index].flags |= kir.kir_flag_nonuniform }
+    var entry = fe.ids.span()[id]; entry.kind = kir_id_value; entry.ref = current; entry.word = at
+    fe.ids.mutable_span()[id] = entry
+    return .ok(())
+}
+
+// Images: the fixed operands, then the image-operand mask (kept in `aux`, -1 when the
+// instruction has none) and its operands. OpImageWrite has no result type or id.
+func kir_spv_texture(_ fe: inout KirSpv, _ s: inout kir.KirShader, _ block: Int, _ at: Int, _ count: Int, _ tex: kir.KirTex) -> Result<(), kir.ShaderError> {
+    let fixed = kir.kir_tex_fixed(tex)
+    let result = !kir.kir_tex_writes(tex)
+    let head = if result { 3 } else { 1 }
+    if count < head + fixed || (!kir_tex_takes_mask(tex) && count != head + fixed) { return .err(kir.spv_error(.malformed, .instruction, at)) }
+    let type_ = if result { kir_spv_type_of(fe, at + 1)? } else { -1 }
+    let id = if result { kir_spv_result_id(fe, at)? } else { 0 }
+    let first = s.operands.count()
+    for k in 0..<fixed { s.operands.append(kir_spv_value_of(fe, at + head + k)?) }
+    var mask = -1
+    var flags = 0
+    if count > head + fixed {
+        // SPIR-V 1.4's SignExtend and ZeroExtend (bits 12 and 13, no operands) say how an
+        // integer texel extends, which the result type already says, and SPIR-V 1.6's Nontemporal
+        // (bit 14, no operands) hints that the texel is not reused soon: dropped.
+        mask = Int(kir_spv_word(fe, at + head + fixed)?) & ~0x7000
+        // The Vulkan memory model's MakeTexelAvailable and MakeTexelVisible (bits 8 and 9, each a
+        // scope operand after the others'), NonPrivateTexel and VolatileTexel (10 and 11): kept as
+        // the instruction's availability and visibility, their scopes dropped.
+        let memory = mask & 0xf00
+        mask = mask & ~0xf00
+        let scopes = (if memory & 0x100 != 0 { 1 } else { 0 }) + (if memory & 0x200 != 0 { 1 } else { 0 })
+        for k in (head + 1 + fixed)..<(count - scopes) { s.operands.append(kir_spv_value_of(fe, at + k)?) }
+        if count - scopes - (head + 1 + fixed) != kir_tex_mask_operands(u32(mask)) { return .err(kir.spv_error(.malformed, .instruction, at, id)) }
+        if memory != 0 { flags = (if memory & 0x100 != 0 { kir.kir_flag_available } else { 0 }) | (if memory & 0x200 != 0 { kir.kir_flag_visible } else { 0 }) }
+    }
+    let instruction = kir_append_pushed(&s, block, .tex(tex), type_, first, at, id)?
+    s.instructions.mutable_span()[instruction].aux = mask
+    s.instructions.mutable_span()[instruction].flags |= flags
+    if result { kir_spv_define(&fe, &s, id, instruction, at) }
+    return .ok(())
+}
+
+// Operands an image-operand mask takes: Bias 1, Lod 1, Grad 2, ConstOffset 1, Offset 1,
+// ConstOffsets 1, Sample 1, MinLod 1. Unknown bits take none and are refused later.
+func kir_tex_mask_operands(_ mask: u32) -> Int {
+    var n = 0
+    for bit in 0..<8 { if mask & (u32(1) << u32(bit)) != 0 { n += if bit == 2 { 2 } else { 1 } } }
+    return if mask >> 8 != 0 { -1 } else { n }
+}

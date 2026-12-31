@@ -1,0 +1,1548 @@
+import conversion.d3d
+import conversion.neutral
+import conversion.target
+import core
+import d3d11_api as dx
+import raw
+import recording
+import sync
+import rumi
+
+const pipeline_changed: u32 = 1
+const vertices_changed: u32 = 2
+const index_changed: u32 = 4
+const viewport_changed: u32 = 8
+const scissor_changed: u32 = 16
+const blend_factor_changed: u32 = 32
+const stencil_changed: u32 = 64
+// A stage's constant buffers (bit 8 + 2 * stage) and table (bit 9 + 2 * stage). A geometry,
+// hull or domain stage's constant buffers and views bind in the vertex stage's table.
+func constants_changed(_ stage: Int) -> u32 { return if stage >= geometry_stage { u32(1) << 9 } else { u32(1) << u32(8 + 2 * stage) } }
+func table_changed(_ stage: Int) -> u32 { return if stage >= geometry_stage { u32(1) << 9 } else { u32(1) << u32(9 + 2 * stage) } }
+const compute_changes: u32 = (u32(1) << 12) | (u32(1) << 13)
+// The sets a stage's constant buffers and table take: the pixel stage's 1 and 3, the vertex and
+// compute stages' 0 and 2.
+func constant_set(_ stage: Int) -> u32 { return if stage == 1 { 1 } else { 0 } }
+func table_set(_ stage: Int) -> u32 { return if stage == 1 { 3 } else { 2 } }
+const all_changed: u32 = 0xffff
+
+struct BufferBinding {
+    let stride: u32
+    let offset: u32
+}
+
+@repr("C") public struct ImmediateScissor {
+    public let left: i32
+    public let top: i32
+    public let right: i32
+    public let bottom: i32
+}
+
+const empty_binding = BufferBinding(stride: 0, offset: 0)
+const empty_scissor = ImmediateScissor(left: 0, top: 0, right: 0, bottom: 0)
+const no_viewport = recording.Viewport(x: 0, y: 0, width: 0, height: 0, min_depth: 0, max_depth: 0)
+
+public struct ImmediateBindings {
+    var bound: BoundObjects
+    var pass: *mut Void
+    var pipeline: *mut target.ResourceHandle
+    var vertices: [BufferBinding; d3d.vertex_slots] = [empty_binding; d3d.vertex_slots]
+    // Slots 16 to 31's strides and offsets, for the getters (bindings.yugo, api_vertex_slots).
+    var upper_vertices: [BufferBinding; upper_vertex_slots] = [empty_binding; upper_vertex_slots]
+    var index: BufferBinding = empty_binding
+    // Whether the vertex buffers passed apply's checks with the bindings and pipeline as they are:
+    // a vertex buffer or layout change marks vertices_changed, a shader pipeline_changed, and a map
+    // (prepare_map) clears it.
+    var vertices_checked: Bool = false
+    public var topology: u32 = 0
+    public var viewport: recording.Viewport? = .none
+    public var scissor: ImmediateScissor? = .none
+    // The viewports and scissors past the first (D3D11 sets 16), and how many of each are set;
+    // a geometry shader writing SV_ViewportArrayIndex draws through them (side draws).
+    var more_viewports: [recording.Viewport; 15] = [no_viewport; 15]
+    var viewport_count: u32 = 0
+    var more_scissors: [ImmediateScissor; 15] = [empty_scissor; 15]
+    var scissor_count: u32 = 0
+    var dirty: u32 = all_changed
+    // The strides the bound pipeline's key named, and their id (PipelineCache.strides_id).
+    var strides: [u32; d3d.vertex_slots] = [0; d3d.vertex_slots]
+    var strides_id: u32 = 0
+    // The bound targets (set_targets): what a pass begins on, the images it renders to (each color
+    // slot's, then the depth image), the textures shader resources may not read meanwhile, what
+    // pipelines take of them with its id (PipelineCache.targets_id), and the extent they share.
+    var targets: *mut target.ResourceHandle
+    var target_images: [*mut target.ResourceHandle; 9]
+    var target_textures: [*mut TextureData; 9]
+    // The levels and layers each writes (view_span), beside it.
+    var target_spans: [u64; 9] = [0; 9]
+    var target_count: Int = 0
+    var formats: TargetFormats
+    var targets_id: u32 = 0
+    var target_extent: [u32; 2] = [0, 0]
+    // OMSetBlendState's factor and sample mask, and OMSetDepthStencilState's reference.
+    var blend_factor: [f32; 4] = [1, 1, 1, 1]
+    // The stream output targets' offsets (BoundObjects.stream).
+    var stream_offsets: [u32; 4] = [0, 0, 0, 0]
+    var sample_mask: u32 = 0xffff_ffff
+    var stencil_reference: u32 = 0
+    // The table and constant buffer set slots each stage last bound in the current pass
+    // (TableCache), or no_table.
+    var table_slots: [u32; stage_count] = [no_table; stage_count]
+    var constant_slots: [u32; stage_count] = [no_table; stage_count]
+    // The id bases and rasterizer sample count last pushed for the bound pipeline
+    // (d3d_layout_stage), while `pushed_valid`; the words its stages read (`push_words`: 2 for the
+    // vertex stage's bases, 3 with the pixel stage's sample count, else 0).
+    var pushed: [u32; 3] = [0, 0, 0]
+    var pushed_valid: Bool = false
+    var push_words: u32 = 0
+    // Whether draws take the side path (side.yugo): a geometry, hull or domain shader is bound, or
+    // the topology has adjacency or patches; and the side layout of the bound shaders, once found.
+    var side_bound: Bool = false
+    // The grown triangles the bound rasterizer state asks of triangle draws without geometry or tessellation stages
+    // (RasterState.grow), which take the side path; 0 for none.
+    var grow: u32 = 0
+    var side: *mut SideLayout
+    // The compute pipeline the stream last bound, while no pass or flush came after it.
+    var compute_bound: *mut target.ResourceHandle
+    // The context's occlusion counting (queries.yugo), and the open pass's begin_pass packet.
+    var occlusion: *mut Occlusion
+    var pass_packet: Int = 0
+    // 8x passes: the targets drawing binds' twin on the odd layers (nil unless 8x), and the open pass's
+    // twin with where its packets begin (its pass_color packets first), which end_pass repeats through.
+    var odd_targets: *mut target.ResourceHandle
+    var pass_odd: *mut target.ResourceHandle
+    var pass_first: Int = 0
+    // A transform feedback session is open in the current pass (stream output targets bound and a shader capturing).
+    var stream_session: Bool = false
+    // Stream output targets bound with a declared shader (update_capturing): draws open the session.
+    var capturing: Bool = false
+    // The streams a stream output query counts (queries.yugo): every pass begun prepares while any does. The context's
+    // stream output counting (nil until a query needs it, and on deferred contexts).
+    var so_open: u32 = 0
+    var so: *mut SoCounting
+    // Whether negative viewport corners round down (d3d_viewport): at 11_0 and Tezhip's private level, not below.
+    var viewport_floor: Bool = true
+    // Host Vulkan's stream output (stream_output.yugo): set on its devices; the stream output slots its pipelines capture to
+    // (bound and declared); and, while a session is open, the changes that end its pass before a draw (pipeline_changed),
+    // since no pipeline can be bound while Vulkan captures.
+    var host_streams: Bool = false
+    // Host Vulkan with null descriptors (target.Device.reads_nulls): vertex slots may be bound to nothing.
+    var host_nulls: Bool = false
+    var stream_mask: u32 = 0
+    var stream_breaks: u32 = 0
+    // The rasterized stream (0 for none) that stream queries counting now were begun for, and the bound shader's.
+    var raster_stream: u32 = 0
+    var raster_next: u32 = 0
+
+    public mutating func reset() {
+        let occlusion = self.occlusion
+        let borrowed = self.bound.borrowed
+        // Queries outlive ClearState: their streams stay counted.
+        let so_open = self.so_open
+        let raster_stream = self.raster_stream
+        let so = self.so
+        let viewport_floor = self.viewport_floor
+        let host_streams = self.host_streams
+        let host_nulls = self.host_nulls
+        self = empty_bindings()
+        self.occlusion = occlusion
+        self.bound.borrowed = borrowed
+        self.so_open = so_open
+        self.raster_stream = raster_stream
+        if so_open != 0 && raster_stream != 0 { self.stream_breaks = pipeline_changed }
+        self.so = so
+        self.viewport_floor = viewport_floor
+        self.host_streams = host_streams
+        self.host_nulls = host_nulls
+    }
+
+    // The pipeline is borrowed from the context's cache, which keeps it alive.
+    unsafe mutating func invalidate_pipeline(_ flags: u32) {
+        self.pipeline = nil
+        self.dirty |= pipeline_changed | flags
+    }
+
+    public unsafe mutating func set_vertex(_ slot: u32, _ stride: u32, _ offset: u32, _ new_buffer: Bool) {
+        let previous = self.vertices[Int(slot)]
+        if !new_buffer && previous.stride == stride && previous.offset == offset { return }
+        if previous.stride != stride { self.invalidate_pipeline(vertices_changed) }
+        self.dirty |= vertices_changed
+        self.vertices[Int(slot)] = BufferBinding(stride: stride, offset: offset)
+    }
+
+    public mutating func set_index(_ format: u32, _ offset: u32, _ has_buffer: Bool, _ changed_buffer: Bool) -> Bool {
+        let stride = recording.index_stride(format)
+        if has_buffer && (stride == 0 || offset % stride != 0) { return false }
+        if changed_buffer || self.index.stride != stride || self.index.offset != offset {
+            self.index = BufferBinding(stride: stride, offset: offset)
+            self.dirty |= index_changed
+        }
+        return true
+    }
+
+    unsafe mutating func set_viewport(_ count: u32, _ value: *dx.D3D11_VIEWPORT) {
+        if count > 16 || (count != 0 && value == nil) { return }
+        // A pixel shader reading SV_ViewportArrayIndex compiles for the number of viewports set (viewport_limit).
+        if self.bound.pixel != nil && self.bound.pixel.pointee.data.reads_viewport && core.max(count, 1) != core.max(self.viewport_count, 1) {
+            self.invalidate_pipeline(0)
+        }
+        if count > 1 { return self.set_viewports(count, value) }
+        let had_more = self.viewport_count > 1
+        if count == 0 {
+            if case .none = self.viewport { return }
+            self.viewport = .none
+            self.viewport_count = 0
+        } else {
+            guard let viewport = d3d_viewport(value.pointee, self.viewport_floor) else { return }
+            if !had_more, let previous = self.viewport, previous.words() == viewport.words() { return }
+            self.viewport = .some(viewport)
+            self.viewport_count = 1
+        }
+        self.dirty |= viewport_changed
+    }
+
+    // Several viewports: the first as one is set, the others kept for side draws.
+    @inline(.never)
+    unsafe mutating func set_viewports(_ count: u32, _ value: *dx.D3D11_VIEWPORT) {
+        var views = [no_viewport; 16]
+        for i in 0..<Int(count) {
+            guard let viewport = d3d_viewport(raw.offset_const(value, by: i).pointee, self.viewport_floor) else { return }
+            views[i] = viewport
+        }
+        self.viewport = .some(views[0])
+        for i in 1..<16 { self.more_viewports[i - 1] = if i < Int(count) { views[i] } else { no_viewport } }
+        self.viewport_count = count
+        self.dirty |= viewport_changed
+    }
+
+    unsafe mutating func set_scissor(_ count: u32, _ value: *dx.D3D11_RECT) {
+        if count > 16 { return }
+        if count > 1 { return self.set_scissors(count, value) }
+        let had_more = self.scissor_count > 1
+        if count == 0 {
+            if case .none = self.scissor { return }
+            self.scissor = .none
+            self.scissor_count = 0
+        } else {
+            if value == nil { return }
+            let r = value.pointee
+            if r.left > r.right || r.top > r.bottom { return }
+            if !had_more, let previous = self.scissor, previous.left == r.left && previous.top == r.top &&
+                previous.right == r.right && previous.bottom == r.bottom { return }
+            self.scissor = .some(ImmediateScissor(left: r.left, top: r.top, right: r.right, bottom: r.bottom))
+            self.scissor_count = 1
+        }
+        self.dirty |= scissor_changed
+    }
+
+    @inline(.never)
+    unsafe mutating func set_scissors(_ count: u32, _ value: *dx.D3D11_RECT) {
+        if value == nil { return }
+        var rects = [empty_scissor; 16]
+        for i in 0..<Int(count) {
+            let r = raw.offset_const(value, by: i).pointee
+            if r.left > r.right || r.top > r.bottom { return }
+            rects[i] = ImmediateScissor(left: r.left, top: r.top, right: r.right, bottom: r.bottom)
+        }
+        self.scissor = .some(rects[0])
+        for i in 1..<16 { self.more_scissors[i - 1] = if i < Int(count) { rects[i] } else { empty_scissor } }
+        self.scissor_count = count
+        self.dirty |= scissor_changed
+    }
+
+    // A side draw's viewports and scissors past the first, the first's packet carrying their
+    // count (as the Vulkan frontend's view_word does): each scissor is the target's without
+    // scissoring.
+    @inline(.never)
+    unsafe func set_more_views(_ stream: *mut recording.Stream, _ viewport: recording.Viewport, _ clips: Bool) {
+        let count = core.max(self.viewport_count, 1)
+        var first = viewport.words()
+        first[7] = if count > 1 { count } else { 0 }
+        stream.pointee.set_state(.viewport, first)
+        for k in 1..<Int(count) {
+            var words = self.more_viewports[k - 1].words()
+            words[6] = u32(k)
+            stream.pointee.set_state(.viewport, words)
+            let r = if clips { if u32(k) < self.scissor_count { self.more_scissors[k - 1] } else { empty_scissor } }
+                else { ImmediateScissor(left: 0, top: 0, right: i32(self.target_extent[0]), bottom: i32(self.target_extent[1])) }
+            var rect = recording.scissor_words(r.left, r.top, r.right, r.bottom)
+            rect[4] = u32(k)
+            stream.pointee.set_state(.scissor, rect)
+        }
+    }
+
+    public unsafe mutating func end_pass(_ stream: *mut recording.Stream) {
+        if self.pass == nil { return }
+        if self.stream_session { self.close_stream_session(stream) }
+        if self.occlusion != nil { self.occlusion.pointee.close_segment(stream) }
+        stream.pointee.end_pass()
+        if self.pass_odd != nil { self.repeat_pass(stream) }
+        self.pass = nil
+        self.dirty = all_changed
+        self.forget_sets()
+    }
+
+    // An 8x pass's sample mask word for its first half (Rumi's sample_split): the mask's first four bits, the half's first
+    // sample (0) in bits 8-15, and the whole mask in values[1], from which repeat_pass makes the second half's.
+    @inline(.never)
+    unsafe mutating func push_split_mask(_ stream: *mut recording.Stream) {
+        let mask = self.sample_mask & 0xff
+        stream.pointee.push(recording.Packet(op: recording.Opcode.sample_mask.raw_value(), repeats: 1, first: nil, second: nil, offset: 0, length: 0,
+            values: [mask & 0xf, mask, 0, 0, 0, 0, 0, 0]))
+    }
+
+    // Repeats the 8x pass just ended (its packets from pass_first, its end_pass the last) through its twin on the odd
+    // layers, which renders the second four of D3D's 8x positions. Occlusion counts the first half alone: the repeat
+    // drops the queries' packets and its pass takes no pool. A pass of a clear alone needs none: its targets are layered
+    // over both layers.
+    @inline(.never)
+    unsafe mutating func repeat_pass(_ stream: *mut recording.Stream) {
+        let odd = self.pass_odd
+        self.pass_odd = nil
+        let end = stream.pointee.position()
+        if end - self.pass_packet <= 2 { return }
+        guard var copied = core.try_buffer<recording.Packet>(capacity: end - self.pass_first, allocator: core.system_allocator()) else {
+            stream.pointee.fail(-1)
+            return
+        }
+        let packets = stream.pointee.packets()
+        for k in self.pass_first..<end {
+            var p = packets[k]
+            if p.op == recording.Opcode.begin_query.raw_value() || p.op == recording.Opcode.end_query.raw_value() { continue }
+            if p.op == recording.Opcode.begin_pass.raw_value() {
+                p.first = odd.pointee.pass()
+                p.second = nil
+            }
+            // The second half's mask: samples 4 to 7, its first sample 4.
+            if p.op == recording.Opcode.sample_mask.raw_value() { p.values[0] = ((p.values[1] >> 4) & 0xf) | (4 << 8) }
+            copied.append(p)
+        }
+        stream.pointee.append_recorded_run(copied.span())
+    }
+
+    mutating func forget_sets() {
+        self.table_slots = [no_table; stage_count]
+        self.constant_slots = [no_table; stage_count]
+        self.pushed_valid = false
+        self.compute_bound = nil
+    }
+
+    public mutating func set_topology(_ topology: u32) {
+        if topology == self.topology { return }
+        self.topology = topology
+        self.pipeline = nil
+        self.dirty |= pipeline_changed
+        self.update_side()
+    }
+
+    // Whether draws take the side path: a geometry, hull or domain shader bound, or a topology
+    // with adjacency or patches (D3D11's 10 to 13 and 33 to 64).
+    mutating func update_side() {
+        // A stream output shader of vertex shader bytecode is no geometry stage.
+        var geometry = false
+        unsafe { geometry = self.bound.geometry != nil && !self.captures_vertex() }
+        let stages = geometry || self.bound.hull != nil || self.bound.domain != nil
+        // Triangle lists and strips grow alone; other primitives, and stages after the vertex stage, draw as they are
+        // (a recorded deviation).
+        var grow: u32 = 0
+        unsafe { if !self.host_streams && self.bound.raster != nil && !stages && (self.topology == 4 || self.topology == 5) { grow = self.bound.raster.pointee.data.grow } }
+        self.grow = grow
+        self.side_bound = stages || self.topology >= 10 || grow != 0
+        unsafe { self.update_capturing() }
+    }
+
+    // Whether draws capture: a declared shader bound with stream output targets.
+    unsafe mutating func update_capturing() {
+        self.capturing = self.stream_output() != nil && self.streams_bound()
+        if self.host_streams { self.update_stream_mask() }
+    }
+
+    // The bound geometry shader's stream output, nil for none.
+    unsafe func stream_output() -> *StreamOutput {
+        if self.bound.geometry == nil { return nil }
+        return raw.as_const(self.bound.geometry.pointee.data.stream_output)
+    }
+
+    // Whether the bound geometry shader is a stream output declaration of vertex shader bytecode.
+    unsafe func captures_vertex() -> Bool {
+        let so = self.stream_output()
+        return so != nil && so.pointee.vertex
+    }
+
+    // Whether a stream output target is bound.
+    unsafe func streams_bound() -> Bool {
+        for i in 0..<4 { if self.bound.stream[i] != nil { return true } }
+        return false
+    }
+
+    public unsafe mutating func flush(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream,
+        _ device: *target.Device) -> i32 {
+        if queue.pointee.lost { return device_removed }
+        self.end_pass(stream)
+        // Stream output queries count within a submission (main's stream queries): their segment ends before it and
+        // the next begins after.
+        let paused = if self.so_open != 0 { self.so_pause(queue, stream, device) } else { 0 }
+        // A new submission binds compute state again.
+        self.forget_sets()
+        self.dirty |= compute_changes
+        let status = queue.pointee.flush(device, stream)
+        if paused != 0 && status == 0 { self.so_resume(queue, stream, device, paused) }
+        return status
+    }
+
+    // A submission even of nothing, signaling the device timeline (fences.yugo's fence_point, after a flush).
+    @inline(.never)
+    public unsafe mutating func flush_signaled(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream,
+        _ device: *target.Device) -> i32 {
+        self.end_pass(stream)
+        self.forget_sets()
+        self.dirty |= compute_changes
+        return queue.pointee.flush_signaled(device, stream)
+    }
+
+    public unsafe mutating func prepare(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream,
+        _ device: *target.Device) -> i32 {
+        if queue.pointee.lost { return device_removed }
+        return if queue.pointee.sealed { self.flush(queue, stream, device) } else { 0 }
+    }
+
+    public unsafe mutating func prepare_map(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream,
+        _ device: *target.Device, _ desc: BufferDesc, _ mode: u32, _ flags: u32,
+        _ last: u64, _ texture: Bool, _ replace: *mut u32) -> i32 {
+        self.vertices_checked = false
+        let plan: MapPlan
+        switch queue.pointee.plan_map(desc, mode, flags, last, texture) {
+            case .err(let status): return status
+            case .ok(let value): plan = value
+        }
+        if replace != nil { replace.pointee = plan.replace }
+        if plan.flush != 0 {
+            let status = self.flush(queue, stream, device)
+            if status != 0 { return status }
+        }
+        return if plan.retire != 0 { queue.pointee.retire(plan.through, plan.wait != 0) } else { 0 }
+    }
+
+    public unsafe mutating func wait_event(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream,
+        _ device: *target.Device, _ event: borrowing EventState, _ allow_flush: Bool) -> i32 {
+        if event.ended == 0 { return 1 }
+        if event.serial == queue.pointee.serial {
+            if !allow_flush { return 1 }
+            let status = self.flush(queue, stream, device)
+            if status != 0 { return status }
+        }
+        let status = queue.pointee.retire(event.serial, false)
+        return if status == pending_work { 1 } else { status }
+    }
+
+    public unsafe mutating func target_changed(_ stream: *mut recording.Stream, _ color: *target.ResourceHandle) {
+        let next: *mut Void = if color == nil { nil } else { color.pointee.pass() }
+        if next != self.pass { self.end_pass(stream) }
+    }
+
+    // Begins a pass on `targets`, keeping their `count` images (nil entries skipped): its first color
+    // attachment cleared to `clear` or else loaded, the others of its `colors` loaded, and its depth
+    // and stencil as `actions` say (begin_pass's values[7] bits, with `depth` the depth clear
+    // value), each stored. A pass already begun on the same targets continues unless it clears.
+    // `odd`: an 8x pass's twin targets on the odd layers, which end_pass repeats it through; nil for others.
+    public unsafe mutating func start_pass(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream,
+        _ targets: *mut target.ResourceHandle, _ images: *(*mut target.ResourceHandle), _ count: Int, _ clear: *f32, _ depth: f32,
+        _ actions: u32, _ colors: u32, _ odd: *mut target.ResourceHandle) -> Bool {
+        let pass = targets.pointee.pass()
+        let clears = clear != nil || actions & 3 == recording.load_clear || (actions >> 3) & 3 == recording.load_clear
+        if !clears && pass == self.pass { return true }
+        self.end_pass(stream)
+        // Occlusion queries building count the pass in a new segment, whose slot is ready first.
+        let counting = self.occlusion != nil && self.occlusion.pointee.active != 0
+        if counting {
+            var ready = self.occlusion.pointee.ready(queue)
+            if ready == 1 {
+                if self.flush(queue, stream, self.occlusion.pointee.device) != 0 { return false }
+                ready = self.occlusion.pointee.ready(queue)
+            }
+            if ready != 0 { return false }
+        }
+        if !queue.pointee.keep(targets) { return false }
+        if odd != nil && !queue.pointee.keep(odd) { return false }
+        for k in 0..<count {
+            let image = raw.offset_const(images, by: k).pointee
+            if image != nil && !queue.pointee.keep(image) { return false }
+        }
+        self.pass_first = stream.pointee.position()
+        self.pass_odd = odd
+        for c in 1..<core.max(colors, u32(1)) {
+            if self.formats.colors[Int(c)] == 0 && clear == nil { continue }
+            stream.pointee.push(recording.Packet(op: recording.Opcode.pass_color.raw_value(), repeats: 1, first: nil, second: nil,
+                offset: 0, length: 0, values: [0, 0, 0, 0, c, 1, 1, 0]))
+        }
+        var values: [u32; 8] = [0, 0, 0, 0, 1, 1, core.bit_pattern32(depth), recording.pass_targets | actions]
+        if clear != nil {
+            for i in 0..<4 { values[i] = core.bit_pattern32(raw.offset_const(clear, by: i).pointee) }
+            values[4] = recording.load_clear
+        }
+        if clears { values[7] |= recording.pass_clears }
+        self.pass_packet = stream.pointee.position()
+        // While stream output queries count, Metal counts the pass's draws before it.
+        if self.so_open != 0 { values[7] |= recording.pass_prepares }
+        stream.pointee.push(recording.Packet(op: recording.Opcode.begin_pass.raw_value(), repeats: 1, first: pass, second: nil,
+            offset: 0, length: 0, values: values))
+        self.pass = pass
+        if counting && !self.occlusion.pointee.open_segment(queue, stream, self.pass_packet) { return false }
+        self.dirty = all_changed
+        self.forget_sets()
+        return true
+    }
+
+    // Whether a clear of a bound target's view, `extent` wide and high, goes on inside the open pass (push_clear). A pass of the
+    // clear's own would store what was drawn and load it again: Sleeping Dogs clears the stencil before each of its lights.
+    // Combined targets render to one layer. A query counting draws may count such a clear, and an 8x pass repeats (pass_odd).
+    unsafe func clears_inside(_ plan: ViewPlan, _ extent: [u32; 2]) -> Bool {
+        if self.pass == nil || self.targets == nil || self.targets.pointee.pass() != self.pass { return false }
+        return plan.layers == 1 && extent[0] == self.target_extent[0] && extent[1] == self.target_extent[1] && self.pass_odd == nil &&
+            self.so_open == 0 && !self.stream_session && (self.occlusion == nil || self.occlusion.pointee.active == 0)
+    }
+
+    // Clears `aspects` (1: color slot `slot`, 2: depth, 4: stencil) of the open pass's targets, all of them.
+    unsafe func push_clear(_ stream: *mut recording.Stream, _ aspects: u32, _ slot: u32, _ words: [u32; 4], _ depth: f32, _ stencil: u8) {
+        stream.pointee.push(recording.Packet(op: recording.Opcode.clear_attachments.raw_value(), repeats: 1, first: nil, second: nil,
+            offset: 0, length: u64(self.target_extent[0]) | (u64(self.target_extent[1]) << 32),
+            values: [words[0], words[1], words[2], words[3], core.bit_pattern32(depth), u32(stencil), aspects, slot]))
+    }
+
+    @inline(.never)
+    unsafe mutating func apply(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ device: *target.Device,
+        _ pipelines: *mut PipelineCache, _ tables: *mut TableCache, _ index: *mut BufferData, _ viewport: recording.Viewport) -> Bool {
+        return self.apply_with(queue, stream, device, pipelines, tables, index, viewport, false)
+    }
+
+    // apply for side draws (side.yugo), kept apart so other draws pay nothing for them.
+    @inline(.never)
+    unsafe mutating func apply_side(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ device: *target.Device,
+        _ pipelines: *mut PipelineCache, _ tables: *mut TableCache, _ index: *mut BufferData, _ viewport: recording.Viewport) -> Bool {
+        return self.apply_with(queue, stream, device, pipelines, tables, index, viewport, true)
+    }
+
+    @inline(.always)
+    unsafe mutating func apply_with(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ device: *target.Device,
+        _ pipelines: *mut PipelineCache, _ tables: *mut TableCache, _ index: *mut BufferData, _ viewport: recording.Viewport,
+        _ side: Bool) -> Bool {
+        if self.bound.vertex == nil { return false }
+        if side && self.side == nil && !self.find_side(pipelines, device) { return false }
+        let vertex = self.bound.vertex.pointee.data.handle
+        // Without a pixel shader a draw writes depth and stencil alone: through no pixel stage
+        // without color targets, else through the stub, which writes no color.
+        var pixel: *mut target.ShaderHandle = if self.bound.pixel != nil { self.bound.pixel.pointee.data.handle } else { nil }
+        let stub = pixel == nil && self.formats.count != 0
+        if stub {
+            pixel = pipelines.pointee.stub_pixel(device)
+            if pixel == nil { return false }
+        }
+        let vertex_plan: *StagePlan = &self.bound.vertex.pointee.data.plan
+        let pixel_plan: *StagePlan = if self.bound.pixel != nil { &self.bound.pixel.pointee.data.plan } else { nil }
+        if !vertex_plan.pointee.bindable || (pixel_plan != nil && !pixel_plan.pointee.bindable) { return false }
+        let layout: *InputLayout = if self.bound.layout == nil { nil } else { raw.as_const(&self.bound.layout.pointee.data) }
+        let raster: *RasterState = if self.bound.raster == nil { nil } else { raw.as_const(&self.bound.raster.pointee.data) }
+
+        // The strides of the slots the layout reads, each bound and not mapped. A vertex stage
+        // pulling its attributes reads zeros past a buffer's bytes and from an unbound slot.
+        let pulls = vertex_plan.pointee.robust || (side && device.pointee.uses_metal())
+        let gaps = pulls || self.host_nulls
+        var strides: [u32; d3d.vertex_slots] = [0; d3d.vertex_slots]
+        let slots = if layout != nil { layout.pointee.slots } else { 0 }
+        let checked = self.vertices_checked && self.pipeline != nil && self.dirty & (vertices_changed | pipeline_changed) == 0
+        self.vertices_checked = false
+        if !checked { for i in 0..<d3d.vertex_slots {
+            if slots & (u32(1) << u32(i)) == 0 { continue }
+            let object = self.bound.vertices[i]
+            let b = self.vertices[i]
+            if b.stride > 2048 { return false }
+            strides[i] = b.stride
+            if object == nil {
+                if !gaps { return false }
+                continue
+            }
+            let buffer = object.pointee.data.handle
+            // A deferred context's thread does not read whether the immediate context maps a buffer.
+            if (!queue.pointee.deferred && buffer.pointee.mapped) || (!gaps && b.offset >= buffer.pointee.desc.bytes) { return false }
+        } }
+        self.vertices_checked = true
+        if self.pipeline == nil {
+            let topology = neutral_topology(self.topology)
+            var same = self.strides_id != 0
+            for i in 0..<d3d.vertex_slots { if self.strides[i] != strides[i] { same = false } }
+            if !same {
+                self.strides_id = pipelines.pointee.strides_id(strides)
+                if self.strides_id == 0 { return false }
+                self.strides = strides
+            }
+            let blend: *BlendState = if self.bound.blend == nil { nil } else { raw.as_const(&self.bound.blend.pointee.data) }
+            let depth: *DepthState = if self.bound.depth_state == nil { nil } else { raw.as_const(&self.bound.depth_state.pointee.data) }
+            let raster_id = if raster != nil { raster.pointee.id } else { 0 }
+            // A Metal pixel stage with a biased sampler bound takes its biased variant (stage_policy), and one
+            // reading SV_ViewportArrayIndex the number of viewports set (widen_pixel).
+            let biased: u32 = if self.pixel_biased(device, pixel) { 1 } else { 0 }
+            let clamped: u32 = if self.pixel_clamped(device, pixel) { 1 } else { 0 }
+            let viewports = self.viewport_limit(pixel)
+            let key = PipelineKey(vertex: vertex.pointee.id(), pixel: if pixel != nil { pixel.pointee.id() } else { 0 },
+                layout: if layout != nil { layout.pointee.id } else { 0 }, strides: self.strides_id,
+                raster: if side { raster_id } else { (raster_id << 3) | topology }, targets: self.targets_id,
+                blend: if blend != nil { blend.pointee.id } else { 0 },
+                depth: ((if depth != nil { depth.pointee.id } else { 0 }) << 7) | (clamped << 6) | (viewports << 1) | biased,
+                side: if side { (self.side.pointee.id << 10) | side_topology(self.topology) } else { 0 }, mask: self.masked_samples(),
+                stream: if self.bound.geometry != nil { self.stream_serial() } else { 0 })
+            self.pipeline = pipelines.pointee.find(key)
+            if self.pipeline == nil {
+                var desc = neutral.empty_pipeline()
+                if layout != nil {
+                    for k in 0..<layout.pointee.count {
+                        let a = layout.pointee.inputs[k]
+                        desc.inputs[Int(a.location)] = neutral.VertexInput(binding: a.slot, offset: a.offset, components: a.components,
+                            kind: a.kind, format: a.format)
+                    }
+                    for s in 0..<d3d.vertex_slots {
+                        if slots & (u32(1) << u32(s)) == 0 { continue }
+                        // D3D11's stride 0 reads the first element for every vertex and instance.
+                        let step = layout.pointee.steps[s]
+                        desc.bindings[s] = neutral.VertexBinding(stride: strides[s], per_instance: if strides[s] == 0 { neutral.vertex_step_constant } else { step })
+                    }
+                }
+                self.describe_states(&desc, raster, blend, depth)
+                if stub { for i in 0..<neutral.color_targets { desc.colors[i].mask = 0 } }
+                if side {
+                    self.pipeline = self.create_side_pipeline(device, pipelines, key, &desc, pixel, pixel_plan, blend != nil && blend.pointee.dual)
+                    if self.pipeline == nil { return false }
+                } else {
+                desc.topology = topology
+                desc.primitive_restart = if topology == 2 || topology == 4 { 1 } else { 0 }
+                desc.vertex_push = vertex_plan.pointee.push
+                desc.fragment_push = if pixel_plan != nil { pixel_plan.pointee.push } else { 0 }
+                var layouts = [neutral.empty_set_layout(); 4]
+                let used = stage_layouts(vertex.pointee, &layouts) | (if pixel != nil { stage_layouts(pixel.pointee, &layouts) } else { 0 })
+                // A robust vertex stage compiles again, pulling this pipeline's attributes.
+                var pulled: *mut target.ShaderHandle = nil
+                if pulls {
+                    var fetch = [rumi.SpirvFetch(binding: 0, offset: 0, format: 0, stride: 0, step: 0); 16]
+                    for location in 0..<16 {
+                        let input = desc.inputs[location]
+                        if input.components == 0 || input.binding >= 16 { continue }
+                        let binding = desc.bindings[Int(input.binding)]
+                        fetch[location] = rumi.SpirvFetch(binding: input.binding, offset: input.offset, format: input.format,
+                            stride: binding.stride, step: binding.per_instance)
+                    }
+                    let code = self.bound.vertex.pointee.data.code.span()
+                    if device.pointee.d3d_layout_shader(&code[0], code.count, 1, stage_policy(1, device), &pulled, raw.as_const(&fetch[0])) != 0 {
+                        return false
+                    }
+                }
+                if self.bound.geometry != nil && !self.capturing_vertex(device, &pulled) { return false }
+                let stage: *mut target.ShaderHandle = if pulled != nil { pulled } else { vertex }
+                // Metal links a pixel stage's inputs only to vertex outputs of their own widths: one
+                // reading fewer components than its vertex stage writes compiles again, reading its
+                // components of the wider outputs.
+                var widened: *mut target.ShaderHandle = nil
+                let dual = blend != nil && blend.pointee.dual
+                // A pixel stage Apple's GPUs test late (it can discard, or meets alpha to coverage) in a
+                // pipeline clamping depth writes its depth (rumi.D3DLayoutPolicy.position_depth).
+                let outputs = if pixel != nil { pixel.pointee.summary().outputs } else { u32(0) }
+                let position_depth = desc.depth_clamp != 0 && neutral.has_depth(desc.depth_format) && outputs & 1 == 0 &&
+                    (outputs & (u32(1) << 24) != 0 || desc.alpha_to_coverage != 0)
+                if pixel_plan != nil && !self.widen_pixel(device, stage, pixel, dual, position_depth, biased != 0, &widened) {
+                    target.drop_box(pulled)
+                    return false
+                }
+                let fragment: *mut target.ShaderHandle = if widened != nil { widened } else { pixel }
+                // A stream output declaration of vertex shader bytecode: rasterizing no stream, it draws nothing.
+                if self.bound.geometry != nil { self.vertex_capture_raster(&desc) }
+                let created = device.pointee.described_pipeline(stage.pointee, fragment, raw.as_const(&desc), raw.as_const(&layouts[0]), used,
+                    nil, nil, nil, later: true)
+                if created == nil {
+                    target.drop_box(pulled)
+                    target.drop_box(widened)
+                    return false
+                }
+                if self.bound.geometry != nil && !self.attach_vertex_capture(device, created, raw.as_const(&desc)) {
+                    target.drop_box(created)
+                    target.drop_box(pulled)
+                    target.drop_box(widened)
+                    return false
+                }
+                self.pipeline = pipelines.pointee.insert(key, created, pulled, widened)
+                if self.pipeline == nil { return false }
+                }
+            }
+        }
+        if self.dirty & pipeline_changed != 0 {
+            if !queue.pointee.keep(self.pipeline) { queue.pointee.lost = true; return false }
+            stream.pointee.bind(.bind_pipeline, self.pipeline.pointee.packet(), 0, 0)
+            if self.formats.split != 0 { self.push_split_mask(stream) }
+            self.pushed_valid = false
+            let vertex_push = if side { self.side.pointee.push } else { vertex_plan.pointee.push }
+            self.push_words = if pixel_plan != nil && pixel_plan.pointee.push != 0 { 3 } else if vertex_push != 0 { 2 } else { 0 }
+            // Metal runs a tessellated draw's kernel before its pass, which its begin_pass says.
+            if side && self.side.pointee.hull.count() != 0 { stream.pointee.mark_prepares(self.pass_packet) }
+        }
+        if self.dirty & vertices_changed != 0 {
+            for i in 0..<d3d.vertex_slots {
+                if slots & (u32(1) << u32(i)) == 0 { continue }
+                // Vulkan binds no offset past a buffer's end: such a slot reads zeros as an empty one does.
+                if self.bound.vertices[i] == nil || (self.host_nulls && self.vertices[i].offset >= self.bound.vertices[i].pointee.data.handle.pointee.desc.bytes) {
+                    stream.pointee.bind(.vertex, nil, u32(i), 0)
+                    continue
+                }
+                let buffer = self.bound.vertices[i].pointee.data.handle
+                // A command list binds a buffer that can change as it is when the list executes.
+                if queue.pointee.deferred && late_bound(buffer) {
+                    if !relocate(queue, stream, .vertex, late_vertex, buffer, u32(i), self.vertices[i].offset) { queue.pointee.lost = true; return false }
+                    continue
+                }
+                if !buffer.pointee.hold(queue, false) { queue.pointee.lost = true; return false }
+                stream.pointee.bind(.vertex, buffer.pointee.backing().pointee.packet(), u32(i),
+                    buffer.pointee.base + u64(self.vertices[i].offset))
+            }
+        }
+        if index != nil && self.dirty & index_changed != 0 {
+            if queue.pointee.deferred && late_bound(index) {
+                if !relocate(queue, stream, .index, late_index, index, if self.index.stride == 4 { 1 } else { 0 }, self.index.offset) {
+                    queue.pointee.lost = true
+                    return false
+                }
+            } else {
+                if !index.pointee.hold(queue, false) { queue.pointee.lost = true; return false }
+                stream.pointee.bind(.index, index.pointee.backing().pointee.packet(), if self.index.stride == 4 { 1 } else { 0 },
+                    index.pointee.base + u64(self.index.offset))
+            }
+            self.dirty &= ~index_changed
+        }
+        if self.dirty & viewport_changed != 0 {
+            // Several viewports for a geometry stage, or a vertex or domain stage, choosing among them.
+            if self.viewport_count > 1 { self.set_more_views(stream, viewport, raster != nil && raster.pointee.scissor) }
+            else { stream.pointee.set_viewport(viewport) }
+        }
+        // Grown triangles read the viewport from the push block.
+        if side && self.grow != 0 && self.dirty & (viewport_changed | pipeline_changed) != 0 {
+            stream.pointee.push_words(4 * grow_push_word, 4, [core.bit_pattern32(viewport.x), core.bit_pattern32(viewport.y),
+                core.bit_pattern32(viewport.width), core.bit_pattern32(viewport.height), 0, 0, 0, 0])
+        }
+        if self.dirty & blend_factor_changed != 0 && self.bound.blend != nil && self.bound.blend.pointee.data.reads_factor {
+            stream.pointee.set_state(.blend_constants, [core.bit_pattern32(self.blend_factor[0]), core.bit_pattern32(self.blend_factor[1]),
+                core.bit_pattern32(self.blend_factor[2]), core.bit_pattern32(self.blend_factor[3]), 0, 0, 0, 0])
+        }
+        if self.dirty & stencil_changed != 0 && self.formats.depth != 0 && self.bound.depth_state != nil &&
+            self.bound.depth_state.pointee.data.stencil_test != 0 {
+            stream.pointee.set_state(.stencil_reference, [self.stencil_reference & 0xff, self.stencil_reference & 0xff, 0, 0, 0, 0, 0, 0])
+        }
+        if self.dirty & scissor_changed != 0 {
+            let clips = raster != nil && raster.pointee.scissor
+            let r = if clips { self.scissor ?? empty_scissor }
+                else { ImmediateScissor(left: 0, top: 0, right: i32(self.target_extent[0]), bottom: i32(self.target_extent[1])) }
+            stream.pointee.set_scissor(r.left, r.top, r.right, r.bottom)
+        }
+        for s in 0..<graphics_stages {
+            let plan = if s == vertex_stage { vertex_plan } else { pixel_plan }
+            if plan == nil { continue }
+            if plan.pointee.constants != 0 && self.dirty & constants_changed(s) != 0 {
+                if !self.bind_constants(queue, stream, tables, s, plan, .bind_set) { return false }
+            }
+            if side && s == vertex_stage {
+                let side_plan: *StagePlan = &self.side.pointee.plan
+                if side_plan.pointee.table_count != 0 && self.dirty & table_changed(s) != 0 &&
+                    !self.bind_side_table(queue, stream, device, tables, side_plan) { return false }
+            } else if plan.pointee.table_count != 0 && self.dirty & table_changed(s) != 0 {
+                if !self.bind_table(queue, stream, device, tables, s, plan, .bind_set) { return false }
+            }
+        }
+        // An index buffer the draw does not use stays dirty for the next indexed draw, and the
+        // compute stage's bindings for the next dispatch.
+        self.dirty &= index_changed | compute_changes
+        return true
+    }
+
+    // Binds the constant buffers `plan` reads at stage `stage`'s set (0 for the vertex stage, 1 for
+    // the pixel stage): the buffer's own set when the stage reads one, else a set of all of them
+    // (TableCache). Unbound registers read zeros. A mapped buffer prevents the draw.
+    unsafe mutating func bind_constants(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ tables: *mut TableCache,
+        _ stage: Int, _ plan: *StagePlan, _ op: recording.Opcode) -> Bool {
+        let set = constant_set(stage)
+        // A robust stage binds no set directly, nor does a window of a buffer, whose set bounds it.
+        let lone = Int(plan.pointee.first_constant)
+        if plan.pointee.constant_count == 1 && !plan.pointee.robust && self.bound.stages[stage].constant_sizes[lone] == 0 &&
+            self.bound.stages[stage].constants[lone] != nil {
+            let object = self.bound.stages[stage].constants[lone]
+            let buffer = object.pointee.data.handle
+            if queue.pointee.deferred && late_bound(buffer) && op == .bind_set {
+                if !relocate(queue, stream, .bind_set, late_constant, buffer, set, 0) { queue.pointee.lost = true; return false }
+                return true
+            }
+            if buffer.pointee.mapped { return false }
+            if !buffer.pointee.hold(queue, true) { queue.pointee.lost = true; return false }
+            // A sliced constant buffer binds the chunk's view at the slice's base.
+            if op == .bind_set { stream.pointee.bind(.bind_set, buffer.pointee.binding().pointee.packet(), set, buffer.pointee.base) }
+            else { stream.pointee.compute(op, buffer.pointee.binding().pointee.packet(), set, buffer.pointee.base) }
+            return true
+        }
+        if queue.pointee.deferred && op == .bind_set && reads_late(plan, raw.as_const(&self.bound.stages[stage])) {
+            if !relocate_constants(queue, stream, plan, set, raw.as_const(&self.bound.stages[stage])) { queue.pointee.lost = true; return false }
+            self.constant_slots[stage] = no_table
+            return true
+        }
+        var constants = constant_set_for(plan)
+        var words: [u32; 13] = [0; 13]
+        words[0] = set
+        var b = 0
+        // The registers the stage reads, lowest first, visited alone (most stages read one or two).
+        var reads = plan.pointee.constants
+        while reads != 0 {
+            let r = core.trailing_zeros(reads)
+            reads &= reads - 1
+            let object = self.bound.stages[stage].constants[r]
+            let buffer: *mut BufferData = if object == nil { nil } else { object.pointee.data.handle }
+            let binding = ConstantBinding(buffer: buffer, offset: self.bound.stages[stage].constant_offsets[r],
+                size: self.bound.stages[stage].constant_sizes[r])
+            if buffer != nil && binding.offset < buffer.pointee.desc.bytes && buffer.pointee.mapped { return false }
+            if !constants.put(b, binding, &words, tables, queue) { queue.pointee.lost = true; return false }
+            b += 1
+        }
+        let serial = queue.pointee.serial
+        // Hints: the stage's set at the last draw, then the set the first buffer was last bound
+        // with (a scene binding a buffer of its own each draw finds it there, without a lookup).
+        let first = constants.bindings[0].buffer
+        let remembered: u32 = if first != nil { first.pointee.constant_set } else { no_table }
+        var slot = tables.pointee.find(constants.key, self.constant_slots[stage], serial, remembered)
+        if slot == no_table {
+            slot = constants.make(tables, plan, serial, queue.pointee.retired_serial())
+            if slot == no_table { queue.pointee.lost = true; return false }
+        }
+        if slot != self.constant_slots[stage] && !queue.pointee.keep(tables.pointee.pool(slot)) { queue.pointee.lost = true; return false }
+        let native = tables.pointee.native_set(slot)
+        let offsets = constant_offsets_count(u32(b))
+        if offsets > recording.bind_packet_offsets { stream.pointee.bind_more_offsets(op, native, words, offsets) }
+        else { stream.pointee.bind_offsets(op, native, [words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]], offsets) }
+        self.constant_slots[stage] = slot
+        // Hints name the immediate context's slots; deferred contexts' threads leave them.
+        if first != nil && !queue.pointee.deferred { first.pointee.constant_set = slot }
+        return true
+    }
+
+    // Binds the table `plan` describes at stage `stage`'s set (2 for the vertex stage, 3 for the
+    // pixel stage): the set holding the views and samplers bound at the registers it reads, found
+    // through a view's hint or the cache, and written on a miss (TableCache). An unbound view
+    // reads nothing and an unbound sampler is D3D11's default. A table already bound in the pass
+    // is not bound again. False when the draw cannot read its table.
+    unsafe mutating func bind_table(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ device: *target.Device,
+        _ tables: *mut TableCache, _ stage: Int, _ plan: *StagePlan, _ op: recording.Opcode) -> Bool {
+        if plan.pointee.table_count > u32(table_entries) { return self.bind_wide_table(queue, stream, device, tables, stage, plan, op) }
+        return self.table_with(queue, stream, device, tables, tables, stage, plan, op, false, false)
+    }
+
+    // A table wider than table_entries, cached apart, without views' hints (sets.yugo).
+    @inline(.never)
+    unsafe mutating func bind_wide_table(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ device: *target.Device,
+        _ tables: *mut TableCache, _ stage: Int, _ plan: *StagePlan, _ op: recording.Opcode) -> Bool {
+        let cache = tables.pointee.wide_cache()
+        if cache == nil { queue.pointee.lost = true; return false }
+        return self.table_with(queue, stream, device, tables, cache, stage, plan, op, true, false)
+    }
+
+    // A side table (side.yugo) at the vertex stage's set 2: cached with the wide tables, each
+    // binding read at its own stage's register, the hull, domain and geometry stages' constant
+    // buffers among them.
+    @inline(.never)
+    unsafe mutating func bind_side_table(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ device: *target.Device,
+        _ tables: *mut TableCache, _ plan: *StagePlan) -> Bool {
+        let cache = tables.pointee.wide_cache()
+        if cache == nil { queue.pointee.lost = true; return false }
+        return self.table_with(queue, stream, device, tables, cache, vertex_stage, plan, .bind_set, true, true)
+    }
+
+    // bind_table's work for a narrow table (`wide` false, `cache` the narrow cache) or a wide one,
+    // or a side table (`merged`, its bindings at their own stages' registers); each caller's `wide`
+    // and `merged` are constants, so none pays for the others'.
+    @inline(.always)
+    unsafe mutating func table_with(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ device: *target.Device,
+        _ tables: *mut TableCache, _ cache: *mut TableCache, _ stage: Int, _ plan: *StagePlan, _ op: recording.Opcode, _ wide: Bool,
+        _ merged: Bool) -> Bool {
+        let count = Int(plan.pointee.table_count)
+        var key = TableKey(layout: plan.pointee.table_key, count: u32(count), ids: [0; table_entries], more: nil)
+        if wide {
+            key.more = cache.pointee.scratch
+            for b in table_entries..<count { key.set_id(b, 0) }
+        }
+        var hint = no_table
+        for b in 0..<count {
+            let source = plan.pointee.sources[b]
+            let st = if merged { Int(source.stage) } else { stage }
+            if merged && source.class_ == rumi.d3d_constants {
+                let id = self.side_constant_key(tables, st, source.register)
+                if id == 0 { return false }
+                key.put(b, id, wide)
+                continue
+            }
+            if source.class_ == rumi.d3d_resources {
+                let view = self.bound.stages[st].views[Int(source.register)]
+                if view == nil {
+                    if !tables.pointee.nulls { return false }
+                    continue
+                }
+                key.put(b, view.pointee.data.id, wide)
+                // A clamped texture's view's table names its minimum LOD (SetResourceMinLOD).
+                if view.pointee.data.texture != nil && self.bound.stages[st].clamped_views != 0 && clamped_view(view) {
+                    let bits = u64(core.bit_pattern32(texture_data(view.pointee.data.texture).pointee.min_lod))
+                    key.put(b, view.pointee.data.id ^ (bits << 32) ^ (u64(1) << 63), wide)
+                }
+                // A buffer view's table names the buffer's current contents.
+                if view.pointee.data.buffer != nil {
+                    let contents = buffer_view_key(view)
+                    if contents == 0 { return false }
+                    key.put(b, contents, wide)
+                }
+                if !wide && hint == no_table { hint = view.pointee.data.table }
+            } else if source.class_ == rumi.d3d_uavs {
+                let counter = source.register >= rumi.d3d_counter_register
+                let uav = self.bound.stages[uav_stage(st)].uavs[Int(if counter { source.register - rumi.d3d_counter_register } else { source.register })]
+                if uav == nil {
+                    if !tables.pointee.nulls { return false }
+                    continue
+                }
+                let id = if counter { uav.pointee.data.id ^ 0x8000_0000_0000_0000 }
+                    else if uav.pointee.data.buffer != nil { buffer_view_key(uav) } else { uav.pointee.data.id }
+                if id == 0 { return false }
+                key.put(b, id, wide)
+            } else {
+                let sampler = self.bound.stages[st].samplers[Int(source.register)]
+                key.put(b, if sampler != nil { sampler.pointee.data.id } else { default_sampler_id }, wide)
+            }
+        }
+        // A wide layout's key (neutral.SetLayoutDesc.key) names only its first bindings' kinds:
+        // the others' go with their ids.
+        if wide {
+            for b in table_entries..<count { key.set_id(b, key.id(b) ^ (u64(plan.pointee.sources[b].kind) << 56)) }
+        }
+        let serial = queue.pointee.serial
+        var slot = cache.pointee.find(key, hint, serial)
+        if slot == no_table {
+            slot = self.write_table(queue, device, cache, stage, plan, key, merged)
+            if slot == no_table { return false }
+        }
+        let marked = if wide { slot | wide_table } else { slot }
+        if marked == self.table_slots[stage] { return true }
+        if !queue.pointee.keep(cache.pointee.pool(slot)) { queue.pointee.lost = true; return false }
+        for b in 0..<count {
+            let source = plan.pointee.sources[b]
+            let st = if merged { Int(source.stage) } else { stage }
+            if merged && source.class_ == rumi.d3d_constants {
+                let object = self.bound.stages[st].constants[Int(source.register)]
+                if object != nil && !object.pointee.data.handle.pointee.hold(queue, false) { queue.pointee.lost = true; return false }
+                continue
+            }
+            if source.class_ == rumi.d3d_uavs {
+                let counter = source.register >= rumi.d3d_counter_register
+                let uav = self.bound.stages[uav_stage(st)].uavs[Int(if counter { source.register - rumi.d3d_counter_register } else { source.register })]
+                if uav == nil { continue }
+                if counter {
+                    if uav.pointee.data.counter != nil && !queue.pointee.keep(uav.pointee.data.counter) { queue.pointee.lost = true; return false }
+                } else if uav.pointee.data.buffer != nil {
+                    if !keep_buffer_view(queue, uav) { queue.pointee.lost = true; return false }
+                } else if !queue.pointee.keep(texture_data(uav.pointee.data.texture).pointee.image()) { queue.pointee.lost = true; return false }
+                continue
+            }
+            if source.class_ != rumi.d3d_resources {
+                // A command list keeps the samplers and views its sets name, as it may outlive them.
+                if queue.pointee.deferred {
+                    let sampler = self.bound.stages[st].samplers[Int(source.register)]
+                    let state = if sampler != nil { sampler.pointee.data.binding } else { tables.pointee.default_sampler() }
+                    if state != nil && !queue.pointee.keep(state) { queue.pointee.lost = true; return false }
+                }
+                continue
+            }
+            let view = self.bound.stages[st].views[Int(source.register)]
+            if view == nil { continue }
+            if queue.pointee.deferred {
+                if view.pointee.data.binding != nil && !queue.pointee.keep(view.pointee.data.binding) { queue.pointee.lost = true; return false }
+            } else if !wide {
+                view.pointee.data.table = slot
+            }
+            // Maps and copies wait for the submissions that read the texture or buffer.
+            if view.pointee.data.buffer != nil {
+                if !keep_buffer_view(queue, view) { queue.pointee.lost = true; return false }
+                continue
+            }
+            if !queue.pointee.keep(texture_data(view.pointee.data.texture).pointee.image()) { queue.pointee.lost = true; return false }
+        }
+        if op == .bind_set { stream.pointee.bind(.bind_set, cache.pointee.native_set(slot), table_set(stage), 0) }
+        else { stream.pointee.compute(op, cache.pointee.native_set(slot), table_set(stage), 0) }
+        self.table_slots[stage] = marked
+        return true
+    }
+
+    // Sets a pipeline's targets, blending, depth and stencil, and rasterization from the bound
+    // targets and states (nil for D3D11's defaults). The blend constants and stencil reference are
+    // set while drawing.
+    unsafe func describe_states(_ desc: *mut neutral.PipelineDesc, _ raster: *RasterState, _ blend: *BlendState, _ depth: *DepthState) {
+        let f = self.formats
+        desc.pointee.color_count = f.count
+        for i in 0..<Int(f.count) {
+            if f.colors[i] == 0 { continue }
+            var color = if blend != nil { blend.pointee.colors[i] } else { neutral.empty_color_target() }
+            if blend == nil { color.mask = 0xf }
+            color.format = f.colors[i]
+            // A target without alpha blends as though its alpha were 1: DEST_ALPHA is ONE,
+            // INV_DEST_ALPHA ZERO, and SRC_ALPHA_SAT (min(As, 1 - Ad)) ZERO.
+            if f.opaque & (u32(1) << u32(i)) != 0 {
+                for k in 0..<2 {
+                    color.blend_color[k] = opaque_factor(color.blend_color[k])
+                    color.blend_alpha[k] = opaque_factor(color.blend_alpha[k])
+                }
+            }
+            // An A8_UNORM target keeps alpha in red, which the pixel stage writes its alpha to: red
+            // blends by the alpha equation and is written where alpha is.
+            if f.alpha & (u32(1) << u32(i)) != 0 {
+                color.blend_color = [alpha_factor(color.blend_alpha[0]), alpha_factor(color.blend_alpha[1]), color.blend_alpha[2]]
+                color.mask = if color.mask & 8 != 0 { 1 } else { 0 }
+            }
+            desc.pointee.colors[i] = color
+        }
+        desc.pointee.alpha_to_coverage = if blend != nil { blend.pointee.alpha_to_coverage } else { 0 }
+        desc.pointee.samples = f.samples
+        // OMSetBlendState's sample mask: host Vulkan's pSampleMask; Metal's pixel stage applies it (widen_pixel).
+        let masked = self.masked_samples()
+        if masked != 0 { desc.pointee.sample_mask = masked & 0xff }
+        // The blend factor and stencil reference are dynamic where the pipeline reads them.
+        if blend != nil && blend.pointee.reads_factor { desc.pointee.dynamic_states |= neutral.dynamic_blend_constants }
+        if f.depth != 0 {
+            desc.pointee.depth_format = f.depth
+            // The default: depth tested LESS and written, no stencil.
+            desc.pointee.depth_test = if depth != nil { depth.pointee.test } else { 1 }
+            desc.pointee.depth_write = if depth != nil { depth.pointee.write } else { 1 }
+            desc.pointee.depth_compare = if depth != nil { depth.pointee.compare } else { 1 }
+            if f.read_only & read_only_depth != 0 { desc.pointee.depth_write = 0 }
+            if depth != nil && depth.pointee.stencil_test != 0 && neutral.has_stencil(f.depth) {
+                desc.pointee.stencil_test = 1
+                desc.pointee.stencil = depth.pointee.stencil
+                desc.pointee.dynamic_states |= neutral.dynamic_stencil_reference
+                if f.read_only & read_only_stencil != 0 {
+                    desc.pointee.stencil[0].write_mask = 0
+                    desc.pointee.stencil[1].write_mask = 0
+                }
+            }
+        }
+        // The default: solid, back faces culled, clockwise front faces, depth clipped.
+        if raster != nil {
+            desc.pointee.cull = raster.pointee.cull
+            desc.pointee.counter_clockwise = raster.pointee.counter_clockwise
+            desc.pointee.polygon_mode = raster.pointee.polygon_mode
+            desc.pointee.depth_clamp = raster.pointee.depth_clamp
+            if f.depth != 0 {
+                desc.pointee.depth_bias = if raster.pointee.depth_bias != 0 && f.unorm != 0 { neutral.depth_bias_unorm } else { raster.pointee.depth_bias }
+                desc.pointee.depth_bias_factors = raster.pointee.depth_bias_factors
+            }
+        } else {
+            desc.pointee.cull = 2
+        }
+        // Host Vulkan's own logic operations, forced sample counts and conservative rasterization, which Metal's stages do.
+        if self.host_streams { self.native_raster(desc) }
+    }
+
+    // Writes the table `key` names for stage `stage` into a set (TableCache.make), from the views and
+    // samplers bound at the registers `plan` reads; no_table when the draw cannot read it.
+    @inline(.never)
+    unsafe mutating func write_table(_ queue: *mut ImmediateQueue, _ device: *target.Device, _ tables: *mut TableCache, _ stage: Int,
+        _ plan: *StagePlan, _ key: borrowing TableKey, _ merged: Bool = false) -> u32 {
+        let count = Int(plan.pointee.table_count)
+        var writes = [image_write(0, nil); table_limit]
+        for b in 0..<count {
+            let source = plan.pointee.sources[b]
+            let st = if merged { Int(source.stage) } else { stage }
+            if merged && source.class_ == rumi.d3d_constants {
+                writes[b] = self.side_constant_write(tables, st, source.register)
+                if writes[b].buffer == nil { return no_table }
+                continue
+            }
+            if source.class_ == rumi.d3d_resources {
+                let view = self.bound.stages[st].views[Int(source.register)]
+                writes[b] = image_write(source.kind, nil)
+                if view == nil { continue }
+                let buffer_kind = source.kind == neutral.kind_uniform_texel || source.kind == neutral.kind_storage_buffer
+                if view.pointee.data.buffer == nil {
+                    // A texture view where the shader reads one, else nothing.
+                    if !buffer_kind && (tables.pointee.mixes_samples || !view.pointee.data.plan.single_sampled) {
+                        // A clamped texture's minimum LOD goes with its view's binding (target.set_min_lod).
+                        if clamped_view(view) { target.set_min_lod(view.pointee.data.binding.pointee, texture_data(view.pointee.data.texture).pointee.min_lod) }
+                        writes[b] = image_write(source.kind, view.pointee.data.binding)
+                    }
+                    else if !tables.pointee.nulls { return no_table }
+                    continue
+                }
+                let data = buffer_data(view.pointee.data.buffer)
+                if source.kind == neutral.kind_uniform_texel && view.pointee.data.format != 0 {
+                    let texels = view.pointee.data.texels_of(device, data)
+                    if texels == nil { return no_table }
+                    writes[b] = image_write(source.kind, texels)
+                } else if source.kind == neutral.kind_storage_buffer && view.pointee.data.format == 0 {
+                    writes[b] = buffer_write(source.kind, data.pointee.backing(), data.pointee.base + view.pointee.data.first,
+                        view.pointee.data.bytes)
+                } else if !tables.pointee.nulls {
+                    return no_table
+                }
+            } else if source.class_ == rumi.d3d_uavs {
+                let counter = source.register >= rumi.d3d_counter_register
+                let uav = self.bound.stages[uav_stage(st)].uavs[Int(if counter { source.register - rumi.d3d_counter_register } else { source.register })]
+                writes[b] = image_write(source.kind, nil)
+                if uav == nil { continue }
+                if counter {
+                    if uav.pointee.data.counter != nil { writes[b] = buffer_write(source.kind, uav.pointee.data.counter, 0, 4) }
+                    else if !tables.pointee.nulls { return no_table }
+                } else if uav.pointee.data.buffer == nil {
+                    if source.kind == neutral.kind_storage_image { writes[b] = image_write(source.kind, uav.pointee.data.binding) }
+                    else if !tables.pointee.nulls { return no_table }
+                } else {
+                    let data = buffer_data(uav.pointee.data.buffer)
+                    if source.kind == neutral.kind_storage_texel && uav.pointee.data.format != 0 {
+                        let texels = uav.pointee.data.texels_of(device, data)
+                        if texels == nil { return no_table }
+                        writes[b] = image_write(source.kind, texels)
+                    } else if source.kind == neutral.kind_storage_buffer && uav.pointee.data.format == 0 {
+                        writes[b] = buffer_write(source.kind, data.pointee.backing(), data.pointee.base + uav.pointee.data.first,
+                            uav.pointee.data.bytes)
+                    } else if !tables.pointee.nulls {
+                        return no_table
+                    }
+                }
+            } else {
+                let sampler = self.bound.stages[st].samplers[Int(source.register)]
+                let state = if sampler != nil { sampler.pointee.data.binding } else { tables.pointee.default_sampler() }
+                if state == nil { return no_table }
+                writes[b] = sampler_write(source.kind, state)
+            }
+        }
+        let slot = tables.pointee.make(key, plan.pointee.table, raw.as_const(&writes[0]), queue.pointee.serial, queue.pointee.retired_serial())
+        if slot == no_table { queue.pointee.lost = true }
+        return slot
+    }
+
+    // Records a draw of `command` (`indexed`, or of `command.indices` vertices from
+    // `command.first_index`), with the bound state, if it is valid. Inlined into both its callers,
+    // the immediate context's and a deferred context's.
+    @inline(.always)
+    unsafe mutating func draw(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ device: *target.Device,
+        _ pipelines: *mut PipelineCache, _ tables: *mut TableCache, _ cache: *mut TargetsCache, _ command: recording.Draw, _ indexed: Bool) {
+        if command.indices == 0 || command.instances == 0 || (neutral_topology(self.topology) > 4 && !self.side_bound) || queue.pointee.lost { return }
+        var index: *mut BufferData = nil
+        if indexed {
+            if self.bound.index == nil { return }
+            index = self.bound.index.pointee.data.handle
+            if (!queue.pointee.deferred && index.pointee.mapped) || !recording.draw_fits(command.first_index, command.indices, self.index.stride,
+                u64(self.index.offset), u64(index.pointee.desc.bytes)) { return }
+        }
+        guard let viewport = self.viewport, viewport.width != 0, viewport.height != 0 else { return }
+        let targets = if self.targets != nil { self.targets } else { self.free_targets(device, cache, viewport) }
+        if targets == nil { return }
+        if queue.pointee.sealed && self.flush(queue, stream, device) != 0 { return }
+        if self.dirty & self.stream_breaks != 0 && !self.break_streams(queue, stream, device) { return }
+        // (start_pass's first check, without the call: most draws continue the pass.)
+        if targets.pointee.pass() != self.pass &&
+            !self.start_pass(queue, stream, targets, raw.as_const(&self.target_images[0]), 9, nil, 0, draw_actions, self.formats.count, self.odd_targets) {
+            queue.pointee.lost = true
+            return
+        }
+        if self.dirty & ~(index_changed | compute_changes) != 0 || (indexed && self.dirty & index_changed != 0) {
+            if !(if self.side_bound { self.apply_side(queue, stream, device, pipelines, tables, index, viewport) }
+                else { self.apply(queue, stream, device, pipelines, tables, index, viewport) }) { return }
+        }
+        // A vertex stage reading SV_VertexID or SV_InstanceID reads them less the draw's bases; a
+        // pixel stage reading the rasterizer's sample count reads it after them.
+        if self.push_words != 0 {
+            let base = if indexed { u32(truncating: command.base_vertex) } else { command.first_index }
+            self.push_bases(stream, base, command.first_instance)
+        }
+        // With stream output targets bound and a shader capturing, the pass's session.
+        if self.capturing && !self.stream_session && !self.open_capture(queue, stream) { return }
+        if indexed { stream.pointee.draw_indexed(command) }
+        else { stream.pointee.draw_vertices(command.indices, command.instances, command.first_index, command.first_instance) }
+    }
+}
+
+extension ImmediateBindings {
+    // The bound states' logic operation (on integer targets alone: Vulkan would apply it to normalized ones, where Direct3D leaves
+    // it undefined and Metal's stages keep the shader's value), forced sample count and conservative rasterization in `desc`. A
+    // forced count applies to no targets or single-sampled ones without depth or stencil tests, as Direct3D asks.
+    @inline(.never)
+    unsafe func native_raster(_ desc: *mut neutral.PipelineDesc) {
+        let blend = self.bound.blend
+        if blend != nil && blend.pointee.data.logic != 0 && logic_targets(self.formats) != 0 {
+            desc.pointee.logic = d3d.vulkan_logic(blend.pointee.data.logic - 1) + 1
+        }
+        let raster = self.bound.raster
+        if raster == nil { return }
+        desc.pointee.conservative = if raster.pointee.data.conservative != 0 { 1 } else { 0 }
+        let forced = raster.pointee.data.forced
+        if forced <= 1 || self.formats.samples > 1 { return }
+        if self.formats.depth != 0 && (desc.pointee.depth_test != 0 || desc.pointee.stencil_test != 0 || self.formats.count == 0) { return }
+        desc.pointee.raster_samples = forced
+    }
+}
+
+extension ImmediateBindings {
+    // What a draw renders through with no targets bound: when its pixel stage writes UAVs, a pass of
+    // no attachments over its viewport, as D3D11 rasterizes without targets (cached by extent in
+    // `cache`, the scissor's extent then); else nothing, and the draw is skipped.
+    @inline(.never)
+    unsafe mutating func free_targets(_ device: *target.Device, _ cache: *mut TargetsCache, _ viewport: recording.Viewport)
+        -> *mut target.ResourceHandle {
+        let pixel = self.bound.pixel
+        // A draw capturing stream output draws without targets too.
+        let streaming = self.stream_output() != nil && self.streams_bound()
+        // At 11_1 any graphics stage may write the output merger's UAVs.
+        if !streaming && (pixel == nil || pixel.pointee.data.plan.uavs == 0) && self.graphics_uavs() == 0 { return nil }
+        let right = viewport.x + viewport.width
+        let bottom = viewport.y + viewport.height
+        if right <= 0 || bottom <= 0 { return nil }
+        var width = u32(core.min(right, 16384.0))
+        var height = u32(core.min(bottom, 16384.0))
+        if f32(width) < right && width < 16384 { width += 1 }
+        if f32(height) < bottom && height < 16384 { height += 1 }
+        let key = TargetsKey(ids: [(u64(width) << 32) | u64(height), 0, 0, 0, 0, 0, 0, 0, 0], count: 0)
+        var targets = cache.pointee.find(key)
+        if targets == nil {
+            let none: [*mut target.ResourceHandle; 9] = [nil; 9]
+            let made = device.pointee.attachments(&none[0], 0, nil, [0; 9], [0; 9], width, height, &none[0], [0; 9], [0; 9], 0, 1,
+                [0; neutral.color_targets], [0; neutral.color_targets], 0)
+            if made == nil { return nil }
+            targets = cache.pointee.insert(key, made)
+            if targets == nil { return nil }
+        }
+        if self.target_extent[0] != width || self.target_extent[1] != height {
+            self.target_extent = [width, height]
+            self.dirty |= scissor_changed
+        }
+        return targets
+    }
+}
+
+// A blend factor (VkBlendFactor) where the destination's alpha is 1.
+func opaque_factor(_ factor: u32) -> u32 {
+    return if factor == 8 { 1 } else if factor == 9 || factor == 14 { 0 } else { factor }
+}
+
+// The bound targets' scalar kinds where a pixel stage's colour outputs (its summary's `outputs`, bits
+// 8-23) declare another: 2 bits a slot from bit 8 (1 float, 2 int, 3 uint), as
+// rumi.D3DLayoutPolicy.target_kinds takes them. Metal refuses such a pipeline, where Direct3D writes
+// the output's bits (Wine's test_layered_rtv_mismatch).
+func target_kinds(_ outputs: u32, _ formats: borrowing TargetFormats) -> u32 {
+    var kinds: u32 = 0
+    for slot in 0..<Int(core.min(formats.count, 8)) {
+        let declared = (outputs >> u32(8 + 2 * slot)) & 3
+        let format = formats.colors[slot]
+        if declared == 0 || format == 0 { continue }
+        guard let entry = neutral.color_format(format) else { continue }
+        let kind: u32 = if entry.numbers == neutral.numbers_sint { 2 } else if entry.numbers == neutral.numbers_uint { 3 } else { 1 }
+        if kind != declared { kinds |= kind << u32(8 + 2 * slot) }
+    }
+    return kinds
+}
+
+// The bound targets a logic operation applies to, as rumi.D3DLayoutPolicy.logic_targets takes them:
+// the integer ones (a bit each), their channels' widths (2 bits a slot from bit 8: 1 16 bits, 2 8, 3 10:10:10:2) and
+// signedness (bit 24 + slot). Direct3D leaves logic operations on other formats undefined; they keep the shader's value.
+func logic_targets(_ formats: borrowing TargetFormats) -> u32 {
+    var targets: u32 = 0
+    for slot in 0..<Int(core.min(formats.count, 8)) {
+        let format = formats.colors[slot]
+        if format == 0 || !neutral.integer_format(format) { continue }
+        targets |= u32(1) << u32(slot)
+        let width: u32 = switch format {
+            case 13, 14, 20, 21, 41, 42, 55, 56: 2
+            case 74, 75, 81, 82, 95, 96: 1
+            case 68: 3
+            default: 0
+        }
+        targets |= width << u32(8 + 2 * slot)
+        guard let entry = neutral.color_format(format) else { continue }
+        if entry.numbers == neutral.numbers_sint { targets |= u32(1) << u32(24 + slot) }
+    }
+    return targets
+}
+
+// An alpha blend factor (VkBlendFactor) as an A8_UNORM target's red channel blends by it: the
+// destination's alpha is its red, the blend factor's alpha its constant alpha, and SRC_ALPHA_SAT is
+// 1 for alpha. The source's alpha stays its own (the pixel stage keeps it).
+func alpha_factor(_ factor: u32) -> u32 {
+    return switch factor { case 8: 4; case 9: 5; case 10: 12; case 11: 13; case 14: 1; default: factor }
+}
+
+// A buffer view's table key: its id mixed with the buffer's current contents; 0 while the buffer
+// is mapped.
+@inline(.never)
+unsafe func buffer_view_key<I, D>(_ view: *mut ChildObject<I, View<D>>) -> u64 {
+    let data = buffer_data(view.pointee.data.buffer)
+    if data.pointee.mapped { return 0 }
+    // Each part mixed in turn: XOR alone let two views of two buffers' contents share a key
+    // (their ids and backings are small counters), and a table name another view's contents.
+    var key = view.pointee.data.id &* 0x9E37_79B9_7F4A_7C15
+    key = (key ^ (key >> 29) ^ data.pointee.backing_id()) &* 0xBF58_476D_1CE4_E5B9
+    key = (key ^ (key >> 32) ^ data.pointee.base) &* 0x94D0_49BB_1331_11EB
+    return (key ^ (key >> 31)) | 1
+}
+
+// Keeps a buffer view's contents and texel view for the current submission.
+@inline(.never)
+unsafe func keep_buffer_view<I, D>(_ queue: *mut ImmediateQueue, _ view: *mut ChildObject<I, View<D>>) -> Bool {
+    let data = buffer_data(view.pointee.data.buffer)
+    return data.pointee.hold(queue, false) && (view.pointee.data.texel == nil || queue.pointee.keep(view.pointee.data.texel))
+}
+
+extension ImmediateBindings {
+    // Records a dispatch of x by y by z workgroups of the bound compute shader, with its bound
+    // constant buffers, views, samplers and UAVs, outside passes.
+    public unsafe mutating func dispatch(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ device: *target.Device,
+        _ tables: *mut TableCache, _ x: u32, _ y: u32, _ z: u32) {
+        if x == 0 || y == 0 || z == 0 || !self.prepare_dispatch(queue, stream, device, tables) { return }
+        stream.pointee.dispatch(x, y, z)
+    }
+
+    // A dispatch whose workgroup counts are the three words at byte `offset` of `args`, a buffer
+    // made for indirect arguments.
+    public unsafe mutating func dispatch_indirect(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ device: *target.Device,
+        _ tables: *mut TableCache, _ args: *mut BufferData, _ offset: u32) {
+        if args == nil || args.pointee.mapped || args.pointee.desc.misc & misc_indirect == 0 || offset % 4 != 0 ||
+            u64(offset) + recording.indirect_dispatch_bytes > u64(args.pointee.desc.bytes) ||
+            !self.prepare_dispatch(queue, stream, device, tables) { return }
+        if !args.pointee.hold(queue, false) { queue.pointee.lost = true; return }
+        stream.pointee.indirect(.dispatch_indirect, args.pointee.backing().pointee.packet(), args.pointee.base + u64(offset), 1,
+            u32(recording.indirect_dispatch_bytes))
+    }
+
+    // Binds what a dispatch reads, outside passes; false when it cannot run.
+    unsafe mutating func prepare_dispatch(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ device: *target.Device,
+        _ tables: *mut TableCache) -> Bool {
+        if queue.pointee.lost || self.bound.compute == nil { return false }
+        let shader = &self.bound.compute.pointee.data
+        let plan: *StagePlan = &shader.pointee.plan
+        if !plan.pointee.bindable { return false }
+        if queue.pointee.sealed && self.flush(queue, stream, device) != 0 { return false }
+        self.end_pass(stream)
+        if shader.pointee.compute == nil {
+            var layouts = [neutral.empty_set_layout(); 4]
+            let used = stage_layouts(shader.pointee.handle.pointee, &layouts)
+            shader.pointee.compute = device.pointee.compute_pipeline(shader.pointee.handle.pointee, raw.as_const(&layouts[0]), used,
+                plan.pointee.push, false, later: true)
+            if shader.pointee.compute == nil { return false }
+        }
+        if shader.pointee.compute != self.compute_bound {
+            if !queue.pointee.keep(shader.pointee.compute) { queue.pointee.lost = true; return false }
+            stream.pointee.compute(.bind_compute, shader.pointee.compute.pointee.packet(), 0, 0)
+            self.compute_bound = shader.pointee.compute
+            self.dirty |= compute_changes
+        }
+        if plan.pointee.constants != 0 && self.dirty & constants_changed(compute_stage) != 0 {
+            if !self.bind_constants(queue, stream, tables, compute_stage, plan, .compute_set) { return false }
+        }
+        if plan.pointee.table_count != 0 && self.dirty & table_changed(compute_stage) != 0 {
+            if !self.bind_table(queue, stream, device, tables, compute_stage, plan, .compute_set) { return false }
+        }
+        self.dirty &= ~compute_changes
+        return true
+    }
+
+    // An instanced draw whose arguments are at byte `offset` of `args`, a buffer made for indirect
+    // arguments: D3D11's layouts are Vulkan's. A vertex stage reading SV_VertexID or
+    // SV_InstanceID reads them less the arguments' bases where the device reads draw parameters,
+    // else less bases of 0, since the arguments are the GPU's.
+    public unsafe mutating func draw_indirect(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ device: *target.Device,
+        _ pipelines: *mut PipelineCache, _ tables: *mut TableCache, _ cache: *mut TargetsCache, _ args: *mut BufferData, _ offset: u32,
+        _ indexed: Bool) {
+        let size: u64 = if indexed { 20 } else { recording.indirect_draw_bytes }
+        if args == nil || args.pointee.mapped || args.pointee.desc.misc & misc_indirect == 0 || offset % 4 != 0 ||
+            u64(offset) + size > u64(args.pointee.desc.bytes) || (neutral_topology(self.topology) > 4 && !self.side_bound) || queue.pointee.lost { return }
+        var index: *mut BufferData = nil
+        if indexed {
+            if self.bound.index == nil { return }
+            index = self.bound.index.pointee.data.handle
+            if index.pointee.mapped { return }
+        }
+        guard let viewport = self.viewport, viewport.width != 0, viewport.height != 0 else { return }
+        let targets = if self.targets != nil { self.targets } else { self.free_targets(device, cache, viewport) }
+        if targets == nil { return }
+        if queue.pointee.sealed && self.flush(queue, stream, device) != 0 { return }
+        if self.dirty & self.stream_breaks != 0 && !self.break_streams(queue, stream, device) { return }
+        // (start_pass's first check, without the call: most draws continue the pass.)
+        if targets.pointee.pass() != self.pass &&
+            !self.start_pass(queue, stream, targets, raw.as_const(&self.target_images[0]), 9, nil, 0, draw_actions, self.formats.count, self.odd_targets) {
+            queue.pointee.lost = true
+            return
+        }
+        if self.dirty & ~(index_changed | compute_changes) != 0 || (indexed && self.dirty & index_changed != 0) {
+            if !(if self.side_bound { self.apply_side(queue, stream, device, pipelines, tables, index, viewport) }
+                else { self.apply(queue, stream, device, pipelines, tables, index, viewport) }) { return }
+        }
+        if self.push_words != 0 { self.push_bases(stream, 0, 0) }
+        if !args.pointee.hold(queue, false) { queue.pointee.lost = true; return }
+        // The pass's stream output session, as draw() opens it.
+        if self.capturing && !self.stream_session && !self.open_capture(queue, stream) { return }
+        stream.pointee.indirect(if indexed { .draw_indexed_indirect } else { .draw_indirect }, args.pointee.backing().pointee.packet(),
+            args.pointee.base + u64(offset), 1, u32(size))
+    }
+}
+
+extension ImmediateBindings {
+    // Pushes the bound pipeline's words (`push_words`): the id bases, then the rasterizer's sample
+    // count (1 without targets; 8 for 8x targets, 4x images split), unless they are pushed already.
+    unsafe mutating func push_bases(_ stream: *mut recording.Stream, _ base: u32, _ instance: u32) {
+        let samples = if self.push_words == 3 { core.max(self.formats.samples, 1) << self.formats.split } else { 0 }
+        if self.pushed_valid && self.pushed[0] == base && self.pushed[1] == instance && self.pushed[2] == samples { return }
+        stream.pointee.push_words(0, self.push_words, [base, instance, samples, 0, 0, 0, 0, 0])
+        self.pushed = [base, instance, samples]
+        self.pushed_valid = true
+    }
+}
+
+extension ImmediateBindings {
+    // Whether a pipeline with `pixel` takes its biased variant: a Metal pixel stage with a sampler bound
+    // that has a LOD bias (stage_policy).
+    unsafe func pixel_biased(_ device: *target.Device, _ pixel: *mut target.ShaderHandle) -> Bool {
+        return pixel != nil && self.bound.stages[pixel_stage].biased_mask != 0 && device.pointee.uses_metal()
+    }
+
+    // Whether a pipeline with `pixel` takes its clamped variant: a Metal pixel stage with a view of a RESOURCE_CLAMP
+    // texture bound (rumi's KirMsl.texture_min_lod).
+    unsafe func pixel_clamped(_ device: *target.Device, _ pixel: *mut target.ShaderHandle) -> Bool {
+        return pixel != nil && self.bound.stages[pixel_stage].clamped_views != 0 && device.pointee.uses_metal()
+    }
+
+    // The cull distances the bound rasterized stage writes (the geometry stage's, else the domain stage's, else the
+    // vertex stage's), which Metal tests in the pixel stage (widen_pixel).
+    unsafe func rasterized_culls() -> u32 {
+        if self.bound.geometry != nil { return self.bound.geometry.pointee.data.culls }
+        if self.bound.domain != nil { return self.bound.domain.pointee.data.culls }
+        return if self.bound.vertex != nil { self.bound.vertex.pointee.data.culls } else { 0 }
+    }
+
+    // Host Vulkan: the bound vertex shader's cull distances and the location of their kept flags, as
+    // rumi.D3DLayoutPolicy.culls takes them; 0 without them, or with a geometry or domain stage (which keep
+    // CullDistance, and make no pipeline on MoltenVK).
+    unsafe func flagged_culls() -> u32 {
+        if self.bound.geometry != nil || self.bound.domain != nil || self.bound.vertex == nil { return 0 }
+        let location = self.bound.vertex.pointee.data.cull_location
+        return if location >= 0 { self.bound.vertex.pointee.data.culls | (u32(location) << 8) } else { 0 }
+    }
+
+    // OMSetBlendState's sample mask as the targets' samples take it (their bits, with bit 8 set), where it leaves one of
+    // them out; 0 otherwise (single-sampled targets, or every sample kept).
+    unsafe func masked_samples() -> u32 {
+        // 8x targets take the mask from the pass instead (sample_mask packets: push_split_mask).
+        if self.formats.split != 0 { return 0 }
+        let samples = self.formats.samples
+        if samples <= 1 || samples > 8 { return 0 }
+        let bits = (u32(1) << samples) - 1
+        return if self.sample_mask & bits == bits { 0 } else { (self.sample_mask & bits) | 0x100 }
+    }
+
+    // The viewports set (1 to 16) for a pipeline whose pixel shader reads SV_ViewportArrayIndex; 0 for others.
+    unsafe func viewport_limit(_ pixel: *mut target.ShaderHandle) -> u32 {
+        if pixel == nil || self.bound.pixel == nil || !self.bound.pixel.pointee.data.reads_viewport { return 0 }
+        return core.max(self.viewport_count, 1)
+    }
+
+    // The bound pixel shader compiled again for `vertex`'s wider outputs, with its second output
+    // as dual-source blending's second source (`dual`), adding its samplers' LOD bias (`biased`), or
+    // writing its colours as the bound targets take them (target_kinds, A8_UNORM's alpha), into
+    // `output` (nil when none applies); false when it cannot be. Kept out of apply, which every draw
+    // runs.
+    @inline(.never)
+    unsafe func widen_pixel(_ device: *target.Device, _ vertex: *mut target.ShaderHandle, _ pixel: *mut target.ShaderHandle,
+        _ dual: Bool, _ position_depth: Bool, _ biased: Bool, _ output: *mut *mut target.ShaderHandle) -> Bool {
+        // Host Vulkan takes the targets' kinds, A8_UNORM's alpha and dual-source outputs alone; the rest is Metal's.
+        let metal = device.pointee.uses_metal()
+        let widths = if metal { d3d.wider_outputs(vertex.pointee.summary().varyings, pixel.pointee.summary().varyings) } else { u64(0) }
+        let kinds = target_kinds(pixel.pointee.summary().outputs, self.formats)
+        let dual_source = dual
+        let written_depth = position_depth && metal
+        let viewports = self.viewport_limit(pixel)
+        let culls = if metal { self.rasterized_culls() } else { self.flagged_culls() }
+        let clamped = self.pixel_clamped(device, pixel)
+        // OMSetBlendState's sample mask, which Metal pipelines lack.
+        let masked = if metal { self.masked_samples() } else { u32(0) }
+        // 8x targets' pixel stages take the dynamic sample mask, with the half's first sample (Rumi's sample_split).
+        let split = metal && self.formats.split != 0
+        // The blend state's logic operation on the bound integer targets (COPY is none).
+        let logic = if metal && self.bound.blend != nil { self.bound.blend.pointee.data.logic } else { u32(0) }
+        let logic_on = if logic != 0 && logic != 3 { logic_targets(self.formats) } else { u32(0) }
+        // Grown triangles' test.
+        let grow = if metal && self.side_bound { self.grow } else { u32(0) }
+        if widths == 0 && !dual_source && !written_depth && !biased && kinds == 0 && self.formats.alpha == 0 && viewports == 0 && culls == 0 &&
+            !clamped && masked == 0 && !split && logic_on == 0 && grow == 0 {
+            return true
+        }
+        var policy = stage_policy(2, device)
+        if biased { policy.robust |= 4 }
+        if clamped { policy.robust |= 8 }
+        policy.target_kinds = kinds
+        policy.alpha_targets = self.formats.alpha
+        policy.viewports = viewports
+        policy.culls = culls
+        policy.input_widths = widths
+        policy.dual = if dual_source { 1 } else { 0 }
+        policy.position_depth = if written_depth { 1 } else { 0 }
+        if masked != 0 { policy.sample_mask = masked & 0xff }
+        if split { policy.sample_split = 1 }
+        if logic_on != 0 {
+            policy.logic = logic
+            policy.logic_targets = logic_on
+        }
+        policy.grow = grow
+        let code = self.bound.pixel.pointee.data.code.span()
+        return code.count != 0 && device.pointee.d3d_layout_shader(&code[0], code.count, 2, policy, output, nil) == 0
+    }
+}
+
+// The stage whose UAVs a stage's UAV registers read: the compute stage its own, every graphics stage the output merger's
+// (the pixel stage's set).
+func uav_stage(_ stage: Int) -> Int { return if stage == compute_stage { compute_stage } else { pixel_stage } }
+
+// The push word from which grown triangles read the viewport: past the id bases and sample count.
+let grow_push_word: u32 = 4
+
+// A draw's pass loads and stores its depth and stencil (begin_pass's values[7] bits).
+let draw_actions: u32 = 1 | 4 | (1 << 3) | 32
+
+// The neutral topology (VkPrimitiveTopology's) of a D3D11 primitive topology: point, line and
+// triangle lists and strips; 5 and over for topologies the device does not draw.
+func neutral_topology(_ topology: u32) -> u32 {
+    return if topology >= 1 && topology <= 5 { topology - 1 } else { 5 }
+}
+
+func empty_bindings() -> ImmediateBindings {
+    return ImmediateBindings(bound: empty_objects(), pass: nil, pipeline: nil, targets: nil, target_images: [nil; 9],
+        target_textures: [nil; 9], formats: no_target_formats(), side: nil, compute_bound: nil, occlusion: nil, odd_targets: nil,
+        pass_odd: nil, so: nil)
+}
+
+// Adds `stage`'s resources to their sets' layouts, matching StagePlan's constant set.
+func stage_layouts(_ stage: borrowing target.ShaderHandle, _ layouts: *mut [neutral.SetLayoutDesc; 4]) -> u32 {
+    var used: u32 = 0
+    unsafe {
+        for r in stage.resources() {
+            let kind = if r.kind == rumi.spirv_uniform_buffer { constant_kind(r.binding) } else { r.kind }
+            add_binding(&layouts.pointee[Int(r.set)], r.binding, kind)
+            used |= u32(1) << r.set
+        }
+    }
+    return used
+}
+
+func add_binding(_ layout: inout neutral.SetLayoutDesc, _ binding: u32, _ kind: u32) {
+    let b = Int(binding)
+    layout.bindings[b >> 6] |= u64(1) << u64(b & 63)
+    layout.kinds[b] = u8(kind)
+    layout.counts[b] = 1
+    if binding + 1 > layout.top { layout.top = binding + 1 }
+}
+
+// A D3D11 viewport as recordings take it, .none when invalid: at 11_0 (`floors`) a negative corner
+// rounds down to a whole pixel, as feature level 11_0 hardware places it (Wine's negative_viewports),
+// the far corner moving with it; below 11_0 it stays where it is.
+func d3d_viewport(_ input: dx.D3D11_VIEWPORT, _ floors: Bool) -> recording.Viewport? {
+    let x = if input.TopLeftX < 0 && floors { core.floor(input.TopLeftX) } else { input.TopLeftX }
+    let y = if input.TopLeftY < 0 && floors { core.floor(input.TopLeftY) } else { input.TopLeftY }
+    let viewport = recording.Viewport(x: x, y: y, width: input.Width, height: input.Height, min_depth: input.MinDepth, max_depth: input.MaxDepth)
+    return if viewport.valid() { .some(viewport) } else { .none }
+}

@@ -1,0 +1,564 @@
+import conversion.target
+import core
+import raw
+import sync
+
+// Buffer calls (GL ES 2.0, 2.9): glGenBuffers, glDeleteBuffers, glBindBuffer, glIsBuffer, glBufferData,
+// glBufferSubData, glGetBufferParameteriv. objects.yugo's GlBuffer holds the memory.
+//
+// ES 3.0 and GL 3.3: mappings (glMapBufferRange, desktop's glMapBuffer, glFlushMappedBufferRange, glUnmapBuffer)
+// and glCopyBufferSubData through the copy targets. Mappings point into host memory. A write mapping of bytes queued work reads moves
+// the buffer to new memory first (the contents copied there, unless the whole buffer is invalidated), as glBufferSubData
+// does; an unsynchronized one writes in place. A copy is a write of the source's bytes.
+//
+// GL 4.4: glBufferStorage's immutable storage, and mappings that persist while GL uses the buffer. Those point into
+// the memory the GPU reads and writes, which both targets share with the host coherently: a write is seen by the next
+// draw, and the GPU's by the host once its work completes, with nothing to do at a flush or a barrier. The buffer then
+// never moves to new memory (GlBuffer.pinned).
+
+public unsafe func gen_buffers(_ c: *mut Context, _ n: GLsizei, _ names: *mut GLuint) {
+    if n < 0 { record_error(c, GL_INVALID_VALUE); return }
+    let g = c.pointee.share
+    lock_share(g)
+    let made = g.pointee.buffers.generate(Int(n), names)
+    unlock_share(g)
+    if !made { record_error(c, GL_OUT_OF_MEMORY) }
+}
+
+public unsafe func delete_buffers(_ c: *mut Context, _ n: GLsizei, _ names: *GLuint) {
+    mark_draw(c, dirty_vertex)
+    defer { buffers_changed(); blocks_changed() }
+    if n < 0 { record_error(c, GL_INVALID_VALUE); return }
+    let g = c.pointee.share
+    lock_share(g)
+    for k in 0..<Int(n) {
+        let b = g.pointee.buffers.free(raw.offset_const(names, by: k).pointee)
+        if b == nil { continue }
+        b.pointee.named.store(0, ordering: .relaxed)
+        // Unbound from this context's bindings (GL ES 2.0, 2.9) and its current vertex array object's (ES 3.0, 2.9.1);
+        // other contexts' and objects' keep it until they let go.
+        if c.pointee.array_buffer == b { c.pointee.array_buffer = nil; release_buffer(b) }
+        let v = c.pointee.vertex_array
+        if c.pointee.element_buffer == b { c.pointee.element_buffer = nil; release_buffer(b) }
+        for a in 0..<16 {
+            if v.pointee.attribs[a].buffer == b {
+                v.pointee.attribs[a].buffer = nil
+                update_client_bit(c, a)
+                release_buffer(b)
+            }
+        }
+        unbind_vertex_buffer(v, b)
+        unbind_old_arrays(v, b)
+        unbind_block_buffer(c, b)
+        unbind_storage_buffer(c, b)
+        unbind_feedback_buffer(c, b)
+        if c.pointee.copy_read_buffer == b { c.pointee.copy_read_buffer = nil; release_buffer(b) }
+        if c.pointee.copy_write_buffer == b { c.pointee.copy_write_buffer = nil; release_buffer(b) }
+        if c.pointee.pixel_unpack_buffer == b { c.pointee.pixel_unpack_buffer = nil; release_buffer(b) }
+        if c.pointee.pixel_pack_buffer == b { c.pointee.pixel_pack_buffer = nil; release_buffer(b) }
+        if c.pointee.texture_buffer == b { c.pointee.texture_buffer = nil; release_buffer(b) }
+        forget_buffer(c, b)
+        // Deleting a mapped buffer unmaps it.
+        unmapped(b)
+        release_buffer(b)
+    }
+    unlock_share(g)
+}
+
+// The binding `target_` names, nil for none of the context's (ES 3.0 and GL 3.3 add GL_UNIFORM_BUFFER's).
+unsafe func buffer_binding(_ c: *mut Context, _ target_: GLenum) -> *mut *mut GlBuffer {
+    if target_ == GL_ARRAY_BUFFER { return &c.pointee.array_buffer }
+    if target_ == GL_ELEMENT_ARRAY_BUFFER { return &c.pointee.element_buffer }
+    if c.pointee.api != api_es2 && target_ == GL_UNIFORM_BUFFER { return &c.pointee.uniform_buffer }
+    if c.pointee.api != api_es2 && target_ == GL_COPY_READ_BUFFER { return &c.pointee.copy_read_buffer }
+    if c.pointee.api != api_es2 && target_ == GL_COPY_WRITE_BUFFER { return &c.pointee.copy_write_buffer }
+    if c.pointee.api != api_es2 && target_ == GL_PIXEL_UNPACK_BUFFER { return &c.pointee.pixel_unpack_buffer }
+    if c.pointee.api != api_es2 && target_ == GL_PIXEL_PACK_BUFFER { return &c.pointee.pixel_pack_buffer }
+    if (c.pointee.api == api_core || c.pointee.es31) && target_ == GL_TEXTURE_BUFFER { return &c.pointee.texture_buffer }
+    if has(c, 40) {
+        if target_ == GL_QUERY_BUFFER && c.pointee.core >= 44 { return &c.pointee.compute.query_buffer }
+        if target_ == GL_PARAMETER_BUFFER && c.pointee.core >= 46 { return &c.pointee.compute.parameter_buffer }
+        if target_ == GL_SHADER_STORAGE_BUFFER && has(c, 43) { return &c.pointee.compute.storage_buffer }
+        if target_ == GL_ATOMIC_COUNTER_BUFFER && has(c, 42) { return &c.pointee.compute.counter_buffer }
+        if target_ == GL_DISPATCH_INDIRECT_BUFFER && has(c, 43) { return &c.pointee.compute.dispatch_buffer }
+        if target_ == GL_DRAW_INDIRECT_BUFFER { return &c.pointee.compute.draw_buffer }
+    }
+    if c.pointee.api != api_es2 && target_ == GL_TRANSFORM_FEEDBACK_BUFFER { return &c.pointee.feedback_buffer }
+    return nil
+}
+
+// The buffer `name` names, made on its first use; nil without memory. Share lock held.
+unsafe func named_buffer(_ g: *mut ShareGroup, _ name: GLuint) -> *mut GlBuffer {
+    let found = g.pointee.buffers.object(name)
+    if found != nil { return found }
+    let b = target.box(GlBuffer(refs: 1, named: sync.atomic(u32(1)), name: name, size: 0, usage_hint: GL_STATIC_DRAW, storage: nil, spares: [nil, nil], restart: 0, version: 0,
+        valid_lo: 0, valid_hi: 0, conversions: [no_conversion(); 4], next_conversion: 0, turned: nil, resident: nil))
+    if b == nil || !g.pointee.buffers.put(name, b) { target.drop_box(b); return nil }
+    return b
+}
+
+public unsafe func bind_buffer(_ c: *mut Context, _ target_: GLenum, _ name: GLuint) {
+    let binding = buffer_binding(c, target_)
+    if binding == nil { record_error(c, GL_INVALID_ENUM); return }
+    // The buffer bound already, and still what its name names (another context may have deleted it): nothing changes, and
+    // the binding's reference keeps it to be looked at without the lock.
+    let held = binding.pointee
+    if held == nil { if name == 0 { return } } else if held.pointee.name == name && held.pointee.named.load(ordering: .relaxed) != 0 { return }
+    let g = c.pointee.share
+    lock_share(g)
+    var b: *mut GlBuffer = nil
+    if name != 0 {
+        b = g.pointee.buffers.object(name)
+        // Binding a name makes its buffer (reserved or not: ES 2.0 needs no glGenBuffers; core's names come from it).
+        if b == nil && c.pointee.api == api_core && c.pointee.compat == nil && !g.pointee.buffers.taken(name) { unlock_share(g); record_error(c, GL_INVALID_OPERATION); return }
+        if b == nil {
+            b = named_buffer(g, name)
+            if b == nil { unlock_share(g); record_error(c, GL_OUT_OF_MEMORY); return }
+        }
+        b.pointee.refs += 1
+    }
+    let old = binding.pointee
+    binding.pointee = b
+    if old != nil { release_buffer(old) }
+    unlock_share(g)
+}
+
+public unsafe func is_buffer(_ c: *mut Context, _ name: GLuint) -> GLboolean {
+    let g = c.pointee.share
+    lock_share(g)
+    let found = g.pointee.buffers.object(name) != nil
+    unlock_share(g)
+    return if found { 1 } else { 0 }
+}
+
+// ES 2.0's draw hints; ES 3.0 and GL add the read and copy ones (hints alone: every buffer is the same memory).
+func usage_hint_valid(_ hint: GLenum, _ api: u32) -> Bool {
+    if hint == GL_STREAM_DRAW || hint == GL_STATIC_DRAW || hint == GL_DYNAMIC_DRAW { return true }
+    return api != api_es2 && (hint == GL_STREAM_READ || hint == GL_STREAM_COPY || hint == GL_STATIC_READ || hint == GL_STATIC_COPY ||
+        hint == GL_DYNAMIC_READ || hint == GL_DYNAMIC_COPY)
+}
+
+// glBufferData: new contents of `size` bytes (undefined without `data`). Memory the GPU does not use
+// is written in place; otherwise the buffer moves to new memory.
+public unsafe func buffer_data(_ c: *mut Context, _ target_: GLenum, _ size: GLsizeiptr, _ data: *Void, _ hint: GLenum) {
+    let binding = buffer_binding(c, target_)
+    if binding == nil || !usage_hint_valid(hint, c.pointee.api) { record_error(c, GL_INVALID_ENUM); return }
+    if size < 0 { record_error(c, GL_INVALID_VALUE); return }
+    let b = binding.pointee
+    if b == nil { record_error(c, GL_INVALID_OPERATION); return }
+    let bytes = u64(size)
+    if b.pointee.immutable { record_error(c, GL_INVALID_OPERATION); return }
+    if bytes > u64(u32.max_value) { record_error(c, GL_OUT_OF_MEMORY); return }
+    b.pointee.usage_hint = hint
+    b.pointee.storage_flags = map_read | map_write | storage_dynamic
+    define_buffer(c, b, bytes, data)
+}
+
+// glBufferStorage's flags besides glMapBufferRange's: glBufferSubData may write the storage, and a hint of where it is.
+let storage_dynamic: u32 = 0x100
+let storage_client_side: u32 = 0x200
+
+// glBufferStorage (GL 4.4): glBufferData, once and for good, of storage that allows what `flags` say.
+public unsafe func buffer_storage(_ c: *mut Context, _ target_: GLenum, _ size: GLsizeiptr, _ data: *Void, _ flags: GLbitfield) {
+    if !core44_api(c) { return }
+    let binding = buffer_binding(c, target_)
+    if binding == nil { record_error(c, GL_INVALID_ENUM); return }
+    let b = binding.pointee
+    if b == nil { record_error(c, GL_INVALID_OPERATION); return }
+    let persistent = flags & map_persistent != 0
+    if size <= 0 || flags & ~(map_read | map_write | map_persistent | map_coherent | storage_dynamic | storage_client_side) != 0 ||
+        (persistent && flags & (map_read | map_write) == 0) || (flags & map_coherent != 0 && !persistent) { record_error(c, GL_INVALID_VALUE); return }
+    if b.pointee.immutable { record_error(c, GL_INVALID_OPERATION); return }
+    if u64(size) > u64(u32.max_value) { record_error(c, GL_OUT_OF_MEMORY); return }
+    define_buffer(c, b, u64(size), data)
+    if b.pointee.storage == nil { return }
+    b.pointee.usage_hint = GL_DYNAMIC_DRAW
+    b.pointee.storage_flags = flags
+    b.pointee.immutable = true
+}
+
+unsafe func core44_api(_ c: *mut Context) -> Bool {
+    if c.pointee.core >= 44 { return true }
+    record_error(c, GL_INVALID_OPERATION)
+    return false
+}
+
+// A buffer's mapping let go, if it has one.
+unsafe func unmapped(_ b: *mut GlBuffer) {
+    b.pointee.mapped = false
+    b.pointee.pinned = false
+    b.pointee.live = false
+}
+
+// `b` of `bytes` bytes of new contents: `data`'s, or undefined.
+@inline(.always)
+unsafe func define_buffer(_ c: *mut Context, _ b: *mut GlBuffer, _ bytes: u64, _ data: *Void) {
+    defer { buffer_changed(b) }
+    let g = c.pointee.share
+    lock_share(g)
+    // New contents unmap a mapped buffer.
+    unmapped(b)
+    b.pointee.restart = 0
+    b.pointee.version &+= 1
+    if bytes == 0 {
+        storage_release(b.pointee.storage)
+        b.pointee.storage = nil
+        b.pointee.size = 0
+        b.pointee.valid_lo = 0
+        b.pointee.valid_hi = 0
+        unlock_share(g)
+        return
+    }
+    let current = b.pointee.storage
+    let in_place = current != nil && current.pointee.bytes == bytes && !storage_busy(current, queue_of(c))
+    if !in_place && !rename_buffer(b, bytes, device_of(c), queue_of(c)) {
+        unlock_share(g)
+        record_error(c, GL_OUT_OF_MEMORY)
+        return
+    }
+    b.pointee.size = bytes
+    b.pointee.valid_lo = 0
+    b.pointee.valid_hi = if data != nil { bytes } else { 0 }
+    if data != nil { fill_unlock(g, b, 0, bytes, raw.cast_const<Void, u8>(data)) } else { unlock_share(g) }
+}
+
+// The bytes from which a copy into a buffer leaves the share lock first (fill_unlock): one of a microsecond or so.
+let unlocked_bytes: u64 = 16384
+
+// Bytes [offset, offset + size) of `b`'s memory written, and the share lock let go: before a large copy, so that other
+// contexts record meanwhile. The memory is held for it; what another context made of the contents during it (a
+// conversion, an index scan) is made again.
+@inline(.always)
+unsafe func fill_unlock(_ g: *mut ShareGroup, _ b: *mut GlBuffer, _ offset: u64, _ size: u64, _ data: *u8) {
+    if size >= unlocked_bytes { fill_unlocked(g, b, offset, size, data); return }
+    raw.copy_bytes(raw.offset(b.pointee.storage.pointee.mapping, by: Int(offset)), from: data, count: Int(size))
+    unlock_share(g)
+}
+
+@inline(.never)
+unsafe func fill_unlocked(_ g: *mut ShareGroup, _ b: *mut GlBuffer, _ offset: u64, _ size: u64, _ data: *u8) {
+    let storage = b.pointee.storage
+    usage_retain(&storage.pointee.usage)
+    unlock_share(g)
+    raw.copy_bytes(raw.offset(storage.pointee.mapping, by: Int(offset)), from: data, count: Int(size))
+    lock_share(g)
+    b.pointee.version &+= 1
+    b.pointee.restart = 0
+    unlock_share(g)
+    storage_release(storage)
+}
+
+// Whether any of bytes [offset, offset + size) of `b` is mapped, but persistently: no command reads or writes those.
+unsafe func mapped_over(_ b: *mut GlBuffer, _ offset: u64, _ size: u64) -> Bool {
+    return b.pointee.mapped && offset < b.pointee.map_offset + b.pointee.map_length && b.pointee.map_offset < offset + size
+}
+
+// glBufferSubData: bytes [offset, offset + size) replaced (buffer_write). Mapped bytes are not written.
+public unsafe func buffer_sub_data(_ c: *mut Context, _ target_: GLenum, _ offset: GLintptr, _ size: GLsizeiptr, _ data: *Void) {
+    let binding = buffer_binding(c, target_)
+    if binding == nil { record_error(c, GL_INVALID_ENUM); return }
+    let b = binding.pointee
+    if b == nil { record_error(c, GL_INVALID_OPERATION); return }
+    if offset < 0 || size < 0 || u64(offset) + u64(size) > b.pointee.size { record_error(c, GL_INVALID_VALUE); return }
+    if mapped_over(b, u64(offset), u64(size)) || (b.pointee.immutable && b.pointee.storage_flags & storage_dynamic == 0) { record_error(c, GL_INVALID_OPERATION); return }
+    if size == 0 || data == nil { return }
+    defer { buffer_changed(b) }
+    let g = c.pointee.share
+    lock_share(g)
+    if !buffer_writable(c, b, u64(offset), u64(size)) { unlock_share(g); record_error(c, GL_OUT_OF_MEMORY); return }
+    fill_unlock(g, b, u64(offset), u64(size), raw.cast_const<Void, u8>(data))
+}
+
+// Bytes [offset, offset + size) of `b` replaced by `data`'s. While the GPU may still read the memory, the buffer moves to
+// new memory holding its other bytes too (copied on the CPU: its memory holds them). 0, or GL_OUT_OF_MEMORY. Share lock held.
+unsafe func buffer_write(_ c: *mut Context, _ b: *mut GlBuffer, _ offset: u64, _ size: u64, _ data: *u8) -> GLenum {
+    if !buffer_writable(c, b, offset, size) { return GL_OUT_OF_MEMORY }
+    raw.copy_bytes(raw.offset(b.pointee.storage.pointee.mapping, by: Int(offset)), from: data, count: Int(size))
+    return 0
+}
+
+// buffer_write but for the copy: `b`'s memory ready for bytes [offset, offset + size). False without memory.
+unsafe func buffer_writable(_ c: *mut Context, _ b: *mut GlBuffer, _ offset: u64, _ size: u64) -> Bool {
+    b.pointee.restart = 0
+    b.pointee.version &+= 1
+    let end = offset + size
+    // Bytes no recorded or queued work reads (outside the valid hull) are written in place even while the GPU uses the
+    // buffer; others go into a renamed copy.
+    if !buffer_ready(c, b, offset, end, true) { return false }
+    widen_valid(b, offset, end)
+    return true
+}
+
+// Makes bytes [offset, end) of `b` writable: when queued work may read them (inside the valid hull, the memory in use),
+// the buffer moves to new memory, its contents copied there unless `keep` is false: those in the range too with `whole`,
+// which a caller that writes each of its bytes does without. False without memory. Share lock held.
+unsafe func buffer_ready(_ c: *mut Context, _ b: *mut GlBuffer, _ offset: u64, _ end: u64, _ keep: Bool, whole: Bool = false) -> Bool {
+    // A buffer transform feedback wrote is written in place once its captures are done (a copy would miss them).
+    if b.pointee.captured && !settle_captured(c, b) { return false }
+    let current = b.pointee.storage
+    let valid = b.pointee.valid_lo < b.pointee.valid_hi
+    let unread = !valid || end <= b.pointee.valid_lo || offset >= b.pointee.valid_hi
+    if unread || !storage_busy(current, queue_of(c)) { return true }
+    // (Memory the application has a pointer to stays.)
+    if b.pointee.pinned || b.pointee.mapped { return settle_pinned(c, current) }
+    // Held while its bytes are copied out: the rename may let the buffer's reference go.
+    usage_retain(&current.pointee.usage)
+    if !rename_buffer(b, b.pointee.size, device_of(c), queue_of(c)) {
+        storage_release(current)
+        return false
+    }
+    let next = b.pointee.storage
+    if keep && whole {
+        raw.copy_bytes(next.pointee.mapping, from: raw.as_const(current.pointee.mapping), count: Int(b.pointee.size))
+    } else if keep {
+        // The bytes around the range come from the memory the buffer left.
+        if offset > 0 { raw.copy_bytes(next.pointee.mapping, from: raw.as_const(current.pointee.mapping), count: Int(offset)) }
+        if end < b.pointee.size {
+            raw.copy_bytes(raw.offset(next.pointee.mapping, by: Int(end)), from: raw.as_const(raw.offset(current.pointee.mapping, by: Int(end))),
+                count: Int(b.pointee.size - end))
+        }
+    } else {
+        b.pointee.valid_lo = 0
+        b.pointee.valid_hi = 0
+    }
+    storage_release(current)
+    return true
+}
+
+// A persistently mapped buffer's memory once the GPU is done with it: the mapping holds it where it is.
+@inline(.never)
+unsafe func settle_pinned(_ c: *mut Context, _ storage: *mut Allocation) -> Bool {
+    end_pass(c)
+    return settle_usage(c, &storage.pointee.usage)
+}
+
+// The valid hull grown by [offset, end).
+unsafe func widen_valid(_ b: *mut GlBuffer, _ offset: u64, _ end: u64) {
+    let valid = b.pointee.valid_lo < b.pointee.valid_hi
+    b.pointee.valid_lo = if valid { core.min(b.pointee.valid_lo, offset) } else { offset }
+    b.pointee.valid_hi = if valid { core.max(b.pointee.valid_hi, end) } else { end }
+}
+
+// glMapBufferRange's access bits.
+let map_read: u32 = 1
+let map_write: u32 = 2
+let map_invalidate_range: u32 = 4
+let map_invalidate_buffer: u32 = 8
+let map_flush_explicit: u32 = 0x10
+let map_unsynchronized: u32 = 0x20
+let map_persistent: u32 = 0x40       // GL 4.4's
+let map_coherent: u32 = 0x80
+
+// glMapBufferRange (ES 3.0, GL 3.0): bytes [offset, offset + length) of the buffer bound to `target_`, mapped for reading,
+// writing or both. Nil (and the error) when it cannot be.
+public unsafe func map_buffer_range(_ c: *mut Context, _ target_: GLenum, _ offset: GLintptr, _ length: GLsizeiptr, _ access: GLbitfield) -> *mut Void {
+    if c.pointee.api == api_es2 { record_error(c, GL_INVALID_OPERATION); return nil }
+    let binding = buffer_binding(c, target_)
+    if binding == nil { record_error(c, GL_INVALID_ENUM); return nil }
+    let b = binding.pointee
+    if b == nil { record_error(c, GL_INVALID_OPERATION); return nil }
+    if offset < 0 || length < 0 || u64(offset) + u64(length) > b.pointee.size || access & ~(if c.pointee.core >= 44 { u32(0xff) } else { 0x3f }) != 0 { record_error(c, GL_INVALID_VALUE); return nil }
+    // A zero length is ES 3.0's and GL 4.4's GL_INVALID_OPERATION, and the GL_INVALID_VALUE of desktop GL before.
+    if length == 0 { record_error(c, if c.pointee.api == api_core && c.pointee.core < 44 { GL_INVALID_VALUE } else { GL_INVALID_OPERATION }); return nil }
+    let reads = access & map_read != 0
+    let writes = access & map_write != 0
+    if b.pointee.mapped || b.pointee.pinned || access & (map_read | map_write | map_persistent | map_coherent) & ~b.pointee.storage_flags != 0 || (!reads && !writes) || (reads && access & (map_invalidate_range | map_invalidate_buffer | map_unsynchronized) != 0) ||
+        (access & map_flush_explicit != 0 && !writes) {
+        record_error(c, GL_INVALID_OPERATION)
+        return nil
+    }
+    defer { buffer_changed(b) }
+    let g = c.pointee.share
+    lock_share(g)
+    let start = u64(offset)
+    let end = start + u64(length)
+    // Transform feedback's captures land first, but for an unsynchronized mapping.
+    if access & map_unsynchronized == 0 && !settle_captured(c, b) {
+        unlock_share(g)
+        record_error(c, GL_OUT_OF_MEMORY)
+        return nil
+    }
+    if target.below() && !b.pointee.below && !reach_mapping(c, b) {
+        unlock_share(g)
+        record_error(c, GL_OUT_OF_MEMORY)
+        return nil
+    }
+    if writes {
+        // Bytes queued work reads move first (all the buffer's when it is invalidated: their contents need not follow).
+        // The range's follow unless it is invalidated: the application may read them, and need not write each.
+        let whole = access & map_invalidate_buffer != 0
+        if access & map_unsynchronized == 0 && !buffer_ready(c, b, if whole { 0 } else { start }, if whole { b.pointee.size } else { end }, !whole,
+            whole: access & map_invalidate_range == 0) {
+            unlock_share(g)
+            record_error(c, GL_OUT_OF_MEMORY)
+            return nil
+        }
+        b.pointee.restart = 0
+        b.pointee.version &+= 1
+        widen_valid(b, start, end)
+    }
+    b.pointee.pinned = access & map_persistent != 0
+    b.pointee.live = b.pointee.pinned && writes
+    b.pointee.mapped = !b.pointee.pinned
+    b.pointee.map_offset = start
+    b.pointee.map_length = u64(length)
+    b.pointee.map_access = access
+    let pointer = raw.offset(b.pointee.storage.pointee.mapping, by: Int(start))
+    unlock_share(g)
+    return raw.erase(pointer)
+}
+
+// `b`, about to be mapped by a 32-bit program for the first time, moved to memory such a program can reach, where it stays from here on;
+// false without any. Few buffers are ever mapped, so the others leave the program its addresses. Share lock held.
+@inline(.never)
+unsafe func reach_mapping(_ c: *mut Context, _ b: *mut GlBuffer) -> Bool {
+    if !settle_captured(c, b) { return false }
+    let old = b.pointee.storage
+    let next = buffer_memory(device_of(c), b.pointee.size, below: true)
+    if next == nil { return false }
+    raw.copy_bytes(next.pointee.mapping, from: raw.as_const(old.pointee.mapping), count: Int(b.pointee.size))
+    b.pointee.below = true
+    b.pointee.storage = next
+    storage_release(old)
+    for k in 0..<spare_storages { storage_release(b.pointee.spares[k]); b.pointee.spares[k] = nil }
+    return true
+}
+
+// Desktop glMapBuffer: the whole buffer, read-only, write-only or both.
+public unsafe func map_buffer(_ c: *mut Context, _ target_: GLenum, _ access: GLenum) -> *mut Void {
+    if c.pointee.api != api_core { record_error(c, GL_INVALID_OPERATION); return nil }
+    let bits: u32 = if access == GL_READ_ONLY { map_read } else if access == GL_WRITE_ONLY { map_write } else if access == GL_READ_WRITE { map_read | map_write }
+        else { 0 }
+    if bits == 0 { record_error(c, GL_INVALID_ENUM); return nil }
+    let binding = buffer_binding(c, target_)
+    if binding == nil { record_error(c, GL_INVALID_ENUM); return nil }
+    let b = binding.pointee
+    if b == nil { record_error(c, GL_INVALID_OPERATION); return nil }
+    return map_buffer_range(c, target_, 0, GLsizeiptr(b.pointee.size), bits)
+}
+
+// glUnmapBuffer: the mapping ends; its writes are the buffer's (draws and blocks read the buffer again).
+public unsafe func unmap_buffer(_ c: *mut Context, _ target_: GLenum) -> GLboolean {
+    if c.pointee.api == api_es2 { record_error(c, GL_INVALID_OPERATION); return 0 }
+    let binding = buffer_binding(c, target_)
+    if binding == nil { record_error(c, GL_INVALID_ENUM); return 0 }
+    let b = binding.pointee
+    if b == nil || (!b.pointee.mapped && !b.pointee.pinned) { record_error(c, GL_INVALID_OPERATION); return 0 }
+    defer { buffer_changed(b) }
+    let g = c.pointee.share
+    lock_share(g)
+    unmapped(b)
+    if b.pointee.map_access & map_write != 0 { b.pointee.version &+= 1; b.pointee.restart = 0 }
+    b.pointee.map_offset = 0
+    b.pointee.map_length = 0
+    b.pointee.map_access = 0
+    unlock_share(g)
+    return 1
+}
+
+// glFlushMappedBufferRange: a range of an explicitly flushed mapping written (the mapping is the buffer's memory).
+public unsafe func flush_mapped_buffer_range(_ c: *mut Context, _ target_: GLenum, _ offset: GLintptr, _ length: GLsizeiptr) {
+    if c.pointee.api == api_es2 { record_error(c, GL_INVALID_OPERATION); return }
+    let binding = buffer_binding(c, target_)
+    if binding == nil { record_error(c, GL_INVALID_ENUM); return }
+    let b = binding.pointee
+    if b == nil || (!b.pointee.mapped && !b.pointee.pinned) || b.pointee.map_access & map_flush_explicit == 0 { record_error(c, GL_INVALID_OPERATION); return }
+    if offset < 0 || length < 0 || u64(offset) + u64(length) > b.pointee.map_length { record_error(c, GL_INVALID_VALUE); return }
+}
+
+// glGetBufferPointerv: a mapped buffer's mapping, nil otherwise.
+public unsafe func get_buffer_pointerv(_ c: *mut Context, _ target_: GLenum, _ pname: GLenum, _ params: *mut *mut Void) {
+    if c.pointee.api == api_es2 { record_error(c, GL_INVALID_OPERATION); return }
+    let binding = buffer_binding(c, target_)
+    if binding == nil || pname != GL_BUFFER_MAP_POINTER { record_error(c, GL_INVALID_ENUM); return }
+    let b = binding.pointee
+    if b == nil { record_error(c, GL_INVALID_OPERATION); return }
+    if params == nil { return }
+    params.pointee = if b.pointee.mapped || b.pointee.pinned { raw.erase(raw.offset(b.pointee.storage.pointee.mapping, by: Int(b.pointee.map_offset))) } else { nil }
+}
+
+// glCopyBufferSubData (ES 3.0, GL 3.1): bytes of the buffer bound to `read_target` written into the one bound to
+// `write_target` (ranges of one buffer may not overlap).
+public unsafe func copy_buffer_sub_data(_ c: *mut Context, _ read_target: GLenum, _ write_target: GLenum, _ read_offset: GLintptr, _ write_offset: GLintptr,
+    _ size: GLsizeiptr) {
+    if c.pointee.api == api_es2 { record_error(c, GL_INVALID_OPERATION); return }
+    let from = buffer_binding(c, read_target)
+    let to = buffer_binding(c, write_target)
+    if from == nil || to == nil { record_error(c, GL_INVALID_ENUM); return }
+    let source = from.pointee
+    let destination = to.pointee
+    if source == nil || destination == nil { record_error(c, GL_INVALID_OPERATION); return }
+    if read_offset < 0 || write_offset < 0 || size < 0 || u64(read_offset) + u64(size) > source.pointee.size ||
+        u64(write_offset) + u64(size) > destination.pointee.size {
+        record_error(c, GL_INVALID_VALUE)
+        return
+    }
+    if source == destination && read_offset < write_offset + size && write_offset < read_offset + size { record_error(c, GL_INVALID_VALUE); return }
+    if mapped_over(source, u64(read_offset), u64(size)) || mapped_over(destination, u64(write_offset), u64(size)) { record_error(c, GL_INVALID_OPERATION); return }
+    if size == 0 { return }
+    defer { buffer_changed(destination) }
+    let g = c.pointee.share
+    lock_share(g)
+    // The source's bytes taken first, once transform feedback's captures there landed: writing may move a buffer that is
+    // also the source.
+    if !settle_captured(c, source) {
+        unlock_share(g)
+        record_error(c, GL_OUT_OF_MEMORY)
+        return
+    }
+    guard var bytes = core.try_buffer<u8>(capacity: Int(size), allocator: core.system_allocator()) else {
+        unlock_share(g)
+        record_error(c, GL_OUT_OF_MEMORY)
+        return
+    }
+    let at = raw.offset_const(raw.as_const(source.pointee.storage.pointee.mapping), by: read_offset)
+    for k in 0..<Int(size) { bytes.append(raw.offset_const(at, by: k).pointee) }
+    let error = buffer_write(c, destination, u64(write_offset), u64(size), &bytes.span()[0])
+    unlock_share(g)
+    if error != 0 { record_error(c, error) }
+}
+
+public unsafe func get_buffer_parameteriv(_ c: *mut Context, _ target_: GLenum, _ pname: GLenum, _ params: *mut GLint) {
+    let binding = buffer_binding(c, target_)
+    if binding == nil { record_error(c, GL_INVALID_ENUM); return }
+    let b = binding.pointee
+    if b == nil { record_error(c, GL_INVALID_OPERATION); return }
+    var value: i64 = 0
+    if !buffer_parameter(c, b, pname, &value) { record_error(c, GL_INVALID_ENUM); return }
+    if params != nil { params.pointee = GLint(truncating: value) }
+}
+
+// A buffer's parameter: its size and usage; with ES 3.0 and GL 3.0, its mapping's state, access bits, offset and length
+// (desktop's GL_BUFFER_ACCESS, glMapBuffer's form, too). False for none.
+unsafe func buffer_parameter(_ c: *mut Context, _ b: *mut GlBuffer, _ pname: GLenum, _ value: *mut i64) -> Bool {
+    if pname == GL_BUFFER_SIZE { value.pointee = i64(b.pointee.size); return true }
+    if pname == GL_BUFFER_USAGE { value.pointee = i64(b.pointee.usage_hint); return true }
+    if c.pointee.api == api_es2 { return false }
+    let access = i64(b.pointee.map_access)
+    switch pname {
+        case GL_BUFFER_MAPPED: value.pointee = if b.pointee.mapped || b.pointee.pinned { 1 } else { 0 }
+        case GL_BUFFER_ACCESS_FLAGS: value.pointee = access
+        case GL_BUFFER_MAP_OFFSET: value.pointee = i64(b.pointee.map_offset)
+        case GL_BUFFER_MAP_LENGTH: value.pointee = i64(b.pointee.map_length)
+        case GL_BUFFER_ACCESS:
+            if c.pointee.api != api_core { return false }
+            value.pointee = i64(if access & 3 == 1 { GL_READ_ONLY } else if access & 3 == 2 { GL_WRITE_ONLY } else { GL_READ_WRITE })
+        case GL_BUFFER_IMMUTABLE_STORAGE, GL_BUFFER_STORAGE_FLAGS:
+            if c.pointee.core < 44 { return false }
+            value.pointee = if pname == GL_BUFFER_STORAGE_FLAGS { i64(b.pointee.storage_flags) } else if b.pointee.immutable { 1 } else { 0 }
+        default: return false
+    }
+    return true
+}
+
+// glGetBufferParameteri64v (ES 3.0, GL 3.2).
+public unsafe func get_buffer_parameteri_64v(_ c: *mut Context, _ target_: GLenum, _ pname: GLenum, _ params: *mut GLint64) {
+    if c.pointee.api == api_es2 { record_error(c, GL_INVALID_OPERATION); return }
+    let binding = buffer_binding(c, target_)
+    if binding == nil { record_error(c, GL_INVALID_ENUM); return }
+    let b = binding.pointee
+    if b == nil { record_error(c, GL_INVALID_OPERATION); return }
+    var value: i64 = 0
+    if !buffer_parameter(c, b, pname, &value) { record_error(c, GL_INVALID_ENUM); return }
+    if params != nil { params.pointee = value }
+}

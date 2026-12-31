@@ -1,0 +1,414 @@
+import conversion.d3d
+import conversion.target
+import core
+import d3d12_api as dx
+import raw
+import sync
+
+struct DeviceState {
+    var timeline: QueueTimeline
+    // Fence events waiting for their values, and the thread that signals them (events.yugo).
+    var events: EventState
+    // Its open shader caches, by identifier (shader_cache.yugo).
+    var caches: core.Buffer<OpenCache>
+}
+
+struct DeviceBackend {
+    let handle: *mut target.Device
+
+    unsafe func device() -> *target.Device { return raw.as_const(self.handle) }
+
+    deinit { unsafe { target.drop_box(self.handle) } }
+}
+
+@repr(ordered) struct DeviceObject {
+    let interface: dx.ID3D12Device
+    // Its private data's slot, second as every object's (ChildHeader).
+    var private_data: *mut d3d.PrivateData
+    let refs: sync.Atomic<u32>
+    // State serializes queue progress and list and allocator state. The registry owns address
+    // lookup, descriptor writes and acceleration structure publication. Take state before
+    // registry when both are needed. Release registry before submitting or waiting for work.
+    let state: Mutex<DeviceState>
+    let registry: Mutex<ResourceRegistry>
+    let direct_heaps: Bool
+    let changed: sync.Condvar
+    let backend: DeviceBackend
+
+    deinit {
+        unsafe {
+            stop_events(raw.cast<DeviceObject, DeviceObject>(&self))
+            let held = core.lock_mutex(self.state)
+            let _ = held.pointee.timeline.collect(u64.max_value, true)
+            let shared = held.pointee.timeline.shared_fences
+            drop(held)
+            if shared { drain_shared(raw.erase(self.backend.handle)) }
+            d3d.drop_private(self.private_data)
+        }
+    }
+
+    // Replay binds a heap's fixed range or set. Writes to unused slots can overlap it.
+    // Direct Vulkan descriptors are short CPU writes. Try up to 32 times to take the
+    // registry during a burst on several threads, then park as for the other targets.
+    @inline(.always)
+    func lock_views() -> MutexGuard<ResourceRegistry> from self {
+        if self.direct_heaps {
+            for _ in 0..<32 {
+                if let held = core.try_lock_mutex(self.registry) { return consume held }
+                sync.spin_loop_hint()
+            }
+        }
+        return core.lock_mutex(self.registry)
+    }
+
+    unsafe func collect(_ state: inout DeviceState, _ through: u64 = u64.max_value) {
+        if state.timeline.collect(through, false) {
+            signal_reached_events(&state)
+            self.changed.notify_all()
+        }
+    }
+
+    // As `collect`, then QueueTimeline.settle: for work a shared fence says is done.
+    unsafe func settle(_ state: inout DeviceState, _ through: u64) {
+        self.collect(&state, through)
+        if through > state.timeline.retired && state.timeline.settle(through) {
+            signal_reached_events(&state)
+            self.changed.notify_all()
+        }
+    }
+}
+
+unsafe func device_object(_ interface: *mut dx.ID3D12Device) -> *mut DeviceObject {
+    return raw.cast<dx.ID3D12Device, DeviceObject>(interface)
+}
+
+// D3D_FEATURE_LEVEL values: 1_0_GENERIC, 1_0_CORE, 9_1 to 12_2, and Tezhip's private level.
+func known_level(_ level: u32) -> Bool {
+    switch level {
+        case 0x100, 0x1000, 0x9100, 0x9200, 0x9300, 0xa000, 0xa100, 0xb000, 0xb100, 0xc000, 0xc100, 0xc200: return true
+        default: return level == u32(dx.TEZHIP_D3D12_FEATURE_LEVEL)
+    }
+}
+
+// The levels a device on Metal (`metal`) or host Vulkan has: Tezhip's private level on both; on Metal
+// 11_0 (without 8x MSAA, a recorded deviation) and 11_1 (logic operations, forced sample counts), and where
+// the device has tiled resources tier 2 (`tiled`) 12_0 (typed UAV loads) and 12_1 (ROVs, conservative
+// rasterization). Host Vulkan has 11_0 where its host has geometry and tessellation stages, stream output, root descriptors by
+// address and typed loads, and 11_1 with logic operations and forced sample counts too, and 12_0 and 12_1 as on Metal; MoltenVK has none.
+public unsafe func offered_level12(_ level: u32, _ device: *target.Device, _ tiled: Bool) -> Bool {
+    if level == u32(dx.TEZHIP_D3D12_FEATURE_LEVEL) { return true }
+    if !device.pointee.uses_metal() {
+        let traits = device.pointee.raster_traits()
+        if !device.pointee.draws_geometry() || !device.pointee.draws_tessellation() || !device.pointee.draws_streams() ||
+            !device.pointee.has_addresses() || !traits.typed_loads { return false }
+        if level == 0xb000 { return true }
+        if !traits.logic || !traits.forced { return false }
+        return level == 0xb100 || (tiled && (level == 0xc000 || (level == 0xc100 && traits.ordered && traits.conservative != 0)))
+    }
+    return level == 0xb000 || level == 0xb100 || (tiled && (level == 0xc000 || level == 0xc100))
+}
+
+public unsafe func create_device(_ adapter: *mut dx.IUnknown, _ minimum: dx.D3D_FEATURE_LEVEL, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if output != nil { output.pointee = nil }
+    // Direct3D 12 has no device at 9_1 to 10_1, nor at values that are no feature level; levels
+    // Tezhip does not reach are unsupported.
+    if !known_level(u32(minimum)) || (minimum >= 0x9100 && minimum < 0xb000) { return invalid_argument }
+    // An adapter must be Tezhip's (libtezhip_dxgi's answer Tezhip's adapter IID); NULL is the default.
+    if adapter != nil && !tezhip_adapter(adapter) { return dx.DXGI_ERROR_UNSUPPORTED }
+    // Descriptor heaps need a residency set on Metal (macOS 15) and descriptor indexing on host
+    // Vulkan.
+    let handle = target.open_heaps(raw.c_string("TEZHIP_D3D12_TARGET"))
+    if handle == nil { return dx.DXGI_ERROR_UNSUPPORTED }
+    let backend = DeviceBackend(handle: handle)
+    expect_wrapping(raw.as_const(handle))
+    // A level the device has (offered_level12), known once its target is.
+    if !offered_level12(u32(minimum), raw.as_const(handle), tiled_tier(raw.as_const(handle)) >= 2) { return dx.DXGI_ERROR_UNSUPPORTED }
+    // Without an output, whether a device could be made (S_FALSE), whatever the interface.
+    if output == nil { return 1 }
+    // Any of the device's interfaces, as Direct3D gives them.
+    if !create_iid(id, dx.IID_ID3D12Device) && !device_iid(id) { return dx.E_NOINTERFACE }
+    guard var registry = create_registry(), var timeline = create_timeline(), let events = create_events() else { return out_of_memory }
+    timeline.context = raw.erase(handle)
+    timeline.events = handle.pointee.uses_metal()
+    // The static sampler heap: Direct3D's 2,048 samplers, or what host Vulkan holds.
+    registry.statics = handle.pointee.static_sampler_heap()
+    if registry.statics == nil { return out_of_memory }
+    if case .some(_) = handle.pointee.compute_cache_version() {
+        registry.sampler_hints = sampler_hints(registry.statics.pointee.heap_count())
+    }
+    // The zeros null vertex buffer views read.
+    let upload = dx.D3D12_HEAP_PROPERTIES(Type: dx.D3D12_HEAP_TYPE_UPLOAD, CPUPageProperty: 0, MemoryPoolPreference: 0,
+        CreationNodeMask: 0, VisibleNodeMask: 0)
+    var zeros_desc = raw.assume_init(raw.zeroed<dx.D3D12_RESOURCE_DESC>())
+    zeros_desc.Dimension = dx.D3D12_RESOURCE_DIMENSION_BUFFER
+    zeros_desc.Width = 256
+    zeros_desc.Height = 1
+    zeros_desc.DepthOrArraySize = 1
+    zeros_desc.MipLevels = 1
+    zeros_desc.SampleDesc.Count = 1
+    zeros_desc.Layout = dx.D3D12_TEXTURE_LAYOUT_ROW_MAJOR
+    guard let zeros = allocate_resource(raw.as_const(handle), &upload, raw.as_const(&zeros_desc), dx.D3D12_RESOURCE_STATE_GENERIC_READ, nil)
+        else { return out_of_memory }
+    let mapped = zeros.mapping()
+    if mapped == nil { return out_of_memory }
+    raw.fill_bytes(raw.from_void<u8>(mapped), with: 0, count: 256)
+    registry.zeros = .some(zeros)
+    guard case .ok(let tables) = core.try_mutex(consume registry, allocator: core.system_allocator()) else { return out_of_memory }
+    let state = DeviceState(timeline: consume timeline, events: consume events,
+        caches: core.buffer<OpenCache>(capacity: 0))
+    guard case .ok(let mutex) = core.try_mutex(consume state, allocator: core.system_allocator()) else { return out_of_memory }
+    let vtable = device_vtable()
+    if vtable == nil { return out_of_memory }
+    let object = target.box(DeviceObject(interface: dx.ID3D12Device(lpVtbl: vtable), private_data: nil,
+        refs: sync.atomic(u32(1)), state: consume mutex, registry: consume tables,
+        direct_heaps: handle.pointee.uses_direct_heaps(), changed: sync.condvar(), backend: consume backend))
+    if object == nil { return out_of_memory }
+    output.pointee = raw.erase(object)
+    return 0
+}
+
+unsafe func device_query(_ owner: *mut dx.ID3D12Device, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if output == nil { return dx.E_POINTER }
+    output.pointee = nil
+    // Device1 to 9 are the same object (ladders.yugo).
+    if id == nil || (!create_iid(id, dx.IID_ID3D12Device) && !equal_guid(id.pointee, dx.IID_ID3D12Object) && !device_iid(id)) {
+        return dx.E_NOINTERFACE
+    }
+    let _ = device_add_ref(owner)
+    output.pointee = raw.erase(owner)
+    return 0
+}
+
+unsafe func device_add_ref(_ owner: *mut dx.ID3D12Device) -> u32 {
+    return device_object(owner).pointee.refs.fetch_add(1, ordering: .relaxed) + 1
+}
+
+unsafe func device_release(_ owner: *mut dx.ID3D12Device) -> u32 {
+    let object = device_object(owner)
+    let count = object.pointee.refs.fetch_subtract(1, ordering: .acquiring_and_releasing) - 1
+    if count == 0 { target.drop_box(object) }
+    return count
+}
+
+unsafe func node_count(_ owner: *mut dx.ID3D12Device) -> u32 { return 1 }
+
+unsafe func removed_reason(_ owner: *mut dx.ID3D12Device) -> i32 {
+    let object = device_object(owner)
+    let held = core.lock_mutex(object.pointee.state)
+    object.pointee.collect(&held.pointee)
+    if !held.pointee.timeline.lost { return 0 }
+    return if held.pointee.timeline.reason != 0 { held.pointee.timeline.reason } else { dx.DXGI_ERROR_DEVICE_REMOVED }
+}
+
+unsafe func create_root(_ owner: *mut dx.ID3D12Device, _ node: u32, _ bytes: *Void, _ size: UInt,
+    _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return create_root_object(owner, node, raw.cast_const<Void, u8>(bytes), size, id, output)
+}
+
+unsafe func create_graphics(_ owner: *mut dx.ID3D12Device, _ desc: *dx.D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return create_pipeline_object(owner, device_object(owner).pointee.backend.device(), desc, id, output, no_meshlet())
+}
+
+unsafe func create_compute(_ owner: *mut dx.ID3D12Device, _ desc: *dx.D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return create_compute_object(owner, device_object(owner).pointee.backend.device(), desc, id, output)
+}
+
+unsafe func create_resource(_ owner: *mut dx.ID3D12Device, _ heap: *dx.D3D12_HEAP_PROPERTIES, _ flags: u32,
+    _ desc: *dx.D3D12_RESOURCE_DESC, _ state: u32, _ clear: *dx.D3D12_CLEAR_VALUE, _ id: *dx.GUID,
+    _ output: *mut *mut Void) -> i32 {
+    let object = device_object(owner)
+    let device = object.pointee.backend.device()
+    let held = core.lock_mutex(object.pointee.state)
+    return create_resource_object(owner, device, heap, flags, desc, state, clear, id, output, held.pointee.timeline.lost)
+}
+
+unsafe func create_heap(_ owner: *mut dx.ID3D12Device, _ desc: *dx.D3D12_DESCRIPTOR_HEAP_DESC, _ id: *dx.GUID,
+    _ output: *mut *mut Void) -> i32 {
+    let object = device_object(owner)
+    let tables = core.lock_mutex(object.pointee.registry)
+    return create_heap_object(owner, object.pointee.backend.device(), &tables.pointee, desc, id, output)
+}
+
+unsafe func check_support(_ owner: *mut dx.ID3D12Device, _ feature: u32, _ data: *mut Void, _ size: u32) -> i32 {
+    return feature_support(device_object(owner).pointee.backend.device(), feature, data, size)
+}
+
+unsafe func descriptor_increment(_ owner: *mut dx.ID3D12Device, _ kind: u32) -> u32 { return descriptor_stride(kind) }
+
+unsafe func write_rtv(_ owner: *mut dx.ID3D12Device, _ resource: *mut dx.ID3D12Resource,
+    _ desc: *dx.D3D12_RENDER_TARGET_VIEW_DESC, _ handle: dx.D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let object = device_object(owner)
+    let tables = object.pointee.lock_views()
+    tables.pointee.write_rtv(object.pointee.backend.device(), resource_handle(resource, raw.as_const(owner)), desc, u64(handle.ptr))
+}
+
+unsafe func write_dsv(_ owner: *mut dx.ID3D12Device, _ resource: *mut dx.ID3D12Resource,
+    _ desc: *dx.D3D12_DEPTH_STENCIL_VIEW_DESC, _ handle: dx.D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let object = device_object(owner)
+    let tables = object.pointee.lock_views()
+    tables.pointee.write_dsv(object.pointee.backend.device(), resource_handle(resource, raw.as_const(owner)), desc, u64(handle.ptr))
+}
+
+unsafe func write_srv(_ owner: *mut dx.ID3D12Device, _ resource: *mut dx.ID3D12Resource,
+    _ desc: *dx.D3D12_SHADER_RESOURCE_VIEW_DESC, _ handle: dx.D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let object = device_object(owner)
+    let tables = object.pointee.lock_views()
+    tables.pointee.write_srv(object.pointee.backend.device(), resource_handle(resource, raw.as_const(owner)), desc, u64(handle.ptr))
+}
+
+// A UAV, a structured buffer's with its counter.
+unsafe func write_uav(_ owner: *mut dx.ID3D12Device, _ resource: *mut dx.ID3D12Resource, _ counter: *mut dx.ID3D12Resource,
+    _ desc: *dx.D3D12_UNORDERED_ACCESS_VIEW_DESC, _ handle: dx.D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let object = device_object(owner)
+    let tables = object.pointee.lock_views()
+    tables.pointee.write_uav(object.pointee.backend.device(), resource_handle(resource, raw.as_const(owner)),
+        resource_handle(counter, raw.as_const(owner)), desc, u64(handle.ptr))
+}
+
+unsafe func write_cbv(_ owner: *mut dx.ID3D12Device, _ desc: *dx.D3D12_CONSTANT_BUFFER_VIEW_DESC,
+    _ handle: dx.D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let object = device_object(owner)
+    let tables = object.pointee.lock_views()
+    tables.pointee.write_cbv(desc, u64(handle.ptr))
+}
+
+unsafe func write_sampler(_ owner: *mut dx.ID3D12Device, _ desc: *dx.D3D12_SAMPLER_DESC, _ handle: dx.D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let object = device_object(owner)
+    let tables = object.pointee.lock_views()
+    tables.pointee.write_sampler(object.pointee.backend.device(), desc, u64(handle.ptr))
+}
+
+// CopyDescriptorsSimple: `count` descriptors of heap type `kind` from one CPU handle to another.
+unsafe func copy_simple(_ owner: *mut dx.ID3D12Device, _ count: u32, _ to: dx.D3D12_CPU_DESCRIPTOR_HANDLE,
+    _ from: dx.D3D12_CPU_DESCRIPTOR_HANDLE, _ kind: u32) {
+    let object = device_object(owner)
+    let tables = object.pointee.lock_views()
+    let _ = tables.pointee.copy_descriptors(u64(to.ptr), u64(from.ptr), count, kind)
+}
+
+// CopyDescriptors: ranges of descriptors (a size each, or 1 for a null sizes array) from source
+// ranges to destination ranges, as one stream of descriptors.
+unsafe func copy_ranges(_ owner: *mut dx.ID3D12Device, _ dst_count: u32, _ dst_starts: *dx.D3D12_CPU_DESCRIPTOR_HANDLE,
+    _ dst_sizes: *u32, _ src_count: u32, _ src_starts: *dx.D3D12_CPU_DESCRIPTOR_HANDLE, _ src_sizes: *u32, _ kind: u32) {
+    if dst_starts == nil || src_starts == nil { return }
+    let object = device_object(owner)
+    let tables = object.pointee.lock_views()
+    var dst = 0
+    var src = 0
+    var dst_done: u32 = 0
+    var src_done: u32 = 0
+    while dst < Int(dst_count) && src < Int(src_count) {
+        let dst_size = if dst_sizes == nil { u32(1) } else { raw.offset_const(dst_sizes, by: dst).pointee }
+        let src_size = if src_sizes == nil { u32(1) } else { raw.offset_const(src_sizes, by: src).pointee }
+        if dst_done == dst_size { dst += 1; dst_done = 0; continue }
+        if src_done == src_size { src += 1; src_done = 0; continue }
+        let run = core.min(dst_size - dst_done, src_size - src_done)
+        let stride = u64(descriptor_stride(kind))
+        let to = u64(raw.offset_const(dst_starts, by: dst).pointee.ptr) + stride * u64(dst_done)
+        let from = u64(raw.offset_const(src_starts, by: src).pointee.ptr) + stride * u64(src_done)
+        let _ = tables.pointee.copy_descriptors(to, from, run, kind)
+        dst_done += run
+        src_done += run
+    }
+}
+
+unsafe func get_footprints(_ owner: *mut dx.ID3D12Device, _ desc: *dx.D3D12_RESOURCE_DESC, _ first: u32, _ count: u32,
+    _ base: UInt, _ layout: *mut dx.D3D12_PLACED_SUBRESOURCE_FOOTPRINT, _ rows: *mut u32, _ row_bytes: *mut UInt, _ total: *mut UInt) {
+    footprints(desc, first, count, base, layout, rows, row_bytes, total)
+}
+
+unsafe func allocation_info(_ owner: *mut dx.ID3D12Device, _ visible: u32, _ count: u32,
+    _ desc: *dx.D3D12_RESOURCE_DESC) -> dx.D3D12_RESOURCE_ALLOCATION_INFO {
+    return allocation_info_of(device_object(owner).pointee.backend.device(), count, desc)
+}
+
+unsafe func create_query_heap_entry(_ owner: *mut dx.ID3D12Device, _ desc: *dx.D3D12_QUERY_HEAP_DESC, _ id: *dx.GUID,
+    _ output: *mut *mut Void) -> i32 {
+    return create_query_heap(owner, device_object(owner).pointee.backend.device(), desc, id, output)
+}
+
+unsafe func create_memory_heap_entry(_ owner: *mut dx.ID3D12Device, _ desc: *dx.D3D12_HEAP_DESC, _ id: *dx.GUID,
+    _ output: *mut *mut Void) -> i32 {
+    return create_memory_heap(owner, device_object(owner).pointee.backend.device(), desc, id, output)
+}
+
+unsafe func create_placed(_ owner: *mut dx.ID3D12Device, _ heap: *mut dx.ID3D12Heap, _ offset: UInt, _ desc: *dx.D3D12_RESOURCE_DESC,
+    _ state: u32, _ clear: *dx.D3D12_CLEAR_VALUE, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    let object = device_object(owner)
+    let device = object.pointee.backend.device()
+    let held = core.lock_mutex(object.pointee.state)
+    return create_placed_object(owner, device, heap, u64(offset), desc, state, clear, id, output, held.pointee.timeline.lost)
+}
+
+// GetCustomHeapProperties: the CUSTOM heap that behaves as DEFAULT (1), UPLOAD (2) or READBACK (3) does.
+unsafe func custom_heap(_ owner: *mut dx.ID3D12Device, _ node: u32, _ kind: u32) -> dx.D3D12_HEAP_PROPERTIES {
+    let unified = device_object(owner).pointee.backend.device().pointee.unified_memory()
+    // The CPU never reaches a DEFAULT heap, and caches what it reads back; UPLOAD memory is write-combined, but cached where memory
+    // is unified.
+    let page: u32 = if kind == 1 { 1 } else if kind == 2 && !unified { 2 } else { 3 }
+    return dx.D3D12_HEAP_PROPERTIES(Type: dx.D3D12_HEAP_TYPE_CUSTOM, CPUPageProperty: page,
+        MemoryPoolPreference: if kind == 1 && !unified { 2 } else { 1 }, CreationNodeMask: core.max(node, 1), VisibleNodeMask: core.max(node, 1))
+}
+
+// The LUID of DXGI's adapter of the device's target (src/dxgi/adapters.yugo): Metal's or host Vulkan's.
+unsafe func adapter_luid(_ owner: *mut dx.ID3D12Device) -> dx.LUID {
+    let metal = device_object(owner).pointee.backend.device().pointee.uses_metal()
+    return dx.LUID(LowPart: 0x4b450000 | (if metal { u32(1) } else { 2 }), HighPart: 0)
+}
+
+// Whether `adapter` is one of Tezhip's DXGI adapters.
+unsafe func tezhip_adapter(_ adapter: *mut dx.IUnknown) -> Bool {
+    var wanted = header_guid(d3d.tezhip_adapter_iid)
+    var same: *mut Void = nil
+    if adapter.pointee.lpVtbl.pointee.QueryInterface(adapter, raw.as_const(&wanted), &same) != 0 { return false }
+    let _ = adapter.pointee.lpVtbl.pointee.Release(adapter)
+    return true
+}
+
+static var device_methods: dx.ID3D12DeviceVtbl = dx.ID3D12DeviceVtbl(
+    QueryInterface: device_query,
+    AddRef: device_add_ref,
+    Release: device_release,
+    GetPrivateData: get_private<dx.ID3D12Device>,
+    SetPrivateData: set_private<dx.ID3D12Device>,
+    SetPrivateDataInterface: set_private_interface<dx.ID3D12Device>,
+    SetName: set_name<dx.ID3D12Device>,
+    GetNodeCount: node_count,
+    CreateCommandQueue: create_queue,
+    CreateCommandAllocator: create_allocator_object,
+    CreateGraphicsPipelineState: create_graphics,
+    CreateComputePipelineState: create_compute,
+    CreateCommandList: create_list_object,
+    CheckFeatureSupport: check_support,
+    CreateDescriptorHeap: create_heap,
+    GetDescriptorHandleIncrementSize: descriptor_increment,
+    CreateRootSignature: create_root,
+    CreateConstantBufferView: write_cbv,
+    CreateShaderResourceView: write_srv,
+    CreateUnorderedAccessView: write_uav,
+    CreateRenderTargetView: write_rtv,
+    CreateDepthStencilView: write_dsv,
+    CreateSampler: write_sampler,
+    CopyDescriptors: copy_ranges,
+    CopyDescriptorsSimple: copy_simple,
+    GetResourceAllocationInfo: allocation_info_method,
+    GetCustomHeapProperties: custom_heap_method,
+    CreateCommittedResource: create_resource,
+    CreateHeap: create_memory_heap_entry,
+    CreatePlacedResource: create_placed,
+    CreateReservedResource: create_reserved,
+    CreateSharedHandle: create_shared_handle,
+    OpenSharedHandle: open_shared_handle,
+    OpenSharedHandleByName: open_shared_name,
+    MakeResident: unimplemented2<dx.ID3D12Device, u32, **mut dx.ID3D12Pageable>,
+    Evict: unimplemented2<dx.ID3D12Device, u32, **mut dx.ID3D12Pageable>,
+    CreateFence: create_fence_object,
+    GetDeviceRemovedReason: removed_reason,
+    GetCopyableFootprints: get_footprints,
+    CreateQueryHeap: create_query_heap_entry,
+    SetStablePowerState: unimplemented1<dx.ID3D12Device, i32>,
+    CreateCommandSignature: create_signature,
+    GetResourceTiling: resource_tiling,
+    GetAdapterLuid: adapter_luid_method)

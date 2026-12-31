@@ -1,0 +1,181 @@
+import conversion.neutral
+import conversion.vulkan
+import core
+import raw
+import rumi
+import sync
+import vk
+
+// Direct3D 12's ray tracing pipelines: a state object's program (rumi.D3D12RayProgram) as Metal's one
+// kernel, or as a host Vulkan ray tracing pipeline of a module a stage.
+
+@extern("C") unsafe func tezhip_rumi_d3d12_library(_ bytes: *u8, _ count: Int, _ output: *mut rumi.D3D12Library) -> i32
+@extern("C") unsafe func tezhip_rumi_d3d12_ray_stage(_ program: *rumi.D3D12RayProgram, _ index: Int, _ robust: u32, _ output: *mut rumi.D3D12RayStage) -> i32
+@extern("C") unsafe func tezhip_rumi_d3d12_ray_kernel(_ program: *rumi.D3D12RayProgram, _ output: *mut rumi.SpirvStage) -> i32
+
+// A DXIL library's entry points; .none for bytes that are no library Rumi reads.
+public unsafe func d3d12_library(_ bytes: *u8, _ count: Int) -> rumi.D3D12Library? {
+    var storage = raw.uninit<rumi.D3D12Library>()
+    if tezhip_rumi_d3d12_library(bytes, count, raw.uninit_pointer(&storage)) != 0 { return .none }
+    return .some(raw.assume_init(consume storage))
+}
+
+// A made pipeline: the executable pipeline, an optional compiled pipeline library (for Vulkan
+// AddToStateObject handle stability), the root block's words and the heap sets its stages read,
+// and its groups' 32-byte shader identifiers.
+public struct RayPipeline {
+    public let handle: *mut ResourceHandle
+    public let library: *mut ResourceHandle
+    public let root_words: u64
+    public let sets: u32
+    public var identifiers: core.Buffer<u8>
+}
+
+// The stack bytes group `group`'s stage takes (`part` 0 general, 1 closest hit, 2 any-hit, 3 intersection). Metal's kernels have no
+// stack to size: 0.
+public unsafe func ray_stack(_ device: *Device, _ pipeline: borrowing ResourceHandle, _ group: u32, _ part: u32) -> u64 {
+    switch (device.pointee.platform.pointee.backend, pipeline.resource.pointee.native) {
+        case (.vulkan(let host), .vulkan_pipeline(let value)): return vulkan.ray_stack(host, value, group, part)
+        default: return 0
+    }
+}
+
+// The deepest recursion pipelines may declare (Direct3D's 31), and the stage copies Metal's kernel makes for it: it writes hit and miss
+// stages once a level, so a pipeline of many stages declaring more levels than its traces reach would compile for long.
+// Its traces past `metal_levels` levels, or as many as keep within `metal_copies` copies, trace nothing.
+const metal_levels: u32 = 4
+const metal_copies: u32 = 64
+
+extension Device {
+    // The pipeline of `program`; a status as d3d12_layout_shader's where it cannot be made.
+    // On Vulkan, when `as_library` is true or `parent_libraries` is non-empty, compiles `program`
+    // into a VK_KHR_pipeline_library and links it with `parent_libraries` so parent shader group
+    // handles remain bitwise identical across AddToStateObject.
+    public unsafe func d3d12_ray_pipeline(_ program: *mut rumi.D3D12RayProgram, _ parent_libraries: ReadSpan<*mut ResourceHandle>,
+        total_groups: u32 = 0, parent_sets: u32 = 0, as_library: Bool = false) -> Result<RayPipeline, i32> {
+        let has_new = program.pointee.stages.count() != 0 && program.pointee.groups.count() != 0
+        if (!has_new && parent_libraries.count == 0) || program.pointee.recursion > 31 { return .err(1) }
+        return switch self.platform.pointee.backend {
+            case .metal(let device): self.metal_rays(device, program)
+            case .vulkan(let device): self.host_rays(device, raw.as_const(program), parent_libraries, total_groups, parent_sets, as_library)
+        }
+    }
+
+    unsafe func metal_rays(_ device: *mut Void, _ program: *mut rumi.D3D12RayProgram) -> Result<RayPipeline, i32> {
+        let stages = u32(program.pointee.stages.count() / 3)
+        program.pointee.recursion = core.min(program.pointee.recursion, core.max(metal_levels, metal_copies / stages))
+        var storage = raw.uninit<rumi.SpirvStage>()
+        let translated = tezhip_rumi_d3d12_ray_kernel(raw.as_const(program), raw.uninit_pointer(&storage))
+        if translated != 0 { return .err(translated) }
+        let _ = compiled_stages.fetch_add(1, ordering: .relaxed)
+        let stage = raw.assume_init(consume storage)
+        var module: *mut Void = nil
+        let source = stage.code.span()
+        if source.count == 0 { return .err(2) }
+        let status = tezhip_mtl_host_shader(device, &source[0], source.count, &module)
+        if status != 0 { return .err(status) }
+        var sets: u32 = 0
+        for r in stage.resources.span() { sets |= u32(1) << r.set }
+        let value = tezhip_mtl_host_compute_pipeline(device, module, &stage.local_size[0], sets, stage.push_bytes, 0, 0, 0)
+        tezhip_mtl_host_shader_drop(module)
+        if value == nil { return .err(2) }
+        let handle = adopt(self.platform, .metal_compute(value))
+        if handle == nil { return .err(5) }
+        // A group's identifier: its key, which records' first word gives the kernel.
+        let groups = program.pointee.groups.span()
+        var identifiers = core.buffer<u8>(capacity: 32 * (groups.count / 6))
+        for g in 0..<groups.count / 6 {
+            for k in 0..<32 { identifiers.append(if k < 4 { u8(truncating: groups[6 * g + 5] >> u32(8 * k)) } else { 0 }) }
+        }
+        return .ok(RayPipeline(handle: handle, library: nil, root_words: stage.dynamic_bindings, sets: sets, identifiers: consume identifiers))
+    }
+
+    unsafe func host_rays(_ device: *mut vulkan.Device, _ program: *rumi.D3D12RayProgram, _ parent_libraries: ReadSpan<*mut ResourceHandle>,
+        _ total_groups: u32, _ parent_sets: u32, _ as_library: Bool) -> Result<RayPipeline, i32> {
+        let count = program.pointee.stages.count() / 3
+        var modules = HostModules(device: device, handles: core.buffer<vk.VkShaderModule>(capacity: count))
+        var kinds = core.buffer<u32>(capacity: count)
+        var root_words: u64 = 0
+        var sets: u32 = parent_sets
+        let robust: u32 = (if self.has_waves() { 2048 } else { 0 }) | (if self.has_wide_atomics() { 4096 } else { 0 }) |
+            (if self.has_any_descriptors() { 8192 } else { 0 }) | (if vulkan.queries_rays(device) { rumi.d3d12_ray_queries } else { 0 }) |
+            (if self.has_float64() { rumi.d3d12_float64 } else { 0 }) |
+            (if vulkan.raw_r32_uavs(device) { rumi.d3d12_raw_r32_uavs } else { 0 })
+        for k in 0..<count {
+            var storage = raw.uninit<rumi.D3D12RayStage>()
+            let translated = tezhip_rumi_d3d12_ray_stage(program, k, robust, raw.uninit_pointer(&storage))
+            if translated != 0 { return .err(translated) }
+            let _ = compiled_stages.fetch_add(1, ordering: .relaxed)
+            let stage = raw.assume_init(consume storage)
+            root_words |= stage.root_words
+            sets |= stage.sets
+            var module: vk.VkShaderModule = nil
+            let code = stage.code.span()
+            let status = vulkan.shader(device, &code[0], code.count, &module)
+            if status != 0 { return .err(status) }
+            modules.handles.append(module)
+            kinds.append(switch stage.kind {
+                case 7: vk.VK_SHADER_STAGE_RAYGEN_BIT_KHR
+                case 8: vk.VK_SHADER_STAGE_INTERSECTION_BIT_KHR
+                case 9: vk.VK_SHADER_STAGE_ANY_HIT_BIT_KHR
+                case 10: vk.VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR
+                case 11: vk.VK_SHADER_STAGE_MISS_BIT_KHR
+                default: vk.VK_SHADER_STAGE_CALLABLE_BIT_KHR
+            })
+        }
+        let given = program.pointee.groups.span()
+        var groups = core.buffer<u32>(capacity: 4 * (given.count / 6))
+        for g in 0..<given.count / 6 { for k in 1..<5 { groups.append(given[6 * g + k]) } }
+        let layouts = self.heap_layouts()
+        let recursion = core.max(program.pointee.recursion, 1)
+        let vk_flags: u32 = (if program.pointee.flags & 0x100 != 0 { vulkan.vk_pipeline_skip_triangles } else { 0 }) |
+            (if program.pointee.flags & 0x200 != 0 { vulkan.vk_pipeline_skip_aabbs } else { 0 })
+        if !as_library && parent_libraries.count == 0 {
+            var identifiers = core.buffer_repeating(u8(0), count: 32 * (given.count / 6))
+            let value = vulkan.create_ray_pipeline(device, modules.handles.span(), kinds.span(), groups.span(),
+                recursion, &layouts[0], sets, &identifiers.mutable_span()[0], flags: vk_flags)
+            if value == nil { return .err(2) }
+            let handle = adopt(self.platform, .vulkan_pipeline(value))
+            if handle == nil { return .err(5) }
+            return .ok(RayPipeline(handle: handle, library: nil, root_words: root_words, sets: sets, identifiers: consume identifiers))
+        }
+        var libs = core.buffer<*mut vulkan.Pipeline>(capacity: parent_libraries.count + 1)
+        for p in parent_libraries {
+            guard p != nil, case .vulkan_pipeline(let lib) = p.pointee.resource.pointee.native else { return .err(1) }
+            libs.append(lib)
+        }
+        var new_library: *mut ResourceHandle = nil
+        if count != 0 && groups.count() != 0 {
+            let lib_value = vulkan.create_ray_pipeline(device, modules.handles.span(), kinds.span(), groups.span(),
+                recursion, &layouts[0], sets, nil, flags: vk_flags, payload_bytes: program.pointee.payload_bytes,
+                attribute_bytes: program.pointee.attribute_bytes, library: true)
+            if lib_value == nil { return .err(2) }
+            new_library = adopt(self.platform, .vulkan_pipeline(lib_value))
+            if new_library == nil { return .err(5) }
+            libs.append(lib_value)
+        }
+        let group_count = if total_groups != 0 { total_groups } else { u32(given.count / 6) }
+        var identifiers = core.buffer_repeating(u8(0), count: 32 * Int(group_count))
+        let linked = vulkan.link_ray_pipeline(device, libs.span(), group_count, recursion, &layouts[0], sets,
+            &identifiers.mutable_span()[0], flags: vk_flags, payload_bytes: program.pointee.payload_bytes,
+            attribute_bytes: program.pointee.attribute_bytes)
+        if linked == nil {
+            if new_library != nil { drop_box(new_library) }
+            return .err(2)
+        }
+        let handle = adopt(self.platform, .vulkan_pipeline(linked))
+        if handle == nil {
+            if new_library != nil { drop_box(new_library) }
+            return .err(5)
+        }
+        return .ok(RayPipeline(handle: handle, library: new_library, root_words: root_words, sets: sets, identifiers: consume identifiers))
+    }
+}
+
+// Modules a pipeline is made from, which need not outlive that.
+struct HostModules {
+    let device: *mut vulkan.Device
+    var handles: core.Buffer<vk.VkShaderModule>
+
+    deinit { unsafe { for h in self.handles.span() { vulkan.destroy_shader(self.device, h) } } }
+}

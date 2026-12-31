@@ -1,0 +1,521 @@
+import core
+import d3d10_api as d10
+import raw
+
+// Effects: state assignments, the state objects of state variables, and references to objects.
+// - Assignments (a state object's initializer, a pass's Set* calls) set one property each, by its fx_4 id
+//   (vkd3d's fx_4_states table): a constant (a value per component, each of its own type, converted to the
+//   property's), a numeric variable, an array element by a constant or a variable's index, or an expression (FXLVM). Object properties (shaders, states, views, a sampler's texture) take NULL, a variable, an element, or an
+//   inline shader.
+// - State variables' elements are the effect's states, grouped by kind (blend, depth stencil, rasterizer, sampler),
+//   declaration order within each: a variable's index argument (GetBlendState, GetBackingStore) counts from it
+//   through its kind's states, as shaders' do (Wine's d3d10 tests, test_effect_state_groups).
+// - A state starts from its kind's defaults (D3D10's, but blend's SRC_ALPHA/INV_SRC_ALPHA and the sampler's POINT,
+//   WRAP, anisotropy 16, NEVER and MaxLOD FLT_MAX, as Windows' effects have them: test_effect_state_group_defaults),
+//   takes its assignments, and is made on the device with the effect. One whose assignments read variables or
+//   expressions is dynamic: it is evaluated again when used, and made again when its description changed.
+// - fx_4_1's blend states set each render target's blend (CreateBlendState1) and start from Direct3D 10's defaults
+//   (ONE, ZERO, ADD), not fx_4_0's. Windows has two effects frameworks: d3d10.dll's refuses them (an effect holding one
+//   is E_FAIL: Wine's d3d10 tests, test_effect_fx_4_1_blend_state), d3d10_1.dll's takes them, at 10_0 making a state
+//   whose enabled targets blend differently an invalid variable (Wine's d3d10_1 tests, test_fx_4_1_blend_state). Tezhip
+//   has one library: a device D3D10CreateDevice made gets d3d10.dll's answer, one D3D10CreateDevice1 made d3d10_1.dll's.
+
+let fx_type_float: u32 = 1
+let fx_type_int: u32 = 2
+let fx_type_uint: u32 = 3
+let fx_type_bool: u32 = 4
+
+// A numeric value an assignment gives: up to four components, each its bits and base type (D3D10_SVT_BOOL, INT, FLOAT
+// or UINT; 0 for an expression's result, already in the property's representation).
+public struct FxValue {
+    public var words: [u32; 4]
+    public var types: [u32; 4]
+    public var count: Int
+}
+func no_value() -> FxValue { return FxValue(words: [0, 0, 0, 0], types: [3, 3, 3, 3], count: 0) }
+
+func value_u32(_ v: FxValue, _ k: Int) -> u32 {
+    if k >= v.count { return 0 }
+    let w = v.words[k]
+    if v.types[k] == svt_float {
+        let f = core.f32_from_bits(w)
+        if f != f || f <= -2147483648.0 || f >= 4294967296.0 { return 0 }
+        return if f < 0 { u32(truncating: i32(f)) } else { u32(f) }
+    }
+    if v.types[k] == svt_bool { return if w != 0 { 1 } else { 0 } }
+    return w
+}
+func value_f32(_ v: FxValue, _ k: Int) -> f32 {
+    if k >= v.count { return 0 }
+    let w = v.words[k]
+    let t = v.types[k]
+    if t == svt_float || t == 0 { return core.f32_from_bits(w) }
+    if t == svt_int { return f32(i32(truncating: w)) }
+    if t == svt_bool { return if w != 0 { 1 } else { 0 } }
+    return f32(w)
+}
+// A boolean property: TRUE for a converted value; an expression's result as it is (Windows keeps ftob's ~0:
+// test_effect_value_expression).
+func value_bool(_ v: FxValue, _ k: Int) -> i32 {
+    if k >= v.count { return 0 }
+    if v.types[k] == 0 { return i32(truncating: v.words[k]) }
+    if v.types[k] == svt_float { return if core.f32_from_bits(v.words[k]) != 0 { 1 } else { 0 } }
+    return if v.words[k] != 0 { 1 } else { 0 }
+}
+
+// A top-level variable by its name in the binary, or nil.
+unsafe func variable_named(_ e: *mut EffectObject, _ name_offset: u32) -> *mut EffectRecord {
+    let name = fx_name(e.pointee.model.reader, name_offset)
+    if name == nil { return nil }
+    return shared_of(e, find_record(e, RecordRange(first: e.pointee.top_first, count: e.pointee.top_count), name, false))
+}
+
+// A numeric record's value (element `element`, its first four components in row order).
+unsafe func record_value(_ r: *mut EffectRecord, _ element: Int) -> FxValue {
+    var v = no_value()
+    if r == nil || r.pointee.kind < kind_scalar || r.pointee.kind > kind_matrix { return v }
+    let s = shape_of(r)
+    if element < 0 || element >= s.elements { return v }
+    var k = 0
+    for row in 0..<s.rows {
+        for column in 0..<s.columns {
+            if k < 4 {
+                v.words[k] = get_component(r, s, element, row, column, s.base)
+                v.types[k] = s.base
+                k += 1
+            }
+        }
+    }
+    v.count = k
+    return v
+}
+// A numeric variable's value as an index (-1 for none).
+unsafe func index_value(_ r: *mut EffectRecord) -> Int {
+    let v = record_value(r, 0)
+    if v.count == 0 { return -1 }
+    let i = i32(truncating: value_u32(v, 0))
+    return if i < 0 { -1 } else { Int(i) }
+}
+
+// The value assignment `a` gives a numeric property now; nil for one it cannot give.
+unsafe func assignment_value(_ e: *mut EffectObject, _ a: FxAssignment) -> FxValue? {
+    let reader = raw.as_const(&e.pointee.model.reader)
+    switch a.kind {
+        case 1:
+            guard let count = fx_data_word(reader.pointee, a.value) else { return nil }
+            var v = no_value()
+            let n = if count > 4 { 4 } else { Int(count) }
+            for k in 0..<n {
+                guard let t = fx_data_word(reader.pointee, fx_add(a.value, u32(4 + 8 * k))),
+                    let w = fx_data_word(reader.pointee, fx_add(a.value, u32(8 + 8 * k))) else { return nil }
+                v.words[k] = w
+                v.types[k] = if t == fx_type_float { svt_float } else if t == fx_type_int { svt_int } else if t == fx_type_uint { u32(19) } else { svt_bool }
+            }
+            v.count = n
+            return .some(v)
+        case 2:
+            let r = variable_named(e, a.value)
+            if r == nil { return nil }
+            return .some(record_value(r, 0))
+        case 3:
+            guard let name = fx_data_word(reader.pointee, a.value), let index = fx_data_word(reader.pointee, fx_add(a.value, 4)) else { return nil }
+            let r = variable_named(e, name)
+            if r == nil { return nil }
+            // A numeric array's constant index counts dwords (fv1_a[1] is 4 for a float4 array: Wine's d3d10 tests,
+            // test_effect_dynamic_numeric_field).
+            let stride = Int(r.pointee.type_.pointee.desc.Stride)
+            return .some(record_value(r, if stride >= 4 { Int(index) * 4 / stride } else { Int(index) }))
+        case 4:
+            guard let name = fx_data_word(reader.pointee, a.value), let index_name = fx_data_word(reader.pointee, fx_add(a.value, 4)) else { return nil }
+            let r = variable_named(e, name)
+            if r == nil { return nil }
+            return .some(record_value(r, index_value(variable_named(e, index_name))))
+        case 5:
+            guard let name = fx_data_word(reader.pointee, a.value), let code = fx_data_word(reader.pointee, fx_add(a.value, 4)) else { return nil }
+            let r = variable_named(e, name)
+            if r == nil { return nil }
+            guard let index = evaluate_expression(e, code) else { return nil }
+            return .some(record_value(r, Int(value_u32(index, 0))))
+        case 6:
+            return evaluate_expression(e, a.value)
+        default:
+            return nil
+    }
+}
+
+// What an object property names: nothing assigned, NULL, a variable's element (fixed, by a variable's index or by an
+// expression), or an inline shader's anonymous variable.
+// The variable's record is its effect's (a pool's, for a child's shared variable), whose lists hold its values.
+public struct ObjectRef {
+    public var mode: u32                  // 0 unassigned, 1 NULL, 2 an element, 3 by a variable's index, 4 by an expression
+    public var record: *mut EffectRecord  // the variable
+    public var element: Int               // a fixed element
+    public var index: *mut EffectRecord   // the index variable
+    public var expression: u32            // the expression's offset
+}
+func unassigned() -> ObjectRef { return ObjectRef(mode: 0, record: nil, element: 0, index: nil, expression: 0) }
+
+// The reference assignment `a` makes; an inline shader's is its anonymous variable, record `inline_record`.
+unsafe func object_ref(_ e: *mut EffectObject, _ a: FxAssignment, _ inline_record: *mut EffectRecord) -> ObjectRef {
+    let reader = raw.as_const(&e.pointee.model.reader)
+    var ref = ObjectRef(mode: 1, record: nil, element: 0, index: nil, expression: 0)
+    switch a.kind {
+        case 2:
+            ref.record = variable_named(e, a.value)
+            ref.mode = 2
+        case 3:
+            ref.record = variable_named(e, fx_data_word(reader.pointee, a.value) ?? 0)
+            ref.element = Int(fx_data_word(reader.pointee, fx_add(a.value, 4)) ?? 0)
+            ref.mode = 2
+        case 4:
+            ref.record = variable_named(e, fx_data_word(reader.pointee, a.value) ?? 0)
+            ref.index = variable_named(e, fx_data_word(reader.pointee, fx_add(a.value, 4)) ?? 0)
+            ref.mode = 3
+        case 5:
+            ref.record = variable_named(e, fx_data_word(reader.pointee, a.value) ?? 0)
+            ref.expression = fx_data_word(reader.pointee, fx_add(a.value, 4)) ?? 0
+            ref.mode = 4
+        case 7:
+            ref.record = inline_record
+            ref.mode = 2
+        default:
+            return ref
+    }
+    if ref.record == nil { ref.mode = 1 }
+    return ref
+}
+
+// The element a reference names now (-1 for NULL); `e` holds its expression. An index past the variable's elements,
+// from a variable or an expression, names element 0, as Windows does (Wine's d3d10 tests, test_effect_index_expression).
+unsafe func ref_element(_ e: *mut EffectObject, _ ref: ObjectRef) -> Int {
+    if ref.mode < 2 || ref.record == nil { return -1 }
+    var element = ref.element
+    if ref.mode == 3 { element = if ref.index == nil { -1 } else { index_value(ref.index) } }
+    else if ref.mode == 4 {
+        guard let v = evaluate_expression(e, ref.expression) else { return -1 }
+        element = Int(value_u32(v, 0))
+    }
+    if element < 0 || element >= element_count(ref.record) { return if ref.mode >= 3 { 0 } else { -1 } }
+    return element
+}
+// The slot (in the variable's effect: a shader's or state's index in its list, a view's slot) a reference names now;
+// -1 for none.
+unsafe func ref_slot(_ e: *mut EffectObject, _ ref: ObjectRef) -> Int {
+    let element = ref_element(e, ref)
+    if element < 0 || ref.record.pointee.slot < 0 { return -1 }
+    return ref.record.pointee.slot + element
+}
+// The view a reference names now, or nil.
+unsafe func ref_view(_ e: *mut EffectObject, _ ref: ObjectRef) -> *mut d10.IUnknown {
+    let slot = ref_slot(e, ref)
+    if slot < 0 { return nil }
+    let owner = ref.record.pointee.effect
+    return if slot < owner.pointee.slot_count { raw.offset(owner.pointee.slots, by: slot).pointee } else { nil }
+}
+
+public struct EffectState {
+    public var kind: u32                          // fx_blend, fx_depth_stencil, fx_rasterizer, fx_sampler
+    public var object: *mut d10.IUnknown          // the device's
+    public var blend: d10.D3D10_BLEND_DESC
+    public var targets: d10.D3D10_BLEND_DESC1     // fx_4_1's blend, a description a render target
+    public var depth: d10.D3D10_DEPTH_STENCIL_DESC
+    public var raster: d10.D3D10_RASTERIZER_DESC
+    public var sampler: d10.D3D10_SAMPLER_DESC
+    public var texture: ObjectRef                 // a sampler's Texture
+    public var assignments: FxRange
+    public var dynamic: Bool
+}
+
+// The kinds' order in the effect's states, and a kind's place in it.
+func state_group(_ kind: u32) -> Int { return if kind == fx_blend { 0 } else if kind == fx_depth_stencil { 1 } else if kind == fx_rasterizer { 2 } else { 3 } }
+
+unsafe func reset_state(_ s: *mut EffectState, _ fx_4_1: Bool) {
+    // fx_4_0's blend defaults are SRC_ALPHA and INV_SRC_ALPHA; fx_4_1's Direct3D 10's ONE and ZERO.
+    let source: u32 = if fx_4_1 { 2 } else { 5 }
+    let dest: u32 = if fx_4_1 { 1 } else { 6 }
+    s.pointee.blend = d10.D3D10_BLEND_DESC(AlphaToCoverageEnable: 0, BlendEnable: [0, 0, 0, 0, 0, 0, 0, 0], SrcBlend: source, DestBlend: dest,
+        BlendOp: 1, SrcBlendAlpha: source, DestBlendAlpha: dest, BlendOpAlpha: 1, RenderTargetWriteMask: [0xf, 0xf, 0xf, 0xf, 0xf, 0xf, 0xf, 0xf])
+    let target = d10.D3D10_RENDER_TARGET_BLEND_DESC1(BlendEnable: 0, SrcBlend: source, DestBlend: dest, BlendOp: 1, SrcBlendAlpha: source,
+        DestBlendAlpha: dest, BlendOpAlpha: 1, RenderTargetWriteMask: 0xf)
+    s.pointee.targets = d10.D3D10_BLEND_DESC1(AlphaToCoverageEnable: 0, IndependentBlendEnable: 1,
+        RenderTarget: [target, target, target, target, target, target, target, target])
+    let face = d10.D3D10_DEPTH_STENCILOP_DESC(StencilFailOp: 1, StencilDepthFailOp: 1, StencilPassOp: 1, StencilFunc: 8)
+    s.pointee.depth = d10.D3D10_DEPTH_STENCIL_DESC(DepthEnable: 1, DepthWriteMask: 1, DepthFunc: 2, StencilEnable: 0, StencilReadMask: 0xff,
+        StencilWriteMask: 0xff, FrontFace: face, BackFace: face)
+    s.pointee.raster = d10.D3D10_RASTERIZER_DESC(FillMode: 3, CullMode: 3, FrontCounterClockwise: 0, DepthBias: 0, DepthBiasClamp: 0,
+        SlopeScaledDepthBias: 0, DepthClipEnable: 1, ScissorEnable: 0, MultisampleEnable: 0, AntialiasedLineEnable: 0)
+    s.pointee.sampler = d10.D3D10_SAMPLER_DESC(Filter: 0, AddressU: 1, AddressV: 1, AddressW: 1, MipLODBias: 0, MaxAnisotropy: 16, ComparisonFunc: 1,
+        BorderColor: [0, 0, 0, 0], MinLOD: 0, MaxLOD: core.f32_from_bits(0x7f7f_ffff))
+    s.pointee.texture = unassigned()
+}
+
+// Sets property `id` (element `index` of an array property) of a state from a value.
+unsafe func set_property(_ s: *mut EffectState, _ id: u32, _ index: u32, _ v: FxValue, _ fx_4_1: Bool) {
+    let t = Int(if index < 8 { index } else { 7 })
+    let u = value_u32(v, 0)
+    switch id {
+        case 12: s.pointee.raster.FillMode = u
+        case 13: s.pointee.raster.CullMode = u
+        case 14: s.pointee.raster.FrontCounterClockwise = value_bool(v, 0)
+        case 15: s.pointee.raster.DepthBias = i32(truncating: u)
+        case 16: s.pointee.raster.DepthBiasClamp = value_f32(v, 0)
+        case 17: s.pointee.raster.SlopeScaledDepthBias = value_f32(v, 0)
+        case 18: s.pointee.raster.DepthClipEnable = value_bool(v, 0)
+        case 19: s.pointee.raster.ScissorEnable = value_bool(v, 0)
+        case 20: s.pointee.raster.MultisampleEnable = value_bool(v, 0)
+        case 21: s.pointee.raster.AntialiasedLineEnable = value_bool(v, 0)
+        case 22: s.pointee.depth.DepthEnable = value_bool(v, 0)
+        case 23: s.pointee.depth.DepthWriteMask = u
+        case 24: s.pointee.depth.DepthFunc = u
+        case 25: s.pointee.depth.StencilEnable = value_bool(v, 0)
+        case 26: s.pointee.depth.StencilReadMask = u8(truncating: u)
+        case 27: s.pointee.depth.StencilWriteMask = u8(truncating: u)
+        case 28: s.pointee.depth.FrontFace.StencilFailOp = u
+        case 29: s.pointee.depth.FrontFace.StencilDepthFailOp = u
+        case 30: s.pointee.depth.FrontFace.StencilPassOp = u
+        case 31: s.pointee.depth.FrontFace.StencilFunc = u
+        case 32: s.pointee.depth.BackFace.StencilFailOp = u
+        case 33: s.pointee.depth.BackFace.StencilDepthFailOp = u
+        case 34: s.pointee.depth.BackFace.StencilPassOp = u
+        case 35: s.pointee.depth.BackFace.StencilFunc = u
+        case 36:
+            s.pointee.blend.AlphaToCoverageEnable = value_bool(v, 0)
+            s.pointee.targets.AlphaToCoverageEnable = value_bool(v, 0)
+        case 37:
+            s.pointee.blend.BlendEnable[t] = value_bool(v, 0)
+            s.pointee.targets.RenderTarget[t].BlendEnable = value_bool(v, 0)
+        case 38:
+            if fx_4_1 { s.pointee.targets.RenderTarget[t].SrcBlend = u }
+            if !fx_4_1 || t == 0 { s.pointee.blend.SrcBlend = u }
+        case 39:
+            if fx_4_1 { s.pointee.targets.RenderTarget[t].DestBlend = u }
+            if !fx_4_1 || t == 0 { s.pointee.blend.DestBlend = u }
+        case 40:
+            if fx_4_1 { s.pointee.targets.RenderTarget[t].BlendOp = u }
+            if !fx_4_1 || t == 0 { s.pointee.blend.BlendOp = u }
+        case 41:
+            if fx_4_1 { s.pointee.targets.RenderTarget[t].SrcBlendAlpha = u }
+            if !fx_4_1 || t == 0 { s.pointee.blend.SrcBlendAlpha = u }
+        case 42:
+            if fx_4_1 { s.pointee.targets.RenderTarget[t].DestBlendAlpha = u }
+            if !fx_4_1 || t == 0 { s.pointee.blend.DestBlendAlpha = u }
+        case 43:
+            if fx_4_1 { s.pointee.targets.RenderTarget[t].BlendOpAlpha = u }
+            if !fx_4_1 || t == 0 { s.pointee.blend.BlendOpAlpha = u }
+        case 44:
+            s.pointee.blend.RenderTargetWriteMask[t] = u8(truncating: u)
+            s.pointee.targets.RenderTarget[t].RenderTargetWriteMask = u8(truncating: u)
+        case 45: s.pointee.sampler.Filter = u
+        case 46: s.pointee.sampler.AddressU = u
+        case 47: s.pointee.sampler.AddressV = u
+        case 48: s.pointee.sampler.AddressW = u
+        case 49: s.pointee.sampler.MipLODBias = value_f32(v, 0)
+        case 50: s.pointee.sampler.MaxAnisotropy = u
+        case 51: s.pointee.sampler.ComparisonFunc = u
+        case 52:
+            for k in 0..<4 { s.pointee.sampler.BorderColor[k] = value_f32(v, k) }
+        case 53: s.pointee.sampler.MinLOD = value_f32(v, 0)
+        case 54: s.pointee.sampler.MaxLOD = value_f32(v, 0)
+        default: return
+    }
+}
+
+// Evaluates a state's assignments from its kind's defaults.
+unsafe func evaluate_state(_ e: *mut EffectObject, _ s: *mut EffectState) {
+    let m = raw.as_const(&e.pointee.model)
+    let fx_4_1 = m.pointee.version == fx_4_1
+    reset_state(s, fx_4_1)
+    for k in 0..<s.pointee.assignments.count {
+        let a = m.pointee.assignments.span()[s.pointee.assignments.first + k]
+        if a.id == 55 {
+            s.pointee.texture = object_ref(e, a, nil)
+            continue
+        }
+        if let v = assignment_value(e, a) { set_property(s, a.id, a.index, v, fx_4_1) }
+    }
+}
+
+// Whether a fx_4_1 blend state's enabled targets blend differently (independent blending, which 10_1 takes).
+func independent(_ t: d10.D3D10_BLEND_DESC1) -> Bool {
+    var first = -1
+    for k in 0..<8 {
+        let r = t.RenderTarget[k]
+        if r.BlendEnable == 0 { continue }
+        if first < 0 { first = k; continue }
+        let f = t.RenderTarget[first]
+        if r.SrcBlend != f.SrcBlend || r.DestBlend != f.DestBlend || r.BlendOp != f.BlendOp || r.SrcBlendAlpha != f.SrcBlendAlpha ||
+            r.DestBlendAlpha != f.DestBlendAlpha || r.BlendOpAlpha != f.BlendOpAlpha { return true }
+    }
+    return false
+}
+@extern("C", name: "tezhip_d3d11_d3d10_version1")
+unsafe func d3d11_d3d10_version1(_ device: *mut d10.ID3D10Device) -> i32
+// make_state_object's answer for a state the device cannot have that leaves its variable invalid (fx_4_1's
+// independent blending at 10_0).
+let invalid_state: i32 = 1
+
+// Makes the device's object for a state's description; a failure is the device's answer (or invalid_state).
+unsafe func make_state_object(_ e: *mut EffectObject, _ s: *mut EffectState) -> i32 {
+    let device = e.pointee.device
+    var status: i32 = 0
+    var made: *mut d10.IUnknown = nil
+    switch s.pointee.kind {
+        case 2:
+            if e.pointee.model.version == fx_4_1 {
+                // d3d10.dll's framework, for a device D3D10CreateDevice made, refuses fx_4_1's blend states.
+                if d3d11_d3d10_version1(device) == 0 { return e_fail }
+                let at10_1 = at_10_1(device)
+                if !at10_1 && independent(s.pointee.targets) { return invalid_state }
+                var device1: *mut Void = nil
+                var wanted = device1_iid
+                if device.pointee.lpVtbl.pointee.QueryInterface(device, raw.as_const(&wanted), &device1) != 0 || device1 == nil { return e_fail }
+                let d1 = raw.from_void<d10.ID3D10Device1>(device1)
+                var desc = s.pointee.targets
+                desc.IndependentBlendEnable = if at10_1 { 1 } else { 0 }
+                var object: *mut d10.ID3D10BlendState1 = nil
+                status = d1.pointee.lpVtbl.pointee.CreateBlendState1(d1, raw.as_const(&desc), &object)
+                let _ = d1.pointee.lpVtbl.pointee.Release(d1)
+                made = raw.cast<d10.ID3D10BlendState1, d10.IUnknown>(object)
+            } else {
+                var object: *mut d10.ID3D10BlendState = nil
+                status = device.pointee.lpVtbl.pointee.CreateBlendState(device, raw.as_const(&s.pointee.blend), &object)
+                made = raw.cast<d10.ID3D10BlendState, d10.IUnknown>(object)
+            }
+        case 3:
+            var object: *mut d10.ID3D10DepthStencilState = nil
+            status = device.pointee.lpVtbl.pointee.CreateDepthStencilState(device, raw.as_const(&s.pointee.depth), &object)
+            made = raw.cast<d10.ID3D10DepthStencilState, d10.IUnknown>(object)
+        case 4:
+            var object: *mut d10.ID3D10RasterizerState = nil
+            status = device.pointee.lpVtbl.pointee.CreateRasterizerState(device, raw.as_const(&s.pointee.raster), &object)
+            made = raw.cast<d10.ID3D10RasterizerState, d10.IUnknown>(object)
+        default:
+            var object: *mut d10.ID3D10SamplerState = nil
+            status = device.pointee.lpVtbl.pointee.CreateSamplerState(device, raw.as_const(&s.pointee.sampler), &object)
+            made = raw.cast<d10.ID3D10SamplerState, d10.IUnknown>(object)
+    }
+    if status < 0 { return status }
+    release_object(&s.pointee.object)
+    s.pointee.object = made
+    return 0
+}
+
+// Whether two states' descriptions of their kind differ.
+unsafe func state_changed(_ a: *EffectState, _ b: *EffectState) -> Bool {
+    switch a.pointee.kind {
+        case 2:
+            return !same_bytes(raw.cast_const<d10.D3D10_BLEND_DESC, u8>(&a.pointee.blend), raw.cast_const<d10.D3D10_BLEND_DESC, u8>(&b.pointee.blend),
+                raw.size_of<d10.D3D10_BLEND_DESC>()) || !same_bytes(raw.cast_const<d10.D3D10_BLEND_DESC1, u8>(&a.pointee.targets),
+                raw.cast_const<d10.D3D10_BLEND_DESC1, u8>(&b.pointee.targets), raw.size_of<d10.D3D10_BLEND_DESC1>())
+        case 3:
+            return !same_bytes(raw.cast_const<d10.D3D10_DEPTH_STENCIL_DESC, u8>(&a.pointee.depth),
+                raw.cast_const<d10.D3D10_DEPTH_STENCIL_DESC, u8>(&b.pointee.depth), raw.size_of<d10.D3D10_DEPTH_STENCIL_DESC>())
+        case 4:
+            return !same_bytes(raw.cast_const<d10.D3D10_RASTERIZER_DESC, u8>(&a.pointee.raster),
+                raw.cast_const<d10.D3D10_RASTERIZER_DESC, u8>(&b.pointee.raster), raw.size_of<d10.D3D10_RASTERIZER_DESC>())
+        default:
+            return !same_bytes(raw.cast_const<d10.D3D10_SAMPLER_DESC, u8>(&a.pointee.sampler),
+                raw.cast_const<d10.D3D10_SAMPLER_DESC, u8>(&b.pointee.sampler), raw.size_of<d10.D3D10_SAMPLER_DESC>())
+    }
+}
+unsafe func same_bytes(_ a: *u8, _ b: *u8, _ count: Int) -> Bool {
+    for k in 0..<count { if raw.offset_const(a, by: k).pointee != raw.offset_const(b, by: k).pointee { return false } }
+    return true
+}
+
+// Brings a dynamic state up to date: evaluated again, and made again when its description changed.
+unsafe func refresh_state(_ e: *mut EffectObject, _ s: *mut EffectState) {
+    if !s.pointee.dynamic { return }
+    var fresh = s.pointee
+    fresh.object = nil
+    evaluate_state(e, &fresh)
+    if !state_changed(raw.as_const(&fresh), raw.as_const(s)) { return }
+    let object = s.pointee.object
+    s.pointee = fresh
+    s.pointee.object = object
+    let _ = make_state_object(e, s)
+}
+
+// Makes state `s` of a variable's element, from its initializer's assignments (none for a shared variable's).
+unsafe func make_state(_ e: *mut EffectObject, _ s: *mut EffectState, _ kind: u32, _ assignments: FxRange) -> i32 {
+    s.pointee.kind = kind
+    s.pointee.object = nil
+    s.pointee.assignments = assignments
+    s.pointee.dynamic = false
+    let m = raw.as_const(&e.pointee.model)
+    for k in 0..<assignments.count {
+        let a = m.pointee.assignments.span()[assignments.first + k]
+        if a.kind >= 2 && a.id != 55 { s.pointee.dynamic = true }
+    }
+    evaluate_state(e, s)
+    return make_state_object(e, s)
+}
+
+unsafe func release_states(_ e: *mut EffectObject) {
+    for k in 0..<e.pointee.state_count { release_object(&raw.offset(e.pointee.states, by: k).pointee.object) }
+    free_array(e.pointee.states, e.pointee.state_count)
+}
+
+// The state `index` places from a state record within its kind's states, up to date; nil for one past them.
+unsafe func state_from(_ r: *mut EffectRecord, _ index: u32) -> *mut EffectState {
+    let e = r.pointee.effect
+    if !r.pointee.valid || r.pointee.slot < 0 || r.pointee.slot >= e.pointee.state_count { return nil }
+    let group = state_group(raw.offset(e.pointee.states, by: r.pointee.slot).pointee.kind)
+    let end = e.pointee.state_first[group] + e.pointee.state_counts[group]
+    if Int(index) >= end - r.pointee.slot { return nil }
+    let s = raw.offset(e.pointee.states, by: r.pointee.slot + Int(index))
+    refresh_state(e, s)
+    return s
+}
+unsafe func state_object<S>(_ r: *mut EffectRecord, _ index: u32, _ output: *mut *mut S) -> i32 {
+    if output == nil { return d10.E_INVALIDARG }
+    output.pointee = nil
+    let s = state_from(r, index)
+    if s == nil { return e_fail }
+    let object = s.pointee.object
+    if object != nil { let _ = object.pointee.lpVtbl.pointee.AddRef(object) }
+    output.pointee = raw.cast<d10.IUnknown, S>(object)
+    return 0
+}
+unsafe func blend_get_blend_state(_ object: *mut d10.ID3D10EffectBlendVariable, _ index: u32, _ output: *mut *mut d10.ID3D10BlendState) -> i32 {
+    return state_object(record_of(object), index, output)
+}
+unsafe func blend_get_backing_store(_ object: *mut d10.ID3D10EffectBlendVariable, _ index: u32, _ desc: *mut d10.D3D10_BLEND_DESC) -> i32 {
+    if desc == nil { return d10.E_INVALIDARG }
+    let s = state_from(record_of(object), index)
+    if s == nil { return e_fail }
+    desc.pointee = s.pointee.blend
+    return 0
+}
+unsafe func depth_state_get_depth_stencil_state(_ object: *mut d10.ID3D10EffectDepthStencilVariable, _ index: u32,
+    _ output: *mut *mut d10.ID3D10DepthStencilState) -> i32 {
+    return state_object(record_of(object), index, output)
+}
+unsafe func depth_state_get_backing_store(_ object: *mut d10.ID3D10EffectDepthStencilVariable, _ index: u32, _ desc: *mut d10.D3D10_DEPTH_STENCIL_DESC) -> i32 {
+    if desc == nil { return d10.E_INVALIDARG }
+    let s = state_from(record_of(object), index)
+    if s == nil { return e_fail }
+    desc.pointee = s.pointee.depth
+    return 0
+}
+unsafe func raster_get_rasterizer_state(_ object: *mut d10.ID3D10EffectRasterizerVariable, _ index: u32, _ output: *mut *mut d10.ID3D10RasterizerState) -> i32 {
+    return state_object(record_of(object), index, output)
+}
+unsafe func raster_get_backing_store(_ object: *mut d10.ID3D10EffectRasterizerVariable, _ index: u32, _ desc: *mut d10.D3D10_RASTERIZER_DESC) -> i32 {
+    if desc == nil { return d10.E_INVALIDARG }
+    let s = state_from(record_of(object), index)
+    if s == nil { return e_fail }
+    desc.pointee = s.pointee.raster
+    return 0
+}
+unsafe func sampler_get_sampler(_ object: *mut d10.ID3D10EffectSamplerVariable, _ index: u32, _ output: *mut *mut d10.ID3D10SamplerState) -> i32 {
+    return state_object(record_of(object), index, output)
+}
+unsafe func sampler_get_backing_store(_ object: *mut d10.ID3D10EffectSamplerVariable, _ index: u32, _ desc: *mut d10.D3D10_SAMPLER_DESC) -> i32 {
+    if desc == nil { return d10.E_INVALIDARG }
+    let s = state_from(record_of(object), index)
+    if s == nil { return e_fail }
+    desc.pointee = s.pointee.sampler
+    return 0
+}
+

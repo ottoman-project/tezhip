@@ -1,0 +1,526 @@
+import conversion.target
+import core
+import raw
+
+// Display lists (GL 4.6 compatibility, 21.4).
+//
+// While a list is compiled its context is hidden (current.yugo), so a command's export finds none, as between glBegin and glEnd, and
+// asks `listing` why. It then calls the command's recorder instead (list_commands.yugo, generated), or, for a command lists do not
+// hold, executes it. No command pays for this when no list is compiled.
+//
+// A list is words: a command's number and how many words follow, its arguments a word each, then what its pointer pointed at.
+// Primitives and vertices are not kept as commands but as vertices ready to draw (list_vertices.yugo).
+
+// The nesting glCallList follows (GL_MAX_LIST_NESTING, whose least is 64); deeper calls do nothing.
+let list_nesting: Int = 64
+
+// A command's first word: its number (list_commands.yugo's, or one of these) with these marks, and the words after it from bit 32.
+let list_own: u32 = 0x1_0000            // one of the numbers below
+let list_within: u32 = 0x2_0000         // glBegin takes it until glEnd
+// Vertices (their index in the list), one attribute (its number and components, then its value), one vertex, a generic attribute by
+// glVertexAttrib*, glBegin, glEnd, an error, glCallList, glCallLists (how many, then their offsets).
+const own_vertices: u32 = 0
+const own_attribute: u32 = 1
+const own_vertex: u32 = 2
+const own_generic: u32 = 3
+const own_begin: u32 = 4
+const own_end: u32 = 5
+const own_error: u32 = 6
+const own_call: u32 = 7
+const own_calls: u32 = 8
+const own_raster: u32 = 9
+const own_window: u32 = 10
+
+public struct DisplayList {
+    var refs: u32                               // its name's, and each execution's; share lock
+    var words: core.Buffer<u64>
+    var vertices: core.Buffer<*mut ListVertices>
+}
+
+// A context's list being compiled.
+public struct ListState {
+    var open: Bool
+    var executes: Bool                          // GL_COMPILE_AND_EXECUTE
+    var within: Bool                            // the command being recorded is one glBegin takes
+    var failed: Bool                            // memory ran out: glEndList says so, and keeps no list
+    var name: GLuint
+    var list: *mut DisplayList
+    var head: Int                               // the first word of the command being recorded
+    var base: GLuint                            // glListBase's
+    var depth: Int                              // of the lists being executed
+    var packing: ListPacking                    // list_vertices.yugo
+}
+
+func open_list_state() -> Optional<ListState> {
+    guard let packing = open_packing() else { return .none }
+    return .some(ListState(open: false, executes: false, within: false, failed: false, name: 0, list: nil, head: 0, base: 0, depth: 0, packing: consume packing))
+}
+
+// One reference let go. Share lock held.
+unsafe func release_list(_ l: *mut DisplayList) {
+    l.pointee.refs -= 1
+    if l.pointee.refs != 0 { return }
+    for v in l.pointee.vertices.span() { drop_vertices(v) }
+    target.drop_box(l)
+}
+
+// glNewList and glEndList
+
+public unsafe func new_list(_ c: *mut Context, _ name: GLuint, _ mode: GLenum) {
+    let m = old_state(c)
+    if m == nil { return }
+    if name == 0 { record_error(c, GL_INVALID_VALUE); return }
+    if mode != GL_COMPILE && mode != GL_COMPILE_AND_EXECUTE { record_error(c, GL_INVALID_ENUM); return }
+    guard let words = core.try_buffer<u64>(capacity: 16, allocator: core.system_allocator()),
+        let vertices = core.try_buffer<*mut ListVertices>(capacity: 1, allocator: core.system_allocator()) else { record_error(c, GL_OUT_OF_MEMORY); return }
+    let made = target.box(DisplayList(refs: 1, words: consume words, vertices: consume vertices))
+    if made == nil { record_error(c, GL_OUT_OF_MEMORY); return }
+    let l = &m.pointee.list
+    l.pointee.list = made
+    l.pointee.name = name
+    l.pointee.executes = mode == GL_COMPILE_AND_EXECUTE
+    l.pointee.failed = false
+    l.pointee.open = true
+    start_packing(&l.pointee.packing)
+    _ = set_current(c)
+}
+
+public unsafe func list_new_list(_ c: *mut Context, _ name: GLuint, _ mode: GLenum) { record_error(c, GL_INVALID_OPERATION) }
+public unsafe func end_list(_ c: *mut Context) { record_error(c, GL_INVALID_OPERATION) }
+
+public unsafe func list_end_list(_ c: *mut Context) {
+    let l = &c.pointee.compat.pointee.list
+    if c.pointee.compat.pointee.immediate.active { record_error(c, GL_INVALID_OPERATION); return }
+    // (A primitive left open is one the list's caller ends.)
+    if l.pointee.packing.within == packing_primitive { unpack_primitive(c) }
+    close_packing(c)
+    let made = l.pointee.list
+    let g = c.pointee.share
+    lock_share(g)
+    if l.pointee.failed { release_list(made) } else {
+        let old = g.pointee.lists.object(l.pointee.name)
+        if g.pointee.lists.put(l.pointee.name, made) { if old != nil { release_list(old) } } else { release_list(made); l.pointee.failed = true }
+    }
+    unlock_share(g)
+    if l.pointee.failed { record_error(c, GL_OUT_OF_MEMORY) }
+    l.pointee.list = nil
+    l.pointee.name = 0
+    l.pointee.open = false
+    l.pointee.executes = false
+    _ = set_current(c)
+}
+
+public unsafe func gen_lists(_ c: *mut Context, _ range: GLsizei) -> GLuint {
+    if old_state(c) == nil { return 0 }
+    if range < 0 { record_error(c, GL_INVALID_VALUE); return 0 }
+    if range == 0 { return 0 }
+    let g = c.pointee.share
+    lock_share(g)
+    defer { unlock_share(g) }
+    // The first `range` free names together.
+    let n = u32(range)
+    var first = core.max(g.pointee.lists.next, 1)
+    var k: u32 = 0
+    while k < n {
+        if first > u32.max_value - n { return 0 }
+        if g.pointee.lists.taken(first + k) { first += k + 1; k = 0 } else { k += 1 }
+    }
+    // (Reserved: used, and empty.)
+    for j in 0..<n {
+        if !g.pointee.lists.put(first + j, reserved_mark<DisplayList>()) {
+            for i in 0..<j { _ = g.pointee.lists.free(first + i) }
+            record_error(c, GL_OUT_OF_MEMORY)
+            return 0
+        }
+    }
+    g.pointee.lists.next = first + n
+    return first
+}
+
+public unsafe func delete_lists(_ c: *mut Context, _ first: GLuint, _ range: GLsizei) {
+    if old_state(c) == nil { return }
+    if range < 0 { record_error(c, GL_INVALID_VALUE); return }
+    let g = c.pointee.share
+    lock_share(g)
+    // (Past the names kept densely there may be none to look for, whatever the range.)
+    let kept = u32(g.pointee.lists.dense.count())
+    let end = u64(first) + u64(range)
+    let last = if g.pointee.lists.sparse.count() == 0 { core.min(end, u64(kept)) } else { core.min(end, u64(u32.max_value) + 1) }
+    var name = u64(first)
+    while name < last {
+        let l = g.pointee.lists.free(u32(name))
+        if l != nil { release_list(l) }
+        name += 1
+    }
+    unlock_share(g)
+}
+
+public unsafe func is_list(_ c: *mut Context, _ name: GLuint) -> GLboolean {
+    if old_state(c) == nil { return 0 }
+    let g = c.pointee.share
+    lock_share(g)
+    let taken = g.pointee.lists.taken(name)
+    unlock_share(g)
+    return if taken { 1 } else { 0 }
+}
+
+public unsafe func list_base(_ c: *mut Context, _ base: GLuint) {
+    let m = old_state(c)
+    if m != nil { m.pointee.list.base = base }
+}
+
+// Whether the command just recorded is executed too.
+unsafe func list_runs(_ c: *mut Context) -> Bool {
+    let m = c.pointee.compat
+    if !m.pointee.list.executes { return false }
+    if m.pointee.immediate.active && !m.pointee.list.within { record_error(c, GL_INVALID_OPERATION); return false }
+    return true
+}
+
+unsafe func put_word(_ l: *mut ListState, _ word: u64) { if case .err(_) = l.pointee.list.pointee.words.try_append(word) { l.pointee.failed = true } }
+
+// A command of these kinds with its words, at the list's end.
+unsafe func put_own(_ l: *mut ListState, _ kind: u32, _ words: ReadSpan<u64>) {
+    put_word(l, u64(list_own | list_within | kind) | (u64(words.count) << 32))
+    for w in words { put_word(l, w) }
+}
+
+// An error, which the command it is of has when the list is called.
+unsafe func list_error(_ c: *mut Context, _ error: GLenum) {
+    let words: [u64; 1] = [u64(error)]
+    put_own(&c.pointee.compat.pointee.list, own_error, core.read_span(words))
+}
+
+// Starts recording command `n` (`within`: one glBegin takes); nil for one that is not recorded, being between the list's glBegin and
+// glEnd, where it is an error.
+unsafe func list_command(_ c: *mut Context, _ n: u32, _ within: Bool) -> *mut ListState {
+    let l = &c.pointee.compat.pointee.list
+    l.pointee.within = within
+    if l.pointee.packing.within == packing_primitive {
+        if !within { list_error(c, GL_INVALID_OPERATION); return nil }
+        unpack_primitive(c)
+    }
+    close_packing(c)
+    l.pointee.head = l.pointee.list.pointee.words.count()
+    put_word(l, u64(n | (if within { list_within } else { 0 })))
+    return l
+}
+
+unsafe func list_word(_ l: *mut ListState, _ word: u64) { put_word(l, word) }
+
+unsafe func list_double(_ l: *mut ListState, _ x: f64) {
+    var given = x
+    put_word(l, raw.read_copy<u64>(raw.cast_const<f64, u64>(raw.as_const(&given))))
+}
+
+unsafe func list_done(_ l: *mut ListState) {
+    if l.pointee.failed { return }
+    let words = l.pointee.list.pointee.words.mutable_span()
+    words[l.pointee.head] |= u64(words.count - l.pointee.head - 1) << 32
+}
+
+// `bytes` bytes at `from`, or that there are none (nil).
+unsafe func list_bytes(_ l: *mut ListState, _ from: *Void, _ bytes: Int) {
+    put_word(l, if from == nil { 0 } else { 1 })
+    if from == nil { return }
+    let at = l.pointee.list.pointee.words.count()
+    for _ in 0..<((bytes + 7) / 8) { put_word(l, 0) }
+    if bytes > 0 && !l.pointee.failed {
+        raw.copy_bytes(raw.cast<u64, u8>(&l.pointee.list.pointee.words.mutable_span()[at]), from: raw.cast_const<Void, u8>(from), count: bytes)
+    }
+}
+
+// What list_bytes recorded.
+@inline(.always)
+unsafe func list_given(_ at: *u64) -> *Void { return if at.pointee == 0 { nil } else { raw.cast_const<u64, Void>(raw.offset_const(at, by: 1)) } }
+
+// Where what another list_bytes recorded after the `bytes` bytes of the one at `at` is.
+unsafe func list_after(_ at: *u64, _ bytes: Int) -> *u64 { return raw.offset_const(at, by: if at.pointee == 0 { 1 } else { 1 + (bytes + 7) / 8 }) }
+
+// The bytes of `n` elements of `each`, none for a count that is an error.
+func list_count(_ n: GLsizei, _ each: Int) -> Int { return if n < 0 { 0 } else { Int(n) * each } }
+
+// The values parameter `pname` of a command ending in v takes.
+func list_parameters(_ pname: GLenum) -> Int {
+    switch pname {
+        case GL_AMBIENT, GL_DIFFUSE, GL_SPECULAR, GL_EMISSION, GL_AMBIENT_AND_DIFFUSE, GL_POSITION, GL_LIGHT_MODEL_AMBIENT, GL_FOG_COLOR, GL_TEXTURE_ENV_COLOR,
+            GL_OBJECT_PLANE, GL_EYE_PLANE, GL_TEXTURE_BORDER_COLOR, GL_TEXTURE_SWIZZLE_RGBA, GL_PATCH_DEFAULT_OUTER_LEVEL: return 4
+        case GL_SPOT_DIRECTION, GL_COLOR_INDEXES, GL_POINT_DISTANCE_ATTENUATION: return 3
+        case GL_PATCH_DEFAULT_INNER_LEVEL: return 2
+        default: return 1
+    }
+}
+
+// Pixels: copied as the pixel store state places them when the command is recorded, their rows one after another, and given back
+// under a state that says so.
+
+struct ListPixels {
+    var error: GLenum
+    var source: UnpackSource
+    var row: Int                 // a row's bytes; 0 for blocks, `bytes` of them in all
+    var rows: Int
+    var images: Int
+    var bytes: Int
+}
+
+func list_proxy(_ target_: GLenum) -> Bool {
+    return target_ == GL_PROXY_TEXTURE_1D || target_ == GL_PROXY_TEXTURE_2D || target_ == GL_PROXY_TEXTURE_3D || target_ == GL_PROXY_TEXTURE_CUBE_MAP ||
+        target_ == GL_PROXY_TEXTURE_RECTANGLE || target_ == GL_PROXY_TEXTURE_1D_ARRAY || target_ == GL_PROXY_TEXTURE_2D_ARRAY ||
+        target_ == GL_PROXY_TEXTURE_CUBE_MAP_ARRAY || target_ == GL_PROXY_TEXTURE_2D_MULTISAMPLE || target_ == GL_PROXY_TEXTURE_2D_MULTISAMPLE_ARRAY
+}
+
+unsafe func list_pixels(_ c: *mut Context, _ width: GLsizei, _ height: GLsizei, _ depth: GLsizei, _ three: Bool, _ format: GLenum, _ type_: GLenum,
+    _ data: *Void) -> ListPixels {
+    var p = ListPixels(error: 0, source: no_source(), row: 0, rows: 0, images: 0, bytes: 0)
+    // (Sizes and formats that are errors take no pixels: the command says so when it runs.)
+    if width > 0 && height > 0 && type_ == GL_BITMAP {
+        p.error = bitmap_rows(c, c.pointee.compat, data, u32(width), u32(height), &p.source)
+        p.row = (Int(width) + 7) / 8
+        p.rows = Int(height)
+        p.images = 1
+        p.bytes = p.row * p.rows
+        return p
+    }
+    let index = format == GL_COLOR_INDEX || format == GL_STENCIL_INDEX
+    if width <= 0 || height <= 0 || depth <= 0 || (!index && !upload_format_known(c, format)) || !client_type_known(type_, c.pointee.api) { return p }
+    let shape = if index { GL_STENCIL_INDEX } else { format }
+    p.error = unpack_source(c, data, u32(width), u32(height), u32(depth), three, shape, type_, &p.source)
+    p.row = Int(width) * pixel_bytes(shape, type_)
+    p.rows = Int(height)
+    p.images = Int(depth)
+    p.bytes = p.row * p.rows * p.images
+    return p
+}
+
+unsafe func list_blocks(_ c: *mut Context, _ size: GLsizei, _ data: *Void) -> ListPixels {
+    var p = ListPixels(error: 0, source: no_source(), row: 0, rows: 0, images: 0, bytes: core.max(Int(size), 0))
+    let b = c.pointee.pixel_unpack_buffer
+    if b == nil { p.source.pixels = raw.cast_const<Void, u8>(data); return p }
+    let offset = u64(raw.distance(raw.cast_const<Void, u8>(data), from: nil))
+    if b.pointee.mapped || b.pointee.storage == nil || offset + u64(p.bytes) > b.pointee.size { p.error = GL_INVALID_OPERATION; return p }
+    if !settle_captured(c, b) { p.error = GL_OUT_OF_MEMORY; return p }
+    p.source.pixels = raw.offset_const(raw.as_const(b.pointee.storage.pointee.mapping), by: Int(offset))
+    return p
+}
+
+unsafe func list_put_pixels(_ l: *mut ListState, _ p: ListPixels) {
+    if p.row == 0 || p.source.pixels == nil { list_bytes(l, raw.cast_const<u8, Void>(p.source.pixels), p.bytes); return }
+    put_word(l, 1)
+    let at = l.pointee.list.pointee.words.count()
+    for _ in 0..<((p.bytes + 7) / 8) { put_word(l, 0) }
+    if l.pointee.failed { return }
+    var out = raw.cast<u64, u8>(&l.pointee.list.pointee.words.mutable_span()[at])
+    for image in 0..<p.images {
+        for row in 0..<p.rows {
+            raw.copy_bytes(out, from: raw.offset_const(p.source.pixels, by: image * p.source.image_stride + row * p.source.stride), count: p.row)
+            out = raw.offset(out, by: p.row)
+        }
+    }
+}
+
+// The pixel store state recorded pixels are under, and the context's put back.
+struct HeldUnpack {
+    var values: [i32; 6]
+    var blocks: [i32; 8]
+    var swap: Bool
+    var lsb: Bool
+    var buffer: *mut GlBuffer
+}
+
+unsafe func pack_tightly(_ c: *mut Context) -> HeldUnpack {
+    let s = &c.pointee.state
+    let x = &c.pointee.core_state
+    let held = HeldUnpack(values: [s.pointee.unpack_alignment, s.pointee.unpack_row_length, s.pointee.unpack_image_height, s.pointee.unpack_skip_rows,
+        s.pointee.unpack_skip_pixels, s.pointee.unpack_skip_images], blocks: x.pointee.blocks, swap: x.pointee.unpack_swap, lsb: x.pointee.unpack_lsb, buffer: c.pointee.pixel_unpack_buffer)
+    put_unpack(c, HeldUnpack(values: [1, 0, 0, 0, 0, 0], blocks: [0; 8], swap: false, lsb: false, buffer: nil))
+    return held
+}
+
+unsafe func unpack_as(_ c: *mut Context, _ held: HeldUnpack) { put_unpack(c, held) }
+
+unsafe func put_unpack(_ c: *mut Context, _ u: HeldUnpack) {
+    let s = &c.pointee.state
+    s.pointee.unpack_alignment = u.values[0]
+    s.pointee.unpack_row_length = u.values[1]
+    s.pointee.unpack_image_height = u.values[2]
+    s.pointee.unpack_skip_rows = u.values[3]
+    s.pointee.unpack_skip_pixels = u.values[4]
+    s.pointee.unpack_skip_images = u.values[5]
+    c.pointee.core_state.blocks = u.blocks
+    c.pointee.core_state.unpack_swap = u.swap
+    c.pointee.core_state.unpack_lsb = u.lsb
+    c.pointee.pixel_unpack_buffer = u.buffer
+}
+
+// The draws lists refuse (21.4.1), at once.
+public unsafe func list_refused(_ c: *mut Context) { record_error(c, GL_INVALID_OPERATION) }
+
+// Calling lists
+
+// Offset `k` of glCallLists' array of `type_`.
+unsafe func list_offset(_ lists: *Void, _ type_: GLenum, _ k: Int) -> u32 {
+    let bytes = raw.cast_const<Void, u8>(lists)
+    switch type_ {
+        case GL_BYTE: return u32(truncating: raw.offset_const(raw.cast_const<Void, i8>(lists), by: k).pointee)
+        case GL_UNSIGNED_BYTE: return u32(raw.offset_const(bytes, by: k).pointee)
+        case GL_SHORT: return u32(truncating: raw.offset_const(raw.cast_const<Void, i16>(lists), by: k).pointee)
+        case GL_UNSIGNED_SHORT: return u32(raw.offset_const(raw.cast_const<Void, u16>(lists), by: k).pointee)
+        case GL_FLOAT: {
+            // Truncated to negative infinity.
+            let x = f64(raw.offset_const(raw.cast_const<Void, f32>(lists), by: k).pointee)
+            if !(x > -2147483649.0 && x < 4294967296.0) { return 0 }
+            let whole = i64(x)
+            return u32(truncating: if f64(whole) > x { whole - 1 } else { whole })
+        }
+        case GL_2_BYTES, GL_3_BYTES, GL_4_BYTES: {
+            let n = Int(type_ - GL_2_BYTES) + 2
+            var offset: u32 = 0
+            for j in 0..<n { offset = (offset << 8) | u32(raw.offset_const(bytes, by: k * n + j).pointee) }
+            return offset
+        }
+        default: return raw.offset_const(raw.cast_const<Void, u32>(lists), by: k).pointee
+    }
+}
+
+func list_type(_ type_: GLenum) -> Bool { return type_ >= GL_BYTE && type_ <= GL_4_BYTES }
+
+public unsafe func call_list(_ c: *mut Context, _ name: GLuint) {
+    if old_state(c) == nil { return }
+    if name == 0 { record_error(c, GL_INVALID_VALUE); return }
+    run_named(c, name)
+}
+
+public unsafe func call_lists(_ c: *mut Context, _ n: GLsizei, _ type_: GLenum, _ lists: *Void) {
+    let m = old_state(c)
+    if m == nil { return }
+    if n < 0 { record_error(c, GL_INVALID_VALUE); return }
+    if !list_type(type_) { record_error(c, GL_INVALID_ENUM); return }
+    if lists == nil { return }
+    // (A list called may set another base, which is not these offsets'.)
+    let base = m.pointee.list.base
+    for k in 0..<Int(n) { run_named(c, base &+ list_offset(lists, type_, k)) }
+}
+
+public unsafe func list_call_list(_ c: *mut Context, _ name: GLuint) {
+    let words: [u64; 1] = [u64(name)]
+    before_call(c)
+    put_own(&c.pointee.compat.pointee.list, own_call, core.read_span(words))
+    if list_runs(c) { call_list(c, name) }
+}
+
+public unsafe func list_call_lists(_ c: *mut Context, _ n: GLsizei, _ type_: GLenum, _ lists: *Void) {
+    let l = &c.pointee.compat.pointee.list
+    l.pointee.within = true
+    if n < 0 { list_error(c, GL_INVALID_VALUE) } else if !list_type(type_) { list_error(c, GL_INVALID_ENUM) } else if lists != nil && n > 0 {
+        before_call(c)
+        l.pointee.head = l.pointee.list.pointee.words.count()
+        put_word(l, u64(list_own | list_within | own_calls))
+        put_word(l, u64(n))
+        // Two offsets a word.
+        for k in 0..<((Int(n) + 1) / 2) {
+            let second = if 2 * k + 1 < Int(n) { list_offset(lists, type_, 2 * k + 1) } else { 0 }
+            put_word(l, u64(list_offset(lists, type_, 2 * k)) | (u64(second) << 32))
+        }
+        list_done(l)
+    }
+    if list_runs(c) { call_lists(c, n, type_, lists) }
+}
+
+// Before a call recorded: what the lists it names leave current is not known, and between glBegin and glEnd they may give vertices.
+unsafe func before_call(_ c: *mut Context) {
+    let l = &c.pointee.compat.pointee.list
+    l.pointee.within = true
+    if l.pointee.packing.within == packing_primitive { unpack_primitive(c) }
+    close_packing(c)
+    l.pointee.packing.known = 0
+}
+
+// What the list gave the current values is not what they are any more.
+unsafe func list_forgets(_ l: *mut ListState) {
+    l.pointee.packing.known = 0
+    l.pointee.packing.before_known = 0
+}
+
+unsafe func run_named(_ c: *mut Context, _ name: GLuint) {
+    let m = c.pointee.compat
+    if m.pointee.list.depth >= list_nesting { return }
+    let g = c.pointee.share
+    lock_share(g)
+    let l = g.pointee.lists.object(name)
+    if l != nil { l.pointee.refs += 1 }
+    unlock_share(g)
+    if l == nil { return }
+    m.pointee.list.depth += 1
+    if l.pointee.words.count() > 0 { run_words(c, m, l) }
+    m.pointee.list.depth -= 1
+    lock_share(g)
+    release_list(l)
+    unlock_share(g)
+}
+
+unsafe func run_words(_ c: *mut Context, _ m: *mut CompatState, _ l: *mut DisplayList) {
+    let words = raw.as_const(&l.pointee.words.mutable_span()[0])
+    let count = l.pointee.words.count()
+    var at = 0
+    while at < count {
+        let head = raw.offset_const(words, by: at).pointee
+        let a = raw.offset_const(words, by: at + 1)
+        at += 1 + Int(head >> 32)
+        let n = u32(truncating: head)
+        if n & list_own == 0 {
+            // What glBegin refuses until glEnd.
+            if n & list_within == 0 && m.pointee.immediate.active { record_error(c, GL_INVALID_OPERATION); continue }
+            run_listed(c, n & 0xffff, a)
+            continue
+        }
+        let first = a.pointee
+        switch n & 0xffff {
+            case own_vertices: draw_list_vertices(c, m, l.pointee.vertices.span()[Int(first)])
+            case own_attribute: {
+                let v = list_value(raw.offset_const(a, by: 1))
+                immediate(c, Int(first & 0xff), Int(first >> 8), v[0], v[1], v[2], v[3])
+            }
+            case own_vertex: {
+                let v = list_value(raw.offset_const(a, by: 1))
+                immediate_vertex(c, Int(first >> 8), v[0], v[1], v[2], v[3])
+            }
+            case own_generic: {
+                let v = list_value(raw.offset_const(a, by: 1))
+                put_generic(c, u32(truncating: first), [core.bit_pattern32(v[0]), core.bit_pattern32(v[1]), core.bit_pattern32(v[2]), core.bit_pattern32(v[3])])
+            }
+            case own_raster, own_window: put_position(c, n & 0xffff, list_value(raw.offset_const(a, by: 1)))
+            case own_begin: if m.pointee.immediate.active { record_error(c, GL_INVALID_OPERATION) } else { begin(c, u32(truncating: first)) }
+            case own_end: end(c)
+            case own_error: record_error(c, u32(truncating: first))
+            case own_call: call_list(c, u32(truncating: first))
+            case own_calls: {
+                let base = m.pointee.list.base
+                for k in 0..<Int(first) { run_named(c, base &+ u32(truncating: raw.offset_const(a, by: 1 + k / 2).pointee >> u64(32 * (k % 2)))) }
+            }
+            default: {}
+        }
+    }
+}
+
+@inline(.always)
+unsafe func list_value(_ a: *u64) -> [f32; 4] {
+    let x = a.pointee
+    let y = raw.offset_const(a, by: 1).pointee
+    return [core.f32_from_bits(u32(truncating: x)), core.f32_from_bits(u32(truncating: x >> 32)), core.f32_from_bits(u32(truncating: y)), core.f32_from_bits(u32(truncating: y >> 32))]
+}
+
+// glVertexAttrib*'s value for attribute `index`, recorded where a list is compiled: whether it is then to be kept as a current value.
+@inline(.never)
+unsafe func generic_unlisted(_ c: *mut Context, _ index: GLuint, _ v: [u32; 4]) -> Bool {
+    if c.pointee.compat.pointee.list.open {
+        list_generic(c, index, v)
+        if !list_runs(c) { return false }
+    }
+    return !immediate_generic(c, index, v)
+}
+
+unsafe func put_generic(_ c: *mut Context, _ index: GLuint, _ v: [u32; 4]) {
+    if immediate_generic(c, index, v) { return }
+    mark_draw(c, dirty_vertex)
+    for k in 0..<4 { c.pointee.current_attribs[4 * Int(index) + k] = v[k] }
+}

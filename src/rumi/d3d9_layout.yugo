@@ -1,0 +1,174 @@
+import core
+import rumi.d3d9
+import rumi.dxbc
+import rumi.kir
+import rumi.msl
+import rumi.spirv
+
+// Direct3D 9 stages laid out for the set machinery, as d3d_layout_stage lays out D3D11's:
+// the translation (rumi.d3d9) names each register by class (set 0 float constants, set 1 samplers) and
+// number (binding), and these are numbered into the policy's sets in order, constants from constants_base and
+// samplers from table_base; then MSL or SPIR-V is emitted. The steps after translation are d3d_layout_stage's,
+// copied so D3D11's stages stay exactly as they are.
+
+public struct D3D9Stage {
+    public var stage: SpirvStage
+    public var registers: core.Buffer<StageBinding>
+    // Vertex inputs' usages, usage indices and locations; float constant rows read (bits 0-15), with bit 16 when
+    // the block continues with the integer and boolean constants (16 ivec4 rows, then 4 uvec4 rows), and bit 17
+    // when rows 8 to 23 are ps_1_x's bump matrices and luminance (stage states a draw fills in).
+    public var inputs: core.Buffer<d3d9.D9Input>
+    public var constant_rows: u32
+    // A vertex stage's inputs as a D3D11 input signature (semantic names by usage, registers their locations),
+    // so declarations link to them as D3D11's input layouts link (conversion.d3d).
+    public var signature: dxbc.DxbcSignature
+}
+
+public typealias D3D9Variant = d3d9.D3D9Variant
+
+// Direct3D 9's usages' names (D3DDECLUSAGE order), as declarations name them to link.
+let d9_usage_names: [StaticString; 14] = ["POSITION", "BLENDWEIGHT", "BLENDINDICES", "NORMAL", "PSIZE", "TEXCOORD", "TANGENT", "BINORMAL",
+    "TESSFACTOR", "POSITIONT", "COLOR", "FOG", "DEPTH", "SAMPLE"]
+
+public func d3d9_usage_name(_ usage: u32) -> StaticString { return d9_usage_names[Int(core.min(usage, u32(13)))] }
+
+func d9_signature(_ inputs: ReadSpan<d3d9.D9Input>) -> dxbc.DxbcSignature {
+    var signature = dxbc.DxbcSignature(tag: 1, elements: core.buffer<dxbc.DxbcElement>(capacity: inputs.count), names: core.buffer<u8>(capacity: 64))
+    for i in inputs {
+        let name = core.string_bytes(d3d9_usage_name(i.usage))
+        let start = signature.names.count()
+        for k in 0..<name.count { signature.names.append(name[k]) }
+        signature.names.append(0)
+        signature.elements.append(dxbc.DxbcElement(stream: 0, name_start: start, name_bytes: name.count, semantic_index: i.index,
+            system_value: 0, component_type: 3, register: i.location, mask: 0xf, used_mask: 0xf, min_precision: 0))
+    }
+    return consume signature
+}
+
+// A Direct3D 9 shader of program type `stage` (1 vertex, 2 pixel) for a Metal (`metal`) or host Vulkan
+// target. Its bytes are the token stream (a whole number of words).
+public func d3d9_layout_stage(_ bytes: ReadSpan<u8>, _ stage: u32, _ metal: Bool, _ policy: D3DLayoutPolicy, _ variant: d3d9.D3D9Variant,
+    _ allocator: borrowing Allocator) -> Result<D3D9Stage, kir.ShaderError> {
+    if stage < 1 || stage > 2 || policy.constants >= u32(spirv_sets) || policy.table >= u32(spirv_sets) || policy.constants == policy.table ||
+        policy.constants_base > 128 || policy.table_base > 128 { return .err(kir.spv_error(.malformed, .interface)) }
+    if bytes.count % 4 != 0 || bytes.count < 8 { return .err(kir.spv_error(.malformed, .header)) }
+    guard var words = core.try_buffer<u32>(capacity: bytes.count / 4, allocator: allocator) else { return .err(kir.spv_error(.out_of_memory, .allocation)) }
+    for w in 0..<(bytes.count / 4) {
+        words.append(u32(bytes[4 * w]) | (u32(bytes[4 * w + 1]) << 8) | (u32(bytes[4 * w + 2]) << 16) | (u32(bytes[4 * w + 3]) << 24))
+    }
+    guard let program = d3d9.d9_decode(words.span()) else { return .err(kir.spv_error(.malformed, .instruction)) }
+    if (stage == 2) != program.pixel { return .err(kir.spv_error(.malformed, .entry_point)) }
+    let translation = d3d9.kir_from_d3d9(program, variant, allocator)?
+    let d3d9.D9Translation(ir: translated_ir, inputs: semantics, constant_rows: float_rows, constant_sections: sections, bump: bump) = consume translation
+    // The rows a draw copies: the float rows, with bit 16 the integer and boolean rows after them, and with bit 17
+    // ps_1_x's bump matrices in rows 8 to 23.
+    let rows = float_rows | (if sections { u32(0x10000) } else { 0 }) | (if bump { u32(0x20000) } else { 0 })
+    var ir = consume translated_ir
+    let kind: u32 = if stage == 2 { 2 } else { 1 }
+
+    guard var slots = core.try_buffer<D3DLayoutSlot>(capacity: 8, allocator: allocator) else {
+        return .err(kir.spv_error(.out_of_memory, .allocation))
+    }
+    for v in 0..<ir.variables.count() {
+        let variable = ir.variables.span()[v]
+        if variable.function >= 0 || variable.set < 0 || variable.binding < 0 { continue }
+        if !kir.kir_variable_referenced(ir, v) { continue }
+        slots.append(D3DLayoutSlot(variable: v, class_: u32(variable.set), register: u32(variable.binding)))
+    }
+    d3d_sorted(&slots)
+    var next_constant = Int(policy.constants_base)
+    var next_entry = Int(policy.table_base)
+    for s in slots.span() {
+        var variable = ir.variables.span()[s.variable]
+        if s.class_ == d3d_constants {
+            variable.set = Int(policy.constants)
+            variable.binding = next_constant
+            next_constant += 1
+        } else {
+            variable.set = Int(policy.table)
+            variable.binding = next_entry
+            next_entry += 1
+        }
+        ir.variables.mutable_span()[s.variable] = variable
+    }
+    kir.kir_validate(ir, allocator: allocator)?
+
+    guard let resource_storage = core.try_buffer<SpirvResource>(capacity: slots.count(), allocator: allocator),
+        let register_storage = core.try_buffer<StageBinding>(capacity: slots.count(), allocator: allocator),
+        let input_storage = core.try_buffer<SpirvInput>(capacity: 8, allocator: allocator),
+        let entry_storage = core.try_buffer<u8>(capacity: 8, allocator: allocator)
+    else { return .err(kir.spv_error(.out_of_memory, .allocation)) }
+    var resources = consume resource_storage
+    var registers = consume register_storage
+    var inputs = consume input_storage
+    var entry = consume entry_storage
+    for s in slots.span() {
+        let variable = ir.variables.span()[s.variable]
+        resources.append(SpirvResource(set: u32(variable.set), binding: u32(variable.binding), kind: spirv_resource_kind(ir, s.variable)?,
+            count: 1))
+        registers.append(StageBinding(set: s.class_, binding: s.register))
+    }
+    var push = 0
+    for v in 0..<ir.variables.count() {
+        let variable = ir.variables.span()[v]
+        if variable.function >= 0 { continue }
+        if variable.storage == 9 {
+            let extent = (spirv_block_extent(ir, ir.types.span()[variable.type_].element, 0, false)? + 3) & ~3
+            if extent > push { push = extent }
+            continue
+        }
+        if variable.storage == 1 && kind == 1 && variable.location >= 0 && variable.builtin < 0 {
+            let pointee = ir.types.span()[variable.type_].element
+            let (count, slot_type) = spirv_slots(ir, pointee)
+            for k in 0..<count { inputs.append(spirv_input(ir, slot_type, variable.location + k)?) }
+        }
+    }
+    let name = ir.words.span()
+    for w in 0..<ir.entry.name_words {
+        let word = name[ir.entry.name + w]
+        for k in 0..<4 {
+            let byte = u8((word >> u32(8 * k)) & 0xff)
+            if byte == 0 { break }
+            entry.append(byte)
+        }
+    }
+    // A stage's one constant block binds directly (its set holds it alone), at each draw's slice of the ring the
+    // frontend copies constants into: the bind moves its offset.
+    let direct = if metal { spirv_implied_direct(resources.span()) } else { u32(0) }
+    // A points variant writes its point size (Metal reads [[point_size]] only from the points role).
+    let role = if kind == 1 { if variant.flags & d3d9.d9_points != 0 { msl.kir_msl_points } else { msl.kir_msl_raster } } else { msl.kir_msl_fragment }
+    let pulled: [msl.KirMslFetch; 16] = [msl.KirMslFetch(binding: 0, offset: 0, format: 0, stride: 0, step: 0); 16]
+    let code = if !metal { spirv.kir_to_spirv(ir, allocator: allocator)? }
+        else { msl.kir_to_msl_vulkan(ir, role, direct, 0, 0, false, false, pulled, allocator, input_widths: 0, robust_images: false,
+            output_variant: if kind == 2 && variant.flags & d3d9.d9_sample_mask != 0 { variant.flags & 0x1f00_0000 } else { 0 }, nulls: false,
+            dual: false)? }
+    let translated = SpirvStage(code: consume code, resources: consume resources, inputs: consume inputs, entry: consume entry,
+        stage: kind, push_bytes: u32(push), direct_sets: direct, dynamic_bindings: 0,
+        dynamic_starts: 0, local_size: [0, 0, 0], varyings: spirv_varyings(ir, kind),
+        outputs: if kind == 2 { msl.kir_msl_fragment_writes(ir) | msl.kir_msl_fragment_kinds(ir) | (if msl.kir_msl_discards(ir) { u32(1) << 24 } else { 0 }) }
+            else { 0 })
+    let signature = d9_signature(semantics.span())
+    return .ok(D3D9Stage(stage: consume translated, registers: consume registers, inputs: consume semantics, constant_rows: rows,
+        signature: consume signature))
+}
+
+// A variant asking nothing beyond the bytecode (2D samplers, none compared, no stage projected).
+public func d3d9_no_variant() -> d3d9.D3D9Variant { return d3d9.d9_no_variant() }
+
+// A pixel variant's fog flags and the push block's size with them (d3d9_kir.yugo's d9_fog_on).
+public let d3d9_fog_on: u32 = d3d9.d9_fog_on
+public let d3d9_fog_w_depth: u32 = d3d9.d9_fog_w_depth
+public let d3d9_pixel_push_bytes: Int = d3d9.d9_pixel_push_bytes
+public let d3d9_clip_shift: u32 = d3d9.d9_clip_shift
+public let d3d9_clip_planes: Int = d3d9.d9_clip_planes
+public let d3d9_software: u32 = d3d9.d9_software
+public let d3d9_points: u32 = d3d9.d9_points
+public let d3d9_sprite: u32 = d3d9.d9_sprite
+public let d3d9_biased: u32 = d3d9.d9_biased
+public let d3d9_bias_depth: u32 = d3d9.d9_bias_depth
+public let d3d9_flat: u32 = d3d9.d9_flat
+public let d3d9_sample_mask: u32 = d3d9.d9_sample_mask
+public let d3d9_stores: u32 = d3d9.d9_stores
+public let d3d9_record_slots: Int = d3d9.d9_record_slots
+// The canonical location of a vertex output of `usage` and `index` (its record slot less 1, d9_stores), -1 for none.
+public func d3d9_location(_ usage: u32, _ index: u32) -> Int { return d3d9.d9_location(usage, index) }

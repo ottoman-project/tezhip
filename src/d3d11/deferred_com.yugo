@@ -1,0 +1,1043 @@
+import conversion.d3d
+import conversion.neutral
+import conversion.target
+import core
+import d3d11_api as dx
+import raw
+import recording
+
+// Deferred contexts' and command lists' COM faces (deferred.yugo, lists.yugo). A deferred context's
+// setters change its own state (an ImmediateBindings, which its getters read). A list records packets
+// through that state (draws and clears), with its setters' objects held by its log. Calls that
+// execute on the immediate context at their place among the packets (events: maps' writes,
+// updates, copies, queries, predication, GenerateMips, ResolveSubresource, ExecuteCommandList)
+// log, after a mark of the packets before them. From the first call its packets cannot hold (UAVs,
+// buffer views, dispatches, indirect draws), a list logs every call instead, starting from the
+// state captured whole. Maps give memory of the log's, whose writes replay as maps of the
+// immediate context.
+
+const deferred_map_without_discard = i32(truncating: u32(0x887c0004))
+const unexpected = i32(truncating: u32(0x8000ffff))
+const command_list_iid = dx.GUID(Data1: 0xa24bc4d1, Data2: 0x769e, Data3: 0x43f7,
+    Data4: [0x80, 0x13, 0x98, 0xff, 0x56, 0x6c, 0x18, 0xe2])
+
+// A WRITE_DISCARD map in the current log: the resource's subresource data, which WRITE_NO_OVERWRITE
+// maps give again, and the open map's mode (0 once unmapped).
+struct DeferredMap {
+    let resource: *mut dx.ID3D11Resource
+    let sub: u32
+    let blob: u64
+    let data: *mut u8
+    let pitch: u32
+    let slice: u32
+    let row: u32
+    let rows: u32
+    let slices: u32
+    var mode: u32
+    // The buffer's lent version the map wrote (BufferData.lend), or no_version, its memory being the log's blob.
+    let version: u32
+    // Whether the log has the write already. Every map of the entry writes the same memory, which the list's execution
+    // reads once all are done, so later ones log nothing.
+    var written: Bool = false
+}
+
+struct DeferredData {
+    var shadow: ImmediateBindings
+    var log: *mut CallLog
+    var predicate: *mut QueryObject
+    var predicate_value: i32
+    let flags: u32
+    var maps: core.Buffer<DeferredMap>
+    // Its ID3DUserDefinedAnnotation (debug.yugo).
+    var annotation: AnnotationFace
+    // Its list recorder (lists.yugo), nil without memory (every list then logs); and whether the
+    // current list records packets.
+    var recorder: *mut ListRecorder
+    var packets: Bool
+
+    deinit {
+        unsafe {
+            target.drop_box(self.recorder)
+            target.drop_box(self.log)
+            if self.predicate != nil { release_binding(self.predicate) }
+        }
+    }
+}
+
+typealias DeferredObject = ChildObject<dx.ID3D11DeviceContext, DeferredData>
+
+struct ListData {
+    let log: *mut CallLog
+    let flags: u32
+    // Its packets (lists.yugo), which execute before its log replays; nil for none.
+    let packets: *mut ListPackets
+
+    deinit {
+        unsafe {
+            target.drop_box(self.log)
+            if self.packets != nil { release_packets(self.packets) }
+        }
+    }
+}
+
+typealias ListObject = ChildObject<dx.ID3D11CommandList, ListData>
+
+unsafe func deferred_object(_ object: *mut dx.ID3D11DeviceContext4) -> *mut DeferredObject {
+    return raw.cast<dx.ID3D11DeviceContext4, DeferredObject>(object)
+}
+unsafe func deferred(_ object: *mut dx.ID3D11DeviceContext4) -> *mut DeferredData { return &deferred_object(object).pointee.data }
+unsafe func deferred_owner(_ object: *mut dx.ID3D11DeviceContext4) -> *mut dx.ID3D11Device { return deferred_object(object).pointee.owner }
+unsafe func deferred_log(_ object: *mut dx.ID3D11DeviceContext4) -> *mut CallLog { return deferred(object).pointee.log }
+
+public unsafe func create_deferred_object(_ owner: *mut dx.ID3D11Device, _ flags: u32, _ output: *mut *mut dx.ID3D11DeviceContext) -> i32 {
+    if output == nil { return invalid }
+    output.pointee = nil
+    if flags != 0 { return invalid }
+    // A single-threaded device makes none.
+    if device_object(owner).pointee.flags & dx.D3D11_CREATE_DEVICE_SINGLETHREADED != 0 { return invalid_call }
+    let log = create_log()
+    if log == nil { return dx.E_OUTOFMEMORY }
+    var shadow = empty_bindings()
+    shadow.bound.borrowed = true
+    shadow.host_streams = !device_object(owner).pointee.platform.pointee.uses_metal()
+    shadow.host_nulls = shadow.host_streams && device_object(owner).pointee.platform.pointee.reads_nulls()
+    let recorder = create_recorder(owner, raw.as_const(&shadow))
+    log.pointee.muted = recorder != nil
+    let data = DeferredData(shadow: consume shadow, log: log, predicate: nil, predicate_value: 0, flags: flags,
+        maps: core.buffer<DeferredMap>(capacity: 0), annotation: annotation_face(), recorder: recorder, packets: recorder != nil)
+    let status = publish_child(dx.ID3D11DeviceContext(lpVtbl: raw.cast_const<dx.ID3D11DeviceContext4Vtbl, dx.ID3D11DeviceContextVtbl>(&deferred_methods)),
+        owner, consume data, output)
+    if status == 0 {
+        let object = raw.cast<dx.ID3D11DeviceContext, DeferredObject>(output.pointee)
+        object.pointee.data.annotation.owner = raw.cast<dx.ID3D11DeviceContext, dx.IUnknown>(output.pointee)
+    }
+    return status
+}
+
+// A command list of `owner`'s, or nil.
+unsafe func resolve_list(_ list: *mut dx.ID3D11CommandList, _ owner: *mut dx.ID3D11Device) -> *mut ListObject {
+    if list == nil || !target.is_table(list.pointee.lpVtbl, &list_methods) { return nil }
+    let object = raw.cast<dx.ID3D11CommandList, ListObject>(list)
+    return if object.pointee.owner == owner { object } else { nil }
+}
+unsafe func list_data(_ list: *mut dx.ID3D11CommandList) -> *mut ListData { return &raw.cast<dx.ID3D11CommandList, ListObject>(list).pointee.data }
+
+// The context's recorder while its list records packets, else nil.
+unsafe func packet_recorder(_ object: *mut dx.ID3D11DeviceContext4) -> *mut ListRecorder {
+    let data = deferred(object)
+    return if data.pointee.packets { data.pointee.recorder } else { nil }
+}
+
+// The rest of the list logs its calls (a call its packets cannot hold comes): its packets end, and
+// its log starts with the state as it is.
+unsafe func to_log(_ object: *mut dx.ID3D11DeviceContext4) {
+    let data = deferred(object)
+    if !data.pointee.packets { return }
+    data.pointee.packets = false
+    data.pointee.recorder.pointee.close(&data.pointee.shadow)
+    let log = data.pointee.log
+    data.pointee.recorder.pointee.mark(log, false)
+    log.pointee.muted = false
+    capture_state(raw.as_const(&data.pointee.shadow), data.pointee.predicate, data.pointee.predicate_value, deferred_owner(object), log)
+}
+
+// An event: a call that executes on the immediate context at its place among the list's packets,
+// which are marked before it (and their pass ended first, when `between`). It logs; true when the
+// list records packets, until end_list_event.
+unsafe func begin_list_event(_ object: *mut dx.ID3D11DeviceContext4, _ between: Bool) -> Bool {
+    let recorder = packet_recorder(object)
+    if recorder == nil { return false }
+    let data = deferred(object)
+    if between { data.pointee.shadow.end_pass(recorder.pointee.stream) }
+    recorder.pointee.mark(data.pointee.log, data.pointee.shadow.pass != nil)
+    data.pointee.log.pointee.muted = false
+    return true
+}
+
+// The same for a query's Begin or End, which binds nothing: the next draw states its viewport again, as one like the last
+// would otherwise extend that packet, on the other side of the mark.
+unsafe func begin_query_event(_ object: *mut dx.ID3D11DeviceContext4, _ between: Bool) -> Bool {
+    let began = begin_list_event(object, between)
+    if began { deferred(object).pointee.shadow.dirty |= viewport_changed }
+    return began
+}
+
+unsafe func end_list_event(_ object: *mut dx.ID3D11DeviceContext4, _ began: Bool) {
+    if began { deferred_log(object).pointee.muted = true }
+}
+
+// A draw: recorded when the list records packets and the draw reads only what they can name, else
+// logged.
+unsafe func deferred_draw(_ object: *mut dx.ID3D11DeviceContext4, _ command: recording.Draw, _ indexed: Bool) {
+    let data = deferred(object)
+    let recorder = packet_recorder(object)
+    if recorder != nil {
+        if recorder.pointee.static_draw(raw.as_const(&data.pointee.shadow)) {
+            recorder.pointee.count_draw(data.pointee.shadow.topology, command.indices, command.instances)
+            data.pointee.shadow.draw(recorder.pointee.queue, recorder.pointee.stream, recorder.pointee.device, recorder.pointee.pipelines,
+                recorder.pointee.tables, recorder.pointee.targets, command, indexed)
+            return
+        }
+        to_log(object)
+    }
+    deferred_log(object).pointee.draw(command, indexed)
+}
+
+// The context's own state cleared, as ClearState and FinishCommandList without restoring leave it.
+unsafe func clear_deferred(_ data: *mut DeferredData) {
+    data.pointee.shadow.reset()
+    if data.pointee.predicate != nil { release_binding(data.pointee.predicate) }
+    data.pointee.predicate = nil
+    data.pointee.predicate_value = 0
+}
+
+unsafe func dc_query(_ object: *mut dx.ID3D11DeviceContext4, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if output == nil { return dx.E_POINTER }
+    output.pointee = nil
+    if id == nil { return invalid }
+    let guid = id.pointee
+    if same_iid(guid, annotation_iid) { return give_annotation(&deferred(object).pointee.annotation, output) }
+    if !same_iid(guid, context_iid) && !same_iid(guid, context1_iid) && !same_iid(guid, child_iid) && !same_iid(guid, unknown_iid) &&
+        !context_iid_answered(guid) {
+        return dx.E_NOINTERFACE
+    }
+    let _ = add_ref(deferred_object(object))
+    output.pointee = raw.erase(object)
+    return 0
+}
+unsafe func dc_add_ref(_ object: *mut dx.ID3D11DeviceContext4) -> u32 { return add_ref(deferred_object(object)) }
+unsafe func dc_release(_ object: *mut dx.ID3D11DeviceContext4) -> u32 { return release_ref(deferred_object(object)) }
+unsafe func dc_device(_ object: *mut dx.ID3D11DeviceContext4, _ output: *mut *mut dx.ID3D11Device) {
+    get_device(raw.as_const(deferred_object(object)), output)
+}
+unsafe func dc_type(_ object: *mut dx.ID3D11DeviceContext4) -> u32 { return dx.D3D11_DEVICE_CONTEXT_DEFERRED }
+unsafe func dc_flags(_ object: *mut dx.ID3D11DeviceContext4) -> u32 { return deferred(object).pointee.flags }
+// Flush has nothing to submit; GetData answers only on the immediate context.
+unsafe func dc_flush(_ object: *mut dx.ID3D11DeviceContext4) {}
+unsafe func dc_data(_ object: *mut dx.ID3D11DeviceContext4, _ query: *mut dx.ID3D11Asynchronous, _ output: *mut Void, _ size: u32,
+    _ flags: u32) -> i32 {
+    return invalid_call
+}
+
+// Setters: the shadow state and the log.
+unsafe func dc_set_constants(_ object: *mut dx.ID3D11DeviceContext4, _ stage: Int, _ first: u32, _ count: u32, _ values: **mut dx.ID3D11Buffer,
+    _ firsts: *u32, _ counts: *u32) {
+    let owner = deferred_owner(object)
+    deferred(object).pointee.shadow.set_constants(owner, stage, first, count, values, firsts, counts)
+    deferred_log(object).pointee.set_constants(owner, stage, first, count, values, firsts, counts)
+}
+unsafe func dc_vs_set_constants(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: **mut dx.ID3D11Buffer) {
+    dc_set_constants(object, vertex_stage, first, count, values, nil, nil)
+}
+unsafe func dc_ps_set_constants(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: **mut dx.ID3D11Buffer) {
+    dc_set_constants(object, pixel_stage, first, count, values, nil, nil)
+}
+unsafe func dc_cs_set_constants(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: **mut dx.ID3D11Buffer) {
+    dc_set_constants(object, compute_stage, first, count, values, nil, nil)
+}
+unsafe func dc_vs_set_constants1(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: **mut dx.ID3D11Buffer,
+    _ firsts: *u32, _ counts: *u32) {
+    dc_set_constants(object, vertex_stage, first, count, values, firsts, counts)
+}
+unsafe func dc_ps_set_constants1(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: **mut dx.ID3D11Buffer,
+    _ firsts: *u32, _ counts: *u32) {
+    dc_set_constants(object, pixel_stage, first, count, values, firsts, counts)
+}
+unsafe func dc_cs_set_constants1(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: **mut dx.ID3D11Buffer,
+    _ firsts: *u32, _ counts: *u32) {
+    dc_set_constants(object, compute_stage, first, count, values, firsts, counts)
+}
+
+unsafe func dc_set_views(_ object: *mut dx.ID3D11DeviceContext4, _ stage: Int, _ first: u32, _ count: u32, _ values: **mut dx.ID3D11ShaderResourceView) {
+    let owner = deferred_owner(object)
+    deferred(object).pointee.shadow.set_views(owner, stage, first, count, values)
+    deferred_log(object).pointee.set_views(owner, stage, first, count, values)
+}
+unsafe func dc_vs_set_views(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: **mut dx.ID3D11ShaderResourceView) {
+    dc_set_views(object, vertex_stage, first, count, values)
+}
+unsafe func dc_ps_set_views(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: **mut dx.ID3D11ShaderResourceView) {
+    dc_set_views(object, pixel_stage, first, count, values)
+}
+unsafe func dc_cs_set_views(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: **mut dx.ID3D11ShaderResourceView) {
+    dc_set_views(object, compute_stage, first, count, values)
+}
+
+unsafe func dc_set_samplers(_ object: *mut dx.ID3D11DeviceContext4, _ stage: Int, _ first: u32, _ count: u32, _ values: **mut dx.ID3D11SamplerState) {
+    let owner = deferred_owner(object)
+    deferred(object).pointee.shadow.set_samplers(owner, stage, first, count, values)
+    deferred_log(object).pointee.set_samplers(owner, stage, first, count, values)
+}
+unsafe func dc_vs_set_samplers(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: **mut dx.ID3D11SamplerState) {
+    dc_set_samplers(object, vertex_stage, first, count, values)
+}
+unsafe func dc_ps_set_samplers(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: **mut dx.ID3D11SamplerState) {
+    dc_set_samplers(object, pixel_stage, first, count, values)
+}
+unsafe func dc_cs_set_samplers(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: **mut dx.ID3D11SamplerState) {
+    dc_set_samplers(object, compute_stage, first, count, values)
+}
+
+unsafe func dc_set_pixel_shader(_ object: *mut dx.ID3D11DeviceContext4, _ shader: *mut dx.ID3D11PixelShader,
+    _ instances: **mut dx.ID3D11ClassInstance, _ count: u32) {
+    let owner = deferred_owner(object)
+    deferred(object).pointee.shadow.set_pixel_shader(owner, shader, count)
+    if count == 0 {
+        let log = deferred_log(object)
+        log.pointee.set_shader(pixel_stage, log.pointee.hold(local_child<dx.ID3D11PixelShader, ShaderData, dx.ID3D11PixelShaderVtbl>(shader, owner,
+            &pixel_methods)))
+    }
+}
+unsafe func dc_set_vertex_shader(_ object: *mut dx.ID3D11DeviceContext4, _ shader: *mut dx.ID3D11VertexShader,
+    _ instances: **mut dx.ID3D11ClassInstance, _ count: u32) {
+    let owner = deferred_owner(object)
+    deferred(object).pointee.shadow.set_vertex_shader(owner, shader, count)
+    if count == 0 {
+        let log = deferred_log(object)
+        log.pointee.set_shader(vertex_stage, log.pointee.hold(local_child<dx.ID3D11VertexShader, ShaderData, dx.ID3D11VertexShaderVtbl>(shader, owner,
+            &vertex_methods)))
+    }
+}
+unsafe func dc_cs_set_shader(_ object: *mut dx.ID3D11DeviceContext4, _ shader: *mut dx.ID3D11ComputeShader,
+    _ instances: **mut dx.ID3D11ClassInstance, _ count: u32) {
+    let owner = deferred_owner(object)
+    deferred(object).pointee.shadow.set_compute_shader(owner, shader, count)
+    if count == 0 {
+        let log = deferred_log(object)
+        log.pointee.set_shader(compute_stage, log.pointee.hold(local_child<dx.ID3D11ComputeShader, ShaderData, dx.ID3D11ComputeShaderVtbl>(shader,
+            owner, &compute_methods)))
+    }
+}
+
+unsafe func dc_set_layout(_ object: *mut dx.ID3D11DeviceContext4, _ layout: *mut dx.ID3D11InputLayout) {
+    let owner = deferred_owner(object)
+    deferred(object).pointee.shadow.set_layout(owner, layout)
+    let log = deferred_log(object)
+    log.pointee.word(call_set_layout)
+    log.pointee.word(log.pointee.hold(local_child<dx.ID3D11InputLayout, InputLayout, dx.ID3D11InputLayoutVtbl>(layout, owner, &layout_methods)))
+}
+unsafe func dc_set_vertex_buffers(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ buffers: **mut dx.ID3D11Buffer,
+    _ strides: *u32, _ offsets: *u32) {
+    let owner = deferred_owner(object)
+    deferred(object).pointee.shadow.set_vertex_buffers(owner, first, count, buffers, strides, offsets)
+    deferred_log(object).pointee.set_vertices(owner, first, count, buffers, strides, offsets)
+}
+unsafe func dc_set_index(_ object: *mut dx.ID3D11DeviceContext4, _ buffer: *mut dx.ID3D11Buffer, _ format: u32, _ offset: u32) {
+    let owner = deferred_owner(object)
+    deferred(object).pointee.shadow.set_index_buffer(owner, buffer, format, offset)
+    let log = deferred_log(object)
+    log.pointee.word(call_set_index); log.pointee.word(log.pointee.buffer(buffer, owner)); log.pointee.word(u64(format)); log.pointee.word(u64(offset))
+}
+unsafe func dc_set_topology(_ object: *mut dx.ID3D11DeviceContext4, _ topology: u32) {
+    deferred(object).pointee.shadow.set_topology(topology)
+    let log = deferred_log(object)
+    log.pointee.word(call_set_topology); log.pointee.word(u64(topology))
+}
+unsafe func dc_set_raster(_ object: *mut dx.ID3D11DeviceContext4, _ raster: *mut dx.ID3D11RasterizerState) {
+    let owner = deferred_owner(object)
+    deferred(object).pointee.shadow.set_raster(owner, raster)
+    let log = deferred_log(object)
+    log.pointee.word(call_set_raster)
+    log.pointee.word(log.pointee.hold(local_child<dx.ID3D11RasterizerState, RasterState, dx.ID3D11RasterizerStateVtbl>(raster, owner, raster_vtable())))
+}
+unsafe func dc_set_viewports(_ object: *mut dx.ID3D11DeviceContext4, _ count: u32, _ values: *dx.D3D11_VIEWPORT) {
+    deferred(object).pointee.shadow.set_viewport(count, values)
+    deferred_log(object).pointee.set_viewports(count, values)
+}
+unsafe func dc_set_scissors(_ object: *mut dx.ID3D11DeviceContext4, _ count: u32, _ values: *dx.D3D11_RECT) {
+    deferred(object).pointee.shadow.set_scissor(count, values)
+    deferred_log(object).pointee.set_scissors(count, values)
+}
+unsafe func dc_set_color(_ object: *mut dx.ID3D11DeviceContext4, _ count: u32, _ views: **mut dx.ID3D11RenderTargetView,
+    _ depth: *mut dx.ID3D11DepthStencilView) {
+    let owner = deferred_owner(object)
+    let data = deferred(object)
+    // Through the recorder's caches whether the list records packets or not, so state a list keeps
+    // can draw in the next.
+    let recorder = data.pointee.recorder
+    if recorder != nil {
+        data.pointee.shadow.set_targets(owner, recorder.pointee.stream, recorder.pointee.device, recorder.pointee.pipelines,
+            recorder.pointee.targets, count, views, depth)
+    } else {
+        data.pointee.shadow.bind_targets(owner, count, views, depth)
+    }
+    deferred_log(object).pointee.set_targets(owner, count, views, depth)
+}
+unsafe func dc_set_uavs(_ object: *mut dx.ID3D11DeviceContext4, _ stage: Int, _ first: u32, _ count: u32,
+    _ views: **mut dx.ID3D11UnorderedAccessView, _ initial: *u32) {
+    // UAVs and their initial counts log.
+    if views != nil { for i in 0..<Int(count) { if raw.offset_const(views, by: i).pointee != nil { to_log(object); break } } }
+    let owner = deferred_owner(object)
+    deferred(object).pointee.shadow.bind_uavs(owner, stage, first, count, views)
+    deferred_log(object).pointee.set_uavs(owner, stage, first, count, views, initial)
+}
+unsafe func dc_set_color_and_uavs(_ object: *mut dx.ID3D11DeviceContext4, _ count: u32, _ views: **mut dx.ID3D11RenderTargetView,
+    _ depth: *mut dx.ID3D11DepthStencilView, _ first_uav: u32, _ uav_count: u32, _ uavs: **mut dx.ID3D11UnorderedAccessView, _ initial: *u32) {
+    if count != dx.D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL { dc_set_color(object, count, views, depth) }
+    if uav_count != dx.D3D11_KEEP_UNORDERED_ACCESS_VIEWS { dc_set_uavs(object, pixel_stage, first_uav, uav_count, uavs, initial) }
+}
+unsafe func dc_cs_set_uavs(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ views: **mut dx.ID3D11UnorderedAccessView,
+    _ initial: *u32) {
+    dc_set_uavs(object, compute_stage, first, count, views, initial)
+}
+unsafe func dc_set_blend(_ object: *mut dx.ID3D11DeviceContext4, _ blend: *mut dx.ID3D11BlendState, _ factor: *f32, _ mask: u32) {
+    let owner = deferred_owner(object)
+    deferred(object).pointee.shadow.set_blend(owner, blend, factor, mask)
+    deferred_log(object).pointee.set_blend(owner, blend, factor, mask)
+}
+unsafe func dc_set_depth_state(_ object: *mut dx.ID3D11DeviceContext4, _ state: *mut dx.ID3D11DepthStencilState, _ reference: u32) {
+    let owner = deferred_owner(object)
+    deferred(object).pointee.shadow.set_depth_state(owner, state, reference)
+    let log = deferred_log(object)
+    log.pointee.word(call_set_depth_state)
+    log.pointee.word(log.pointee.hold(local_child<dx.ID3D11DepthStencilState, DepthState, dx.ID3D11DepthStencilStateVtbl>(state, owner,
+        &depth_state_methods)))
+    log.pointee.word(u64(reference))
+}
+unsafe func dc_set_predication(_ object: *mut dx.ID3D11DeviceContext4, _ predicate: *mut dx.ID3D11Predicate, _ value: i32) {
+    // Predicated calls execute on the immediate context, so the rest of the list logs its calls.
+    if predicate != nil { to_log(object) }
+    let event = begin_list_event(object, false)
+    defer { end_list_event(object, event) }
+    let owner = deferred_owner(object)
+    let data = deferred(object)
+    let query: *mut QueryObject = if predicate == nil { nil } else {
+        resolve_query(raw.cast<dx.ID3D11Predicate, dx.ID3D11Asynchronous>(predicate), owner)
+    }
+    if predicate != nil && (query == nil || !predicate_kind(query.pointee.data.kind)) { return }
+    if query != nil { hold_binding(query) }
+    if data.pointee.predicate != nil { release_binding(data.pointee.predicate) }
+    data.pointee.predicate = query
+    data.pointee.predicate_value = value
+    deferred_log(object).pointee.set_predication(owner, predicate, value)
+}
+unsafe func dc_clear_state(_ object: *mut dx.ID3D11DeviceContext4) {
+    let recorder = packet_recorder(object)
+    if recorder != nil { deferred(object).pointee.shadow.end_pass(recorder.pointee.stream) }
+    clear_deferred(deferred(object))
+    deferred_log(object).pointee.word(call_clear_state)
+}
+
+// Getters: the shadow state.
+unsafe func dc_get_constants(_ object: *mut dx.ID3D11DeviceContext4, _ stage: Int, _ first: u32, _ count: u32, _ values: *mut *mut dx.ID3D11Buffer,
+    _ firsts: *mut u32, _ counts: *mut u32) {
+    deferred(object).pointee.shadow.get_constants(stage, first, count, values, firsts, counts)
+}
+unsafe func dc_vs_get_constants(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: *mut *mut dx.ID3D11Buffer) {
+    dc_get_constants(object, vertex_stage, first, count, values, nil, nil)
+}
+unsafe func dc_ps_get_constants(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: *mut *mut dx.ID3D11Buffer) {
+    dc_get_constants(object, pixel_stage, first, count, values, nil, nil)
+}
+unsafe func dc_cs_get_constants(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: *mut *mut dx.ID3D11Buffer) {
+    dc_get_constants(object, compute_stage, first, count, values, nil, nil)
+}
+unsafe func dc_vs_get_constants1(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: *mut *mut dx.ID3D11Buffer,
+    _ firsts: *mut u32, _ counts: *mut u32) {
+    dc_get_constants(object, vertex_stage, first, count, values, firsts, counts)
+}
+unsafe func dc_ps_get_constants1(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: *mut *mut dx.ID3D11Buffer,
+    _ firsts: *mut u32, _ counts: *mut u32) {
+    dc_get_constants(object, pixel_stage, first, count, values, firsts, counts)
+}
+unsafe func dc_cs_get_constants1(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: *mut *mut dx.ID3D11Buffer,
+    _ firsts: *mut u32, _ counts: *mut u32) {
+    dc_get_constants(object, compute_stage, first, count, values, firsts, counts)
+}
+unsafe func dc_vs_get_views(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: *mut *mut dx.ID3D11ShaderResourceView) {
+    deferred(object).pointee.shadow.get_views(vertex_stage, first, count, values)
+}
+unsafe func dc_ps_get_views(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: *mut *mut dx.ID3D11ShaderResourceView) {
+    deferred(object).pointee.shadow.get_views(pixel_stage, first, count, values)
+}
+unsafe func dc_cs_get_views(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: *mut *mut dx.ID3D11ShaderResourceView) {
+    deferred(object).pointee.shadow.get_views(compute_stage, first, count, values)
+}
+unsafe func dc_vs_get_samplers(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: *mut *mut dx.ID3D11SamplerState) {
+    deferred(object).pointee.shadow.get_samplers(vertex_stage, first, count, values)
+}
+unsafe func dc_ps_get_samplers(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: *mut *mut dx.ID3D11SamplerState) {
+    deferred(object).pointee.shadow.get_samplers(pixel_stage, first, count, values)
+}
+unsafe func dc_cs_get_samplers(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ values: *mut *mut dx.ID3D11SamplerState) {
+    deferred(object).pointee.shadow.get_samplers(compute_stage, first, count, values)
+}
+unsafe func dc_get_pixel_shader(_ object: *mut dx.ID3D11DeviceContext4, _ shader: *mut *mut dx.ID3D11PixelShader,
+    _ instances: *mut *mut dx.ID3D11ClassInstance, _ count: *mut u32) {
+    deferred(object).pointee.shadow.get_pixel_shader(shader, count)
+}
+unsafe func dc_get_vertex_shader(_ object: *mut dx.ID3D11DeviceContext4, _ shader: *mut *mut dx.ID3D11VertexShader,
+    _ instances: *mut *mut dx.ID3D11ClassInstance, _ count: *mut u32) {
+    deferred(object).pointee.shadow.get_vertex_shader(shader, count)
+}
+unsafe func dc_cs_get_shader(_ object: *mut dx.ID3D11DeviceContext4, _ shader: *mut *mut dx.ID3D11ComputeShader,
+    _ instances: *mut *mut dx.ID3D11ClassInstance, _ count: *mut u32) {
+    deferred(object).pointee.shadow.get_compute_shader(shader, count)
+}
+unsafe func dc_cs_get_uavs(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ views: *mut *mut dx.ID3D11UnorderedAccessView) {
+    deferred(object).pointee.shadow.get_uavs(compute_stage, first, count, views)
+}
+unsafe func dc_get_layout(_ object: *mut dx.ID3D11DeviceContext4, _ output: *mut *mut dx.ID3D11InputLayout) {
+    deferred(object).pointee.shadow.get_layout(output)
+}
+unsafe func dc_get_vertices(_ object: *mut dx.ID3D11DeviceContext4, _ first: u32, _ count: u32, _ buffers: *mut *mut dx.ID3D11Buffer,
+    _ strides: *mut u32, _ offsets: *mut u32) {
+    deferred(object).pointee.shadow.get_vertex_buffers(first, count, buffers, strides, offsets)
+}
+unsafe func dc_get_index(_ object: *mut dx.ID3D11DeviceContext4, _ buffer: *mut *mut dx.ID3D11Buffer, _ format: *mut u32, _ offset: *mut u32) {
+    deferred(object).pointee.shadow.get_index_buffer(buffer, format, offset)
+}
+unsafe func dc_get_topology(_ object: *mut dx.ID3D11DeviceContext4, _ output: *mut u32) {
+    if output != nil { output.pointee = deferred(object).pointee.shadow.topology }
+}
+unsafe func dc_get_color(_ object: *mut dx.ID3D11DeviceContext4, _ count: u32, _ views: *mut *mut dx.ID3D11RenderTargetView,
+    _ depth: *mut *mut dx.ID3D11DepthStencilView) {
+    deferred(object).pointee.shadow.get_targets(count, views, depth)
+}
+unsafe func dc_get_color_and_uavs(_ object: *mut dx.ID3D11DeviceContext4, _ count: u32, _ views: *mut *mut dx.ID3D11RenderTargetView,
+    _ depth: *mut *mut dx.ID3D11DepthStencilView, _ first: u32, _ uav_count: u32, _ uavs: *mut *mut dx.ID3D11UnorderedAccessView) {
+    deferred(object).pointee.shadow.get_targets(count, views, depth)
+    deferred(object).pointee.shadow.get_uavs(pixel_stage, first, uav_count, uavs)
+}
+unsafe func dc_get_blend(_ object: *mut dx.ID3D11DeviceContext4, _ blend: *mut *mut dx.ID3D11BlendState, _ factor: *mut f32, _ mask: *mut u32) {
+    deferred(object).pointee.shadow.get_blend(blend, factor, mask)
+}
+unsafe func dc_get_depth_state(_ object: *mut dx.ID3D11DeviceContext4, _ depth: *mut *mut dx.ID3D11DepthStencilState, _ reference: *mut u32) {
+    deferred(object).pointee.shadow.get_depth_state(depth, reference)
+}
+unsafe func dc_get_raster(_ object: *mut dx.ID3D11DeviceContext4, _ output: *mut *mut dx.ID3D11RasterizerState) {
+    deferred(object).pointee.shadow.get_raster(output)
+}
+unsafe func dc_get_viewports(_ object: *mut dx.ID3D11DeviceContext4, _ count: *mut u32, _ values: *mut dx.D3D11_VIEWPORT) {
+    deferred(object).pointee.shadow.get_viewports(count, values)
+}
+unsafe func dc_get_scissors(_ object: *mut dx.ID3D11DeviceContext4, _ count: *mut u32, _ values: *mut dx.D3D11_RECT) {
+    deferred(object).pointee.shadow.get_scissors(count, values)
+}
+unsafe func dc_get_predication(_ object: *mut dx.ID3D11DeviceContext4, _ output: *mut *mut dx.ID3D11Predicate, _ value: *mut i32) {
+    let data = deferred(object)
+    if output != nil {
+        output.pointee = nil
+        if data.pointee.predicate != nil {
+            let _ = add_ref(data.pointee.predicate)
+            output.pointee = raw.cast<QueryObject, dx.ID3D11Predicate>(data.pointee.predicate)
+        }
+    }
+    if value != nil { value.pointee = if data.pointee.predicate != nil { data.pointee.predicate_value } else { 0 } }
+}
+
+// Commands: the log.
+unsafe func dc_draw(_ object: *mut dx.ID3D11DeviceContext4, _ count: u32, _ first: u32) {
+    deferred_draw(object, recording.Draw(indices: count, instances: 1, first_index: first, base_vertex: 0, first_instance: 0), false)
+}
+unsafe func dc_draw_indexed(_ object: *mut dx.ID3D11DeviceContext4, _ count: u32, _ first: u32, _ base: i32) {
+    deferred_draw(object, recording.Draw(indices: count, instances: 1, first_index: first, base_vertex: base, first_instance: 0), true)
+}
+unsafe func dc_draw_instanced(_ object: *mut dx.ID3D11DeviceContext4, _ count: u32, _ instances: u32, _ first: u32, _ instance: u32) {
+    deferred_draw(object, recording.Draw(indices: count, instances: instances, first_index: first, base_vertex: 0,
+        first_instance: instance), false)
+}
+unsafe func dc_draw_indexed_instanced(_ object: *mut dx.ID3D11DeviceContext4, _ count: u32, _ instances: u32, _ first: u32, _ base: i32,
+    _ instance: u32) {
+    deferred_draw(object, recording.Draw(indices: count, instances: instances, first_index: first, base_vertex: base,
+        first_instance: instance), true)
+}
+unsafe func dc_draw_indirect(_ object: *mut dx.ID3D11DeviceContext4, _ args: *mut dx.ID3D11Buffer, _ offset: u32, _ indexed: Bool) {
+    to_log(object)
+    let log = deferred_log(object)
+    log.pointee.word(call_draw_indirect); log.pointee.word(log.pointee.buffer(args, deferred_owner(object))); log.pointee.word(u64(offset))
+    log.pointee.word(if indexed { 1 } else { 0 })
+}
+unsafe func dc_draw_instanced_indirect(_ object: *mut dx.ID3D11DeviceContext4, _ args: *mut dx.ID3D11Buffer, _ offset: u32) {
+    dc_draw_indirect(object, args, offset, false)
+}
+unsafe func dc_draw_indexed_indirect(_ object: *mut dx.ID3D11DeviceContext4, _ args: *mut dx.ID3D11Buffer, _ offset: u32) {
+    dc_draw_indirect(object, args, offset, true)
+}
+unsafe func dc_dispatch(_ object: *mut dx.ID3D11DeviceContext4, _ x: u32, _ y: u32, _ z: u32) {
+    to_log(object)
+    let log = deferred_log(object)
+    log.pointee.word(call_dispatch); log.pointee.word(u64(x)); log.pointee.word(u64(y)); log.pointee.word(u64(z))
+}
+unsafe func dc_dispatch_indirect(_ object: *mut dx.ID3D11DeviceContext4, _ args: *mut dx.ID3D11Buffer, _ offset: u32) {
+    to_log(object)
+    let log = deferred_log(object)
+    log.pointee.word(call_dispatch_indirect); log.pointee.word(log.pointee.buffer(args, deferred_owner(object))); log.pointee.word(u64(offset))
+}
+unsafe func dc_copy_region(_ object: *mut dx.ID3D11DeviceContext4, _ dest: *mut dx.ID3D11Resource, _ dst_sub: u32, _ x: u32, _ y: u32, _ z: u32,
+    _ src: *mut dx.ID3D11Resource, _ src_sub: u32, _ box: *dx.D3D11_BOX) {
+    let event = begin_list_event(object, true)
+    defer { end_list_event(object, event) }
+    deferred_log(object).pointee.copy(deferred_owner(object), dest, dst_sub, x, y, z, src, src_sub, box, false)
+}
+unsafe func dc_copy_region1(_ object: *mut dx.ID3D11DeviceContext4, _ dest: *mut dx.ID3D11Resource, _ dst_sub: u32, _ x: u32, _ y: u32, _ z: u32,
+    _ src: *mut dx.ID3D11Resource, _ src_sub: u32, _ box: *dx.D3D11_BOX, _ flags: u32) {
+    dc_copy_region(object, dest, dst_sub, x, y, z, src, src_sub, box)
+}
+unsafe func dc_copy(_ object: *mut dx.ID3D11DeviceContext4, _ dest: *mut dx.ID3D11Resource, _ source: *mut dx.ID3D11Resource) {
+    let event = begin_list_event(object, true)
+    defer { end_list_event(object, event) }
+    deferred_log(object).pointee.copy(deferred_owner(object), dest, 0, 0, 0, 0, source, 0, nil, true)
+}
+unsafe func dc_update(_ object: *mut dx.ID3D11DeviceContext4, _ dest: *mut dx.ID3D11Resource, _ sub: u32, _ box: *dx.D3D11_BOX, _ data: *Void,
+    _ pitch: u32, _ slice_pitch: u32) {
+    let event = begin_list_event(object, true)
+    defer { end_list_event(object, event) }
+    deferred_log(object).pointee.update(deferred_owner(object), dest, sub, box, data, pitch, slice_pitch, 0)
+}
+unsafe func dc_update1(_ object: *mut dx.ID3D11DeviceContext4, _ dest: *mut dx.ID3D11Resource, _ sub: u32, _ box: *dx.D3D11_BOX, _ data: *Void,
+    _ pitch: u32, _ slice_pitch: u32, _ flags: u32) {
+    let event = begin_list_event(object, true)
+    defer { end_list_event(object, event) }
+    deferred_log(object).pointee.update(deferred_owner(object), dest, sub, box, data, pitch, slice_pitch,
+        (flags & (update_no_overwrite | update_discard)) | update_one)
+}
+unsafe func dc_copy_structure_count(_ object: *mut dx.ID3D11DeviceContext4, _ buffer: *mut dx.ID3D11Buffer, _ offset: u32,
+    _ view: *mut dx.ID3D11UnorderedAccessView) {
+    to_log(object)
+    let owner = deferred_owner(object)
+    let log = deferred_log(object)
+    log.pointee.word(call_copy_count); log.pointee.word(log.pointee.buffer(buffer, owner)); log.pointee.word(u64(offset))
+    log.pointee.word(log.pointee.unordered_view(view, owner))
+}
+unsafe func dc_clear_target(_ object: *mut dx.ID3D11DeviceContext4, _ view: *mut dx.ID3D11RenderTargetView, _ color: *f32) {
+    if color == nil { return }
+    let recorder = packet_recorder(object)
+    if recorder != nil {
+        deferred(object).pointee.shadow.clear_color(deferred_owner(object), recorder.pointee.queue, recorder.pointee.stream,
+            recorder.pointee.device, view, color)
+    }
+    // Packets or not, the log holds the view.
+    let log = deferred_log(object)
+    log.pointee.word(call_clear_color); log.pointee.word(log.pointee.color_view(view, deferred_owner(object)))
+    for k in 0..<4 { log.pointee.float(raw.offset_const(color, by: k).pointee) }
+}
+unsafe func dc_clear_uav(_ object: *mut dx.ID3D11DeviceContext4, _ view: *mut dx.ID3D11UnorderedAccessView, _ values: *u32, _ floats: Bool) {
+    to_log(object)
+    if values == nil { return }
+    let log = deferred_log(object)
+    log.pointee.word(call_clear_uav); log.pointee.word(log.pointee.unordered_view(view, deferred_owner(object)))
+    for k in 0..<4 { log.pointee.word(u64(raw.offset_const(values, by: k).pointee)) }
+    log.pointee.word(if floats { 1 } else { 0 })
+}
+unsafe func dc_clear_uav_uint(_ object: *mut dx.ID3D11DeviceContext4, _ view: *mut dx.ID3D11UnorderedAccessView, _ values: *u32) {
+    dc_clear_uav(object, view, values, false)
+}
+unsafe func dc_clear_uav_float(_ object: *mut dx.ID3D11DeviceContext4, _ view: *mut dx.ID3D11UnorderedAccessView, _ values: *f32) {
+    dc_clear_uav(object, view, raw.cast_const<f32, u32>(values), true)
+}
+unsafe func dc_clear_depth(_ object: *mut dx.ID3D11DeviceContext4, _ view: *mut dx.ID3D11DepthStencilView, _ flags: u32, _ depth: f32, _ stencil: u8) {
+    let recorder = packet_recorder(object)
+    if recorder != nil {
+        deferred(object).pointee.shadow.clear_depth(deferred_owner(object), recorder.pointee.queue, recorder.pointee.stream,
+            recorder.pointee.device, view, flags, depth, stencil)
+    }
+    let log = deferred_log(object)
+    log.pointee.word(call_clear_depth); log.pointee.word(log.pointee.depth_view(view, deferred_owner(object))); log.pointee.word(u64(flags))
+    log.pointee.float(depth); log.pointee.word(u64(stencil))
+}
+unsafe func dc_clear_view(_ object: *mut dx.ID3D11DeviceContext4, _ view: *mut dx.ID3D11View, _ color: *f32, _ rects: *dx.D3D11_RECT, _ count: u32) {
+    if view == nil || color == nil || (count != 0 && rects == nil) { return }
+    let methods = raw.cast<dx.ID3D11View, dx.ID3D11RenderTargetView>(view).pointee.lpVtbl
+    if target.is_table(methods, render_target_view_vtable()) {
+        let target = raw.cast<dx.ID3D11View, dx.ID3D11RenderTargetView>(view)
+        if count == 0 { dc_clear_target(object, target, color); return }
+        let event = begin_list_event(object, true)
+        defer { end_list_event(object, event) }
+        let log = deferred_log(object)
+        let copied = log.pointee.blob(raw.cast_const<dx.D3D11_RECT, u8>(rects), Int(count) * raw.size_of<dx.D3D11_RECT>())
+        if copied == nil { return }
+        let blob = log.pointee.blob_index()
+        log.pointee.word(call_clear_rects); log.pointee.word(log.pointee.color_view(target, deferred_owner(object)))
+        for k in 0..<4 { log.pointee.float(raw.offset_const(color, by: k).pointee) }
+        log.pointee.word(u64(count)); log.pointee.word(blob)
+    } else if target.is_table(raw.cast<dx.ID3D11View, dx.ID3D11UnorderedAccessView>(view).pointee.lpVtbl, unordered_view_vtable()) && count == 0 {
+        dc_clear_uav_float(object, raw.cast<dx.ID3D11View, dx.ID3D11UnorderedAccessView>(view), color)
+    }
+}
+unsafe func dc_generate_mips(_ object: *mut dx.ID3D11DeviceContext4, _ view: *mut dx.ID3D11ShaderResourceView) {
+    let event = begin_list_event(object, true)
+    defer { end_list_event(object, event) }
+    let log = deferred_log(object)
+    log.pointee.word(call_generate_mips); log.pointee.word(log.pointee.sample_view(view, deferred_owner(object)))
+}
+unsafe func dc_resolve(_ object: *mut dx.ID3D11DeviceContext4, _ dest: *mut dx.ID3D11Resource, _ dst_sub: u32, _ src: *mut dx.ID3D11Resource,
+    _ src_sub: u32, _ format: u32) {
+    let event = begin_list_event(object, true)
+    defer { end_list_event(object, event) }
+    let owner = deferred_owner(object)
+    let log = deferred_log(object)
+    log.pointee.word(call_resolve); log.pointee.word(log.pointee.resource(dest, owner)); log.pointee.word(u64(dst_sub))
+    log.pointee.word(log.pointee.resource(src, owner)); log.pointee.word(u64(src_sub)); log.pointee.word(u64(format))
+}
+// Whether a query's Begin or End ends the list's pass before it (ListRecorder.within_pass).
+unsafe func query_between(_ object: *mut dx.ID3D11DeviceContext4, _ query: *mut dx.ID3D11Asynchronous) -> Bool {
+    let recorder = packet_recorder(object)
+    let known = resolve_query(query, deferred_owner(object))
+    return recorder == nil || known == nil || !recorder.pointee.within_pass(raw.as_const(&deferred(object).pointee.shadow), known.pointee.data.kind)
+}
+unsafe func dc_begin_query(_ object: *mut dx.ID3D11DeviceContext4, _ query: *mut dx.ID3D11Asynchronous) {
+    let event = begin_query_event(object, query_between(object, query))
+    defer { end_list_event(object, event) }
+    let log = deferred_log(object)
+    log.pointee.word(call_begin_query); log.pointee.word(log.pointee.query_object(query, deferred_owner(object)))
+}
+unsafe func dc_end_query(_ object: *mut dx.ID3D11DeviceContext4, _ query: *mut dx.ID3D11Asynchronous) {
+    let event = begin_query_event(object, query_between(object, query))
+    defer { end_list_event(object, event) }
+    let log = deferred_log(object)
+    log.pointee.word(call_end_query); log.pointee.word(log.pointee.query_object(query, deferred_owner(object)))
+}
+
+// Map: WRITE_DISCARD gives memory of the log's for the resource's subresource, laid out as its
+// staging rows; WRITE_NO_OVERWRITE gives the last such memory again, after a discard in the same
+// log. Unmap records the write, which replays as the same map of the immediate context.
+unsafe func dc_map(_ object: *mut dx.ID3D11DeviceContext4, _ resource: *mut dx.ID3D11Resource, _ sub: u32, _ mode: u32, _ flags: u32,
+    _ output: *mut dx.D3D11_MAPPED_SUBRESOURCE) -> i32 {
+    if output == nil { return invalid }
+    let owner = deferred_owner(object)
+    let data = deferred(object)
+    output.pointee.pData = nil
+    if flags != 0 || (mode != 4 && mode != 5) { return invalid }
+    var pitch: u32 = 0
+    var slice: u32 = 0
+    var row: u32 = 0
+    var rows: u32 = 1
+    var slices: u32 = 1
+    let buffer = resolve_buffer(resource, owner)
+    if buffer != nil {
+        if sub != 0 || buffer.pointee.desc.usage != dx.D3D11_USAGE_DYNAMIC { return invalid }
+        row = buffer.pointee.desc.bytes
+        pitch = row
+        slice = row
+    } else {
+        let texture = resolve_texture(resource, owner)
+        if texture == nil || texture.pointee.desc.Usage != dx.D3D11_USAGE_DYNAMIC || sub >= u32(texture.pointee.subresources.count()) {
+            return invalid
+        }
+        let s = texture.pointee.subresource(sub)
+        let side = block_side_of(texture.pointee.format)
+        pitch = s.pitch
+        slice = s.slice
+        row = ((s.width + side - 1) / side) * texel_bytes(texture.pointee.format)
+        rows = (s.height + side - 1) / side
+        slices = s.depth
+    }
+    // A WRITE_NO_OVERWRITE map continues the resource's last discard in this log, the latest
+    // entry naming it (sought from the end: maps of one resource follow each other closely).
+    var found = -1
+    if mode == 5 {
+        var k = data.pointee.maps.count()
+        while k > 0 && found < 0 {
+            k -= 1
+            let entry = data.pointee.maps.span()[k]
+            if entry.resource == resource && entry.sub == sub { found = k }
+        }
+        if found < 0 { return deferred_map_without_discard }
+    } else {
+        let log = data.pointee.log
+        var bytes: *mut u8 = nil
+        var version = no_version
+        if buffer != nil && buffer.pointee.desc.bytes > least_lent && log.pointee.resource(resource, owner) != 0 {
+            version = log.pointee.take_version(buffer, device_object(owner).pointee.platform, &bytes)
+        }
+        if version == no_version { bytes = log.pointee.blob(nil, Int(slice) * Int(slices)) }
+        if bytes == nil { return dx.E_OUTOFMEMORY }
+        let entry = DeferredMap(resource: resource, sub: sub, blob: if version == no_version { log.pointee.blob_index() } else { no_blob },
+            data: bytes, pitch: pitch, slice: slice, row: row, rows: rows, slices: slices, mode: 0, version: version)
+        if case .err(_) = data.pointee.maps.try_append(entry) { return dx.E_OUTOFMEMORY }
+        found = data.pointee.maps.count() - 1
+    }
+    data.pointee.maps.mutable_span()[found].mode = mode
+    let entry = data.pointee.maps.span()[found]
+    output.pointee = dx.D3D11_MAPPED_SUBRESOURCE(pData: raw.erase(entry.data), RowPitch: entry.pitch, DepthPitch: entry.slice)
+    return 0
+}
+
+unsafe func dc_unmap(_ object: *mut dx.ID3D11DeviceContext4, _ resource: *mut dx.ID3D11Resource, _ sub: u32) {
+    let data = deferred(object)
+    // Only the resource's latest entry can be open, which is sought from the end.
+    var k = data.pointee.maps.count()
+    while k > 0 {
+        k -= 1
+        let entry = data.pointee.maps.span()[k]
+        if entry.resource != resource || entry.sub != sub { continue }
+        if entry.mode == 0 { return }
+        data.pointee.maps.mutable_span()[k].mode = 0
+        if entry.written { return }
+        data.pointee.maps.mutable_span()[k].written = true
+        // The write, an event: a buffer's (CPU writes alone) inside the pass, which then binds the
+        // buffer again; a texture's, which copies, between passes.
+        let buffer = resolve_buffer(resource, deferred_owner(object))
+        let event = begin_list_event(object, buffer == nil)
+        defer { end_list_event(object, event) }
+        if event && buffer != nil { data.pointee.shadow.renamed_buffer(buffer) }
+        let log = data.pointee.log
+        if entry.version != no_version {
+            log.pointee.word(call_adopt); log.pointee.word(log.pointee.resource(resource, deferred_owner(object))); log.pointee.word(u64(entry.version))
+            return
+        }
+        log.pointee.word(call_write_map); log.pointee.word(log.pointee.resource(resource, deferred_owner(object))); log.pointee.word(u64(sub))
+        log.pointee.word(u64(entry.mode)); log.pointee.word(entry.blob); log.pointee.word(u64(entry.pitch)); log.pointee.word(u64(entry.slice))
+        log.pointee.word(u64(entry.row)); log.pointee.word(u64(entry.rows)); log.pointee.word(u64(entry.slices))
+        return
+    }
+}
+
+// FinishCommandList: the log so far as a command list; the next log begins from the context's
+// state (`restore`) or cleared state. The maps' memory goes with the list.
+// Without an output, what was logged is dropped (E_UNEXPECTED), as on Windows.
+unsafe func dc_finish(_ object: *mut dx.ID3D11DeviceContext4, _ restore: i32, _ output: *mut *mut dx.ID3D11CommandList) -> i32 {
+    if output != nil { output.pointee = nil }
+    let owner = deferred_owner(object)
+    let data = deferred(object)
+    let next = create_log()
+    if next == nil { return dx.E_OUTOFMEMORY }
+    // The list's packets end and the next list's begin. A list whose packets could not be recorded
+    // does nothing, as a log that ran out of memory.
+    let recorder = data.pointee.recorder
+    var packets: *mut ListPackets = nil
+    if recorder != nil {
+        var failed = false
+        packets = recorder.pointee.finish(&data.pointee.shadow, data.pointee.log, &failed)
+        if failed { data.pointee.log.pointee.failed = true }
+    }
+    var status: i32 = unexpected
+    if output != nil {
+        status = publish_child(dx.ID3D11CommandList(lpVtbl: &list_methods), owner, ListData(log: data.pointee.log, flags: 0, packets: packets),
+            output)
+        if status != 0 {
+            target.drop_box(next)
+            return status
+        }
+    } else {
+        target.drop_box(data.pointee.log)
+        if packets != nil { release_packets(packets) }
+    }
+    data.pointee.log = next
+    data.pointee.maps.truncate(count: 0)
+    data.pointee.packets = recorder != nil
+    next.pointee.muted = recorder != nil
+    if restore != 0 {
+        capture_state(raw.as_const(&data.pointee.shadow), data.pointee.predicate, data.pointee.predicate_value, owner, next)
+    } else {
+        clear_deferred(data)
+    }
+    return status
+}
+
+// ExecuteCommandList on a deferred context: the list's calls join its log; its state is kept
+// (`restore`) or cleared, as the list's replay leaves the immediate context's.
+unsafe func dc_execute(_ object: *mut dx.ID3D11DeviceContext4, _ list: *mut dx.ID3D11CommandList, _ restore: i32) {
+    let event = begin_list_event(object, true)
+    defer { end_list_event(object, event) }
+    let owner = deferred_owner(object)
+    let record = resolve_list(list, owner)
+    if record == nil { return }
+    let log = deferred_log(object)
+    // The list may write the resources this one's maps wrote: a later map of theirs writes them again.
+    for k in 0..<deferred(object).pointee.maps.count() { deferred(object).pointee.maps.mutable_span()[k].written = false }
+    log.pointee.word(call_execute); log.pointee.word(log.pointee.hold(record)); log.pointee.word(if restore != 0 { 1 } else { 0 })
+    if restore == 0 {
+        clear_deferred(deferred(object))
+        log.pointee.word(call_clear_state)
+    }
+}
+
+// The immediate context's: ExecuteCommandList replays a list; FinishCommandList is not its call.
+unsafe func execute_list<I>(_ object: *mut I, _ list: *mut dx.ID3D11CommandList, _ restore: i32) {
+    let interface = raw.cast<I, dx.ID3D11DeviceContext>(object)
+    let owner = context_object(interface).pointee.owner
+    let record = resolve_list(list, owner)
+    if record == nil { return }
+    let data: *ListData = raw.as_const(&record.pointee.data)
+    with_immediate(context_parent(interface), { [data, restore] consuming (state: inout *mut ImmediateContext) -> () in
+        unsafe { state.pointee.execute_list(data, restore != 0) }
+        return ()
+    })
+}
+unsafe func finish_immediate<I>(_ object: *mut I, _ restore: i32, _ output: *mut *mut dx.ID3D11CommandList) -> i32 {
+    if output != nil { output.pointee = nil }
+    return invalid_call
+}
+
+unsafe func query_list(_ object: *mut dx.ID3D11CommandList, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return query(raw.cast<dx.ID3D11CommandList, ListObject>(object), id, output, command_list_iid, child_iid)
+}
+unsafe func list_flags(_ object: *mut dx.ID3D11CommandList) -> u32 { return raw.cast<dx.ID3D11CommandList, ListObject>(object).pointee.data.flags }
+static let list_methods: dx.ID3D11CommandListVtbl = dx.ID3D11CommandListVtbl(QueryInterface: query_list,
+    AddRef: child_add_ref<dx.ID3D11CommandList, ListData>, Release: child_release<dx.ID3D11CommandList, ListData>,
+    GetDevice: child_device<dx.ID3D11CommandList, ListData>, GetPrivateData: get_private<dx.ID3D11CommandList>,
+    SetPrivateData: set_private<dx.ID3D11CommandList>, SetPrivateDataInterface: set_private_interface<dx.ID3D11CommandList>,
+    GetContextFlags: list_flags)
+
+unsafe func dc_get_private(_ object: *mut dx.ID3D11DeviceContext4, _ id: *dx.GUID, _ size: *mut u32, _ data: *mut Void) -> i32 {
+    return get_private<dx.ID3D11DeviceContext4>(object, id, size, data)
+}
+unsafe func dc_set_private(_ object: *mut dx.ID3D11DeviceContext4, _ id: *dx.GUID, _ size: u32, _ data: *Void) -> i32 {
+    return set_private<dx.ID3D11DeviceContext4>(object, id, size, data)
+}
+unsafe func dc_set_private_interface(_ object: *mut dx.ID3D11DeviceContext4, _ id: *dx.GUID, _ value: *dx.IUnknown) -> i32 {
+    return set_private_interface<dx.ID3D11DeviceContext4>(object, id, value)
+}
+
+static let deferred_methods: dx.ID3D11DeviceContext4Vtbl = dx.ID3D11DeviceContext4Vtbl(
+    QueryInterface: dc_query,
+    AddRef: dc_add_ref,
+    Release: dc_release,
+    GetDevice: dc_device,
+    GetPrivateData: dc_get_private,
+    SetPrivateData: dc_set_private,
+    SetPrivateDataInterface: dc_set_private_interface,
+    VSSetConstantBuffers: dc_vs_set_constants,
+    PSSetShaderResources: dc_ps_set_views,
+    PSSetShader: dc_set_pixel_shader,
+    PSSetSamplers: dc_ps_set_samplers,
+    VSSetShader: dc_set_vertex_shader,
+    DrawIndexed: dc_draw_indexed,
+    Draw: dc_draw,
+    Map: dc_map,
+    Unmap: dc_unmap,
+    PSSetConstantBuffers: dc_ps_set_constants,
+    IASetInputLayout: dc_set_layout,
+    IASetVertexBuffers: dc_set_vertex_buffers,
+    IASetIndexBuffer: dc_set_index,
+    DrawIndexedInstanced: dc_draw_indexed_instanced,
+    DrawInstanced: dc_draw_instanced,
+    GSSetConstantBuffers: dc_gs_set_constants,
+    GSSetShader: dc_set_geometry_shader,
+    IASetPrimitiveTopology: dc_set_topology,
+    VSSetShaderResources: dc_vs_set_views,
+    VSSetSamplers: dc_vs_set_samplers,
+    Begin: dc_begin_query,
+    End: dc_end_query,
+    GetData: dc_data,
+    SetPredication: dc_set_predication,
+    GSSetShaderResources: dc_gs_set_views,
+    GSSetSamplers: dc_gs_set_samplers,
+    OMSetRenderTargets: dc_set_color,
+    OMSetRenderTargetsAndUnorderedAccessViews: dc_set_color_and_uavs,
+    OMSetBlendState: dc_set_blend,
+    OMSetDepthStencilState: dc_set_depth_state,
+    SOSetTargets: ignored3<dx.ID3D11DeviceContext4, u32, **mut dx.ID3D11Buffer, *u32>,
+    DrawAuto: ignored0<dx.ID3D11DeviceContext4>,
+    DrawIndexedInstancedIndirect: dc_draw_indexed_indirect,
+    DrawInstancedIndirect: dc_draw_instanced_indirect,
+    Dispatch: dc_dispatch,
+    DispatchIndirect: dc_dispatch_indirect,
+    RSSetState: dc_set_raster,
+    RSSetViewports: dc_set_viewports,
+    RSSetScissorRects: dc_set_scissors,
+    CopySubresourceRegion: dc_copy_region,
+    CopyResource: dc_copy,
+    UpdateSubresource: dc_update,
+    CopyStructureCount: dc_copy_structure_count,
+    ClearRenderTargetView: dc_clear_target,
+    ClearUnorderedAccessViewUint: dc_clear_uav_uint,
+    ClearUnorderedAccessViewFloat: dc_clear_uav_float,
+    ClearDepthStencilView: dc_clear_depth,
+    GenerateMips: dc_generate_mips,
+    SetResourceMinLOD: ignored2<dx.ID3D11DeviceContext4, *mut dx.ID3D11Resource, f32>,
+    GetResourceMinLOD: resource_min_lod<dx.ID3D11DeviceContext4>,
+    ResolveSubresource: dc_resolve,
+    ExecuteCommandList: dc_execute,
+    HSSetShaderResources: dc_hs_set_views,
+    HSSetShader: dc_set_hull_shader,
+    HSSetSamplers: dc_hs_set_samplers,
+    HSSetConstantBuffers: dc_hs_set_constants,
+    DSSetShaderResources: dc_ds_set_views,
+    DSSetShader: dc_set_domain_shader,
+    DSSetSamplers: dc_ds_set_samplers,
+    DSSetConstantBuffers: dc_ds_set_constants,
+    CSSetShaderResources: dc_cs_set_views,
+    CSSetUnorderedAccessViews: dc_cs_set_uavs,
+    CSSetShader: dc_cs_set_shader,
+    CSSetSamplers: dc_cs_set_samplers,
+    CSSetConstantBuffers: dc_cs_set_constants,
+    VSGetConstantBuffers: dc_vs_get_constants,
+    PSGetShaderResources: dc_ps_get_views,
+    PSGetShader: dc_get_pixel_shader,
+    PSGetSamplers: dc_ps_get_samplers,
+    VSGetShader: dc_get_vertex_shader,
+    PSGetConstantBuffers: dc_ps_get_constants,
+    IAGetInputLayout: dc_get_layout,
+    IAGetVertexBuffers: dc_get_vertices,
+    IAGetIndexBuffer: dc_get_index,
+    GSGetConstantBuffers: dc_gs_get_constants,
+    GSGetShader: dc_get_geometry_shader,
+    IAGetPrimitiveTopology: dc_get_topology,
+    VSGetShaderResources: dc_vs_get_views,
+    VSGetSamplers: dc_vs_get_samplers,
+    GetPredication: dc_get_predication,
+    GSGetShaderResources: dc_gs_get_views,
+    GSGetSamplers: dc_gs_get_samplers,
+    OMGetRenderTargets: dc_get_color,
+    OMGetRenderTargetsAndUnorderedAccessViews: dc_get_color_and_uavs,
+    OMGetBlendState: dc_get_blend,
+    OMGetDepthStencilState: dc_get_depth_state,
+    SOGetTargets: no_stream_targets<dx.ID3D11DeviceContext4>,
+    RSGetState: dc_get_raster,
+    RSGetViewports: dc_get_viewports,
+    RSGetScissorRects: dc_get_scissors,
+    HSGetShaderResources: dc_hs_get_views,
+    HSGetShader: dc_get_hull_shader,
+    HSGetSamplers: dc_hs_get_samplers,
+    HSGetConstantBuffers: dc_hs_get_constants,
+    DSGetShaderResources: dc_ds_get_views,
+    DSGetShader: dc_get_domain_shader,
+    DSGetSamplers: dc_ds_get_samplers,
+    DSGetConstantBuffers: dc_ds_get_constants,
+    CSGetShaderResources: dc_cs_get_views,
+    CSGetUnorderedAccessViews: dc_cs_get_uavs,
+    CSGetShader: dc_cs_get_shader,
+    CSGetSamplers: dc_cs_get_samplers,
+    CSGetConstantBuffers: dc_cs_get_constants,
+    ClearState: dc_clear_state,
+    Flush: dc_flush,
+    GetType: dc_type,
+    GetContextFlags: dc_flags,
+    FinishCommandList: dc_finish,
+    CopySubresourceRegion1: dc_copy_region1,
+    UpdateSubresource1: dc_update1,
+    DiscardResource: discard_resource,
+    DiscardView: discard_view,
+    VSSetConstantBuffers1: dc_vs_set_constants1,
+    HSSetConstantBuffers1: dc_hs_set_constants1,
+    DSSetConstantBuffers1: dc_ds_set_constants1,
+    GSSetConstantBuffers1: dc_gs_set_constants1,
+    PSSetConstantBuffers1: dc_ps_set_constants1,
+    CSSetConstantBuffers1: dc_cs_set_constants1,
+    VSGetConstantBuffers1: dc_vs_get_constants1,
+    HSGetConstantBuffers1: dc_hs_get_constants1,
+    DSGetConstantBuffers1: dc_ds_get_constants1,
+    GSGetConstantBuffers1: dc_gs_get_constants1,
+    PSGetConstantBuffers1: dc_ps_get_constants1,
+    CSGetConstantBuffers1: dc_cs_get_constants1,
+    SwapDeviceContextState: swap_context_state,
+    ClearView: dc_clear_view,
+    DiscardView1: discard_view1,
+    // ID3D11DeviceContext2 to 4 (device2.yugo): tiled resources and annotations as the immediate context's; Flush1, as
+    // Flush, does nothing on a deferred context, nor does hardware protection; fences are the immediate context's.
+    UpdateTileMappings: deferred_tile_mappings,
+    CopyTileMappings: deferred_copy_mappings,
+    CopyTiles: deferred_copy_tiles,
+    UpdateTiles: deferred_update_tiles,
+    ResizeTilePool: deferred_resize_pool,
+    TiledResourceBarrier: tiled_barrier,
+    IsAnnotationEnabled: annotation_enabled,
+    SetMarkerInt: set_marker_int,
+    BeginEventInt: begin_event_int,
+    EndEvent: end_event2,
+    Flush1: ignored2<dx.ID3D11DeviceContext4, u32, *mut Void>,
+    SetHardwareProtectionState: set_protection,
+    GetHardwareProtectionState: get_protection,
+    Signal: deferred_fence,
+    Wait: deferred_fence)
+
+unsafe func create_deferred<I>(_ object: *mut I, _ flags: u32, _ output: *mut *mut dx.ID3D11DeviceContext) -> i32 {
+    return create_deferred_object(raw.cast<I, dx.ID3D11Device>(object), flags, output)
+}
+unsafe func create_deferred1(_ object: *mut dx.ID3D11Device5, _ flags: u32, _ output: *mut *mut dx.ID3D11DeviceContext1) -> i32 {
+    return create_deferred_object(raw.cast<dx.ID3D11Device5, dx.ID3D11Device>(object), flags,
+        raw.cast<*mut dx.ID3D11DeviceContext1, *mut dx.ID3D11DeviceContext>(output))
+}

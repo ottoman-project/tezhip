@@ -1,0 +1,251 @@
+import conversion.neutral
+import conversion.target
+import core
+import raw
+import recording
+
+// GL 4.2's BPTC formats (GL_ARB_texture_compression_bptc): BC7 blocks of RGBA and BC6H blocks of half
+// floats, VkFormat 143 to 146, which both targets sample. Uncompressed data is compressed here, on the CPU, as RGTC's is
+// (rgtc.yugo), in the one-line modes: BC7's mode 6 and BC6H's mode of two 10-bit endpoints, sixteen values a block along one
+// line. glGetTexImage of a level, whose blocks may be of any mode, has the GPU decode them.
+
+func is_bptc(_ ifmt: GLenum) -> Bool { return ifmt >= GL_COMPRESSED_RGBA_BPTC_UNORM && ifmt <= GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT }
+
+// Core's compressed formats that take uncompressed data.
+func compresses(_ ifmt: GLenum) -> Bool { return is_rgtc(ifmt) || is_bptc(ifmt) || is_s3tc(ifmt) }
+
+// The weights of a block's sixteen values, of 64.
+let bptc_weights: [i32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64]
+
+// `height` rows of `width` client pixels (rows `stride` bytes apart) as BPTC blocks at `to` (rows of blocks `pitch` apart).
+unsafe func compress_bptc(_ to: *mut u8, _ pitch: Int, _ from: *u8, _ stride: Int, _ width: u32, _ height: u32, _ ifmt: GLenum, _ format: GLenum,
+    _ type_: GLenum) {
+    let source = pixel_bytes(format, type_)
+    let halves = ifmt == GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT || ifmt == GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT
+    let signed = ifmt == GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT
+    var ints: [u32; 4] = [0; 4]
+    for by in 0..<Int((height + 3) / 4) {
+        for bx in 0..<Int((width + 3) / 4) {
+            // The block's texels, four integers each: bytes, or halves' places on BC6H's scale (edge blocks repeat their last
+            // texel).
+            var texels: [i32; 64] = [0; 64]
+            for k in 0..<16 {
+                let x = core.min(bx * 4 + k % 4, Int(width) - 1)
+                let y = core.min(by * 4 + k / 4, Int(height) - 1)
+                var floats: [f32; 4] = [0, 0, 0, 1]
+                decode_pixel(raw.offset_const(from, by: y * stride + x * source), format, type_, &floats, &ints)
+                floats = color_of(format, floats)
+                for channel in 0..<(if halves { 3 } else { 4 }) {
+                    let f = floats[channel]
+                    texels[4 * k + channel] = if halves { half_place(f, signed) } else { i32(core.min(core.max(f, f32(0)), f32(1)) * 255 + 0.5) }
+                }
+            }
+            let out = raw.offset(to, by: by * pitch + bx * 16)
+            if halves { encode_bc6h(out, texels, signed) } else { encode_bc7(out, texels) }
+        }
+    }
+}
+
+// A block's sixteen bytes, written from bit 0.
+struct BlockBits {
+    var low: u64 = 0
+    var high: u64 = 0
+    var at: u32 = 0
+}
+
+func put_bits(_ b: inout BlockBits, _ value: u32, _ count: u32) {
+    for k in 0..<count {
+        let bit = u64((value >> k) & 1)
+        if b.at < 64 { b.low |= bit << u64(b.at) } else { b.high |= bit << u64(b.at - 64) }
+        b.at += 1
+    }
+}
+
+unsafe func store_block(_ out: *mut u8, _ b: BlockBits) {
+    for k in 0..<8 {
+        raw.offset(out, by: k).pointee = u8(truncating: b.low >> u64(8 * k))
+        raw.offset(out, by: 8 + k).pointee = u8(truncating: b.high >> u64(8 * k))
+    }
+}
+
+// The ends of the line through a block's texels: its box's corners, each channel running with or against the widest one, as
+// they vary together.
+func block_ends(_ texels: [i32; 64]) -> [i32; 8] {
+    var low: [i32; 4] = [i32.max_value; 4]
+    var high: [i32; 4] = [i32.min_value; 4]
+    for k in 0..<64 { low[k % 4] = core.min(low[k % 4], texels[k]); high[k % 4] = core.max(high[k % 4], texels[k]) }
+    var widest = 0
+    for channel in 1..<4 { if high[channel] - low[channel] > high[widest] - low[widest] { widest = channel } }
+    var ends: [i32; 8] = [0; 8]
+    for channel in 0..<4 {
+        // (Twice each texel's distance from the middle, which a sum of 16 products of 17-bit numbers takes 64 bits for.)
+        var together: i64 = 0
+        for k in 0..<16 {
+            together += i64(2 * texels[4 * k + channel] - low[channel] - high[channel]) * i64(2 * texels[4 * k + widest] - low[widest] - high[widest])
+        }
+        ends[channel] = if together < 0 { high[channel] } else { low[channel] }
+        ends[4 + channel] = if together < 0 { low[channel] } else { high[channel] }
+    }
+    return ends
+}
+
+// Each texel's nearest of the sixteen values between `ends`, as the hardware mixes them.
+func block_indices(_ texels: [i32; 64], _ ends: [i32; 8]) -> [u32; 16] {
+    var indices: [u32; 16] = [0; 16]
+    for k in 0..<16 {
+        var nearest = i64.max_value
+        for w in 0..<16 {
+            var distance: i64 = 0
+            for channel in 0..<4 {
+                let value = (ends[channel] * (64 - bptc_weights[w]) + ends[4 + channel] * bptc_weights[w] + 32) >> 6
+                let d = i64(texels[4 * k + channel] - value)
+                distance += d * d
+            }
+            if distance < nearest { nearest = distance; indices[k] = u32(w) }
+        }
+    }
+    return indices
+}
+
+// The indices as a block ends with them: four bits each but the first, whose top bit is 0 and left out.
+func put_indices(_ b: inout BlockBits, _ indices: [u32; 16]) {
+    put_bits(&b, indices[0], 3)
+    for k in 1..<16 { put_bits(&b, indices[k], 4) }
+}
+
+// BC7's mode 6: endpoints of seven bits a channel and a shared lowest bit each, whichever comes nearer.
+unsafe func encode_bc7(_ out: *mut u8, _ texels: [i32; 64]) {
+    let wanted = block_ends(texels)
+    var ends: [i32; 8] = [0; 8]
+    var lowest: [i32; 2] = [0, 0]
+    for end in 0..<2 {
+        var nearest = i32.max_value
+        for bit in 0..<2 {
+            var distance: i32 = 0
+            for channel in 0..<4 {
+                let d = wanted[4 * end + channel] - (seven_bits(wanted[4 * end + channel], i32(bit)) * 2 + i32(bit))
+                distance += d * d
+            }
+            if distance < nearest { nearest = distance; lowest[end] = i32(bit) }
+        }
+        for channel in 0..<4 { ends[4 * end + channel] = seven_bits(wanted[4 * end + channel], lowest[end]) * 2 + lowest[end] }
+    }
+    var indices = block_indices(texels, ends)
+    if indices[0] > 7 { turn_block(&ends, &indices); lowest = [lowest[1], lowest[0]] }
+    var b = BlockBits()
+    put_bits(&b, 64, 7)
+    for channel in 0..<4 { for end in 0..<2 { put_bits(&b, u32(ends[4 * end + channel] >> 1), 7) } }
+    put_bits(&b, u32(lowest[0]), 1)
+    put_bits(&b, u32(lowest[1]), 1)
+    put_indices(&b, indices)
+    store_block(out, b)
+}
+
+func seven_bits(_ value: i32, _ lowest: i32) -> i32 { return core.min((value - lowest + 1) / 2, 127) }
+
+// The ends exchanged, and each index counted from the other.
+func turn_block(_ ends: inout [i32; 8], _ indices: inout [u32; 16]) {
+    for channel in 0..<4 {
+        let first = ends[channel]
+        ends[channel] = ends[4 + channel]
+        ends[4 + channel] = first
+    }
+    for k in 0..<16 { indices[k] = 15 - indices[k] }
+}
+
+// A float's place on the scale BC6H mixes on, whose values the hardware multiplies by 31/64 (31/32 a signed one) for a
+// half's bits; the largest finite half at the most, NaN 0.
+func half_place(_ value: f32, _ signed: Bool) -> i32 {
+    let bits = i32(float_to_half(value))
+    let size = bits & 0x7fff
+    if size > 0x7c00 { return 0 }
+    let finite = core.min(size, 0x7bff)
+    if !signed { return if bits & 0x8000 != 0 { 0 } else { core.min((finite * 64 + 30) / 31, 0xffff) } }
+    let place = core.min((finite * 32 + 30) / 31, 0x7fff)
+    return if bits & 0x8000 != 0 { -place } else { place }
+}
+
+// BC6H's mode 3 (its five mode bits): two endpoints of ten bits a channel, kept whole.
+unsafe func encode_bc6h(_ out: *mut u8, _ texels: [i32; 64], _ signed: Bool) {
+    var ends = block_ends(texels)
+    for k in 0..<8 { ends[k] = if signed { signed_ten(ends[k]) } else { ends[k] >> 6 } }
+    var places: [i32; 8] = [0; 8]
+    for k in 0..<8 { places[k] = if signed { signed_place(ends[k]) } else { unsigned_place(ends[k]) } }
+    places[3] = 0
+    places[7] = 0
+    var indices = block_indices(texels, places)
+    if indices[0] > 7 { turn_block(&ends, &indices) }
+    var b = BlockBits()
+    put_bits(&b, 3, 5)
+    for end in 0..<2 { for channel in 0..<3 { put_bits(&b, u32(truncating: ends[4 * end + channel]) & 1023, 10) } }
+    put_indices(&b, indices)
+    store_block(out, b)
+}
+
+// Ten bits' places as the hardware widens them, and the ten bits of a signed place.
+func unsigned_place(_ ten: i32) -> i32 { return if ten == 0 { 0 } else if ten == 1023 { 0xffff } else { (ten << 6) + 32 } }
+func signed_place(_ ten: i32) -> i32 {
+    let size = if ten < 0 { -ten } else { ten }
+    let place: i32 = if size == 0 { 0 } else if size >= 511 { 0x7fff } else { (size << 6) + 32 }
+    return if ten < 0 { -place } else { place }
+}
+func signed_ten(_ place: i32) -> i32 { return if place < 0 { -((-place) >> 6) } else { place >> 6 } }
+
+// An image of one level, `width` by `height`, of `format`. nil without memory.
+unsafe func flat_image(_ c: *mut Context, _ format: u32, _ width: u32, _ height: u32) -> *mut target.ResourceHandle {
+    let shape = neutral.ImageShape(mips: 1, layers: 1, cube: 0, dims: 2, depth: 1, samples: 1, storage: 0, formats: 0, host: 0)
+    let device = device_of(c)
+    let renderable = !neutral.is_block(format)
+    var bytes: u64 = 0
+    var alignment: u64 = 0
+    if !device.pointee.image_requirements(width, height, format, renderable, true, shape, &bytes, &alignment) { return nil }
+    let image = device.pointee.whole_image(bytes, width, height, format, renderable, true, shape)
+    return image
+}
+
+// glGetTexImage of a BPTC level: each slice's blocks into an image of their own, blitted into one of bytes (half floats for
+// BC6H) and read. Share lock held. 0, or the GL error.
+unsafe func bptc_into(_ c: *mut Context, _ t: *mut GlTexture, _ face: Int, _ level: Int, _ box: TexelBox, _ format: GLenum, _ type_: GLenum,
+    _ pixels: *mut Void, _ limit: i64, _ faces: Bool) -> GLenum {
+    let l = t.pointee.levels[face * max_levels + level]
+    let depth_stencil = format == GL_DEPTH_COMPONENT || format == GL_STENCIL_INDEX || format == GL_DEPTH_STENCIL
+    if depth_stencil || is_integer_format(format) || !pack_type_fits(format, type_) { return GL_INVALID_OPERATION }
+    let layout = pack_layout(c, box.width, box.height, box.depth, reads_images(t.pointee.kind, faces), format, type_)
+    var out: *mut u8 = nil
+    let placed = pack_target(c, pixels, layout, type_, &out, limit: limit)
+    if placed != 0 || out == nil || layout.span == 0 { return placed }
+    let blocks = level_layout(l.format, l.width, l.height)
+    let staging = buffer_memory(device_of(c), core.max(blocks.bytes * u64(l.depth), 4))
+    if staging == nil { return GL_OUT_OF_MEMORY }
+    defer { storage_release(staging) }
+    let x = level_format(l.format)
+    let halves = x.base == GL_RGB
+    // The blocks' own values, an sRGB format's encoded ones: its linear twin's.
+    let from_format = if undecoded_twin(x.storage) != 0 { undecoded_twin(x.storage) } else { x.storage }
+    let to_format = if halves { level_format(GL_RGBA16F).storage } else { neutral.format_rgba8 }
+    let from = flat_image(c, from_format, l.width, l.height)
+    let to = flat_image(c, to_format, l.width, l.height)
+    defer { target.drop_box(from); target.drop_box(to) }
+    if from == nil || to == nil { return GL_OUT_OF_MEMORY }
+    let source = ReadSource(image: to, allocation: nil, mip: 0, layer: 0, storage: to_format, base: x.base, integer: false, signed: false)
+    for k in 0..<Int(box.depth) {
+        // A level's every slice at once, a cube map's faces each in turn (each read waits for the copies before it).
+        if k == 0 || faces {
+            let read = compressed_into(c, t, face + k, level, level_box(l), raw.erase(staging.pointee.mapping), direct: true)
+            if read != 0 { return read }
+        }
+        let slice = if faces { u64(0) } else { u64(box.z) + u64(k) }
+        end_pass(c)
+        let r = &c.pointee.recorder
+        if !r.pointee.keep_allocation(staging) || !r.pointee.hold(from) || !r.pointee.hold(to) { return GL_OUT_OF_MEMORY }
+        r.pointee.stream.pointee.push(recording.Packet(op: recording.Opcode.buffer_to_image.raw_value(), repeats: 1, first: staging.pointee.handle.pointee.packet(),
+            second: from.pointee.packet(), offset: slice * blocks.bytes, length: u64(blocks.pitch), values: [0, 0, l.width, l.height, neutral.copy_color, 0, 0, 0]))
+        r.pointee.stream.pointee.push(recording.Packet(op: recording.Opcode.blit_image.raw_value(), repeats: 1, first: from.pointee.packet(), second: to.pointee.packet(),
+            offset: 0, length: recording.blit_length(0, [0, 1], [0, 1]), values: [0, 0, l.width, l.height, 0, 0, l.width, l.height]))
+        let at = raw.offset(out, by: k * layout.image_stride)
+        let error = read_into(c, source, [box.x, box.y, box.width, box.height], at, layout.stride, format, type_)
+        if error != 0 { return error }
+        if c.pointee.core_state.pack_swap { pack_swapped(at, layout.stride, Int(box.width) * layout.pixel, Int(box.height), type_) }
+    }
+    return 0
+}

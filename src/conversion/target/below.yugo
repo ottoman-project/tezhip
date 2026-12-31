@@ -1,0 +1,139 @@
+import core
+import raw
+import sync
+
+// Memory for 32-bit Windows programs: Tezhip's code there is 64-bit, in a process whose program reaches the first 4 GB
+// alone. What such a program is given lies in pages from reach_below's `pages`: the buffers it maps, and Direct3D's objects, which it
+// holds by address and calls through a method table of its own 32-bit code. Every other program reaches all memory, and nothing here
+// happens.
+
+unsafe func no_pages(_ bytes: UInt) -> UInt { return 0 }
+static var low_pages: unsafe (UInt) -> UInt = no_pages       // zeroed, whole 64 KiB, for good; 0 for none
+static var is_below: Bool = false
+
+public unsafe func reach_below(_ pages: unsafe (UInt) -> UInt) { low_pages = pages; is_below = true }
+@inline(.always) public func below() -> Bool { unsafe { return is_below } }
+
+const low_chunk: u64 = 0x40_0000                 // 4 MiB at a time: a 32-bit program has 2 or 4 GiB of addresses in all
+
+extension Device {
+    // A buffer whose memory the program reaches; nil without memory. Metal's side keeps the pages that are free.
+    // `video`: one the CPU writes and never reads, in video memory where a discrete GPU has some the CPU writes (video_buffer).
+    public unsafe func reachable_buffer(_ bytes: u32, video: Bool = false) -> *mut ResourceHandle {
+        if !is_below { return if video && !self.uses_metal() { self.video_buffer(bytes) } else { self.buffer(bytes) } }
+        // Wine maps all of host Vulkan's memory below 4 GB in a 32-bit program's process.
+        if !self.uses_metal() { return if video { self.video_buffer(bytes) } else { self.general_buffer(bytes) } }
+        let made = self.low_buffer(bytes)
+        if made != nil { return made }
+        let least = (u64(bytes) + 0xffff) & ~u64(0xffff)
+        var size = core.max(least, low_chunk)
+        var at = low_pages(UInt(size))
+        if at == 0 && size > least { size = least; at = low_pages(UInt(size)) }
+        if at == 0 { return nil }
+        self.give_low_pages(at, size)
+        return self.low_buffer(bytes)
+    }
+}
+
+// (general_buffer, whose memory the program reaches.)
+extension Device {
+    public unsafe func mappable_buffer(_ bytes: u32) -> *mut ResourceHandle { return if is_below { self.reachable_buffer(bytes) } else { self.general_buffer(bytes) } }
+}
+
+const object_step: Int = 32                      // sizes of up to 4 KiB are rounded up to it
+const object_sizes: Int = 128
+const size_classes: Int = 148                    // those, then each power of two to 2 GiB
+const object_chunk: UInt = 65536
+static var free_objects: [UInt; 148] = [0; 148]  // of each class, linked through their first words
+static var chunk_at: UInt = 0
+static var chunk_left: UInt = 0
+static let objects_lock: sync.Atomic<u32> = zeroed
+
+func lock_objects() { while true { if case .ok(_) = objects_lock.compare_exchange(expected: 0, desired: 1, ordering: .acquiring, failure_ordering: .relaxed) { return } } }
+func unlock_objects() { objects_lock.store(0, ordering: .releasing) }
+
+// The class of `size` bytes, and the bytes each of it has.
+func size_class(_ size: Int) -> (Int, UInt) {
+    if size <= object_step * object_sizes {
+        let k = (core.max(size, 1) + object_step - 1) / object_step - 1
+        return (k, UInt((k + 1) * object_step))
+    }
+    var k = object_sizes
+    var bytes: UInt = 8192
+    while bytes < UInt(size) { k += 1; bytes <<= 1 }
+    return (k, bytes)
+}
+
+unsafe func take_low(_ size: Int) -> UInt {
+    let (k, bytes) = size_class(size)
+    if k >= size_classes { return 0 }
+    lock_objects()
+    defer { unlock_objects() }
+    let free = free_objects[k]
+    if free != 0 { free_objects[k] = raw.from_address<UInt>(free).pointee; return free }
+    if bytes >= object_chunk { return low_pages(bytes) }
+    if bytes > chunk_left {
+        chunk_at = low_pages(object_chunk)
+        chunk_left = if chunk_at != 0 { object_chunk } else { 0 }
+        if chunk_at == 0 { return 0 }
+    }
+    let at = chunk_at
+    chunk_at += bytes
+    chunk_left -= bytes
+    return at
+}
+unsafe func leave_low(_ at: UInt, _ size: Int) {
+    let (k, _) = size_class(size)
+    lock_objects()
+    raw.from_address<UInt>(at).pointee = free_objects[k]
+    free_objects[k] = at
+    unlock_objects()
+}
+
+// box and drop_box for an object the program holds.
+public unsafe func box_object<T>(_ value: T) -> *mut T {
+    if !is_below { return box(consume value) }
+    let at = take_low(raw.size_of<T>())
+    if at == 0 { drop(value); return nil }
+    let address = raw.from_address<T>(at)
+    raw.initialize(address, to: consume value)
+    return address
+}
+public unsafe func drop_object<T>(_ address: *mut T) {
+    if !is_below { drop_box(address); return }
+    if address == nil { return }
+    raw.destroy(address)
+    leave_low(raw.address(raw.as_const(address)), raw.size_of<T>())
+}
+
+// Memory the program writes, on 16 bytes; nil without any.
+public unsafe func program_bytes(_ size: Int) -> *mut u8 {
+    if is_below { let at = take_low(size); return if at == 0 { nil } else { raw.from_address<u8>(at) } }
+    guard let bytes = raw.allocate_bytes(size: size, alignment: 16, allocator: raw.system_allocator()) else { return nil }
+    return bytes
+}
+public unsafe func drop_program_bytes(_ bytes: *mut u8, _ size: Int) {
+    if is_below { leave_low(raw.address(raw.as_const(bytes)), size) }
+    else { raw.deallocate_bytes(bytes, size: size, alignment: 16, allocator: raw.system_allocator()) }
+}
+
+// An object's first word, read by 32-bit code as 4 bytes and by Tezhip's as 8, serves both: a table of 32-bit code below 4 GB, and at the
+// same address in a higher 4 GB (`tables`) a copy of the object's own table, with the own table's address in the word before it
+// (abi/windows32/direct3d.windows.yugo).
+static var tables: UInt = 0
+static var tables_bytes: UInt = 0
+static var given_form: unsafe (UInt) -> UInt = same_table
+unsafe func same_table(_ table: UInt) -> UInt { return table }
+
+public unsafe func method_tables(_ at: UInt, _ bytes: UInt, _ given: unsafe (UInt) -> UInt) { tables = at; tables_bytes = bytes; given_form = given }
+
+// The table an object was made with, from the one it has.
+@inline(.always) public unsafe func own_table<V: ?Sized & Thin>(_ table: *V) -> *V {
+    if !is_below { return table }
+    let at = raw.address(raw.cast_const<V, u8>(table))
+    return if at &- tables < tables_bytes { table_at<V>(raw.from_address<UInt>(at - 8).pointee) } else { table }
+}
+unsafe func table_at<V: ?Sized & Thin>(_ at: UInt) -> *V { return raw.cast_const<u8, V>(raw.as_const(raw.from_address<u8>(at))) }
+@inline(.always) public unsafe func is_table<V: ?Sized & Thin>(_ table: *V, _ own: *V) -> Bool { return table == own || (is_below && own_table(table) == own) }
+// The form of a table an object the program has takes.
+public unsafe func given_table<V: ?Sized & Thin>(_ own: *V) -> *V { return if is_below { table_at<V>(given_form(raw.address(raw.cast_const<V, u8>(own)))) } else { own } }

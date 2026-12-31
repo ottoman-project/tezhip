@@ -1,0 +1,807 @@
+import core
+import rumi.kir
+
+// Tessellation pipelines on Metal: Metal's tessellator runs between a
+// compute kernel and a post-tessellation vertex function.
+// - The kernel (namespace tezhip_tcs, `main0`) runs before the render pass: a threadgroup a patch
+//   of an instance, a thread an output control point (the control stage's invocation). Its
+//   threads first run the vertex stage (namespace tezhip_vs, kir_msl_vertex_call) for the patch's
+//   input control points into threadgroup memory, then the control stage, whose outputs live in
+//   threadgroup memory so invocations read each other's after barriers. As it returns, each
+//   invocation writes its control point's record and invocation 0 the patch's record and its
+//   tessellation factors (Metal's half-precision structs).
+// - The evaluation stage (namespace tezhip_tes, `main0`) is the post-tessellation vertex function,
+//   drawn an instance at a time (so primitive ids restart at each instance, as Vulkan's do): it
+//   reads its patch's records by [[instance_id]] and [[patch_id]], and its coordinate from
+//   [[position_in_patch]].
+// Records are 16-byte words (uint4): a control point's position (word 0), point size (word 1),
+// clip and cull distances (four a word), then a word a location from `tess_base`; a patch's
+// outer levels (word 0), inner levels (word 1), then a word a location from word 2. Each scalar or
+// vector is 32 bits a component, its bits in the word's lanes from x.
+
+// The kernel's and the evaluation function's draw (RumiTessDraw at buffer 19), the kernel's
+// index buffer (20), and their records and factors (21).
+public let kir_msl_tess_draw_buffer: Int = 19
+public let kir_msl_tess_index_buffer: Int = 20
+public let kir_msl_tess_records_buffer: Int = 21
+// A tessellation pipeline's capture kernel's RumiCapture (kir_to_msl_tess_capture): the index buffer's place, as
+// the kernel reads no indices (21 is the records').
+public let kir_msl_tess_capture_buffer: Int = 20
+
+// Output control points a patch Tezhip takes (Vulkan's minimum maxTessellationPatchSize).
+public let kir_msl_tess_max_points: Int = 32
+
+// A value's lanes beyond its own in a word read as its 4-lane vector: "" for four.
+func kir_msl_lane_swizzle(_ s: borrowing kir.KirShader, _ type_: Int) -> StaticString {
+    let t = s.types.span()[type_]
+    let lanes = if t.kind == .vector { t.count } else { 1 }
+    return switch lanes { case 1: ".x"; case 2: ".xy"; case 3: ".xyz"; default: "" }
+}
+
+// A swizzle of `count` lanes from lane `first`: ".y", ".zw" (a slot packed past component 0).
+func kir_msl_put_lanes(_ m: inout KirMsl, _ first: Int, _ count: Int) {
+    kir_msl_put(&m, ".")
+    for c in first..<(first + count) { kir_msl_put(&m, switch c { case 0: "x"; case 1: "y"; case 2: "z"; default: "w" }) }
+}
+
+// A word's lanes a value of `type_` takes when written: ".x", ".xy", ".xyz", or "" for all four,
+// and the unsigned type of that many lanes.
+func kir_msl_word_lanes(_ s: borrowing kir.KirShader, _ type_: Int) -> (StaticString, StaticString) {
+    let t = s.types.span()[type_]
+    let lanes = if t.kind == .vector { t.count } else { 1 }
+    return switch lanes { case 1: (".x", "uint"); case 2: (".xy", "uint2"); case 3: (".xyz", "uint3"); default: ("", "uint4") }
+}
+
+// Whether variable `v` is a patch's: decorated Patch, or a block (or an array of blocks) whose
+// members are (as glslang decorates a `patch` block's).
+func kir_msl_patch(_ s: borrowing kir.KirShader, _ v: Int) -> Bool {
+    if kir.kir_variable_decorated(s, v, 15) { return true }
+    var pointee = s.types.span()[s.variables.span()[v].type_].element
+    if s.types.span()[pointee].kind == .array { pointee = s.types.span()[pointee].element }
+    if s.types.span()[pointee].kind != .struct_ { return false }
+    for d in s.decorations.span() { if d.target == .member && d.index == pointee && d.decoration == 15 { return true } }
+    return false
+}
+
+// Whether a geometry or tessellation stage's input `v` is a per-vertex array (each input vertex's
+// or control point's element): not a patch's (Patch, or the levels and coordinate) or the stage's
+// own built-ins.
+func kir_msl_per_vertex(_ m: borrowing KirMsl, _ s: borrowing kir.KirShader, _ v: Int) -> Bool {
+    let variable = s.variables.span()[v]
+    if variable.builtin == 7 || variable.builtin == 8 || variable.builtin == 11 || variable.builtin == 12 ||
+        variable.builtin == 13 || variable.builtin == 14 { return false }
+    return !kir_msl_patch(s, v)
+}
+
+// Whether a control stage's output `v` is its patch's (Patch, or the levels).
+func kir_msl_patch_output(_ s: borrowing kir.KirShader, _ v: Int) -> Bool {
+    let variable = s.variables.span()[v]
+    return variable.builtin == 11 || variable.builtin == 12 || kir_msl_patch(s, v)
+}
+
+// Whether every slot of an interface type is a scalar or vector record words hold: 32-bit, or a
+// 64-bit integer's (two lanes a component, a three- or four-component vector across its two
+// locations' words; Metal has no 64-bit floats).
+func kir_msl_word_slots(_ s: borrowing kir.KirShader, _ type_: Int) -> Bool {
+    for slot in 0..<kir_msl_slot_count(s, type_) {
+        let t = s.types.span()[kir_msl_slot_type_at(s, type_, slot)]
+        let scalar = s.types.span()[kir.kir_scalar_of(s, kir_msl_slot_type_at(s, type_, slot))]
+        if (t.kind != .vector && t.kind != .float_ && t.kind != .int_) || (scalar.kind != .float_ && scalar.kind != .int_) { return false }
+        if scalar.bits != 32 && !(scalar.bits == 64 && scalar.kind == .int_) { return false }
+    }
+    return true
+}
+
+// Whether a slot's type is a 64-bit integer scalar or vector.
+func kir_msl_wide_slot(_ s: borrowing kir.KirShader, _ type_: Int) -> Bool {
+    return s.types.span()[kir.kir_scalar_of(s, type_)].bits == 64
+}
+
+// A slot of `type_` read from record word `index` of `array` (an MSL prefix ending in `[`): its
+// lanes as its type; a 64-bit one's components two lanes each, a three- or four-component vector's
+// last ones from the next word.
+func kir_msl_tess_word_read(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ array: StaticString, _ index: Int, _ type_: Int,
+    _ component: Int = 0) {
+    let scalar = kir.kir_scalar_of(s, type_)
+    if !kir_msl_wide_slot(s, type_) {
+        kir_msl_put(&m, "as_type<"); kir_msl_scalar_name(&m, s, scalar); kir_msl_put(&m, "4>(")
+        kir_msl_put(&m, array); kir_msl_int(&m, index); kir_msl_put(&m, "])")
+        // A slot packed past component 0 reads its own lanes of the location's word.
+        if component > 0 { kir_msl_put_lanes(&m, component, kir_msl_lanes(s, type_)) } else { kir_msl_put(&m, kir_msl_lane_swizzle(s, type_)) }
+        return
+    }
+    let t = s.types.span()[type_]
+    let lanes = if t.kind == .vector { t.count } else { 1 }
+    if lanes == 1 {
+        kir_msl_put(&m, "as_type<"); kir_msl_scalar_name(&m, s, scalar); kir_msl_put(&m, ">(")
+        kir_msl_put(&m, array); kir_msl_int(&m, index); kir_msl_put(&m, "].xy)")
+        return
+    }
+    if lanes == 2 {
+        kir_msl_put(&m, "as_type<"); kir_msl_scalar_name(&m, s, scalar); kir_msl_put(&m, "2>(")
+        kir_msl_put(&m, array); kir_msl_int(&m, index); kir_msl_put(&m, "])")
+        return
+    }
+    kir_msl_scalar_name(&m, s, scalar); kir_msl_int(&m, lanes); kir_msl_put(&m, "(as_type<"); kir_msl_scalar_name(&m, s, scalar)
+    kir_msl_put(&m, "2>("); kir_msl_put(&m, array); kir_msl_int(&m, index); kir_msl_put(&m, "]), as_type<"); kir_msl_scalar_name(&m, s, scalar)
+    kir_msl_put(&m, if lanes == 3 { ">(" } else { "2>(" }); kir_msl_put(&m, array); kir_msl_int(&m, index + 1)
+    kir_msl_put(&m, if lanes == 3 { "].xy))" } else { "]))" })
+}
+
+// Slot `slot` of output `v` (of `type_`, the element of a per-vertex output when `lane`, its
+// invocation's) written to record word `index` of `array` (an MSL prefix ending in `[`), as
+// kir_msl_tess_word_read reads it.
+func kir_msl_tess_word_store(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ array: StaticString, _ index: Int, _ v: Int, _ type_: Int,
+    _ slot: Int, _ lane: Bool) {
+    let slot_type = kir_msl_slot_type_at(s, type_, slot)
+    let t = s.types.span()[slot_type]
+    let lanes = if t.kind == .vector { t.count } else { 1 }
+    if !kir_msl_wide_slot(s, slot_type) {
+        let (swizzle, unsigned) = kir_msl_word_lanes(s, slot_type)
+        // A slot packed past component 0 writes its own lanes of the location's word, the others the
+        // other slots' there.
+        let component = kir_msl_element_component(s, v, type_, slot)
+        kir_msl_line(&m); kir_msl_put(&m, array); kir_msl_int(&m, index); kir_msl_put(&m, "]")
+        if component > 0 { kir_msl_put_lanes(&m, component, lanes) } else { kir_msl_put(&m, swizzle) }
+        kir_msl_put(&m, " = as_type<"); kir_msl_put(&m, unsigned); kir_msl_put(&m, ">(")
+        kir_msl_tess_slot_value(&m, s, v, type_, slot, lane); kir_msl_put(&m, ");")
+        return
+    }
+    kir_msl_line(&m); kir_msl_put(&m, array); kir_msl_int(&m, index)
+    kir_msl_put(&m, if lanes == 1 { "].xy = as_type<uint2>(" } else { "] = as_type<uint4>(" })
+    kir_msl_tess_slot_value(&m, s, v, type_, slot, lane)
+    kir_msl_put(&m, if lanes > 2 { ".xy);" } else { ");" })
+    if lanes > 2 {
+        kir_msl_line(&m); kir_msl_put(&m, array); kir_msl_int(&m, index + 1)
+        kir_msl_put(&m, if lanes == 3 { "].xy = as_type<uint2>(" } else { "] = as_type<uint4>(" })
+        kir_msl_tess_slot_value(&m, s, v, type_, slot, lane)
+        kir_msl_put(&m, if lanes == 3 { ".z);" } else { ".zw);" })
+    }
+}
+
+// Output `v`'s slot `slot` (of `type_`), its invocation's element when `lane`.
+func kir_msl_tess_slot_value(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ v: Int, _ type_: Int, _ slot: Int, _ lane: Bool) {
+    kir_msl_name(&m, "g", v)
+    if lane { kir_msl_put(&m, "[rumi_lane]") }
+    kir_msl_slot_path(&m, s, type_, slot)
+}
+
+// A control stage's records (KirMsl.tess_*): its clip and cull distances, the words a control
+// point's record and a patch's take, and where a control point's locations start.
+func kir_msl_tess_layout(_ m: inout KirMsl, _ s: borrowing kir.KirShader) -> Result<(), kir.ShaderError> {
+    var clip = 0; var cull = 0; var point_locations = 0; var patch_locations = 0
+    for v in 0..<s.variables.count() {
+        let variable = s.variables.span()[v]
+        if variable.function >= 0 || variable.storage != 3 { continue }
+        let pointee = s.types.span()[variable.type_].element
+        if kir_msl_patch_output(s, v) {
+            if variable.location < 0 { continue }
+            if !kir_msl_word_slots(s, pointee) { return .err(kir.spv_error(.unsupported, .interface, 0, v)) }
+            patch_locations = core.max(patch_locations, kir_msl_end_location(s, pointee, variable.location))
+            continue
+        }
+        let outer = s.types.span()[pointee]
+        if outer.kind != .array { return .err(kir.spv_error(.unsupported, .interface, 0, v)) }
+        let element = outer.element
+        if variable.location >= 0 {
+            if !kir_msl_word_slots(s, element) { return .err(kir.spv_error(.unsupported, .interface, 0, v)) }
+            point_locations = core.max(point_locations, kir_msl_end_location(s, element, variable.location))
+            continue
+        }
+        // Built-ins, alone or in a block: the distances' counts.
+        let t = s.types.span()[element]
+        if variable.builtin == 3 || variable.builtin == 4 {
+            if t.kind != .array { return .err(kir.spv_error(.unsupported, .interface, 0, v)) }
+            if variable.builtin == 3 { clip = t.count } else { cull = t.count }
+        }
+        if t.kind == .struct_ {
+            for k in 0..<t.count {
+                let member = s.members.span()[t.first + k]
+                let mt = s.types.span()[member.type_]
+                if member.builtin == 3 && mt.kind == .array { clip = mt.count }
+                if member.builtin == 4 && mt.kind == .array { cull = mt.count }
+            }
+        }
+    }
+    m.tess_clip = clip; m.tess_cull = cull
+    m.tess_base = 2 + (clip + 3) / 4 + (cull + 3) / 4
+    m.tess_point_words = m.tess_base + point_locations
+    m.tess_patch_words = 2 + patch_locations
+    return .ok(())
+}
+
+// What a tessellation stage's functions take, before them: the draw (RumiTessDraw: the first
+// vertex or index, their count, the vertex offset, the first instance, the instances, an
+// instance's patches, an index's bytes (0 for a non-indexed draw) and the index buffer's from its
+// offset, and where the control point records, patch records and factors start in the records
+// buffer; with a geometry stage after them, where Tezhip's tessellator's totals, each patch's first
+// point and primitive, its domain points and its primitives start), a factor's clamp, and the
+// kernel's vertex indices.
+func kir_msl_tess_helpers(_ m: inout KirMsl) {
+    kir_msl_tess_draw_struct(&m)
+    if m.role != kir_msl_tess_control { return }
+    // A level as a factor: NaN 0 (the patch is culled, as Vulkan discards it), at most Metal's 64.
+    kir_msl_put(&m, "static half rumi_factor(float x) { return half(x != x ? 0.0 : min(x, 64.0)); }\n")
+    // The vertex index of input control point k of patch i.
+    let points = m.input_vertices
+    kir_msl_put(&m, "static uint rumi_patch_vertex(constant RumiTessDraw& draw, const device uchar* indices, uint i, uint k)\n{")
+    if m.runtime_points { kir_msl_put(&m, "\n    uint position = draw.first + i * draw.control_points + k;") }
+    else { kir_msl_name(&m, "\n    uint position = draw.first + i * ", points); kir_msl_put(&m, "u + k;") }
+    kir_msl_put(&m, "\n    if (draw.index_width == 0u) { return position; }")
+    kir_msl_put(&m, "\n    ulong offset = ulong(position) * ulong(draw.index_width);\n    uint index = 0u;")
+    kir_msl_put(&m, "\n    if (offset + ulong(draw.index_width) <= ulong(draw.index_bytes))\n    {")
+    kir_msl_put(&m, "\n        if (draw.index_width == 4u) { index = *(const device uint*)(indices + offset); }")
+    kir_msl_put(&m, "\n        else if (draw.index_width == 2u) { index = uint(*(const device ushort*)(indices + offset)); }")
+    kir_msl_put(&m, "\n        else { index = uint(indices[offset]); }\n    }")
+    kir_msl_put(&m, "\n    return as_type<uint>(as_type<int>(index) + draw.base_vertex);\n}\n")
+}
+
+// RumiTessDraw (kir_msl_tess_helpers), 64 bytes as Tezhip's renderer writes it.
+func kir_msl_tess_draw_struct(_ m: inout KirMsl) {
+    kir_msl_put(&m, "struct RumiTessDraw { uint first; uint count; int base_vertex; uint first_instance; uint instance_count; uint patches; uint index_width; uint index_bytes; uint points_offset; uint patches_offset; uint factors_offset; uint totals_offset; uint places_offset; uint coords_offset; uint primitives_offset; uint control_points; };\n")
+}
+
+// A tessellation stage's parameters after its own: a kernel's vertex stage's resources it does not
+// bind itself, its draw, index buffer, records and thread's place; an evaluation function's draw,
+// records, patch and coordinate (an evaluation call's, its geometry stage's to pass: its patch of
+// all instances' and its coordinate's three lanes).
+func kir_msl_tess_parameters(_ m: inout KirMsl) {
+    if m.role == kir_msl_tess_control { kir_msl_callee_parameters(&m) }
+    if m.tess_call {
+        kir_msl_put(&m, ", constant RumiTessDraw& rumi_tess_draw, const device uchar* rumi_tess_out, uint rumi_patch, float3 rumi_coord")
+        return
+    }
+    kir_msl_name(&m, ", constant RumiTessDraw& rumi_tess_draw [[buffer(", kir_msl_tess_draw_buffer); kir_msl_put(&m, ")]]")
+    if m.role == kir_msl_tess_control {
+        kir_msl_name(&m, ", const device uchar* rumi_indices [[buffer(", kir_msl_tess_index_buffer)
+        kir_msl_name(&m, ")]], device uchar* rumi_tess_out [[buffer(", kir_msl_tess_records_buffer)
+        kir_msl_put(&m, ")]], uint rumi_group [[threadgroup_position_in_grid]], uint rumi_lane [[thread_index_in_threadgroup]]")
+        return
+    }
+    kir_msl_name(&m, ", const device uchar* rumi_tess_out [[buffer(", kir_msl_tess_records_buffer)
+    let quads = m.tess_domain == 24
+    kir_msl_put(&m, ")]], uint rumi_patch_in [[patch_id]], uint rumi_instance [[instance_id]]")
+    kir_msl_put(&m, if quads { ", float2 rumi_coord [[position_in_patch]]" } else { ", float3 rumi_coord [[position_in_patch]]" })
+}
+
+// A tessellation stage's work before its own code. A kernel's: its patch (of all instances'),
+// instance and primitive id, and its vertex stage run for the patch's input control points, those
+// a thread its invocation's and every output control points' count after it, into threadgroup
+// memory. An evaluation function's: its patch (of all instances') and its records, and its primitive
+// id (its patch's index in its instance).
+func kir_msl_tess_prologue(_ m: inout KirMsl, _ s: borrowing kir.KirShader) {
+    if m.role == kir_msl_tess_evaluation {
+        let points = m.tess_outputs; let words = m.tess_point_words; let patch_words = m.tess_patch_words
+        if !m.tess_call { kir_msl_line(&m); kir_msl_put(&m, "uint rumi_patch = rumi_instance * rumi_tess_draw.patches + rumi_patch_in;") }
+        kir_msl_line(&m); kir_msl_put(&m, "const device uint4* rumi_cps = (const device uint4*)(rumi_tess_out + rumi_tess_draw.points_offset) + ")
+        kir_msl_name(&m, "rumi_patch * ", points * words); kir_msl_put(&m, "u;")
+        kir_msl_line(&m); kir_msl_put(&m, "const device uint4* rumi_pr = (const device uint4*)(rumi_tess_out + rumi_tess_draw.patches_offset) + ")
+        kir_msl_name(&m, "rumi_patch * ", patch_words); kir_msl_put(&m, "u;")
+        // Its patch's index in its instance: an indirect draw draws every instance's patches as one
+        // range (instance 0).
+        kir_msl_line(&m); kir_msl_put(&m, "uint rumi_primitive_id = rumi_patch % max(rumi_tess_draw.patches, 1u);")
+        return
+    }
+    let inputs = m.input_vertices; let outputs = m.tess_outputs
+    kir_msl_line(&m); kir_msl_put(&m, "uint rumi_patch = rumi_group;")
+    kir_msl_line(&m); kir_msl_put(&m, "uint rumi_instance = rumi_patch / max(rumi_tess_draw.patches, 1u);")
+    kir_msl_line(&m); kir_msl_put(&m, "uint rumi_primitive_id = rumi_patch - rumi_instance * rumi_tess_draw.patches;")
+    kir_msl_line(&m); kir_msl_name(&m, "threadgroup tezhip_vs::main0_out rumi_vin[", inputs); kir_msl_put(&m, "];")
+    kir_msl_line(&m)
+    if m.runtime_points { kir_msl_put(&m, "for (uint rumi_k = rumi_lane; rumi_k < min(rumi_tess_draw.control_points, ") ; kir_msl_name(&m, "", inputs); kir_msl_name(&m, "u); rumi_k += ", outputs); kir_msl_put(&m, "u)") }
+    else { kir_msl_name(&m, "for (uint rumi_k = rumi_lane; rumi_k < ", inputs); kir_msl_name(&m, "u; rumi_k += ", outputs); kir_msl_put(&m, "u)") }
+    kir_msl_line(&m); kir_msl_put(&m, "{")
+    m.indent += 1
+    kir_msl_line(&m); kir_msl_put(&m, "uint gl_VertexIndex = rumi_patch_vertex(rumi_tess_draw, rumi_indices, rumi_primitive_id, rumi_k);")
+    kir_msl_line(&m); kir_msl_put(&m, "uint gl_InstanceIndex = rumi_tess_draw.first_instance + rumi_instance;")
+    kir_msl_line(&m); kir_msl_put(&m, "uint gl_BaseVertex = as_type<uint>(rumi_tess_draw.base_vertex);")
+    kir_msl_line(&m); kir_msl_put(&m, "uint gl_BaseInstance = rumi_tess_draw.first_instance;")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_vin[rumi_k] = tezhip_vs::vertex_call(")
+    kir_msl_vertex_arguments(&m)
+    kir_msl_put(&m, ");")
+    m.indent -= 1
+    kir_msl_line(&m); kir_msl_put(&m, "}")
+    kir_msl_line(&m); kir_msl_put(&m, "threadgroup_barrier(mem_flags::mem_threadgroup);")
+}
+
+// The value a tessellation stage's input `v` that is not a per-vertex array starts with: its
+// primitive id, invocation, input control points, coordinate, or its patch's levels; a patch's own
+// located inputs start at zero and are read from the patch record after (kir_msl_tess_patch_input).
+func kir_msl_tess_input_value(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ v: Int) -> Result<(), kir.ShaderError> {
+    let variable = s.variables.span()[v]
+    let pointee = s.types.span()[variable.type_].element
+    let signed = s.types.span()[pointee].kind == .int_ && s.types.span()[pointee].signed
+    let evaluation = m.role == kir_msl_tess_evaluation
+    // A per-vertex array: zero, its elements copied in after (kir_msl_geometry_input).
+    if kir_msl_per_vertex(m, s, v) {
+        kir_msl_put(&m, "{}")
+        return .ok(())
+    }
+    switch variable.builtin {
+        case 7: kir_msl_put(&m, if signed { "as_type<int>(rumi_primitive_id)" } else { "rumi_primitive_id" })
+        case 8:
+            if evaluation { return .err(kir.spv_error(.unsupported, .interface, 0, v)) }
+            kir_msl_put(&m, if signed { "as_type<int>(rumi_lane)" } else { "rumi_lane" })
+        case 14:
+            let points = m.input_vertices
+            if m.runtime_points { kir_msl_put(&m, if signed { "as_type<int>(rumi_tess_draw.control_points)" } else { "rumi_tess_draw.control_points" }) }
+            else { kir_msl_int(&m, points); kir_msl_put(&m, if signed { "" } else { "u" }) }
+        case 13:
+            if !evaluation { return .err(kir.spv_error(.unsupported, .interface, 0, v)) }
+            let quads = m.tess_domain == 24
+            let widened = quads && !m.tess_call
+            kir_msl_put(&m, if widened { "float3(rumi_coord, 0.0)" } else { "rumi_coord" })
+        case 11, 12:
+            if !evaluation { return .err(kir.spv_error(.unsupported, .interface, 0, v)) }
+            let t = s.types.span()[pointee]
+            if t.kind != .array { return .err(kir.spv_error(.unsupported, .interface, 0, v)) }
+            kir_msl_put(&m, "{")
+            for k in 0..<t.count {
+                if k > 0 { kir_msl_put(&m, ", ") }
+                if k >= (if variable.builtin == 11 { 4 } else { 2 }) { kir_msl_put(&m, "0.0"); continue }
+                kir_msl_name(&m, if variable.builtin == 11 { "as_type<float>(rumi_pr[0][" } else { "as_type<float>(rumi_pr[1][" }, k)
+                kir_msl_put(&m, "])")
+            }
+            kir_msl_put(&m, "}")
+        default:
+            if !evaluation || variable.location < 0 || !kir_msl_patch(s, v) { return .err(kir.spv_error(.unsupported, .interface, 0, v)) }
+            kir_msl_put(&m, "{}")
+    }
+    return .ok(())
+}
+
+// An evaluation stage's patch input `v` at a location: each slot from its patch record's word.
+func kir_msl_tess_patch_input(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ v: Int) -> Result<(), kir.ShaderError> {
+    let variable = s.variables.span()[v]
+    if variable.location < 0 || variable.builtin >= 0 || !kir_msl_patch(s, v) { return .ok(()) }
+    let pointee = s.types.span()[variable.type_].element
+    if !kir_msl_word_slots(s, pointee) { return .err(kir.spv_error(.unsupported, .interface, 0, v)) }
+    for slot in 0..<kir_msl_slot_count(s, pointee) {
+        let slot_type = kir_msl_slot_type_at(s, pointee, slot)
+        kir_msl_line(&m); kir_msl_name(&m, "g", v); kir_msl_slot_path(&m, s, pointee, slot); kir_msl_put(&m, " = ")
+        kir_msl_tess_word_read(&m, s, "rumi_pr[", 2 + kir_msl_slot_location(s, pointee, variable.location, slot), slot_type,
+            kir_msl_element_component(s, v, pointee, slot))
+        kir_msl_put(&m, ";")
+    }
+    return .ok(())
+}
+
+// A control stage's end: once every invocation is there, each writes its control point's record
+// and invocation 0 the patch's record and the tessellation factors Metal reads (MTLTriangle- or
+// MTLQuadTessellationFactorsHalf: the outer levels as edge factors in order, the inner levels as
+// inside factors).
+func kir_msl_tess_store(_ m: inout KirMsl, _ s: borrowing kir.KirShader) {
+    let points = m.tess_outputs; let words = m.tess_point_words; let patch_words = m.tess_patch_words; let base = m.tess_base
+    let clip_words = (m.tess_clip + 3) / 4
+    kir_msl_line(&m); kir_msl_put(&m, "threadgroup_barrier(mem_flags::mem_threadgroup);")
+    kir_msl_line(&m); kir_msl_put(&m, "{")
+    m.indent += 1
+    kir_msl_line(&m); kir_msl_put(&m, "device uint4* rumi_cp = (device uint4*)(rumi_tess_out + rumi_tess_draw.points_offset) + ")
+    kir_msl_name(&m, "(rumi_patch * ", points); kir_msl_name(&m, "u + rumi_lane) * ", words); kir_msl_put(&m, "u;")
+    for v in 0..<s.variables.count() {
+        let variable = s.variables.span()[v]
+        if variable.function >= 0 || variable.storage != 3 || kir_msl_patch_output(s, v) { continue }
+        let element = s.types.span()[s.types.span()[variable.type_].element].element
+        if variable.location >= 0 {
+            for slot in 0..<kir_msl_slot_count(s, element) {
+                kir_msl_tess_word_store(&m, s, "rumi_cp[", base + kir_msl_slot_location(s, element, variable.location, slot), v, element, slot, true)
+            }
+            continue
+        }
+        let t = s.types.span()[element]
+        if variable.builtin >= 0 { kir_msl_tess_builtin_store(&m, s, variable.builtin, element, v, -1, clip_words); continue }
+        if t.kind == .struct_ {
+            for k in 0..<t.count {
+                let member = s.members.span()[t.first + k]
+                kir_msl_tess_builtin_store(&m, s, member.builtin, member.type_, v, k, clip_words)
+            }
+        }
+    }
+    kir_msl_line(&m); kir_msl_put(&m, "if (rumi_lane == 0u)")
+    kir_msl_line(&m); kir_msl_put(&m, "{")
+    m.indent += 1
+    kir_msl_line(&m); kir_msl_put(&m, "device uint4* rumi_pr = (device uint4*)(rumi_tess_out + rumi_tess_draw.patches_offset) + ")
+    kir_msl_name(&m, "rumi_patch * ", patch_words); kir_msl_put(&m, "u;")
+    var outer = -1; var inner = -1
+    for v in 0..<s.variables.count() {
+        let variable = s.variables.span()[v]
+        if variable.function >= 0 || variable.storage != 3 || !kir_msl_patch_output(s, v) { continue }
+        if variable.builtin == 11 { outer = v; continue }
+        if variable.builtin == 12 { inner = v; continue }
+        if variable.location < 0 { continue }
+        let pointee = s.types.span()[variable.type_].element
+        for slot in 0..<kir_msl_slot_count(s, pointee) {
+            kir_msl_tess_word_store(&m, s, "rumi_pr[", 2 + kir_msl_slot_location(s, pointee, variable.location, slot), v, pointee, slot, false)
+        }
+    }
+    // The levels: missing ones 0 (the patch is culled).
+    let quads = m.tess_domain == 24
+    kir_msl_line(&m); kir_msl_put(&m, "float4 rumi_outer = float4(0.0);")
+    if outer >= 0 { for k in 0..<4 { kir_msl_line(&m); kir_msl_name(&m, "rumi_outer[", k); kir_msl_name(&m, "] = g", outer); kir_msl_name(&m, "[", k); kir_msl_put(&m, "];") } }
+    kir_msl_line(&m); kir_msl_put(&m, "float2 rumi_inner = float2(0.0);")
+    if inner >= 0 { for k in 0..<2 { kir_msl_line(&m); kir_msl_name(&m, "rumi_inner[", k); kir_msl_name(&m, "] = g", inner); kir_msl_name(&m, "[", k); kir_msl_put(&m, "];") } }
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_pr[0] = as_type<uint4>(rumi_outer);")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_pr[1].xy = as_type<uint2>(rumi_inner);")
+    kir_msl_line(&m); kir_msl_put(&m, "device half* rumi_f = (device half*)(rumi_tess_out + rumi_tess_draw.factors_offset) + ")
+    kir_msl_put(&m, if quads { "rumi_patch * 6u;" } else { "rumi_patch * 4u;" })
+    let edges = if quads { 4 } else { 3 }
+    for k in 0..<edges { kir_msl_line(&m); kir_msl_name(&m, "rumi_f[", k); kir_msl_name(&m, "] = rumi_factor(rumi_outer[", k); kir_msl_put(&m, "]);") }
+    kir_msl_line(&m); kir_msl_name(&m, "rumi_f[", edges); kir_msl_put(&m, "] = rumi_factor(rumi_inner[0]);")
+    if quads { kir_msl_line(&m); kir_msl_put(&m, "rumi_f[5] = rumi_factor(rumi_inner[1]);") }
+    m.indent -= 1
+    kir_msl_line(&m); kir_msl_put(&m, "}")
+    m.indent -= 1
+    kir_msl_line(&m); kir_msl_put(&m, "}")
+}
+
+// Built-in `builtin` (of `type_`) of a control stage's output `v` (its member `member`, unless
+// negative) to the invocation's control point record.
+func kir_msl_tess_builtin_store(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ builtin: Int, _ type_: Int, _ v: Int, _ member: Int,
+    _ clip_words: Int) {
+    let t = s.types.span()[type_]
+    switch builtin {
+        case 0:
+            kir_msl_line(&m); kir_msl_put(&m, "rumi_cp[0] = as_type<uint4>("); kir_msl_tess_target(&m, v, member); kir_msl_put(&m, ");")
+        case 1:
+            kir_msl_line(&m); kir_msl_put(&m, "rumi_cp[1].x = as_type<uint>("); kir_msl_tess_target(&m, v, member); kir_msl_put(&m, ");")
+        case 3, 4:
+            if t.kind != .array { return }
+            for c in 0..<t.count {
+                let word = 2 + (if builtin == 3 { 0 } else { clip_words }) + c / 4
+                kir_msl_line(&m); kir_msl_name(&m, "rumi_cp[", word); kir_msl_name(&m, "][", c % 4); kir_msl_put(&m, "] = as_type<uint>(")
+                kir_msl_tess_target(&m, v, member); kir_msl_name(&m, "[", c); kir_msl_put(&m, "]);")
+            }
+        default: {}
+    }
+}
+
+func kir_msl_tess_target(_ m: inout KirMsl, _ v: Int, _ member: Int) {
+    kir_msl_name(&m, "g", v); kir_msl_put(&m, "[rumi_lane]")
+    if member >= 0 { kir_msl_name(&m, ".m", member) }
+}
+
+// A tessellation pipeline's vertex stage `vs` as a function (namespace tezhip_vs) and its control
+// stage `tcs` as a compute kernel (tezhip_tcs::main0) for patches of `control_points` input control
+// points (0: the draw's, read at run time), written; returns the control stage's emitter, holding the text, for the evaluation stage
+// after it.
+func kir_msl_tess_front(_ vs: borrowing kir.KirShader, _ tcs: borrowing kir.KirShader, _ control_points: Int, _ domain: u32, _ sets: u32,
+    _ dynamic_bindings: u64, _ dynamic_starts: u32, _ robust: Bool, _ fetch: [KirMslFetch; 16], robust_images: Bool, nulls: Bool,
+    texel_alpha: Bool, texel_triples: Bool = false, heap: Bool = false) -> Result<KirMsl, kir.ShaderError> {
+    var v = kir_msl_state(vs, kir_msl_vertex_call, 0xffff_ffff, dual: false, sample_rate: false, point_facing: false, fixed_slots: true,
+        direct_sets: sets, dynamic_bindings: dynamic_bindings, dynamic_starts: dynamic_starts, robust: robust, pulling: true,
+        fetch: fetch, input_widths: 0, robust_images: robust_images, output_variant: 0, nulls: nulls, texel_alpha: texel_alpha, texel_triples: texel_triples)?
+    v.heap = heap
+    v.capture_call = true
+    kir_msl_header(&v)
+    kir_msl_put(&v, "namespace tezhip_vs\n{\n\n")
+    kir_msl_write(&v, vs)?
+    kir_msl_put(&v, "\n} // namespace tezhip_vs\n\n")
+    var c = kir_msl_state(tcs, kir_msl_tess_control, 0xffff_ffff, dual: false, sample_rate: false, point_facing: false, fixed_slots: true,
+        direct_sets: sets, dynamic_bindings: dynamic_bindings, dynamic_starts: dynamic_starts, robust: robust, pulling: false,
+        fetch: [KirMslFetch(binding: 0, offset: 0, format: 0, stride: 0, step: 0); 16], input_widths: 0, robust_images: robust_images,
+        output_variant: 0, nulls: nulls, texel_alpha: texel_alpha, texel_triples: texel_triples)?
+    c.heap = heap
+    c.out = core.replace(&v.out, core.buffer<u8>(capacity: 0))
+    c.callee = core.replace(&v.params, core.buffer<KirMslParam>(capacity: 0))
+    c.callee_slots = core.replace(&v.slots, core.buffer<KirMslSlot>(capacity: 0))
+    for k in 0..<vs.variables.count() {
+        let index = v.buffers.span()[k]
+        if index >= 0 && index < 32 && v.writable.span()[k] && kir_msl_argument_set(vs, k) < 0 { c.callee_writable |= u32(1) << u32(index) }
+    }
+    c.callee_widths = v.output_widths
+    c.callee_clip = kir_msl_distances(vs, 3); c.callee_cull = kir_msl_distances(vs, 4)
+    // A count of 0: the draw's (vkCmdSetPatchControlPointsEXT), read from RumiTessDraw.control_points,
+    // the input patch sized for the most.
+    c.input_vertices = if control_points == 0 { kir_msl_tess_max_points } else { control_points }
+    c.runtime_points = control_points == 0
+    c.tess_outputs = tcs.entry.output_vertices
+    c.tess_domain = domain
+    kir_msl_tess_layout(&c, tcs)?
+    kir_msl_put(&c, "namespace tezhip_tcs\n{\n\n")
+    kir_msl_write(&c, tcs)?
+    kir_msl_put(&c, "\n} // namespace tezhip_tcs\n\n")
+    return .ok(consume c)
+}
+
+// The evaluation stage's emitter after its control stage's `c` (whose text it takes on).
+func kir_msl_tess_back(_ c: inout KirMsl, _ tes: borrowing kir.KirShader, _ sets: u32, _ dynamic_bindings: u64, _ dynamic_starts: u32,
+    _ robust: Bool, robust_images: Bool, nulls: Bool, texel_alpha: Bool, texel_triples: Bool = false, heap: Bool = false) -> Result<KirMsl, kir.ShaderError> {
+    var e = kir_msl_state(tes, kir_msl_tess_evaluation, 0xffff_ffff, dual: false, sample_rate: false, point_facing: false, fixed_slots: true,
+        direct_sets: sets, dynamic_bindings: dynamic_bindings, dynamic_starts: dynamic_starts, robust: robust, pulling: false,
+        fetch: [KirMslFetch(binding: 0, offset: 0, format: 0, stride: 0, step: 0); 16], input_widths: 0, robust_images: robust_images,
+        output_variant: 0, nulls: nulls, texel_alpha: texel_alpha, texel_triples: texel_triples)?
+    e.heap = heap
+    e.out = core.replace(&c.out, core.buffer<u8>(capacity: 0))
+    e.input_source = 1
+    e.input_vertices = c.tess_outputs
+    e.tess_outputs = c.tess_outputs
+    e.tess_domain = c.tess_domain
+    e.tess_point_words = c.tess_point_words; e.tess_patch_words = c.tess_patch_words; e.tess_base = c.tess_base
+    e.tess_clip = c.tess_clip; e.tess_cull = c.tess_cull
+    return .ok(consume e)
+}
+
+// The domain, spacing and winding of a tessellation pipeline (SPIR-V's execution modes: the
+// evaluation stage's, else the control stage's), and whether it draws points.
+func kir_msl_tess_modes(_ tcs: borrowing kir.KirShader, _ tes: borrowing kir.KirShader) -> (u32, u32, u32, Bool) {
+    let domain = if tes.entry.tess_domain != 0 { tes.entry.tess_domain } else { tcs.entry.tess_domain }
+    let spacing = if tes.entry.tess_spacing != 0 { tes.entry.tess_spacing } else { tcs.entry.tess_spacing }
+    let order = if tes.entry.tess_order != 0 { tes.entry.tess_order } else { tcs.entry.tess_order }
+    return (domain, spacing, order, tes.entry.point_mode || tcs.entry.point_mode)
+}
+
+// A tessellation pipeline's stages for Metal (Vulkan's layout): the vertex stage `vs` as a
+// function (namespace tezhip_vs), the control stage `tcs` as a compute kernel (tezhip_tcs::main0)
+// for patches of `control_points` input control points, and the evaluation stage `tes` as the
+// post-tessellation vertex function (tezhip_tes::main0), in one module. Returns it, the output
+// control points, the words of a control point's and a patch's records, and the domain, spacing,
+// winding and point mode (SPIR-V's execution modes; the evaluation stage's, else the control
+// stage's).
+package func kir_to_msl_tess(_ vs: borrowing kir.KirShader, _ tcs: borrowing kir.KirShader, _ tes: borrowing kir.KirShader,
+    _ control_points: Int, _ direct_sets: u32, _ dynamic_bindings: u64, _ dynamic_starts: u32, _ robust: Bool,
+    _ fetch: [KirMslFetch; 16], _ allocator: borrowing Allocator, robust_images: Bool = false, nulls: Bool = false,
+    texel_alpha: Bool = false, texel_triples: Bool = false, heap: Bool = false, depth_half: Bool = false, provoking_last: Bool = false) -> Result<(core.Array<u8>, [u32; 4]), kir.ShaderError> {
+    if vs.entry.stage != .vertex || tcs.entry.stage != .tessellation_control || tes.entry.stage != .tessellation_evaluation {
+        return .err(kir.spv_error(.malformed, .entry_point))
+    }
+    let points = tcs.entry.output_vertices
+    let (domain, spacing, order, point_mode) = kir_msl_tess_modes(tcs, tes)
+    // Triangles and quads (no isolines), no point mode, up to 32 control points on either side:
+    // Metal's tessellator has neither (a geometry stage after them takes Tezhip's, kir_to_msl_tess_mesh).
+    if (domain != 22 && domain != 24) || point_mode || points < 1 || points > kir_msl_tess_max_points ||
+        control_points < 0 || control_points > kir_msl_tess_max_points {
+        return .err(kir.spv_error(.unsupported, .entry_point))
+    }
+    let sets = if robust { u32(0) } else { direct_sets }
+    var c = kir_msl_tess_front(vs, tcs, control_points, domain, sets, dynamic_bindings, dynamic_starts, robust, fetch,
+        robust_images: robust_images, nulls: nulls, texel_alpha: texel_alpha, texel_triples: texel_triples, heap: heap)?
+    var e = kir_msl_tess_back(&c, tes, sets, dynamic_bindings, dynamic_starts, robust, robust_images: robust_images, nulls: nulls,
+        texel_alpha: texel_alpha, texel_triples: texel_triples, heap: heap)?
+    e.depth_half = depth_half
+    e.provoking_last = provoking_last
+    kir_msl_put(&e, "namespace tezhip_tes\n{\n\n")
+    kir_msl_write(&e, tes)?
+    kir_msl_put(&e, "\n} // namespace tezhip_tes\n")
+    if e.out.count() > kir_msl_max_bytes { return .err(kir.spv_error(.budget, .instruction)) }
+    let shape: [u32; 4] = [u32(points), u32(c.tess_point_words) | (u32(c.tess_patch_words) << 16),
+        u32(control_points) | (domain << 8) | (spacing << 16) | (order << 24), 0]
+    return .ok((kir.spv_freeze(core.replace(&e.out, core.buffer<u8>(capacity: 0)))?, shape))
+}
+
+// A tessellation pipeline with a geometry stage `gs` after its stages, for Metal: as
+// kir_to_msl_tess, but the evaluation stage a function (tezhip_tes::eval_call) the geometry stage's
+// mesh function (main0, as kir_to_msl_mesh's) calls for each vertex of each primitive Tezhip's
+// tessellator made (Metal's tessellator feeds no mesh function), which takes isolines and point
+// mode too. The geometry stage's input primitive is the tessellation's: points in point mode,
+// lines from isolines, else triangles. Returns the module, the shape as kir_to_msl_tess's, and the
+// invocations a mesh threadgroup runs.
+package func kir_to_msl_tess_mesh(_ vs: borrowing kir.KirShader, _ tcs: borrowing kir.KirShader, _ tes: borrowing kir.KirShader,
+    _ gs: borrowing kir.KirShader, _ control_points: Int, _ direct_sets: u32, _ dynamic_bindings: u64, _ dynamic_starts: u32, _ robust: Bool,
+    _ fetch: [KirMslFetch; 16], _ allocator: borrowing Allocator, robust_images: Bool = false, nulls: Bool = false,
+    texel_alpha: Bool = false, texel_triples: Bool = false, heap: Bool = false, depth_half: Bool = false, provoking_last: Bool = false,
+    raster_stream: Int = 0) -> Result<(core.Array<u8>, [u32; 4], Int), kir.ShaderError> {
+    if vs.entry.stage != .vertex || tcs.entry.stage != .tessellation_control || tes.entry.stage != .tessellation_evaluation ||
+        gs.entry.stage != .geometry {
+        return .err(kir.spv_error(.malformed, .entry_point))
+    }
+    let points = tcs.entry.output_vertices
+    let (domain, spacing, order, point_mode) = kir_msl_tess_modes(tcs, tes)
+    let inputs = if point_mode { 1 } else if domain == 25 { 2 } else { 3 }
+    if (domain != 22 && domain != 24 && domain != 25) || points < 1 || points > kir_msl_tess_max_points || control_points < 0 ||
+        control_points > kir_msl_tess_max_points || kir_msl_input_vertex_count(gs) != inputs {
+        return .err(kir.spv_error(.unsupported, .entry_point))
+    }
+    let sets = if robust { u32(0) } else { direct_sets }
+    var c = kir_msl_tess_front(vs, tcs, control_points, domain, sets, dynamic_bindings, dynamic_starts, robust, fetch,
+        robust_images: robust_images, nulls: nulls, texel_alpha: texel_alpha, texel_triples: texel_triples, heap: heap)?
+    var e = kir_msl_tess_back(&c, tes, sets, dynamic_bindings, dynamic_starts, robust, robust_images: robust_images, nulls: nulls,
+        texel_alpha: texel_alpha, texel_triples: texel_triples, heap: heap)?
+    e.tess_call = true
+    e.capture_call = true
+    e.depth_half = depth_half
+    e.provoking_last = provoking_last
+    kir_msl_put(&e, "namespace tezhip_tes\n{\n\n")
+    kir_msl_write(&e, tes)?
+    kir_msl_put(&e, "\n} // namespace tezhip_tes\n\n")
+    var g = kir_msl_state(gs, kir_msl_geometry, 0xffff_ffff, dual: false, sample_rate: false, point_facing: false, fixed_slots: true,
+        direct_sets: sets, dynamic_bindings: dynamic_bindings, dynamic_starts: dynamic_starts, robust: robust, pulling: false,
+        fetch: [KirMslFetch(binding: 0, offset: 0, format: 0, stride: 0, step: 0); 16], input_widths: 0, robust_images: robust_images,
+        output_variant: 0, nulls: nulls, texel_alpha: texel_alpha, texel_triples: texel_triples)?
+    g.heap = heap
+    g.out = core.replace(&e.out, core.buffer<u8>(capacity: 0))
+    g.callee = core.replace(&e.params, core.buffer<KirMslParam>(capacity: 0))
+    g.callee_slots = core.replace(&e.slots, core.buffer<KirMslSlot>(capacity: 0))
+    for k in 0..<tes.variables.count() {
+        let index = e.buffers.span()[k]
+        if index >= 0 && index < 32 && e.writable.span()[k] && kir_msl_argument_set(tes, k) < 0 { g.callee_writable |= u32(1) << u32(index) }
+    }
+    g.callee_widths = e.output_widths
+    g.callee_clip = kir_msl_distances(tes, 3); g.callee_cull = kir_msl_distances(tes, 4)
+    g.callee_tes = true
+    g.tess_domain = domain
+    g.depth_half = depth_half
+    g.provoking_last = provoking_last
+    g.raster_stream = raster_stream
+    kir_msl_write(&g, gs)?
+    if g.out.count() > kir_msl_max_bytes { return .err(kir.spv_error(.budget, .instruction)) }
+    let group = g.mesh_group
+    let shape: [u32; 4] = [u32(points), u32(c.tess_point_words) | (u32(c.tess_patch_words) << 16),
+        u32(control_points) | (domain << 8) | (spacing << 16) | (order << 24), if point_mode { u32(1) } else { 0 }]
+    return .ok((kir.spv_freeze(core.replace(&g.out, core.buffer<u8>(capacity: 0)))?, shape, group))
+}
+
+// A tessellation pipeline's geometry stage `gs` (declaring Xfb, or counting alone as kir_to_msl_geometry_capture's
+// without it), as its capture kernel: the vertex,
+// control and evaluation stages as kir_to_msl_tess_mesh has them, and the geometry stage's capture kernel
+// (KirMsl.capture_geometry, kir_msl_capture_geometry_helpers) taking each tessellated primitive's invocations a
+// thread, as the mesh function after tessellation takes them. Returns the module, its shape and its streams.
+package func kir_to_msl_tess_geometry_capture(_ vs: borrowing kir.KirShader, _ tcs: borrowing kir.KirShader, _ tes: borrowing kir.KirShader,
+    _ gs: borrowing kir.KirShader, _ control_points: Int, _ direct_sets: u32, _ dynamic_bindings: u64, _ dynamic_starts: u32, _ robust: Bool,
+    _ fetch: [KirMslFetch; 16], _ allocator: borrowing Allocator, robust_images: Bool = false, nulls: Bool = false,
+    texel_alpha: Bool = false, texel_triples: Bool = false, heap: Bool = false) -> Result<(core.Array<u8>, KirMslCaptureShape, Int), kir.ShaderError> {
+    if vs.entry.stage != .vertex || tcs.entry.stage != .tessellation_control || tes.entry.stage != .tessellation_evaluation ||
+        gs.entry.stage != .geometry {
+        return .err(kir.spv_error(.malformed, .entry_point))
+    }
+    let points = tcs.entry.output_vertices
+    let (domain, _, _, point_mode) = kir_msl_tess_modes(tcs, tes)
+    let inputs = if point_mode { 1 } else if domain == 25 { 2 } else { 3 }
+    if (domain != 22 && domain != 24 && domain != 25) || points < 1 || points > kir_msl_tess_max_points || control_points < 0 ||
+        control_points > kir_msl_tess_max_points || kir_msl_input_vertex_count(gs) != inputs {
+        return .err(kir.spv_error(.unsupported, .entry_point))
+    }
+    let sets = if robust { u32(0) } else { direct_sets }
+    var c = kir_msl_tess_front(vs, tcs, control_points, domain, sets, dynamic_bindings, dynamic_starts, robust, fetch,
+        robust_images: robust_images, nulls: nulls, texel_alpha: texel_alpha, texel_triples: texel_triples, heap: heap)?
+    var e = kir_msl_tess_back(&c, tes, sets, dynamic_bindings, dynamic_starts, robust, robust_images: robust_images, nulls: nulls,
+        texel_alpha: texel_alpha, texel_triples: texel_triples, heap: heap)?
+    e.tess_call = true
+    e.capture_call = true
+    kir_msl_put(&e, "namespace tezhip_tes\n{\n\n")
+    kir_msl_write(&e, tes)?
+    kir_msl_put(&e, "\n} // namespace tezhip_tes\n\n")
+    var g = kir_msl_state(gs, kir_msl_geometry, 0xffff_ffff, dual: false, sample_rate: false, point_facing: false, fixed_slots: true,
+        direct_sets: sets, dynamic_bindings: dynamic_bindings, dynamic_starts: dynamic_starts, robust: robust, pulling: false,
+        fetch: [KirMslFetch(binding: 0, offset: 0, format: 0, stride: 0, step: 0); 16], input_widths: 0, robust_images: robust_images,
+        output_variant: 0, nulls: nulls, texel_alpha: texel_alpha, texel_triples: texel_triples)?
+    g.heap = heap
+    g.out = core.replace(&e.out, core.buffer<u8>(capacity: 0))
+    g.callee = core.replace(&e.params, core.buffer<KirMslParam>(capacity: 0))
+    for k in 0..<tes.variables.count() {
+        let index = e.buffers.span()[k]
+        if index >= 0 && index < 32 && e.writable.span()[k] && kir_msl_argument_set(tes, k) < 0 { g.callee_writable |= u32(1) << u32(index) }
+    }
+    g.callee_widths = e.output_widths
+    g.callee_clip = kir_msl_distances(tes, 3); g.callee_cull = kir_msl_distances(tes, 4)
+    g.callee_tes = true
+    g.tess_domain = domain
+    g.capture_geometry = true
+    g.demoting = kir_msl_writes_any(g, gs)
+    g.capture_call = true
+    kir_msl_write(&g, gs)?
+    if g.out.count() > kir_msl_max_bytes { return .err(kir.spv_error(.budget, .instruction)) }
+    let shape = g.capture_shape
+    let streams = g.capture_streams
+    return .ok((kir.spv_freeze(core.replace(&g.out, core.buffer<u8>(capacity: 0)))?, shape, streams))
+}
+
+// A tessellation pipeline drawing isolines or points (point mode) without a geometry stage, for
+// Metal, whose tessellator has neither: as kir_to_msl_tess_mesh, with a pass-through mesh function
+// (main0, kir_msl_tess_passthrough) in the geometry stage's place. Returns the module and the shape as
+// kir_to_msl_tess's.
+package func kir_to_msl_tess_points(_ vs: borrowing kir.KirShader, _ tcs: borrowing kir.KirShader, _ tes: borrowing kir.KirShader,
+    _ control_points: Int, _ direct_sets: u32, _ dynamic_bindings: u64, _ dynamic_starts: u32, _ robust: Bool,
+    _ fetch: [KirMslFetch; 16], _ allocator: borrowing Allocator, robust_images: Bool = false, nulls: Bool = false,
+    texel_alpha: Bool = false, texel_triples: Bool = false, heap: Bool = false, depth_half: Bool = false, provoking_last: Bool = false) -> Result<(core.Array<u8>, [u32; 4]), kir.ShaderError> {
+    if vs.entry.stage != .vertex || tcs.entry.stage != .tessellation_control || tes.entry.stage != .tessellation_evaluation {
+        return .err(kir.spv_error(.malformed, .entry_point))
+    }
+    let points = tcs.entry.output_vertices
+    let (domain, spacing, order, point_mode) = kir_msl_tess_modes(tcs, tes)
+    if (domain != 22 && domain != 24 && domain != 25) || !(point_mode || domain == 25) || points < 1 || points > kir_msl_tess_max_points ||
+        control_points < 0 || control_points > kir_msl_tess_max_points {
+        return .err(kir.spv_error(.unsupported, .entry_point))
+    }
+    // A mesh vertex takes no layer or viewport (they are a primitive's).
+    for v in 0..<tes.variables.count() {
+        let variable = tes.variables.span()[v]
+        if variable.function < 0 && variable.storage == 3 && (variable.builtin == 9 || variable.builtin == 10) {
+            return .err(kir.spv_error(.unsupported, .interface, 0, v))
+        }
+    }
+    let sets = if robust { u32(0) } else { direct_sets }
+    var c = kir_msl_tess_front(vs, tcs, control_points, domain, sets, dynamic_bindings, dynamic_starts, robust, fetch,
+        robust_images: robust_images, nulls: nulls, texel_alpha: texel_alpha, texel_triples: texel_triples, heap: heap)?
+    var e = kir_msl_tess_back(&c, tes, sets, dynamic_bindings, dynamic_starts, robust, robust_images: robust_images, nulls: nulls,
+        texel_alpha: texel_alpha, texel_triples: texel_triples, heap: heap)?
+    e.tess_call = true
+    // Lines' vertices take no point size; points' do.
+    e.mesh_vertex = !point_mode
+    e.depth_half = depth_half
+    e.provoking_last = provoking_last
+    kir_msl_put(&e, "namespace tezhip_tes\n{\n\n")
+    kir_msl_write(&e, tes)?
+    kir_msl_put(&e, "\n} // namespace tezhip_tes\n\n")
+    e.callee = core.replace(&e.params, core.buffer<KirMslParam>(capacity: 0))
+    e.callee_slots = core.replace(&e.slots, core.buffer<KirMslSlot>(capacity: 0))
+    e.callee_tes = true
+    kir_msl_tess_passthrough(&e, tes, if point_mode { 1 } else { 2 })
+    if e.out.count() > kir_msl_max_bytes { return .err(kir.spv_error(.budget, .instruction)) }
+    let shape: [u32; 4] = [u32(points), u32(c.tess_point_words) | (u32(c.tess_patch_words) << 16),
+        u32(control_points) | (domain << 8) | (spacing << 16) | (order << 24), if point_mode { u32(1) } else { 0 }]
+    return .ok((kir.spv_freeze(core.replace(&e.out, core.buffer<u8>(capacity: 0)))?, shape))
+}
+
+// Whether a tessellation pipeline draws isolines or points (point mode), which Metal's tessellator
+// does not (kir_to_msl_tess_points).
+package func kir_msl_tess_draws_by_mesh(_ tcs: borrowing kir.KirShader, _ tes: borrowing kir.KirShader) -> Bool {
+    let (domain, _, _, point_mode) = kir_msl_tess_modes(tcs, tes)
+    return point_mode || domain == 25
+}
+
+// The pass-through mesh function after tessellation (kir_to_msl_tess_points), on the evaluation
+// stage's emitter (its call's parameters as the callee's): each thread one primitive of Tezhip's
+// tessellator (kir_msl_passthrough_group a threadgroup), `corners` vertices (1 a point, 2 a line), the evaluation stage called at each of
+// its points, the output its mesh vertex (position flipped), the primitive's id its patch's in its
+// instance (the evaluation stage's, as a geometry stage's PrimitiveIdIn would be). Threads past
+// the draw write a culled point, or a line of one vertex (culling a line also dropped the next on
+// Apple's GPU, kir_msl_mesh_helpers).
+func kir_msl_tess_passthrough(_ m: inout KirMsl, _ tes: borrowing kir.KirShader, _ corners: Int) {
+    let group = kir_msl_passthrough_group(tes, corners)
+    kir_msl_put(&m, "struct rumi_primitive {\n    uint gl_PrimitiveID [[primitive_id]];\n    bool rumi_culled [[primitive_culled]];\n};\n")
+    kir_msl_name(&m, "using rumi_mesh_t = metal::mesh<tezhip_tes::main0_out, rumi_primitive, ", group * corners)
+    kir_msl_name(&m, ", ", group)
+    kir_msl_put(&m, if corners == 1 { ", topology::point>;\n" } else { ", topology::line>;\n" })
+    kir_msl_tess_draw_struct(&m)
+    kir_msl_put(&m, "[[mesh]] void main0(rumi_mesh_t rumi_mesh")
+    kir_msl_mesh_parameters(&m)
+    kir_msl_put(&m, ")\n{")
+    m.indent = 1
+    kir_msl_line(&m); kir_msl_name(&m, "if (rumi_lane == 0u) { rumi_mesh.set_primitive_count(", group); kir_msl_put(&m, "u); }")
+    kir_msl_line(&m); kir_msl_name(&m, "uint rumi_item = rumi_group * ", group); kir_msl_put(&m, "u + rumi_lane;")
+    kir_msl_line(&m); kir_msl_put(&m, "bool rumi_drawn = rumi_item < ((const device uint*)(rumi_tess_out + rumi_tess_draw.totals_offset))[1];")
+    kir_msl_tess_primitive(&m, "rumi_item", true)
+    kir_msl_line(&m); kir_msl_put(&m, "const device float2* rumi_uv = (const device float2*)(rumi_tess_out + rumi_tess_draw.coords_offset);")
+    kir_msl_line(&m); kir_msl_name(&m, "uint rumi_base = rumi_lane * ", corners); kir_msl_put(&m, "u;")
+    kir_msl_line(&m); kir_msl_name(&m, "for (uint rumi_k = 0u; rumi_k < ", corners); kir_msl_put(&m, "u; ++rumi_k)")
+    kir_msl_line(&m); kir_msl_put(&m, "{")
+    m.indent += 1
+    kir_msl_line(&m); kir_msl_put(&m, "tezhip_tes::main0_out rumi_v = {};")
+    kir_msl_line(&m); kir_msl_put(&m, "if (rumi_drawn)")
+    kir_msl_line(&m); kir_msl_put(&m, "{")
+    m.indent += 1
+    kir_msl_line(&m); kir_msl_put(&m, "float2 rumi_at = rumi_uv[rumi_first + rumi_local[rumi_k]];")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_v = tezhip_tes::eval_call(")
+    kir_msl_vertex_arguments(&m)
+    kir_msl_put(&m, ", *(constant tezhip_tes::RumiTessDraw*)&rumi_tess_draw, rumi_tess_out, rumi_tess_patch, ")
+    let triangles = m.tess_domain == 22
+    kir_msl_put(&m, if triangles { "float3(rumi_at, 1.0 - rumi_at.x - rumi_at.y));" } else { "float3(rumi_at, 0.0));" })
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_v.gl_Position.y = -(rumi_v.gl_Position.y);")
+    kir_msl_depth_half(&m, true)
+    m.indent -= 1
+    kir_msl_line(&m); kir_msl_put(&m, "}")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_mesh.set_vertex(rumi_base + rumi_k, rumi_v);")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_mesh.set_index(rumi_base + rumi_k, rumi_drawn ? rumi_base + rumi_k : rumi_base);")
+    m.indent -= 1
+    kir_msl_line(&m); kir_msl_put(&m, "}")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_primitive rumi_p = {};")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_p.gl_PrimitiveID = rumi_tess_patch % max(rumi_tess_draw.patches, 1u);")
+    if corners == 1 { kir_msl_line(&m); kir_msl_put(&m, "rumi_p.rumi_culled = !rumi_drawn;") }
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_mesh.set_primitive(rumi_lane, rumi_p);")
+    m.indent = 0
+    kir_msl_put(&m, "\n}\n")
+}
+
+// Primitive `index` (an MSL expression) of Tezhip's tessellator, as tessellator_msl.h's
+// tezhip_tess_pack packs it in 8 bytes, unpacked: its patch (of all instances', rumi_tess_patch),
+// its points' indices in the patch (rumi_local) and the patch's first point among the draw's
+// (rumi_first, its place's x). `guarded`: read only where rumi_drawn, else patch 0's.
+func kir_msl_tess_primitive(_ m: inout KirMsl, _ index: StaticString, _ guarded: Bool = false) {
+    kir_msl_line(&m); kir_msl_put(&m, "uint2 rumi_tp = ")
+    if guarded { kir_msl_put(&m, "!rumi_drawn ? uint2(0u) : ") }
+    kir_msl_put(&m, "((const device uint2*)(rumi_tess_out + rumi_tess_draw.primitives_offset))[")
+    kir_msl_put(&m, index); kir_msl_put(&m, "];")
+    kir_msl_line(&m); kir_msl_put(&m, "uint rumi_tess_patch = rumi_tp.x & 0x1ffffffu;")
+    kir_msl_line(&m); kir_msl_put(&m, "uint3 rumi_local = uint3((rumi_tp.x >> 25) | ((rumi_tp.y & 63u) << 7), (rumi_tp.y >> 6) & 0x1fffu, rumi_tp.y >> 19);")
+    kir_msl_line(&m); kir_msl_put(&m, "uint rumi_first = ((const device uint2*)(rumi_tess_out + rumi_tess_draw.places_offset))[rumi_tess_patch].x;")
+}

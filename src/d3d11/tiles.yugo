@@ -1,0 +1,543 @@
+import conversion.d3d
+import conversion.neutral
+import conversion.target
+import core
+import d3d11_api as dx
+import raw
+import recording
+import sync
+
+// Tiled resources (D3D11.2), on what Direct3D 12's reserved resources use:
+// Metal 4's placement-sparse buffers and 2D images (target.Device.reserved_buffer, reserved_image, update_tiles), and
+// their tile layouts (conversion/d3d/tiles.yugo).
+// - The tier: 2 where the device's self-test finds reserved buffers and images mapping and samplers reducing (as
+//   D3D12's), with TEZHIP_D3D11_TILED=textures reporting it where images alone map (Tezhip's tests on macOS 26.3, whose
+//   sparse buffers ignore their mappings) and =off never. Host Vulkan has none.
+// - Tiled buffers (MISC_TILED) are reserved buffers, which the CPU does not see: their updates are staged copies, and
+//   they never rename. Tiled 2D textures are reserved images.
+// - A tile pool (MISC_TILE_POOL) is a buffer object whose tiles are memory of tiles, made as mappings need it: one
+//   memory for buffers' tiles and one for images' (Metal separates them), each in chunks, a chunk covering the pool's
+//   tiles from where the last ended to the pool's size when made (ResizeTilePool grows the size; later chunks cover
+//   the rest). A resource keeps the chunks it has mapped; a chunk nothing keeps goes to the queue's graveyard until the
+//   work recorded by then retires.
+// - Mapping updates and copies run in the immediate context's order: it flushes first, and the target applies them in
+//   its queue's order.
+
+let misc_tile_pool: u32 = 0x20000
+let misc_tiled: u32 = 0x40000
+let range_null: u32 = 0x1
+let range_skip: u32 = 0x2
+let range_reuse: u32 = 0x4
+let copy_to_tiles: u32 = 0x2
+let copy_from_tiles: u32 = 0x4
+let packed_tile: u32 = 0xffff_ffff
+
+// The tiled resources tier the device reports (D3D11_TILED_RESOURCES_TIER).
+public unsafe func tiled_tier(_ device: *target.Device) -> u32 {
+    let value = recording.get_environment(raw.c_string("TEZHIP_D3D11_TILED"))
+    if value != nil && same_text(value, raw.c_string("off")) { return 0 }
+    let support = device.pointee.tile_support()
+    if value != nil && same_text(value, raw.c_string("textures")) { return if support & 1 != 0 { 2 } else { 0 } }
+    return if support & 7 == 7 { 2 } else { 0 }
+}
+
+// Whether samplers take MINIMUM_ and MAXIMUM_ filters (OPTIONS1.MinMaxFiltering): where the self-test finds them reducing.
+public unsafe func minmax_filtering(_ device: *target.Device) -> Bool { return device.pointee.tile_support() & 4 != 0 }
+
+unsafe func same_text(_ a: *u8, _ b: *u8) -> Bool {
+    var k = 0
+    while true {
+        let x = raw.offset_const(a, by: k).pointee
+        if x != raw.offset_const(b, by: k).pointee { return false }
+        if x == 0 { return true }
+        k += 1
+    }
+}
+
+// A chunk of a pool's memory of tiles, which goes to the queue's graveyard once nothing keeps it.
+struct PoolMemory {
+    let memory: *mut target.ResourceHandle
+    let queue: *ImmediateQueue
+
+    deinit {
+        unsafe {
+            let graves = self.queue.pointee.graves
+            graves.pointee.bury(self.memory, self.queue.pointee.serial)
+        }
+    }
+}
+
+struct PoolChunk {
+    let first: u64
+    let tiles: u64
+    let memory: sync.Shared<PoolMemory>
+}
+
+public struct TilePool {
+    // Unique for the process, which resources name the pool they map by.
+    let id: u64
+    var tiles: u64
+    // Buffers' chunks (kind 0) and images' (kind 1).
+    var buffer_chunks: core.Buffer<PoolChunk>
+    var image_chunks: core.Buffer<PoolChunk>
+}
+
+let pool_ids: sync.Atomic<u64> = sync.atomic(u64(1))
+
+public struct TiledState {
+    let layout: d3d.TileLayout
+    // The pool its tiles map to (0 for none yet), and the chunks of memory it has mapped.
+    var pool: u64 = 0
+    var kept: core.Buffer<sync.Shared<PoolMemory>>
+}
+
+unsafe func new_tiled(_ layout: d3d.TileLayout) -> *mut TiledState {
+    guard let kept = core.try_buffer<sync.Shared<PoolMemory>>(capacity: 0, allocator: core.system_allocator()) else { return nil }
+    return target.box(TiledState(layout: layout, kept: consume kept))
+}
+
+// MISC_TILED and MISC_TILE_POOL buffers: E_INVALIDARG without a tier, for other usages, CPU access, initial data, other
+// misc flags, or a pool that is bound or not of whole tiles; a tiled buffer is no constant or stream output buffer.
+unsafe func admit_tiled_buffer(_ device: *target.Device, _ d: BufferDesc, _ initialized: Bool) -> i32 {
+    if tiled_tier(device) == 0 || initialized || d.usage != dx.D3D11_USAGE_DEFAULT || d.cpu != 0 { return invalid }
+    if d.misc & misc_tile_pool != 0 {
+        return if d.misc == misc_tile_pool && d.bind == 0 && d.bytes % u32(d3d.tile_bytes) == 0 { 0 } else { invalid }
+    }
+    if d.misc & ~(misc_tiled | misc_raw | misc_structured | misc_indirect) != 0 || d.bind & (constant_binding | bind_stream_output) != 0 { return invalid }
+    return admit(BufferDesc(bytes: d.bytes, usage: d.usage, bind: d.bind, cpu: d.cpu, misc: d.misc & ~misc_tiled, stride: d.stride), initialized: false)
+}
+
+// A tiled buffer's data: its reserved buffer, its tiles unmapped; or a tile pool's, its storage a small buffer of no use
+// (copies, updates and maps refuse pools; they bind nowhere).
+unsafe func create_tiled_buffer(_ queue: *ImmediateQueue, _ device: *target.Device, _ d: BufferDesc, _ output: *mut *mut BufferData) -> i32 {
+    var storage: *mut target.ResourceHandle = nil
+    var tiles: *mut TiledState = nil
+    var pool: *mut TilePool = nil
+    if d.misc & misc_tile_pool != 0 {
+        guard let buffer_chunks = core.try_buffer<PoolChunk>(capacity: 0, allocator: core.system_allocator()),
+            let image_chunks = core.try_buffer<PoolChunk>(capacity: 0, allocator: core.system_allocator()) else { return dx.E_OUTOFMEMORY }
+        pool = target.box(TilePool(id: pool_ids.fetch_add(1, ordering: .relaxed), tiles: u64(d.bytes) / d3d.tile_bytes,
+            buffer_chunks: consume buffer_chunks, image_chunks: consume image_chunks))
+        storage = device.pointee.general_buffer(256)
+        if pool == nil || storage == nil {
+            target.drop_box(pool)
+            target.drop_box(storage)
+            return dx.E_OUTOFMEMORY
+        }
+    } else {
+        let count = (u64(d.bytes) + d3d.tile_bytes - 1) / d3d.tile_bytes
+        storage = device.pointee.reserved_buffer(count * d3d.tile_bytes)
+        tiles = new_tiled(d3d.buffer_tile_layout(u32(count)))
+        if storage == nil || tiles == nil {
+            target.drop_box(tiles)
+            target.drop_box(storage)
+            return dx.E_OUTOFMEMORY
+        }
+    }
+    output.pointee = target.box(BufferData(desc: d, storage: storage, uniform: nil, chunk: nil, view: nil, contents: nil,
+        storage_id: storage_ids.fetch_add(1, ordering: .relaxed), graves: queue.pointee.graves, stream_counter: nil,
+        versions: core.buffer<Version>(capacity: 0), versions_lock: sync.atomic(u32(0)), tiles: tiles, pool: pool, wrapped: nil))
+    if output.pointee == nil {
+        target.drop_box(tiles)
+        target.drop_box(pool)
+        target.drop_box(storage)
+        return queue_allocation_failed
+    }
+    return 0
+}
+
+// MISC_TILED textures: 2D (arrays and cubes), one sample, DEFAULT without CPU access or initial data, and no other
+// misc flags but the cube's; E_INVALIDARG without a tier.
+unsafe func admit_tiled_texture(_ device: *target.Device, _ d: borrowing dx.D3D11_TEXTURE2D_DESC, _ dims: u32, _ initialized: Bool) -> i32 {
+    if tiled_tier(device) == 0 || dims != 2 || initialized || d.Usage != dx.D3D11_USAGE_DEFAULT || d.CPUAccessFlags != 0 ||
+        d.SampleDesc.Count != 1 || d.MiscFlags & ~(misc_tiled | misc_cube) != 0 { return invalid }
+    return 0
+}
+
+// A tiled texture's reserved image and its state; nil without memory or a tiling.
+unsafe func create_tiled_image(_ device: *target.Device, _ d: borrowing dx.D3D11_TEXTURE2D_DESC, _ native: u32, _ color: Bool, _ sampled: Bool,
+    _ shape: neutral.ImageShape, _ state: *mut *mut TiledState) -> *mut target.ResourceHandle {
+    let image = device.pointee.reserved_image(d.Width, d.Height, native, color, sampled, shape)
+    if image == nil { return nil }
+    guard let tiling = device.pointee.image_tiling(image.pointee),
+        let layout = d3d.texture_tile_layout(u64(d.Width), d.Height, d.MipLevels, d.ArraySize, tiling.width, tiling.height, tiling.depth,
+            tiling.first_tail_level, tiling.tail_tiles) else {
+        target.drop_box(image)
+        return nil
+    }
+    state.pointee = new_tiled(layout)
+    if state.pointee == nil {
+        target.drop_box(image)
+        return nil
+    }
+    return image
+}
+
+// D3D11's coordinates and region sizes in the layout's terms.
+func coordinate(_ c: dx.D3D11_TILED_RESOURCE_COORDINATE) -> d3d.TileCoordinate {
+    return d3d.TileCoordinate(x: c.X, y: c.Y, z: c.Z, subresource: c.Subresource)
+}
+unsafe func region_size(_ size: *dx.D3D11_TILE_REGION_SIZE) -> d3d.TileRegion? {
+    if size == nil { return .none }
+    let s = size.pointee
+    return .some(d3d.TileRegion(tiles: s.NumTiles, box: s.bUseBox != 0, width: s.Width, height: u32(s.Height), depth: u32(s.Depth)))
+}
+
+// A tiled resource behind an interface: its state and its native resource (buffer or image); nil for others.
+struct TiledTarget {
+    let state: *mut TiledState
+    let native: *mut target.ResourceHandle
+    let buffer: *mut BufferData
+    let texture: *mut TextureData
+}
+
+unsafe func tiled_target(_ resource: *mut dx.ID3D11Resource, _ owner: *mut dx.ID3D11Device) -> TiledTarget? {
+    let buffer = resolve_buffer(resource, owner)
+    if buffer != nil {
+        if buffer.pointee.tiles == nil { return .none }
+        return .some(TiledTarget(state: buffer.pointee.tiles, native: buffer.pointee.storage, buffer: buffer, texture: nil))
+    }
+    let texture = resolve_texture(resource, owner)
+    if texture == nil || texture.pointee.tiles == nil { return .none }
+    return .some(TiledTarget(state: texture.pointee.tiles, native: texture.pointee.resource, buffer: nil, texture: texture))
+}
+
+extension ImmediateContext {
+    // The pool's chunk of `kind` (0 buffers, 1 images) holding pool tile `tile`, made when none does yet (from the end
+    // of the last to the pool's size); its index, or -1 without memory.
+    unsafe mutating func pool_chunk(_ pool: *mut TilePool, _ kind: u32, _ tile: u64) -> Int {
+        let chunks = if kind == 0 { &pool.pointee.buffer_chunks } else { &pool.pointee.image_chunks }
+        var end: u64 = 0
+        for k in 0..<chunks.pointee.count() {
+            let c = chunks.pointee.span()[k]
+            if tile >= c.first && tile < c.first + c.tiles { return k }
+            end = core.max(end, c.first + c.tiles)
+        }
+        if tile < end || pool.pointee.tiles <= end { return -1 }
+        let tiles = pool.pointee.tiles - end
+        // The device's residency set holds tile memory (D3D11 devices have none until then).
+        if !self.device().pointee.open_residency() { return -1 }
+        let memory = self.device().pointee.tile_memory(tiles * d3d.tile_bytes, kind == 0)
+        if memory == nil { return -1 }
+        if !self.device().pointee.make_resident(memory.pointee) {
+            target.drop_box(memory)
+            return -1
+        }
+        guard case .ok(let shared) = sync.try_shared(PoolMemory(memory: memory, queue: raw.as_const(self.queue)), allocator: core.system_allocator()) else {
+            target.drop_box(memory)
+            return -1
+        }
+        if case .err(_) = chunks.pointee.try_append(PoolChunk(first: end, tiles: tiles, memory: shared)) { return -1 }
+        return chunks.pointee.count() - 1
+    }
+
+    // Unmaps every tile of `t` (its pool changing), in order.
+    unsafe mutating func unmap_all(_ t: TiledTarget) -> Bool {
+        let layout = t.state.pointee.layout
+        guard var tiles = core.try_buffer<u32>(capacity: Int(layout.tiles), allocator: core.system_allocator()),
+            var memory = core.try_buffer<u64>(capacity: Int(layout.tiles), allocator: core.system_allocator()),
+            var ops = core.try_buffer<neutral.TileOperation>(capacity: 0, allocator: core.system_allocator()) else { return false }
+        for k in 0..<layout.tiles {
+            tiles.append(k)
+            memory.append(neutral.no_tile)
+        }
+        if !d3d.tile_operations(layout, tiles.span(), memory.span(), &ops) { return false }
+        return self.device().pointee.update_tiles(t.native.pointee, nil, ops.span())
+    }
+
+    // UpdateTileMappings: the regions' tiles, in order, take the ranges' pool tiles in order (a range of no flag its
+    // consecutive tiles, REUSE_SINGLE_TILE its first for all, NULL none, SKIP leaves them). A resource mapped to
+    // another pool before has every tile unmapped first. Bad arguments change nothing (E_INVALIDARG).
+    unsafe mutating func update_tile_mappings(_ resource: *mut dx.ID3D11Resource, _ regions: u32, _ starts: *dx.D3D11_TILED_RESOURCE_COORDINATE,
+        _ sizes: *dx.D3D11_TILE_REGION_SIZE, _ pool_buffer: *mut dx.ID3D11Buffer, _ ranges: u32, _ range_flags: *u32, _ offsets: *u32,
+        _ counts: *u32, _ flags: u32) -> i32 {
+        if flags & ~u32(1) != 0 { return invalid }
+        guard case .some(let t) = tiled_target(resource, self.owner) else { return invalid }
+        let layout = t.state.pointee.layout
+        let kind: u32 = if layout.buffer { 0 } else { 1 }
+        guard var tiles = core.try_buffer<u32>(capacity: 0, allocator: core.system_allocator()) else { return dx.E_OUTOFMEMORY }
+        if starts == nil && sizes == nil {
+            if regions != 1 { return invalid }
+            for k in 0..<layout.tiles { tiles.append(k) }
+        } else {
+            for r in 0..<Int(regions) {
+                let start = if starts != nil { raw.offset_const(starts, by: r).pointee } else {
+                    dx.D3D11_TILED_RESOURCE_COORDINATE(X: 0, Y: 0, Z: 0, Subresource: 0) }
+                if !layout.region(coordinate(start), region_size(if sizes != nil { raw.offset_const(sizes, by: r) } else { nil }), &tiles) {
+                    return invalid
+                }
+            }
+        }
+        var pool: *mut TilePool = nil
+        if pool_buffer != nil {
+            let data = resolve_buffer(raw.cast<dx.ID3D11Buffer, dx.ID3D11Resource>(pool_buffer), self.owner)
+            if data == nil || data.pointee.pool == nil { return invalid }
+            pool = data.pointee.pool
+        }
+        // Each tile's pool tile (or no_tile, or memory_skip).
+        guard var memory = core.try_buffer<u64>(capacity: tiles.count(), allocator: core.system_allocator()) else { return dx.E_OUTOFMEMORY }
+        var k = 0
+        for r in 0..<Int(ranges) {
+            let flag = if range_flags != nil { raw.offset_const(range_flags, by: r).pointee } else { u32(0) }
+            let count = if counts != nil { u64(raw.offset_const(counts, by: r).pointee) } else if ranges == 1 { u64(tiles.count()) } else { 1 }
+            let offset = if offsets != nil { u64(raw.offset_const(offsets, by: r).pointee) } else { 0 }
+            if flag & ~(range_null | range_skip | range_reuse) != 0 { return invalid }
+            for j in 0..<count {
+                if k >= tiles.count() { break }
+                var tile: u64 = 0
+                if flag & range_skip != 0 { tile = d3d.memory_skip }
+                else if flag & range_null != 0 { tile = neutral.no_tile }
+                else {
+                    if pool == nil { return invalid }
+                    tile = if flag & range_reuse != 0 { offset } else { offset + j }
+                    if tile >= pool.pointee.tiles { return invalid }
+                }
+                memory.append(tile)
+                k += 1
+            }
+        }
+        while memory.count() < tiles.count() { memory.append(d3d.memory_skip) }
+        // The work recorded so far runs with the old mappings.
+        self.flush()
+        if self.queue.pointee.lost { return device_removed }
+        if pool != nil && t.state.pointee.pool != 0 && t.state.pointee.pool != pool.pointee.id && !self.unmap_all(t) { return dx.E_OUTOFMEMORY }
+        if pool != nil { t.state.pointee.pool = pool.pointee.id }
+        // Null tiles first, then each chunk's tiles, with its local tile numbers.
+        guard var local = core.try_buffer<u64>(capacity: memory.count(), allocator: core.system_allocator()),
+            var ops = core.try_buffer<neutral.TileOperation>(capacity: 0, allocator: core.system_allocator()) else { return dx.E_OUTOFMEMORY }
+        for m in memory.span() { local.append(if m == neutral.no_tile { m } else { d3d.memory_skip }) }
+        if !d3d.tile_operations(layout, tiles.span(), local.span(), &ops) { return invalid }
+        if ops.count() != 0 && !self.device().pointee.update_tiles(t.native.pointee, nil, ops.span()) { return dx.E_OUTOFMEMORY }
+        if pool == nil { return 0 }
+        var done = core.buffer_repeating(false, count: memory.count())
+        for i in 0..<memory.count() {
+            let m = memory.span()[i]
+            if done.span()[i] || m == neutral.no_tile || m == d3d.memory_skip { continue }
+            let c = self.pool_chunk(pool, kind, m)
+            if c < 0 { return dx.E_OUTOFMEMORY }
+            let chunk = if kind == 0 { pool.pointee.buffer_chunks.span()[c] } else { pool.pointee.image_chunks.span()[c] }
+            local.truncate(count: 0)
+            ops.truncate(count: 0)
+            for j in 0..<memory.count() {
+                let n = memory.span()[j]
+                if !done.span()[j] && n != neutral.no_tile && n != d3d.memory_skip && n >= chunk.first && n < chunk.first + chunk.tiles {
+                    local.append(n - chunk.first)
+                    done.mutable_span()[j] = true
+                } else {
+                    local.append(d3d.memory_skip)
+                }
+            }
+            if !d3d.tile_operations(layout, tiles.span(), local.span(), &ops) { return invalid }
+            if !self.device().pointee.update_tiles(t.native.pointee, raw.as_const(chunk.memory.pointee.memory), ops.span()) { return dx.E_OUTOFMEMORY }
+            // The resource keeps the chunk while it lives.
+            var known = false
+            for existing in t.state.pointee.kept.span() { if &existing.pointee == &chunk.memory.pointee { known = true } }
+            if !known { if case .err(_) = t.state.pointee.kept.try_append(chunk.memory) { return dx.E_OUTOFMEMORY } }
+        }
+        return 0
+    }
+
+    // CopyTileMappings: the source region's tiles' mappings to the destination region's, tile by tile. Both tiled, of
+    // one kind and tile shape; the destination takes the source's pool (its tiles unmapped first when it had another)
+    // and keeps its chunks.
+    unsafe mutating func copy_tile_mappings(_ destination: *mut dx.ID3D11Resource, _ to: *dx.D3D11_TILED_RESOURCE_COORDINATE,
+        _ source: *mut dx.ID3D11Resource, _ from: *dx.D3D11_TILED_RESOURCE_COORDINATE, _ size: *dx.D3D11_TILE_REGION_SIZE, _ flags: u32) -> i32 {
+        if to == nil || from == nil || size == nil || flags & ~u32(1) != 0 { return invalid }
+        guard case .some(let dst) = tiled_target(destination, self.owner), case .some(let src) = tiled_target(source, self.owner) else { return invalid }
+        let d = dst.state.pointee.layout
+        let s = src.state.pointee.layout
+        if d.buffer != s.buffer || d.shape[0] != s.shape[0] || d.shape[1] != s.shape[1] || d.shape[2] != s.shape[2] { return invalid }
+        guard var dst_tiles = core.try_buffer<u32>(capacity: 0, allocator: core.system_allocator()),
+            var src_tiles = core.try_buffer<u32>(capacity: 0, allocator: core.system_allocator()) else { return dx.E_OUTOFMEMORY }
+        if !d.region(coordinate(to.pointee), region_size(size), &dst_tiles) || !s.region(coordinate(from.pointee), region_size(size), &src_tiles) ||
+            dst_tiles.count() != src_tiles.count() { return invalid }
+        guard var copies = core.try_buffer<neutral.TileCopy>(capacity: dst_tiles.count(), allocator: core.system_allocator()) else { return dx.E_OUTOFMEMORY }
+        for k in 0..<dst_tiles.count() {
+            guard let a = s.place(src_tiles.span()[k]), let b = d.place(dst_tiles.span()[k]) else { return invalid }
+            copies.append(neutral.TileCopy(level: a.level, slice: a.slice, x: a.x, y: a.y, z: 0, width: 1, height: 1, depth: 1,
+                to_level: b.level, to_slice: b.slice, to_x: b.x, to_y: b.y, to_z: 0, reserved: 0))
+        }
+        self.flush()
+        if self.queue.pointee.lost { return device_removed }
+        let pool = src.state.pointee.pool
+        if dst.state != src.state {
+            if pool != 0 && dst.state.pointee.pool != 0 && dst.state.pointee.pool != pool && !self.unmap_all(dst) { return dx.E_OUTOFMEMORY }
+            if pool != 0 { dst.state.pointee.pool = pool }
+            for m in src.state.pointee.kept.span() {
+                var known = false
+                for existing in dst.state.pointee.kept.span() { if &existing.pointee == &m.pointee { known = true } }
+                if !known { if case .err(_) = dst.state.pointee.kept.try_append(m) { return dx.E_OUTOFMEMORY } }
+            }
+        }
+        return if self.device().pointee.copy_tile_mappings(dst.native.pointee, src.native.pointee, copies.span()) { 0 } else { dx.E_OUTOFMEMORY }
+    }
+
+    // ResizeTilePool: whole tiles; growing adds tiles later chunks cover, shrinking lets the chunks past the size go once
+    // no resource keeps them.
+    unsafe mutating func resize_tile_pool(_ pool_buffer: *mut dx.ID3D11Buffer, _ bytes: u64) -> i32 {
+        let data = resolve_buffer(raw.cast<dx.ID3D11Buffer, dx.ID3D11Resource>(pool_buffer), self.owner)
+        if data == nil || data.pointee.pool == nil || bytes % d3d.tile_bytes != 0 { return invalid }
+        let pool = data.pointee.pool
+        let tiles = bytes / d3d.tile_bytes
+        pool.pointee.tiles = tiles
+        for kind in 0..<2 {
+            let chunks = if kind == 0 { &pool.pointee.buffer_chunks } else { &pool.pointee.image_chunks }
+            var k = 0
+            while k < chunks.pointee.count() {
+                if chunks.pointee.span()[k].first < tiles { k += 1; continue }
+                guard let last = chunks.pointee.pop() else { break }
+                if k < chunks.pointee.count() { chunks.pointee.mutable_span()[k] = consume last }
+            }
+        }
+        return 0
+    }
+
+    // CopyTiles (and UpdateTiles' staged data): a tiled resource's region's tiles to or from `linear` from `offset`, 64 KiB
+    // a tile in the region's order. A texture tile's data is its texels row by row (a tile's width of them a row; rows
+    // a level's edge clips keep the tile's pitch); a tail's tiles hold its levels one after another, each row by row
+    // from a 16-byte boundary, as far as the region's tiles reach.
+    unsafe mutating func copy_tiles(_ resource: *mut dx.ID3D11Resource, _ start: *dx.D3D11_TILED_RESOURCE_COORDINATE, _ size: *dx.D3D11_TILE_REGION_SIZE,
+        _ linear: Location, _ linear_bytes: u64, _ offset: u64, _ flags: u32) {
+        if start == nil || size == nil { return }
+        let into = flags & copy_to_tiles != 0
+        if into == (flags & copy_from_tiles != 0) || flags & ~(u32(1) | copy_to_tiles | copy_from_tiles) != 0 { return }
+        guard case .some(let t) = tiled_target(resource, self.owner) else { return }
+        let layout = t.state.pointee.layout
+        guard var tiles = core.try_buffer<u32>(capacity: 0, allocator: core.system_allocator()) else { return }
+        if !layout.region(coordinate(start.pointee), region_size(size), &tiles) { return }
+        if offset > linear_bytes || u64(tiles.count()) * d3d.tile_bytes > linear_bytes - offset { return }
+        if self.predicate != nil && self.skips() { return }
+        if self.draw.prepare(self.queue, self.stream, self.device()) != 0 { return }
+        self.draw.end_pass(self.stream)
+        let queue = self.queue
+        if !queue.pointee.keep(linear.handle) || !queue.pointee.keep(t.native) {
+            queue.pointee.lost = true
+            return
+        }
+        let buffer = linear.handle.pointee.packet()
+        let native = t.native.pointee.packet()
+        var k = 0
+        while k < tiles.count() {
+            let at = linear.base + offset + u64(k) * d3d.tile_bytes
+            guard let place = layout.place(tiles.span()[k]) else { return }
+            if layout.buffer {
+                let tile = u64(place.x) * d3d.tile_bytes
+                let copied = if into { self.stream.pointee.copy_buffer(native, buffer, tile, at, d3d.tile_bytes) }
+                    else { self.stream.pointee.copy_buffer(buffer, native, at, tile, d3d.tile_bytes) }
+                if copied != 0 { queue.pointee.lost = true; return }
+                k += 1
+                continue
+            }
+            let texture = t.texture
+            let format = texture.pointee.format
+            let side = block_side_of(format)
+            let texel = u64(image_texel_bytes(format))
+            if place.level < layout.standard {
+                let index = place.level + place.slice * layout.levels
+                let extent = texture.pointee.extent(place.level)
+                let left = place.x * layout.shape[0]
+                let top = place.y * layout.shape[1]
+                let width = core.min(left + layout.shape[0], extent[0]) - left
+                let height = core.min(top + layout.shape[1], extent[1]) - top
+                let pitch = u64(layout.shape[0] / side) * texel
+                let op = if into { recording.Opcode.buffer_to_image } else { recording.Opcode.image_to_buffer }
+                self.stream.pointee.push(recording.Packet(op: op.raw_value(), repeats: 1, first: buffer, second: native, offset: at, length: pitch,
+                    values: [left, top, width, height, copy_aspect(texture.pointee), texture.pointee.level(index), texture.pointee.packet_layer(index, 0), 0]))
+                k += 1
+                continue
+            }
+            // A run of one slice's tail tiles: the levels whose bytes lie in it.
+            var last = k
+            while last + 1 < tiles.count() {
+                guard let next = layout.place(tiles.span()[last + 1]) else { return }
+                if next.level != place.level || next.slice != place.slice || next.x != place.x + u32(last + 1 - k) { break }
+                last += 1
+            }
+            let first = u64(place.x) * d3d.tile_bytes
+            let bytes = u64(last + 1 - k) * d3d.tile_bytes
+            var begin: u64 = 0
+            for level in layout.standard..<layout.levels {
+                let index = level + place.slice * layout.levels
+                let extent = texture.pointee.extent(level)
+                let pitch = u64((extent[0] + side - 1) / side) * texel
+                let level_bytes = pitch * u64((extent[1] + side - 1) / side)
+                if begin >= first && begin + level_bytes <= first + bytes {
+                    let op = if into { recording.Opcode.buffer_to_image } else { recording.Opcode.image_to_buffer }
+                    self.stream.pointee.push(recording.Packet(op: op.raw_value(), repeats: 1, first: buffer, second: native, offset: at + (begin - first),
+                        length: pitch, values: [0, 0, extent[0], extent[1], copy_aspect(texture.pointee), level, texture.pointee.packet_layer(index, 0), 0]))
+                }
+                begin = (begin + level_bytes + 15) / 16 * 16
+            }
+            k = last + 1
+        }
+    }
+
+    // CopyTiles with a buffer of this device.
+    unsafe mutating func copy_tiles_buffer(_ resource: *mut dx.ID3D11Resource, _ start: *dx.D3D11_TILED_RESOURCE_COORDINATE,
+        _ size: *dx.D3D11_TILE_REGION_SIZE, _ buffer: *mut dx.ID3D11Buffer, _ offset: u64, _ flags: u32) {
+        let data = resolve_buffer(raw.cast<dx.ID3D11Buffer, dx.ID3D11Resource>(buffer), self.owner)
+        if data == nil || data.pointee.pool != nil || data.pointee.mapped { return }
+        self.copy_tiles(resource, start, size, Location(handle: data.pointee.backing(), base: data.pointee.base), u64(data.pointee.desc.bytes), offset, flags)
+    }
+
+    // UpdateTiles: the region's tiles from `data`, staged, as CopyTiles takes them from a buffer.
+    unsafe mutating func update_tiles(_ resource: *mut dx.ID3D11Resource, _ start: *dx.D3D11_TILED_RESOURCE_COORDINATE,
+        _ size: *dx.D3D11_TILE_REGION_SIZE, _ data: *Void, _ flags: u32) {
+        if data == nil || start == nil || size == nil || flags & ~u32(1) != 0 { return }
+        guard case .some(let t) = tiled_target(resource, self.owner) else { return }
+        guard var tiles = core.try_buffer<u32>(capacity: 0, allocator: core.system_allocator()) else { return }
+        if !t.state.pointee.layout.region(coordinate(start.pointee), region_size(size), &tiles) { return }
+        let bytes = u64(tiles.count()) * d3d.tile_bytes
+        let staged = open_staging(self.queue, self.device(), bytes)
+        if staged.handle == nil { return }
+        defer { staged.close() }
+        raw.copy_bytes(staged.mapping, from: raw.cast_const<Void, u8>(data), count: Int(bytes))
+        self.copy_tiles(resource, start, size, Location(handle: staged.handle, base: staged.base), bytes, 0, copy_to_tiles)
+    }
+}
+
+// GetResourceTiling: nothing for a resource that is not tiled.
+unsafe func resource_tiling_of(_ owner: *mut dx.ID3D11Device, _ resource: *mut dx.ID3D11Resource, _ total: *mut u32,
+    _ packed: *mut dx.D3D11_PACKED_MIP_DESC, _ shape: *mut dx.D3D11_TILE_SHAPE, _ count: *mut u32, _ first: u32,
+    _ tilings: *mut dx.D3D11_SUBRESOURCE_TILING) {
+    guard case .some(let target_) = tiled_target(resource, owner) else {
+        if total != nil { total.pointee = 0 }
+        if packed != nil { packed.pointee = raw.assume_init(raw.zeroed<dx.D3D11_PACKED_MIP_DESC>()) }
+        if shape != nil { shape.pointee = raw.assume_init(raw.zeroed<dx.D3D11_TILE_SHAPE>()) }
+        if count != nil { count.pointee = 0 }
+        return
+    }
+    let t = target_.state.pointee.layout
+    if total != nil { total.pointee = t.tiles }
+    if packed != nil {
+        let packed_levels = if t.buffer { u32(0) } else { t.levels - t.standard }
+        packed.pointee = dx.D3D11_PACKED_MIP_DESC(NumStandardMips: u8(t.standard), NumPackedMips: u8(packed_levels),
+            NumTilesForPackedMips: t.packed_tiles, StartTileIndexInOverallResource: t.packed_start())
+    }
+    if shape != nil { shape.pointee = dx.D3D11_TILE_SHAPE(WidthInTexels: t.shape[0], HeightInTexels: t.shape[1], DepthInTexels: t.shape[2]) }
+    if count == nil { return }
+    let subresources = if t.buffer { u32(1) } else { t.levels * t.slices }
+    if first >= subresources {
+        count.pointee = 0
+        return
+    }
+    let n = core.min(count.pointee, subresources - first)
+    count.pointee = n
+    if tilings == nil { return }
+    for k in 0..<n {
+        let index = first + k
+        var tiling = dx.D3D11_SUBRESOURCE_TILING(WidthInTiles: 0, HeightInTiles: 0, DepthInTiles: 0, StartTileIndexInOverallResource: packed_tile)
+        if t.buffer {
+            tiling = dx.D3D11_SUBRESOURCE_TILING(WidthInTiles: t.tiles, HeightInTiles: 1, DepthInTiles: 1, StartTileIndexInOverallResource: 0)
+        } else {
+            let level = index % t.levels
+            let slice = index / t.levels
+            if level < t.standard {
+                let l = Int(level)
+                tiling = dx.D3D11_SUBRESOURCE_TILING(WidthInTiles: t.widths[l], HeightInTiles: u16(t.heights[l]), DepthInTiles: 1,
+                    StartTileIndexInOverallResource: slice * t.slice_tiles + t.starts[l])
+            }
+        }
+        raw.offset(tilings, by: Int(k)).pointee = tiling
+    }
+}

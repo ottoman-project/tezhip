@@ -1,0 +1,594 @@
+import core
+import rumi.kir
+
+// KIR → SPIR-V 1.0, as Zink's nir_to_spirv. The module is canonical:
+// ids follow declaration and arena order, declarations keep their creation order, and
+// every block's label, merge and phi parent comes from the tree (kir_to_spirv_cfg.yugo).
+// A deref chain becomes one OpAccessChain from its variable or parameter where a
+// non-deref instruction uses it. The output's limits (budget otherwise) are SPIR-V's own for
+// ids and the most bytes a module may have here, not those of modules read back
+// (shader_words): a long Direct3D 11 program takes about 12 ids an instruction.
+let kir_out_max_ids: Int = 4194303
+// A 1.1 MB DXIL compute program can emit 5.5 MB of instructions. Bound
+// generated code separately from imported SPIR-V and its decoding tables.
+let kir_out_max_words: Int = 2 * 1024 * 1024  // 8 MiB
+struct KirPatch { let at: Int; let block: Int }
+
+struct KirOut {
+    var head: core.Buffer<u32>; var annotations: core.Buffer<u32>; var globals: core.Buffer<u32>; var code: core.Buffer<u32>
+    var bound: Int
+    var type_ids: core.Buffer<u32>; var constant_ids: core.Buffer<u32>; var variable_ids: core.Buffer<u32>
+    var function_ids: core.Buffer<u32>; var parameter_ids: core.Buffer<u32>; var instruction_ids: core.Buffer<u32>
+    var labels: core.Buffer<u32>          // per node: a block's label
+    var exits: core.Buffer<u32>           // per node: the label of the SPIR-V block that ends the KIR block
+    var fused: core.Buffer<Bool>          // per node: a block emitted as a branch target of its predecessor
+    var used: core.Buffer<Bool>           // per instruction: a deref with a non-deref user
+    var patches: core.Buffer<KirPatch>    // phi parents to fill once the function is emitted
+    var glsl: u32
+    // Whether a value was decorated NonUniform, which takes ShaderNonUniform.
+    var nonuniform: Bool = false
+    // The entry point's critical section over rasterizer-ordered views (kir_to_spirv_interlock.yugo).
+    var interlock: KirInterlock
+    // Sparse operations written (KirShader.sparse): each flagged one's instruction and its residency code's id; the ids of the
+    // boolean type and the constant 1 their reads take (0 before the first); and whether a sample's MinLod was written.
+    var codes: core.Buffer<(Int, u32)>
+    var flag_type: u32 = 0
+    var one: u32 = 0
+    var min_lod: Bool = false
+    // Mesh shading's modules (kir_out_meshes) are SPIR-V 1.4's: every global in the entry's interface, and storage buffers in
+    // storage class StorageBuffer, their blocks Blocks. `storage_ids`: per Uniform pointer type, its StorageBuffer twin.
+    // Ray tracing's modules are too.
+    var modern: Bool = false
+    // OpIgnoreIntersectionKHR or OpTerminateRayKHR, which ends the block being written instead of OpKill; 0 for neither.
+    var fate: u32 = 0
+    var storage_ids: core.Buffer<u32>
+    // Per type, whether its declaration is written; and the physical pointers whose pointees' are not yet, named by an
+    // OpTypeForwardPointer until they are.
+    var declared: core.Buffer<Bool>
+    var forward: core.Buffer<Int>
+}
+
+// Whether the module takes SPV_KHR_ray_tracing: a ray tracing stage.
+func kir_out_rays(_ s: borrowing kir.KirShader) -> Bool {
+    switch s.entry.stage {
+        case .ray_generation, .intersection, .any_hit, .closest_hit, .miss, .callable: return true
+        default: return false
+    }
+}
+
+// Whether the module has ray queries (SPV_KHR_ray_query).
+func kir_out_queries(_ s: borrowing kir.KirShader) -> Bool {
+    for t in s.types.span() { if t.kind == .ray_query { return true } }
+    return false
+}
+
+// A ray operation's opcode: OpTraceRayKHR and the others.
+func kir_ray_opcode(_ ray: kir.KirRay) -> u32 {
+    return switch ray {
+        case .initialize: 4473; case .terminate: 4474; case .generate: 4475; case .confirm: 4476; case .proceed: 4477
+        case .trace: 4445; case .call: 4446; case .report: 5334; case .ignore_hit: 4448; case .terminate_ray: 4449
+        case .from_address: 4447; case .positions: 5340
+        case .intersection_type: 4479; case .t_min: 6016; case .flags: 6017; case .t: 6018; case .custom_index: 6019
+        case .instance_id: 6020; case .sbt_offset: 6021; case .geometry_index: 6022; case .primitive_index: 6023
+        case .barycentrics: 6024; case .front_face: 6025; case .aabb_opaque: 6026; case .object_direction: 6027
+        case .object_origin: 6028; case .world_direction: 6029; case .world_origin: 6030; case .object_to_world: 6031
+        case .world_to_object: 6032
+    }
+}
+
+// Whether the module takes SPV_EXT_mesh_shader: a mesh or task stage, or a pixel stage reading values of a primitive.
+func kir_out_meshes(_ s: borrowing kir.KirShader) -> Bool {
+    if s.entry.stage == .mesh || s.entry.stage == .task { return true }
+    for d in s.decorations.span() { if d.decoration == 5271 { return true } }   // PerPrimitiveEXT
+    return false
+}
+
+// Whether variable `index` is a storage buffer declared as Uniform's BufferBlock, or an array of them.
+func kir_out_storage(_ s: borrowing kir.KirShader, _ index: Int) -> Bool {
+    let v = s.variables.span()[index]
+    if v.storage != 2 { return false }
+    var t = s.types.span()[s.types.span()[v.type_].element]
+    while t.kind == .array || t.kind == .runtime_array { t = s.types.span()[t.element] }
+    return t.buffer_block
+}
+
+// Whether global `v` is a resource nothing reads (a frontend's, bound another way), which a module whose entry point names
+// every global it uses leaves out.
+func kir_out_unread(_ out: borrowing KirOut, _ s: borrowing kir.KirShader, _ v: Int) -> Bool {
+    return out.modern && s.variables.span()[v].set >= 0 && !kir.kir_variable_referenced(s, v)
+}
+
+// The id of deref `at`'s pointer type.
+func kir_out_pointer(_ out: borrowing KirOut, _ s: borrowing kir.KirShader, _ at: Int) -> u32 {
+    let type_ = s.instructions.span()[at].type_
+    if out.modern && s.types.span()[type_].storage == 2 {
+        var current = at
+        while true {
+            let base = s.operands.span()[s.instructions.span()[current].first]
+            if kir.kir_is_deref(s, base) { current = base.index; continue }
+            if base.kind == .variable && kir_out_storage(s, base.index) { return out.storage_ids.span()[type_] }
+            break
+        }
+    }
+    return out.type_ids.span()[type_]
+}
+
+func kir_out_id(_ out: inout KirOut) -> u32 { let id = out.bound; out.bound += 1; return u32(id) }
+
+// Writes an instruction: its word count and opcode, then the operands written by the caller.
+func kir_out_begin(_ buffer: inout core.Buffer<u32>) -> Int { buffer.append(0); return buffer.count() - 1 }
+
+func kir_out_end(_ buffer: inout core.Buffer<u32>, _ at: Int, _ opcode: u32) {
+    let count = u32(buffer.count() - at)
+    buffer.mutable_span()[at] = (count << 16) | opcode
+}
+
+func kir_out_op(_ buffer: inout core.Buffer<u32>, _ opcode: u32, _ operands: ReadSpan<u32>) {
+    buffer.append((u32(operands.count + 1) << 16) | opcode)
+    for w in operands { buffer.append(w) }
+}
+
+// The id of a value reference. Instruction results and labels are numbered where they
+// first appear in the module, so a round trip of a round trip gives the same bytes.
+func kir_out_value(_ out: inout KirOut, _ r: kir.KirRef) -> u32 {
+    switch r.kind {
+        case .instruction: return kir_out_result(&out, r.index)
+        case .constant: return out.constant_ids.span()[r.index]
+        case .variable: return out.variable_ids.span()[r.index]
+        case .parameter: return out.parameter_ids.span()[r.index]
+        case .function: return out.function_ids.span()[r.index]
+        case .literal: return u32(r.index)
+        case .none: return 0
+    }
+}
+
+func kir_out_result(_ out: inout KirOut, _ at: Int) -> u32 {
+    if out.instruction_ids.span()[at] == 0 { let id = kir_out_id(&out); out.instruction_ids.mutable_span()[at] = id }
+    return out.instruction_ids.span()[at]
+}
+
+func kir_out_label(_ out: inout KirOut, _ block: Int) -> u32 {
+    if out.labels.span()[block] == 0 { let id = kir_out_id(&out); out.labels.mutable_span()[block] = id }
+    return out.labels.span()[block]
+}
+
+// Ids, in declaration order, then per function: the function, its parameters and its
+// variables. Labels and results follow as they appear (kir_out_value).
+func kir_out_assign(_ out: inout KirOut, _ s: borrowing kir.KirShader) {
+    if s.glsl { out.glsl = kir_out_id(&out) }
+    for d in s.decls.span() {
+        switch d.kind {
+            case .type_: out.type_ids.mutable_span()[d.index] = kir_out_id(&out)
+            case .constant: out.constant_ids.mutable_span()[d.index] = kir_out_id(&out)
+            case .variable: out.variable_ids.mutable_span()[d.index] = kir_out_id(&out)
+        }
+    }
+    // Derefs that a non-deref instruction uses become access chains.
+    for i in 0..<s.instructions.count() {
+        let instruction = s.instructions.span()[i]
+        if instruction.block < 0 { continue }
+        // An element step (OpPtrAccessChain) starts a chain of its own from its base.
+        if case .deref(.element) = instruction.op {
+            let base = s.operands.span()[instruction.first]
+            if kir.kir_is_deref(s, base) { out.used.mutable_span()[base.index] = true }
+            continue
+        }
+        if case .deref(_) = instruction.op { continue }
+        for k in 0..<instruction.count {
+            let r = s.operands.span()[instruction.first + k]
+            if kir.kir_is_deref(s, r) { out.used.mutable_span()[r.index] = true }
+        }
+    }
+    for f in 0..<s.functions.count() {
+        out.function_ids.mutable_span()[f] = kir_out_id(&out)
+        let function = s.functions.span()[f]
+        for p in 0..<function.count { out.parameter_ids.mutable_span()[function.first + p] = kir_out_id(&out) }
+        for v in 0..<s.variables.count() { if s.variables.span()[v].function == f { out.variable_ids.mutable_span()[v] = kir_out_id(&out) } }
+    }
+}
+
+// Types, constants and global variables, in creation order.
+// A compute stage with initialized (zeroed) workgroup variables also declares the WorkgroupSize
+// constant: MoltenVK 1.4.1's conversion zeroes such variables with code reading gl_WorkGroupSize,
+// which it declares only for a module with that constant (glslang's have it; Rumi's frontend
+// reads it into LocalSize), so its MSL failed to compile. The module's 32-bit unsigned integer and
+// its three-component vector serve when it declares them (SPIR-V takes no second declaration).
+func kir_out_workgroup_size(_ out: inout KirOut, _ s: borrowing kir.KirShader) {
+    if s.entry.stage != .compute { return }
+    var initialized = false
+    for v in s.variables.span() { if v.storage == 4 && v.initializer >= 0 { initialized = true } }
+    if !initialized { return }
+    var uint_index = -1; var uvec3_index = -1
+    for d in s.decls.span() {
+        if d.kind != .type_ { continue }
+        let t = s.types.span()[d.index]
+        if t.kind == .int_ && t.bits == 32 && !t.signed && uint_index < 0 { uint_index = d.index }
+    }
+    if uint_index >= 0 {
+        for d in s.decls.span() {
+            if d.kind != .type_ { continue }
+            let t = s.types.span()[d.index]
+            if t.kind == .vector && t.count == 3 && t.element == uint_index && uvec3_index < 0 { uvec3_index = d.index }
+        }
+    }
+    let uint_id = if uint_index >= 0 { out.type_ids.span()[uint_index] } else { kir_out_id(&out) }
+    if uint_index < 0 { kir_out_op(&out.globals, 21, core.read_span([uint_id, 32, 0])) }
+    let uvec3_id = if uvec3_index >= 0 { out.type_ids.span()[uvec3_index] } else { kir_out_id(&out) }
+    if uvec3_index < 0 { kir_out_op(&out.globals, 23, core.read_span([uvec3_id, uint_id, 3])) }
+    var sizes: [u32; 3] = [0, 0, 0]
+    for k in 0..<3 {
+        sizes[k] = kir_out_id(&out)
+        kir_out_op(&out.globals, 43, core.read_span([uint_id, sizes[k], u32(s.entry.local_size[k])]))
+    }
+    let composite = kir_out_id(&out)
+    kir_out_op(&out.globals, 44, core.read_span([uvec3_id, composite, sizes[0], sizes[1], sizes[2]]))
+    kir_out_op(&out.annotations, 71, core.read_span([composite, 11, 25]))   // BuiltIn WorkgroupSize
+}
+
+func kir_out_globals(_ out: inout KirOut, _ s: borrowing kir.KirShader) {
+    for d in s.decls.span() {
+        switch d.kind {
+            case .type_:
+                if kir_out_forward(&out, s, d.index) { continue }
+                kir_out_type(&out, s, d.index)
+                kir_out_pointees(&out, s, d.index)
+            case .constant: kir_out_constant(&out, s, d.index)
+            case .variable:
+                if kir_out_unread(out, s, d.index) { continue }
+                let v = s.variables.span()[d.index]
+                let id = out.variable_ids.span()[d.index]
+                if out.modern && kir_out_storage(s, d.index) {
+                    kir_out_op(&out.globals, 59, core.read_span([out.storage_ids.span()[v.type_], id, 12]))
+                } else if v.initializer >= 0 {
+                    kir_out_op(&out.globals, 59, core.read_span([out.type_ids.span()[v.type_], id, u32(v.storage), out.constant_ids.span()[v.initializer]]))
+                } else { kir_out_op(&out.globals, 59, core.read_span([out.type_ids.span()[v.type_], id, u32(v.storage)])) }
+                kir_out_variable_decorations(&out, s, d.index)
+        }
+    }
+}
+
+// Whether type `index` is a physical pointer whose pointee is not declared yet (a frontend's OpTypeForwardPointer, which a
+// structure the pointee holds names): it is declared so, and wholly once its pointee is.
+func kir_out_forward(_ out: inout KirOut, _ s: borrowing kir.KirShader, _ index: Int) -> Bool {
+    let t = s.types.span()[index]
+    if t.kind != .pointer || t.storage != 5349 || t.element < 0 || out.declared.span()[t.element] { return false }
+    kir_out_op(&out.globals, 39, core.read_span([out.type_ids.span()[index], u32(5349)]))
+    out.forward.append(index)
+    return true
+}
+
+// Type `index` is declared: so are the physical pointers to it that waited.
+func kir_out_pointees(_ out: inout KirOut, _ s: borrowing kir.KirShader, _ index: Int) {
+    out.declared.mutable_span()[index] = true
+    for k in 0..<out.forward.count() {
+        let pointer = out.forward.span()[k]
+        if pointer < 0 || s.types.span()[pointer].element != index { continue }
+        out.forward.mutable_span()[k] = -1
+        kir_out_type(&out, s, pointer)
+        out.declared.mutable_span()[pointer] = true
+    }
+}
+
+func kir_out_type(_ out: inout KirOut, _ s: borrowing kir.KirShader, _ index: Int) {
+    let t = s.types.span()[index]
+    let id = out.type_ids.span()[index]
+    let element = if t.element >= 0 { out.type_ids.span()[t.element] } else { u32(0) }
+    switch t.kind {
+        case .void_: kir_out_op(&out.globals, 19, core.read_span([id]))
+        case .bool_: kir_out_op(&out.globals, 20, core.read_span([id]))
+        case .int_: kir_out_op(&out.globals, 21, core.read_span([id, u32(t.bits), if t.signed { u32(1) } else { u32(0) }]))   // its width
+        case .float_: kir_out_op(&out.globals, 22, core.read_span([id, u32(t.bits)]))   // 32 or (16-bit storage, Float16) 16
+        case .vector: kir_out_op(&out.globals, 23, core.read_span([id, element, u32(t.count)]))
+        case .matrix: kir_out_op(&out.globals, 24, core.read_span([id, element, u32(t.count)]))
+        case .array: kir_out_op(&out.globals, 28, core.read_span([id, element, out.constant_ids.span()[t.length]]))
+        case .runtime_array: kir_out_op(&out.globals, 29, core.read_span([id, element]))
+        case .struct_:
+            let at = kir_out_begin(&out.globals)
+            out.globals.append(id)
+            for m in 0..<t.count { out.globals.append(out.type_ids.span()[s.members.span()[t.first + m].type_]) }
+            kir_out_end(&out.globals, at, 30)
+        case .pointer:
+            kir_out_op(&out.globals, 32, core.read_span([id, u32(t.storage), element]))
+            if out.modern && t.storage == 2 {
+                let twin = kir_out_id(&out)
+                out.storage_ids.mutable_span()[index] = twin
+                kir_out_op(&out.globals, 32, core.read_span([twin, 12, element]))
+            }
+        case .image:
+            kir_out_op(&out.globals, 25, core.read_span([id, element, u32(t.dim), u32(t.depth), u32(t.arrayed), u32(t.multisampled), u32(t.sampled), u32(t.format)]))
+        case .sampler: kir_out_op(&out.globals, 26, core.read_span([id]))
+        case .sampled_image: kir_out_op(&out.globals, 27, core.read_span([id, element]))
+        case .acceleration: kir_out_op(&out.globals, 5341, core.read_span([id]))
+        case .ray_query: kir_out_op(&out.globals, 4472, core.read_span([id]))
+        case .function:
+            let at = kir_out_begin(&out.globals)
+            out.globals.append(id); out.globals.append(element)
+            for p in 0..<t.count { out.globals.append(out.type_ids.span()[s.type_lists.span()[t.first + p]]) }
+            kir_out_end(&out.globals, at, 33)
+    }
+    if (t.kind == .array || t.kind == .runtime_array || (t.kind == .pointer && t.storage == 5349)) && t.stride > 0 { kir_out_op(&out.annotations, 71, core.read_span([id, 6, u32(t.stride)])) }
+    if t.block { kir_out_op(&out.annotations, 71, core.read_span([id, 2])) }
+    if t.buffer_block { kir_out_op(&out.annotations, 71, core.read_span([id, if out.modern { u32(2) } else { 3 }])) }
+    if t.kind == .struct_ {
+        for m in 0..<t.count {
+            let member = s.members.span()[t.first + m]
+            if member.offset >= 0 { kir_out_op(&out.annotations, 72, core.read_span([id, u32(m), 35, u32(member.offset)])) }
+            if member.major == 1 { kir_out_op(&out.annotations, 72, core.read_span([id, u32(m), 5])) }
+            if member.major == 2 { kir_out_op(&out.annotations, 72, core.read_span([id, u32(m), 4])) }
+            if member.matrix_stride > 0 { kir_out_op(&out.annotations, 72, core.read_span([id, u32(m), 7, u32(member.matrix_stride)])) }
+            if member.builtin >= 0 { kir_out_op(&out.annotations, 72, core.read_span([id, u32(m), 11, u32(member.builtin)])) }
+        }
+    }
+    for d in s.decorations.span() {
+        if d.index != index || (d.target != .type_ && d.target != .member) { continue }
+        if d.target == .member {
+            if kir_decoration_literal(d.decoration) { kir_out_op(&out.annotations, 72, core.read_span([id, u32(d.member), d.decoration, d.value])) }
+            else { kir_out_op(&out.annotations, 72, core.read_span([id, u32(d.member), d.decoration])) }
+        } else if kir_decoration_literal(d.decoration) { kir_out_op(&out.annotations, 71, core.read_span([id, d.decoration, d.value])) }
+        else { kir_out_op(&out.annotations, 71, core.read_span([id, d.decoration])) }
+    }
+}
+
+func kir_out_constant(_ out: inout KirOut, _ s: borrowing kir.KirShader, _ index: Int) {
+    let c = s.constants.span()[index]
+    let id = out.constant_ids.span()[index]
+    let type_ = out.type_ids.span()[c.type_]
+    switch c.kind {
+        case .scalar:
+            // A 64-bit constant's two words; a 16-bit one's low half, its high bits as SPIR-V
+            // requires (zero, or the sign's extension, as the import keeps them).
+            if c.count == 2 {
+                kir_out_op(&out.globals, if c.spec { u32(50) } else { u32(43) }, core.read_span([type_, id, s.words.span()[c.first], s.words.span()[c.first + 1]]))
+            } else { kir_out_op(&out.globals, if c.spec { u32(50) } else { u32(43) }, core.read_span([type_, id, s.words.span()[c.first]])) }
+        case .true_: kir_out_op(&out.globals, if c.spec { u32(48) } else { u32(41) }, core.read_span([type_, id]))
+        case .false_: kir_out_op(&out.globals, if c.spec { u32(49) } else { u32(42) }, core.read_span([type_, id]))
+        case .null: kir_out_op(&out.globals, 46, core.read_span([type_, id]))
+        case .undef: kir_out_op(&out.globals, 1, core.read_span([type_, id]))
+        case .composite:
+            let at = kir_out_begin(&out.globals)
+            out.globals.append(type_); out.globals.append(id)
+            for p in 0..<c.count { out.globals.append(out.constant_ids.span()[Int(s.words.span()[c.first + p])]) }
+            kir_out_end(&out.globals, at, if c.spec { u32(51) } else { u32(44) })
+    }
+}
+
+// The kept decorations with a literal: InputAttachmentIndex and Stream.
+// Pass-through decorations with a literal: InputAttachmentIndex, Stream (29), Component (31), Index (32: a fragment
+// output's dual-source index, GL's layout(index))
+func kir_decoration_literal(_ decoration: u32) -> Bool {
+    // InputAttachmentIndex, Stream, Component, and transform feedback's Offset, XfbBuffer and XfbStride.
+    return decoration == kir.kir_input_attachment_index || decoration == 29 || decoration == 31 || decoration == 32 || decoration == 35 || decoration == 36 ||
+        decoration == 37
+}
+
+func kir_out_variable_decorations(_ out: inout KirOut, _ s: borrowing kir.KirShader, _ index: Int) {
+    let v = s.variables.span()[index]
+    let id = out.variable_ids.span()[index]
+    if v.set >= 0 { kir_out_op(&out.annotations, 71, core.read_span([id, 34, u32(v.set)])) }
+    if v.binding >= 0 { kir_out_op(&out.annotations, 71, core.read_span([id, 33, u32(v.binding)])) }
+    if v.location >= 0 { kir_out_op(&out.annotations, 71, core.read_span([id, 30, u32(v.location)])) }
+    if v.builtin >= 0 { kir_out_op(&out.annotations, 71, core.read_span([id, 11, u32(v.builtin)])) }
+    if v.interpolation == kir.rumi_flat { kir_out_op(&out.annotations, 71, core.read_span([id, 14])) }
+    if v.interpolation == kir.rumi_no_perspective { kir_out_op(&out.annotations, 71, core.read_span([id, 13])) }
+    kir_out_pointer_aliases(&out, s, v.type_, id)
+    for d in s.decorations.span() {
+        if d.target != .variable || d.index != index { continue }
+        // An input attachment the rewrite made an image no longer names its index.
+        if d.decoration == kir.kir_input_attachment_index && kir.kir_is_input_attachment(s, index) { continue }
+        // Rumi's private decorations have no SPIR-V form.
+        // A rasterizer-ordered view's writes reach the next fragment in its order (kir_to_spirv_interlock.yugo).
+        if d.decoration == kir.kir_decoration_rov {
+            if out.interlock.on && !kir.kir_variable_decorated(s, index, kir.kir_decoration_coherent) { kir_out_op(&out.annotations, 71, core.read_span([id, 23])) }
+            continue
+        }
+        if d.decoration == kir.kir_decoration_coherent { kir_out_op(&out.annotations, 71, core.read_span([id, 23])); continue }
+        if kir_decoration_literal(d.decoration) { kir_out_op(&out.annotations, 71, core.read_span([id, d.decoration, d.value])) }
+        else { kir_out_op(&out.annotations, 71, core.read_span([id, d.decoration])) }
+    }
+}
+
+// The header: capabilities, the extension, the import, the memory model, the entry point
+// with every Input and Output global as its interface, and the execution modes.
+func kir_out_header(_ out: inout KirOut, _ s: borrowing kir.KirShader) {
+    for c in s.capabilities.span() { kir_out_op(&out.head, 17, core.read_span([c])) }
+    if out.nonuniform {
+        var declared = false
+        for c in s.capabilities.span() { if c == 5301 { declared = true } }
+        if !declared { kir_out_op(&out.head, 17, core.read_span([u32(5301)])) }   // ShaderNonUniform
+    }
+    if out.codes.count() != 0 { kir_out_op(&out.head, 17, core.read_span([u32(41)])) }   // SparseResidency
+    if out.min_lod { kir_out_op(&out.head, 17, core.read_span([u32(42)])) }   // MinLod
+    let sampled = kir_out_interlock_sampled(s)
+    if out.interlock.on { kir_out_op(&out.head, 17, core.read_span([if sampled { u32(5363) } else { 5378 }])) }   // FragmentShaderSampleInterlockEXT, FragmentShaderPixelInterlockEXT
+    if kir_out_meshes(s) { kir_out_extension(&out.head, "SPV_EXT_mesh_shader") }
+    if s.descriptor_indexing || out.nonuniform { kir_out_extension(&out.head, "SPV_EXT_descriptor_indexing") }
+    if out.interlock.on {
+        kir_out_extension(&out.head, "SPV_EXT_fragment_shader_interlock")
+    }
+    if s.stencil_export { kir_out_extension(&out.head, "SPV_EXT_shader_stencil_export") }
+    if s.viewport_layer { kir_out_op(&out.head, 10, core.read_span([u32(0x5f565053), 0x5f545845, 0x64616873, 0x765f7265, 0x70776569, 0x5f74726f, 0x65646e69, 0x616c5f78, 0x00726579])) }   // SPV_EXT_shader_viewport_index_layer
+    if s.device_group { kir_out_op(&out.head, 10, core.read_span([u32(0x5f565053), 0x5f52484b, 0x69766564, 0x675f6563, 0x70756f72, 0x00000000])) }
+    if s.multiview { kir_out_op(&out.head, 10, core.read_span([u32(0x5f565053), 0x5f52484b, 0x746c756d, 0x65697669, 0x00000077])) }   // SPV_KHR_multiview
+    if s.draw_parameters {   // SPV_KHR_shader_draw_parameters
+        kir_out_op(&out.head, 10, core.read_span([u32(0x5f565053), 0x5f52484b, 0x64616873, 0x645f7265, 0x5f776172, 0x61726170, 0x6574656d, 0x00007372]))
+    }
+    if s.physical_buffers { kir_out_extension(&out.head, "SPV_KHR_physical_storage_buffer") }
+    if kir_out_rays(s) { kir_out_extension(&out.head, "SPV_KHR_ray_tracing") }
+    if kir_out_queries(s) { kir_out_extension(&out.head, "SPV_KHR_ray_query") }
+    // RayTracingPositionFetchKHR, RayQueryPositionFetchKHR.
+    for c in s.capabilities.span() { if c == 5336 || c == 5391 { kir_out_extension(&out.head, "SPV_KHR_ray_tracing_position_fetch"); break } }
+    for c in s.capabilities.span() { if c == 5016 { kir_out_extension(&out.head, "SPV_EXT_shader_image_int64"); break } }
+    if s.ext_storage16 { kir_out_extension(&out.head, "SPV_KHR_16bit_storage") }
+    if s.ext_storage8 { kir_out_extension(&out.head, "SPV_KHR_8bit_storage") }
+    if s.ext_float_add { kir_out_extension(&out.head, "SPV_EXT_shader_atomic_float_add") }
+    if s.ext_demote { kir_out_extension(&out.head, "SPV_EXT_demote_to_helper_invocation") }
+    for c in s.capabilities.span() { if c == 5284 { kir_out_extension(&out.head, "SPV_KHR_fragment_shader_barycentric"); break } }
+    if s.ext_dot { kir_out_extension(&out.head, "SPV_KHR_integer_dot_product") }
+    if s.glsl { kir_out_op(&out.head, 11, core.read_span([out.glsl, u32(0x4c534c47), 0x6474732e, 0x3035342e, 0])) }
+    // Logical addressing, or PhysicalStorageBuffer64; GLSL450 memory.
+    kir_out_op(&out.head, 14, core.read_span([if s.physical_buffers { u32(5348) } else { 0 }, 1]))
+    let function = out.function_ids.span()[s.entry.function]
+    let at = kir_out_begin(&out.head)
+    let model: u32
+    switch s.entry.stage {
+        case .vertex: model = 0; case .fragment: model = 4; case .compute: model = 5; case .geometry: model = 3
+        case .tessellation_control: model = 1; case .tessellation_evaluation: model = 2
+        case .mesh: model = 5365; case .task: model = 5364
+        case .ray_generation: model = 5313; case .intersection: model = 5314; case .any_hit: model = 5315
+        case .closest_hit: model = 5316; case .miss: model = 5317; case .callable: model = 5318
+    }
+    out.head.append(model)
+    out.head.append(function)
+    // The entry point is always named `main`, the name Tezhip's host stages ask for, whatever
+    // the source module named it (the CTS's opname cases name it `rdc`; host Vulkan found no
+    // `main` and MoltenVK aborted). Callers that need the source's name read SpirvStage.entry.
+    out.head.append(0x6e69616d)   // "main"
+    out.head.append(0)
+    for v in 0..<s.variables.count() {
+        let variable = s.variables.span()[v]
+        if variable.function < 0 && !kir_out_unread(out, s, v) && (out.modern || variable.storage == 1 || variable.storage == 3) { out.head.append(out.variable_ids.span()[v]) }
+    }
+    kir_out_end(&out.head, at, 15)
+    let modes = [s.entry.origin_upper_left, s.entry.early_fragment_tests, s.entry.depth_replacing, s.entry.depth_greater, s.entry.depth_less,
+        s.entry.depth_unchanged]
+    let numbers = [u32(7), 9, 12, 14, 15, 16]
+    if s.entry.stencil_replacing { kir_out_op(&out.head, 16, core.read_span([function, 5027])) }   // StencilRefReplacingEXT
+    // SampleInterlockOrderedEXT, PixelInterlockOrderedEXT
+    if out.interlock.on { kir_out_op(&out.head, 16, core.read_span([function, if sampled { u32(5368) } else { 5366 }])) }
+    for k in 0..<6 { if modes[k] { kir_out_op(&out.head, 16, core.read_span([function, numbers[k]])) } }
+    // Transform feedback's Xfb mode (a frontend capturing a stage: D3D's stream output).
+    if s.entry.xfb { kir_out_op(&out.head, 16, core.read_span([function, 11])) }
+    // Compute: LocalSize carries the workgroup size; the frontend dropped the
+    // WorkgroupSize constant's decoration after reading it.
+    if s.entry.stage == .compute || s.entry.stage == .mesh || s.entry.stage == .task {
+        kir_out_op(&out.head, 16, core.read_span([function, 17, u32(s.entry.local_size[0]), u32(s.entry.local_size[1]), u32(s.entry.local_size[2])]))
+    }
+    // A mesh stage's most vertices and primitives, and its primitives' kind.
+    if s.entry.stage == .mesh {
+        kir_out_op(&out.head, 16, core.read_span([function, 26, u32(s.entry.output_vertices)]))
+        kir_out_op(&out.head, 16, core.read_span([function, 5270, u32(s.entry.output_primitives)]))
+        kir_out_op(&out.head, 16, core.read_span([function, s.entry.mesh_output]))
+    }
+    // Geometry: its input primitive, Invocations, its output and OutputVertices.
+    if s.entry.stage == .geometry {
+        if s.entry.geometry_input != 0 { kir_out_op(&out.head, 16, core.read_span([function, s.entry.geometry_input])) }
+        // Vulkan asks for the invocations: one where the source names none.
+        kir_out_op(&out.head, 16, core.read_span([function, 0, u32(core.max(s.entry.invocations, 1))]))
+        if s.entry.geometry_output != 0 { kir_out_op(&out.head, 16, core.read_span([function, s.entry.geometry_output])) }
+        kir_out_op(&out.head, 16, core.read_span([function, 26, u32(s.entry.output_vertices)]))
+    }
+    // Tessellation: the domain, the spacing, the winding, point mode and (a control
+    // stage's) OutputVertices, as the module declared them.
+    if s.entry.stage == .tessellation_control || s.entry.stage == .tessellation_evaluation {
+        for mode in [s.entry.tess_domain, s.entry.tess_spacing, s.entry.tess_order] {
+            if mode != 0 { kir_out_op(&out.head, 16, core.read_span([function, mode])) }
+        }
+        if s.entry.point_mode { kir_out_op(&out.head, 16, core.read_span([function, u32(10)])) }
+        if s.entry.output_vertices > 0 { kir_out_op(&out.head, 16, core.read_span([function, 26, u32(s.entry.output_vertices)])) }
+    }
+}
+
+// SPIR-V asks each variable or parameter holding physical pointers whether they alias: they may (AliasedPointer; Aliased for a
+// parameter that is one). `type_`: the variable's or parameter's.
+func kir_out_pointer_aliases(_ out: inout KirOut, _ s: borrowing kir.KirShader, _ type_: Int, _ id: u32) {
+    if !s.physical_buffers || type_ < 0 || s.types.span()[type_].kind != .pointer { return }
+    if s.types.span()[type_].storage == 5349 {
+        kir_out_op(&out.annotations, 71, core.read_span([id, 20]))
+        return
+    }
+    var held = s.types.span()[s.types.span()[type_].element]
+    while held.kind == .array || held.kind == .runtime_array { held = s.types.span()[held.element] }
+    if held.kind == .pointer && held.storage == 5349 { kir_out_op(&out.annotations, 71, core.read_span([id, 5356])) }
+}
+
+// The size of the largest scalar in `type_`, a pointer's address 8.
+func kir_out_widest(_ s: borrowing kir.KirShader, _ type_: Int) -> Int {
+    let t = s.types.span()[type_]
+    switch t.kind {
+        case .pointer: return 8
+        case .vector, .matrix, .array, .runtime_array: return kir_out_widest(s, t.element)
+        case .struct_:
+            var widest = 1
+            for m in 0..<t.count { widest = core.max(widest, kir_out_widest(s, s.members.span()[t.first + m].type_)) }
+            return widest
+        default: return core.max(t.bits, 8) / 8
+    }
+}
+
+// The bytes a load or store of `pointer` may take as aligned (SPIR-V asks them of physical pointers); 0 for other pointers. A
+// constant buffer's rows are 16 bytes, which Direct3D places at multiples of 256; others count on their scalars alone.
+// `given`: the alignment the access's source gave it, 0 for none.
+func kir_out_aligned(_ s: borrowing kir.KirShader, _ pointer: kir.KirRef, _ given: Int) -> u32 {
+    let type_ = kir.kir_ref_type(s, pointer)
+    if type_ < 0 || s.types.span()[type_].kind != .pointer || s.types.span()[type_].storage != 5349 { return 0 }
+    let widest = kir_out_widest(s, s.types.span()[type_].element)
+    if given > 0 { return u32(core.max(given, widest)) }
+    let pointee = s.types.span()[s.types.span()[type_].element]
+    var scalar = pointee
+    while scalar.element >= 0 && (scalar.kind == .vector || scalar.kind == .matrix || scalar.kind == .array) { scalar = s.types.span()[scalar.element] }
+    if pointee.kind == .vector && pointee.count == 4 && scalar.bits == 32 && pointer.kind == .instruction {
+        let step = s.instructions.span()[pointer.index]
+        if case .deref(.array) = step.op {
+            let base = kir.kir_ref_type(s, s.operands.span()[step.first])
+            if base >= 0 && s.types.span()[base].element >= 0 && s.types.span()[s.types.span()[base].element].stride == 16 { return 16 }
+        }
+    }
+    return u32(widest)
+}
+
+public func kir_to_spirv(_ s: borrowing kir.KirShader, allocator: Allocator) -> Result<core.Array<u8>, kir.ShaderError> {
+    // Color attachments read at the fragment (kir_subpass's feedback loops) are Metal's alone. Descriptor indexing is SPV_EXT_descriptor_indexing's,
+    // its NonUniform values those kir_flag_nonuniform marks (kir_out_nonuniform).
+    if s.vulkan_memory_model { return .err(kir.spv_error(.unsupported, .header)) }
+    for v in s.variables.span() { if v.builtin >= kir.kir_fetch_builtin { return .err(kir.spv_error(.unsupported, .interface)) } }
+    var out = KirOut(head: core.buffer<u32>(capacity: 64), annotations: core.buffer<u32>(capacity: 256), globals: core.buffer<u32>(capacity: 512),
+        code: core.buffer<u32>(capacity: 4 * s.instructions.count() + 64), bound: 1,
+        type_ids: core.buffer_repeating(u32(0), count: s.types.count()), constant_ids: core.buffer_repeating(u32(0), count: s.constants.count()),
+        variable_ids: core.buffer_repeating(u32(0), count: s.variables.count()), function_ids: core.buffer_repeating(u32(0), count: s.functions.count()),
+        parameter_ids: core.buffer_repeating(u32(0), count: s.parameters.count()),
+        instruction_ids: core.buffer_repeating(u32(0), count: s.instructions.count()), labels: core.buffer_repeating(u32(0), count: s.nodes.count()),
+        exits: core.buffer_repeating(u32(0), count: s.nodes.count()), fused: core.buffer_repeating(false, count: s.nodes.count()),
+        used: core.buffer_repeating(false, count: s.instructions.count()), patches: core.buffer<KirPatch>(capacity: 16), glsl: 0,
+        interlock: kir_out_no_interlock(), codes: core.buffer<(Int, u32)>(capacity: 0),
+        storage_ids: core.buffer_repeating(u32(0), count: s.types.count()),
+        declared: core.buffer_repeating(false, count: s.types.count()), forward: core.buffer<Int>(capacity: 0))
+    out.modern = kir_out_meshes(s) || kir_out_rays(s) || kir_out_queries(s)
+    if s.entry.function < 0 { return .err(kir.spv_error(.malformed, .entry_point)) }
+    out.interlock = kir_out_find_interlock(s)
+    kir_out_assign(&out, s)
+    kir_out_globals(&out, s)
+    kir_out_workgroup_size(&out, s)
+    for f in 0..<s.functions.count() { kir_out_function(&out, s, f)? }
+    kir_out_header(&out, s)
+    let words = 5 + out.head.count() + out.annotations.count() + out.globals.count() + out.code.count()
+    if out.bound > kir_out_max_ids || words > kir_out_max_words { return .err(kir.spv_error(.budget, .header)) }
+    guard var bytes = core.try_buffer<u8>(capacity: 4 * words, allocator: allocator) else { return .err(kir.spv_error(.out_of_memory, .allocation)) }
+    // The module's version, at most 1.3 but for mesh shading's 1.4: the emitted entry point lists its Input and
+    // Output globals alone, as SPIR-V 1.3 has it, and KIR holds nothing newer (a 1.4 or 1.5
+    // module's own constructs are lowered as it is read).
+    let version = if out.modern { u32(0x00010400) } else if s.version > 0x00010300 { u32(0x00010300) } else { s.version }
+    for w in [u32(0x07230203), version, 0, u32(out.bound), 0] { kir_out_word(&bytes, w) }
+    for w in out.head.span() { kir_out_word(&bytes, w) }
+    for w in out.annotations.span() { kir_out_word(&bytes, w) }
+    for w in out.globals.span() { kir_out_word(&bytes, w) }
+    for w in out.code.span() { kir_out_word(&bytes, w) }
+    return kir.spv_freeze(consume bytes)
+}
+
+func kir_out_word(_ bytes: inout core.Buffer<u8>, _ w: u32) {
+    bytes.append(u8(w & 255)); bytes.append(u8((w >> 8) & 255)); bytes.append(u8((w >> 16) & 255)); bytes.append(u8(w >> 24))
+}
+
+// OpExtension naming `name`: its bytes, nul-terminated, in whole words.
+func kir_out_extension(_ code: inout core.Buffer<u32>, _ name: StaticString) {
+    var words = core.buffer<u32>(capacity: 8)
+    var word: u32 = 0
+    var at = 0
+    for b in core.string_bytes(name) {
+        word |= u32(b) << u32(8 * (at % 4))
+        at += 1
+        if at % 4 == 0 { words.append(word); word = 0 }
+    }
+    words.append(word)   // the nul, with any bytes the last word holds
+    kir_out_op(&code, 10, words.span())
+}

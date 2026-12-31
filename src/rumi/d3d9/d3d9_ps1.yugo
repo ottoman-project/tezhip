@@ -1,0 +1,319 @@
+import core
+import rumi.kir as kir
+
+// Pixel shaders 1.1 to 1.4's texture instructions.
+//
+// ps_1_1 to ps_1_3: t# are registers the texture instructions write (Function variables), apart from the
+// texture coordinates input at TEXCOORD# that they read: tex samples stage # at its coordinates (divided by w
+// for a stage the variant projects), texcoord takes the coordinates clamped as a colour, texbem and texbeml
+// offset them by BUMPENVMAT times a source's red and green (texbeml then scaling by its blue times
+// BUMPENVLSCALE plus BUMPENVLOFFSET), texreg2ar, texreg2gb and texreg2rgb sample at a source's lanes, and the
+// texm3x2 and texm3x3 families sample (or give, or write depth from) the dot products of their coordinates
+// with a source, texm3x3spec and texm3x3vspec at the reflection of an eye vector (a constant's, or the
+// coordinates' w lanes) about them; texdp3 and texdp3tex take one dot product.
+// ps_1_4: t# are the coordinates, read by texld (sampling stage `dest` at a source, t# or a phase 1 register,
+// divided by its z or w by _dz or _dw) and texcrd (the coordinates as a colour, w 1); texdepth writes depth from
+// r5 (red over green, clamped to [0, 1]; 1 for a zero green); bem offsets a register's red and green by
+// BUMPENVMAT times another's.
+// The bump matrices are constant rows 8 to 15 (m00, m01, m10, m11 of each stage) and their luminance scale and
+// offset rows 16 to 23, past ps_1_x's c0-c7; the stage reports them by bit 17 of its rows, and draws fill them.
+// Co-issued instructions run in order.
+
+let op_texcoord: u32 = 64
+let op_texbem: u32 = 67
+let op_texbeml: u32 = 68
+let op_texreg2ar: u32 = 69
+let op_texreg2gb: u32 = 70
+let op_texm3x2pad: u32 = 71
+let op_texm3x2tex: u32 = 72
+let op_texm3x3pad: u32 = 73
+let op_texm3x3tex: u32 = 74
+let op_texm3x3spec: u32 = 76
+let op_texm3x3vspec: u32 = 77
+let op_texreg2rgb: u32 = 82
+let op_texdp3tex: u32 = 83
+let op_texm3x2depth: u32 = 84
+let op_texdp3: u32 = 85
+let op_texm3x3: u32 = 86
+let op_texdepth: u32 = 87
+let op_bem: u32 = 89
+
+// Whether `opcode` reads the bump matrices.
+func d9_reads_bump(_ opcode: u32) -> Bool { return opcode == op_texbem || opcode == op_texbeml || opcode == op_bem }
+
+// ps_1_x's texture coordinates input #, at TEXCOORD#.
+func d9_texcoord_input(_ k: inout D9Kir, _ r: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    if r >= 8 { return .err(malformed(k.word)) }
+    if is_none(k.texcoords[r]) { k.texcoords[r] = d9_pixel_input(&k, r, k.centroid[r])? }
+    return kir.kir_make_load(&k.s, k.block, k.vec[4], k.texcoords[r])
+}
+
+// Stage `stage`'s texture sampled at the first lanes of `coordinate` its dimension takes (the variant's: 2D
+// by default, cube or volume).
+func d9_sample(_ k: inout D9Kir, _ stage: Int, _ coordinate: kir.KirRef) -> Result<kir.KirRef, kir.ShaderError> {
+    if stage >= 16 { return .err(malformed(k.word)) }
+    if is_none(k.samplers[stage]) {
+        let dims = (k.variant.dims >> u32(2 * stage)) & 3
+        d9_declare_sampler(&k, stage, if dims == 1 { 3 } else if dims == 2 { 2 } else { 1 })?
+    }
+    let handle = kir.kir_make_load(&k.s, k.block, k.sampler_types[stage], k.samplers[stage])?
+    let image = k.s.types.span()[k.sampler_types[stage]].element
+    let lanes = if k.s.types.span()[image].dim == 1 { 2 } else { 3 }
+    var parts: [kir.KirRef; 3] = [none_ref(); 3]
+    for c in 0..<lanes { parts[c] = d9_lane(&k, coordinate, c)? }
+    let coord = if lanes == 2 { d9_vec_make(&k, .alu(.construct), 2, core.read_span([parts[0], parts[1]]))? }
+        else { d9_vec_make(&k, .alu(.construct), 3, core.read_span([parts[0], parts[1], parts[2]]))? }
+    return d9_texture_read(&k, stage, .sample, handle, coord, coordinate, core.read_span([none_ref()]), -2)
+}
+
+// A vec4 from four floats.
+func d9_vector(_ k: inout D9Kir, _ x: kir.KirRef, _ y: kir.KirRef, _ z: kir.KirRef, _ w: kir.KirRef) -> Result<kir.KirRef, kir.ShaderError> {
+    return d9_vec_make(&k, .alu(.construct), 4, core.read_span([x, y, z, w]))
+}
+
+// A constant block row's value (the bump rows).
+func d9_constant_row_value(_ k: inout D9Kir, _ row: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    let zero = d9_int(&k, 0)?
+    let element = d9_int(&k, i32(row))?
+    let pointer = kir.kir_make_chain(&k.s, k.block, k.constants, core.read_span([zero, element]))?
+    return kir.kir_make_load(&k.s, k.block, k.vec[4], pointer)
+}
+
+// (x, y) offset by stage `stage`'s bump matrix times (r, g): x + m00 r + m10 g, y + m01 r + m11 g.
+func d9_bump(_ k: inout D9Kir, _ stage: Int, _ x: kir.KirRef, _ y: kir.KirRef, _ by: kir.KirRef) -> Result<[kir.KirRef; 2], kir.ShaderError> {
+    let matrix = d9_constant_row_value(&k, 8 + stage)?
+    let r = d9_lane(&k, by, 0)?
+    let g = d9_lane(&k, by, 1)?
+    var m: [kir.KirRef; 4] = [none_ref(); 4]
+    for c in 0..<4 { m[c] = d9_lane(&k, matrix, c)? }
+    let xr = d9_float_make(&k, .alu(.fmul), core.read_span([m[0], r]))?
+    let xg = d9_float_make(&k, .alu(.fmul), core.read_span([m[2], g]))?
+    let yr = d9_float_make(&k, .alu(.fmul), core.read_span([m[1], r]))?
+    let yg = d9_float_make(&k, .alu(.fmul), core.read_span([m[3], g]))?
+    let x1 = d9_float_make(&k, .alu(.fadd), core.read_span([x, xr]))?
+    let u = d9_float_make(&k, .alu(.fadd), core.read_span([x1, xg]))?
+    let y1 = d9_float_make(&k, .alu(.fadd), core.read_span([y, yr]))?
+    let v = d9_float_make(&k, .alu(.fadd), core.read_span([y1, yg]))?
+    return .ok([u, v])
+}
+
+// A ps_1_4 source with _dz (9) or _dw (10) divided by its z or w; any other source read as usual.
+func d9_divided_source(_ k: inout D9Kir, _ operand: D9Operand) -> Result<kir.KirRef, kir.ShaderError> {
+    if operand.modifier != 9 && operand.modifier != 10 { return d9_read(&k, operand) }
+    var plain = operand
+    plain.modifier = 0
+    let value = d9_read(&k, plain)?
+    let divisor = d9_lane(&k, value, if operand.modifier == 9 { 2 } else { 3 })?
+    let factor = d9_vector(&k, divisor, divisor, divisor, divisor)?
+    return d9_vec_make(&k, .alu(.fdiv), 4, core.read_span([value, factor]))
+}
+
+// The reflection of `eye` about `normal` (xyz): 2 N (N.E) / (N.N) - E.
+func d9_reflect(_ k: inout D9Kir, _ normal: kir.KirRef, _ eye: kir.KirRef) -> Result<kir.KirRef, kir.ShaderError> {
+    let ne = d9_dot(&k, normal, eye, 3)?
+    let nn = d9_dot(&k, normal, normal, 3)?
+    let two = d9_float(&k, 2)?
+    let twice = d9_float_make(&k, .alu(.fmul), core.read_span([two, ne]))?
+    let scale = d9_float_make(&k, .alu(.fdiv), core.read_span([twice, nn]))?
+    let factor = d9_vector(&k, scale, scale, scale, scale)?
+    let scaled = d9_vec_make(&k, .alu(.fmul), 4, core.read_span([normal, factor]))?
+    return d9_vec_make(&k, .alu(.fsub), 4, core.read_span([scaled, eye]))
+}
+
+// Writes depth (oDepth's register) as `value`'s first lane.
+func d9_write_depth(_ k: inout D9Kir, _ depth: kir.KirRef) -> Result<(), kir.ShaderError> {
+    let variable = d9_register(&k, d9_depth_out, 0, true)?
+    let value = d9_vector(&k, depth, depth, depth, depth)?
+    return kir.kir_make_store(&k.s, k.block, variable, value)
+}
+
+// ps_1_x's texture instructions: true when `i` was one (and was translated).
+func d9_ps1(_ k: inout D9Kir, _ i: D9Instruction) -> Result<Bool, kir.ShaderError> {
+    if !k.pixel || k.major != 1 { return .ok(false) }
+    let op = i.opcode
+    let m = Int(i.destination.index)
+    let one = d9_float(&k, 1)?
+    let zero = d9_float(&k, 0)?
+    if k.minor >= 4 {
+        if op == d9_op_tex {
+            let coordinate = d9_divided_source(&k, i.sources[0])?
+            let texel = d9_sample(&k, m, coordinate)?
+            d9_write(&k, i.destination, texel)?
+            return .ok(true)
+        }
+        if op == op_texcoord {
+            let coordinate = d9_divided_source(&k, i.sources[0])?
+            let x = d9_lane(&k, coordinate, 0)?
+            let y = d9_lane(&k, coordinate, 1)?
+            let z = d9_lane(&k, coordinate, 2)?
+            let value = d9_vector(&k, x, y, z, one)?
+            d9_write(&k, i.destination, value)?
+            return .ok(true)
+        }
+        if op == op_texdepth {
+            let r5 = d9_read(&k, D9Operand(kind: d9_temp, index: i.destination.index, mask: 0xe4, modifier: 0, shift: 0, relative: false,
+                relative_kind: 0, relative_index: 0, relative_component: 0))?
+            let x = d9_lane(&k, r5, 0)?
+            let y = d9_lane(&k, r5, 1)?
+            let ratio = d9_float_make(&k, .alu(.fdiv), core.read_span([x, y]))?
+            let none = d9_bool_make(&k, .alu(.foeq), core.read_span([y, zero]))?
+            // A zero green writes depth 1, as Windows does (Wine's texdepth_test); others are clamped to [0, 1].
+            let unclamped = d9_float_make(&k, .alu(.select), core.read_span([none, one, ratio]))?
+            let depth = d9_float_make(&k, .glsl(.nclamp), core.read_span([unclamped, zero, one]))?
+            d9_write_depth(&k, depth)?
+            return .ok(true)
+        }
+        if op == op_bem {
+            let base = d9_read(&k, i.sources[0])?
+            let by = d9_read(&k, i.sources[1])?
+            let x = d9_lane(&k, base, 0)?
+            let y = d9_lane(&k, base, 1)?
+            let uv = d9_bump(&k, m, x, y, by)?
+            let value = d9_vector(&k, uv[0], uv[1], zero, zero)?
+            d9_write(&k, i.destination, value)?
+            return .ok(true)
+        }
+        return .ok(false)
+    }
+    // ps_1_1 to ps_1_3. texkill tests t#'s texture coordinates.
+    if op == d9_op_texkill {
+        let coordinate = d9_texcoord_input(&k, m)?
+        d9_kill_below(&k, coordinate, 7)?
+        return .ok(true)
+    }
+    if op == d9_op_tex {
+        var coordinate = d9_texcoord_input(&k, m)?
+        if k.variant.projected & (u32(1) << u32(m)) != 0 {
+            let w = d9_lane(&k, coordinate, 3)?
+            let factor = d9_vector(&k, w, w, w, w)?
+            coordinate = d9_vec_make(&k, .alu(.fdiv), 4, core.read_span([coordinate, factor]))?
+        }
+        let texel = d9_sample(&k, m, coordinate)?
+        d9_write(&k, i.destination, texel)?
+        return .ok(true)
+    }
+    if op == op_texcoord {
+        let coordinate = d9_texcoord_input(&k, m)?
+        let low = d9_splat(&k, 0)?
+        let high = d9_splat(&k, 1)?
+        let clamped = d9_vec_make(&k, .glsl(.nclamp), 4, core.read_span([coordinate, low, high]))?
+        let x = d9_lane(&k, clamped, 0)?
+        let y = d9_lane(&k, clamped, 1)?
+        let z = d9_lane(&k, clamped, 2)?
+        let value = d9_vector(&k, x, y, z, one)?
+        d9_write(&k, i.destination, value)?
+        return .ok(true)
+    }
+    if op == op_texbem || op == op_texbeml {
+        let by = d9_read(&k, i.sources[0])?
+        var coordinate = d9_texcoord_input(&k, m)?
+        // A projected stage divides its coordinates by w before the bump moves them.
+        if k.variant.projected & (u32(1) << u32(m)) != 0 {
+            let w = d9_lane(&k, coordinate, 3)?
+            let factor = d9_vector(&k, w, w, w, w)?
+            coordinate = d9_vec_make(&k, .alu(.fdiv), 4, core.read_span([coordinate, factor]))?
+        }
+        let x = d9_lane(&k, coordinate, 0)?
+        let y = d9_lane(&k, coordinate, 1)?
+        let uv = d9_bump(&k, m, x, y, by)?
+        let z = d9_lane(&k, coordinate, 2)?
+        let w = d9_lane(&k, coordinate, 3)?
+        let moved = d9_vector(&k, uv[0], uv[1], z, w)?
+        var texel = d9_sample(&k, m, moved)?
+        if op == op_texbeml {
+            let luminance = d9_constant_row_value(&k, 16 + m)?
+            let scale = d9_lane(&k, luminance, 0)?
+            let offset = d9_lane(&k, luminance, 1)?
+            let b = d9_lane(&k, by, 2)?
+            let product = d9_float_make(&k, .alu(.fmul), core.read_span([b, scale]))?
+            let sum = d9_float_make(&k, .alu(.fadd), core.read_span([product, offset]))?
+            let factor = d9_float_make(&k, .glsl(.nclamp), core.read_span([sum, zero, one]))?
+            let spread = d9_vector(&k, factor, factor, factor, factor)?
+            texel = d9_vec_make(&k, .alu(.fmul), 4, core.read_span([texel, spread]))?
+        }
+        d9_write(&k, i.destination, texel)?
+        return .ok(true)
+    }
+    if op == op_texreg2ar || op == op_texreg2gb || op == op_texreg2rgb {
+        let source = d9_read(&k, i.sources[0])?
+        let lanes: [Int; 3] = if op == op_texreg2ar { [3, 0, 0] } else if op == op_texreg2gb { [1, 2, 2] } else { [0, 1, 2] }
+        let x = d9_lane(&k, source, lanes[0])?
+        let y = d9_lane(&k, source, lanes[1])?
+        let z = d9_lane(&k, source, lanes[2])?
+        let at = d9_vector(&k, x, y, z, one)?
+        let texel = d9_sample(&k, m, at)?
+        d9_write(&k, i.destination, texel)?
+        return .ok(true)
+    }
+    if op == op_texm3x2pad || op == op_texm3x3pad || op == op_texdp3 || op == op_texdp3tex || op == op_texm3x2tex || op == op_texm3x2depth ||
+        op == op_texm3x3tex || op == op_texm3x3 || op == op_texm3x3spec || op == op_texm3x3vspec {
+        let source = d9_read(&k, i.sources[0])?
+        let coordinate = d9_texcoord_input(&k, m)?
+        let product = d9_dot(&k, coordinate, source, 3)?
+        if op == op_texm3x2pad || op == op_texm3x3pad {
+            if k.pad_count >= 2 { return .err(malformed(k.word)) }
+            k.pads[k.pad_count] = product
+            k.pad_count += 1
+            return .ok(true)
+        }
+        if op == op_texdp3 {
+            let value = d9_vector(&k, product, product, product, product)?
+            d9_write(&k, i.destination, value)?
+            return .ok(true)
+        }
+        if op == op_texdp3tex {
+            let at = d9_vector(&k, product, zero, zero, one)?
+            let texel = d9_sample(&k, m, at)?
+            d9_write(&k, i.destination, texel)?
+            return .ok(true)
+        }
+        let pads = k.pad_count
+        k.pad_count = 0
+        if op == op_texm3x2tex || op == op_texm3x2depth {
+            if pads != 1 { return .err(malformed(k.word)) }
+            if op == op_texm3x2tex {
+                let first = k.pads[0]
+                let at = d9_vector(&k, first, product, zero, one)?
+                let texel = d9_sample(&k, m, at)?
+                d9_write(&k, i.destination, texel)?
+            } else {
+                let numerator = k.pads[0]
+                let ratio = d9_float_make(&k, .alu(.fdiv), core.read_span([numerator, product]))?
+                let none = d9_bool_make(&k, .alu(.foeq), core.read_span([product, zero]))?
+                let depth = d9_float_make(&k, .alu(.select), core.read_span([none, one, ratio]))?
+                d9_write_depth(&k, depth)?
+            }
+            return .ok(true)
+        }
+        if pads != 2 { return .err(malformed(k.word)) }
+        let first = k.pads[0]
+        let second = k.pads[1]
+        let normal = d9_vector(&k, first, second, product, one)?
+        if op == op_texm3x3 {
+            d9_write(&k, i.destination, normal)?
+            return .ok(true)
+        }
+        if op == op_texm3x3tex {
+            let texel = d9_sample(&k, m, normal)?
+            d9_write(&k, i.destination, texel)?
+            return .ok(true)
+        }
+        var eye = none_ref()
+        if op == op_texm3x3spec {
+            eye = d9_read(&k, i.sources[1])?
+        } else {
+            // vspec: the eye vector in the three rows' w lanes.
+            let first = d9_texcoord_input(&k, m - 2)?
+            let second = d9_texcoord_input(&k, m - 1)?
+            let ex = d9_lane(&k, first, 3)?
+            let ey = d9_lane(&k, second, 3)?
+            let ez = d9_lane(&k, coordinate, 3)?
+            eye = d9_vector(&k, ex, ey, ez, zero)?
+        }
+        let reflected = d9_reflect(&k, normal, eye)?
+        let texel = d9_sample(&k, m, reflected)?
+        d9_write(&k, i.destination, texel)?
+        return .ok(true)
+    }
+    return .ok(false)
+}

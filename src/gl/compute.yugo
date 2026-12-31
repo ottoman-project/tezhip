@@ -1,0 +1,617 @@
+import conversion.neutral
+import conversion.target
+import core
+import raw
+import recording
+import rumi
+
+// Compute programs (GL ES 3.1, chapter 17): their link, glDispatchCompute(Indirect), and the storage
+// buffers and atomic counter buffers they read and write.
+//
+// - A compute program's kernel and pipeline are made on its first dispatch, and go with its executable.
+// - Rumi puts storage in set 3: binding b storage block b, then a buffer for each atomic counter binding point, then the
+//   images (images.yugo). The set is
+//   cached per context by content (each buffer allocation's id, offset and range, each image view's id), as blocks.yugo caches set 2.
+// - A draw of a program with storage binds its set 3 too (draw.yugo's record_draw), each draw anew.
+// - A buffer a dispatch or draw binds as storage is GPU-written: feedback.yugo's `captured`, so a host read or write settles its
+//   queued work first. The targets order dispatches with each other, with draws and with copies, so glMemoryBarrier
+//   only parts the draws of a pass (order_stores).
+// - An unbound binding point, or an offset past its buffer's end, binds scratch memory (GL leaves its contents undefined).
+
+// GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS (rumi's glsl limits' block_bindings) and GL_MAX_ATOMIC_COUNTER_BUFFER_BINDINGS
+// (their atomic_buffers).
+let storage_binding_points: Int = 36
+let counter_binding_points: Int = 8
+// GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT: the most desktop drivers' minStorageBufferOffsetAlignment asks (Metal asks 4), and
+// few enough for KHR-GL43's 128-byte ranges.
+let storage_offset_alignment: u64 = 64
+// A program's bindings in set 3 at most: rumi's 16 storage blocks and 8 counter buffers, then 16 images.
+let storage_set_buffers: Int = 24
+let storage_pool_sets: u32 = 64
+let storage_pools_most: Int = 64
+let storage_scratch_bytes: u64 = 65536
+
+// A storage set's content: for each buffer its allocation's id, then its offset (low half) and range, for each image its
+// view's id, then 0; `mask` the bindings
+// the kernel reads, which its layout holds; `words`, how many of `ids` the program's bindings take.
+struct StorageKey: core.Hashable {
+    var mask: u64
+    var words: Int
+    var ids: [u64; 80]
+
+    func hash_into(_ hasher: inout core.Hasher) {
+        var word = UInt(self.mask)
+        for i in 0..<self.words { word = (word ^ UInt(self.ids[i])) &* 0x9E37_79B9_7F4A_7C15 }
+        hasher.combine_uint(word)
+    }
+
+    func equals(_ other: borrowing Self) -> Bool {
+        if self.mask != other.mask || self.words != other.words { return false }
+        for i in 0..<self.words { if self.ids[i] != other.ids[i] { return false } }
+        return true
+    }
+}
+
+public struct ComputeState {
+    // The indexed bindings and the generic ones (references held).
+    var storage: [BlockBinding; 36]
+    var counters: [BlockBinding; 8]
+    var storage_buffer: *mut GlBuffer
+    var counter_buffer: *mut GlBuffer
+    var dispatch_buffer: *mut GlBuffer
+    var draw_buffer: *mut GlBuffer
+    var query_buffer: *mut GlBuffer  // GL 4.4's
+    var parameter_buffer: *mut GlBuffer  // GL 4.6's: multi-draws' counts (indirect.yugo)
+    var pools: core.Buffer<*mut target.ResourceHandle>
+    var sets: core.Buffer<*mut Void>
+    var map: core.HashMap<StorageKey, u32>
+    var scratch: *mut Allocation
+    // What the recording's last dispatch bound, which stands until it is submitted (`submission`: the recorder's last one
+    // then): the executable, and its uniforms' version.
+    var bound_executable: u64
+    var bound_submission: u64
+    var bound_version: u64
+    var stored_pass: u64             // the pass (Context.passes) whose draws last bound storage: a memory barrier ends it
+}
+
+func open_compute() -> Optional<ComputeState> {
+    guard let pools = core.try_buffer<*mut target.ResourceHandle>(capacity: 0, allocator: core.system_allocator()),
+        let sets = core.try_buffer<*mut Void>(capacity: 0, allocator: core.system_allocator()),
+        let map = core.try_hash_map<StorageKey, u32>(capacity: 0, allocator: core.system_allocator()) else { return .none }
+    return .some(ComputeState(storage: [no_block_binding(); 36], counters: [no_block_binding(); 8], storage_buffer: nil, counter_buffer: nil,
+        dispatch_buffer: nil, draw_buffer: nil, query_buffer: nil, parameter_buffer: nil, pools: consume pools, sets: consume sets, map: consume map, scratch: nil, bound_executable: 0,
+        bound_submission: 0, bound_version: 0, stored_pass: 0))
+}
+
+unsafe func close_compute(_ s: *mut ComputeState) {
+    for pool in s.pointee.pools.span() { target.drop_box(pool) }
+    s.pointee.pools.clear()
+    storage_release(s.pointee.scratch)
+    s.pointee.scratch = nil
+}
+
+// The buffer bindings a context lets go of when it goes. Share lock held.
+unsafe func release_storage_bindings(_ c: *mut Context) {
+    let s = &c.pointee.compute
+    for k in 0..<(storage_binding_points + counter_binding_points) {
+        let point = if k < storage_binding_points { &s.pointee.storage[k] } else { &s.pointee.counters[k - storage_binding_points] }
+        if point.pointee.buffer != nil { release_buffer(point.pointee.buffer) }
+        point.pointee = no_block_binding()
+    }
+    for b in [s.pointee.storage_buffer, s.pointee.counter_buffer, s.pointee.dispatch_buffer, s.pointee.draw_buffer, s.pointee.query_buffer, s.pointee.parameter_buffer] { if b != nil { release_buffer(b) } }
+    s.pointee.storage_buffer = nil
+    s.pointee.counter_buffer = nil
+    s.pointee.dispatch_buffer = nil
+    s.pointee.draw_buffer = nil
+    s.pointee.query_buffer = nil
+    s.pointee.parameter_buffer = nil
+}
+
+// A deleted buffer leaves this context's bindings. Share lock held.
+unsafe func unbind_storage_buffer(_ c: *mut Context, _ b: *mut GlBuffer) {
+    if !has(c, 40) { return }
+    let s = &c.pointee.compute
+    for k in 0..<(storage_binding_points + counter_binding_points) {
+        let point = if k < storage_binding_points { &s.pointee.storage[k] } else { &s.pointee.counters[k - storage_binding_points] }
+        if point.pointee.buffer == b { point.pointee = no_block_binding(); release_buffer(b) }
+    }
+    if s.pointee.storage_buffer == b { s.pointee.storage_buffer = nil; release_buffer(b) }
+    if s.pointee.counter_buffer == b { s.pointee.counter_buffer = nil; release_buffer(b) }
+    if s.pointee.dispatch_buffer == b { s.pointee.dispatch_buffer = nil; release_buffer(b) }
+    if s.pointee.draw_buffer == b { s.pointee.draw_buffer = nil; release_buffer(b) }
+    if s.pointee.query_buffer == b { s.pointee.query_buffer = nil; release_buffer(b) }
+    if s.pointee.parameter_buffer == b { s.pointee.parameter_buffer = nil; release_buffer(b) }
+}
+
+// link_program of a program with a compute shader attached. Share lock held, let go here.
+unsafe func link_compute(_ c: *mut Context, _ g: *mut ShareGroup, _ p: *mut GlCode) {
+    var refused: StaticString = ""
+    var others = false
+    for k in 0..<6 { if k != 3 && p.pointee.shaders[k] != nil { others = true } }
+    if others {
+        refused = "ERROR: a compute shader links with no shader of another stage\n"
+    } else if !stage_compiled(p, 3) { refused = "ERROR: a program links a compiled compute shader\n" }
+    else if !has(c, 43) { refused = "ERROR: compute programs need an OpenGL ES 3.1 or OpenGL 4.3 context\n" }
+    if core.string_bytes(refused).count != 0 {
+        for b in core.string_bytes(refused) { p.pointee.log.append(b) }
+        unlock_share(g)
+        return
+    }
+    // Linked without the share lock, as link_program links: from a copy, the program held.
+    let language = context_language(c)
+    let separable = p.pointee.separable
+    let source = stage_text(p, 3)
+    let nameless = links_spirv(p)
+    p.pointee.refs += 1
+    unlock_share(g)
+    let linked = target.glsl_link_compute(c.pointee.display.pointee.metal, language, source.span())
+    lock_share(g)
+    defer { release_code(g, p); unlock_share(g) }
+    p.pointee.log.clear()
+    guard let result = consume linked else {
+        for b in core.string_bytes("ERROR: the program could not be linked (out of memory, or past Tezhip's bounds)\n") { p.pointee.log.append(b) }
+        return
+    }
+    for b in result.log.span() { p.pointee.log.append(b) }
+    if !result.linked { return }
+    let none = core.string_bytes("")
+    let slots = core.buffer<rumi.GlslSlot>(capacity: 0)
+    if !take_executable(p, result, none, none, none, language, none, slots.span(), slots.span(), false) {
+        p.pointee.log.clear()
+        for b in core.string_bytes("ERROR: out of memory\n") { p.pointee.log.append(b) }
+        record_locked_error(c, GL_OUT_OF_MEMORY)
+        return
+    }
+    for b in source.span() { p.pointee.compute_source.append(b) }
+    p.pointee.linked = true
+    p.pointee.nameless = nameless
+    p.pointee.separate = separable
+    p.pointee.held = stage_held_compute
+    take_interface(p, result, stage_held_compute)
+    if c.pointee.program == p { refresh_geometry_check(c) }
+}
+
+// The program's kernel and pipeline, made on first use. False when they cannot be. Share lock held.
+unsafe func compute_ready(_ c: *mut Context, _ p: *mut GlCode) -> Bool {
+    if p.pointee.compute_pipeline != nil { return true }
+    let device = device_of(c)
+    if p.pointee.kernel == nil && device.pointee.gl_compute_shader(p.pointee.compute_source.span(), &p.pointee.kernel, language: p.pointee.language) != 0 {
+        return false
+    }
+    let plain = plain_blocks(p)
+    var layouts = [neutral.empty_set_layout(); 4]
+    let used = stage_layouts(p.pointee.kernel.pointee, &layouts, plain) | block_layout(p.pointee.blocks.count(), &layouts, plain)
+    p.pointee.compute_pipeline = device.pointee.compute_pipeline(p.pointee.kernel.pointee, raw.as_const(&layouts[0]), used,
+        p.pointee.kernel.pointee.summary().push_bytes, false)
+    return p.pointee.compute_pipeline != nil
+}
+
+// What a dispatch binds for storage binding `b` of `p`: its allocation, offset and range (0 for a mapped buffer, an error).
+unsafe func storage_range(_ c: *mut Context, _ p: *mut GlCode, _ b: Int, _ buffer: *mut *mut GlBuffer, _ allocation: *mut *mut Allocation,
+    _ offset: *mut u64) -> u64 {
+    let s = &c.pointee.compute
+    let blocks = p.pointee.storage.count()
+    let point = if b < blocks { s.pointee.storage[Int(core.max(p.pointee.storage.span()[b].bound, 0))] }
+        else { s.pointee.counters[Int(core.max(p.pointee.counters.span()[b - blocks].bound, 0))] }
+    let held = point.buffer
+    if held != nil && held.pointee.mapped { return 0 }
+    if held != nil && held.pointee.storage != nil && point.offset < held.pointee.size {
+        let left = held.pointee.size - point.offset
+        buffer.pointee = held
+        allocation.pointee = held.pointee.storage
+        offset.pointee = point.offset
+        return if point.size == 0 { left } else { core.min(point.size, left) }
+    }
+    if s.pointee.scratch == nil { s.pointee.scratch = buffer_memory(device_of(c), storage_scratch_bytes) }
+    allocation.pointee = s.pointee.scratch
+    offset.pointee = 0
+    return storage_scratch_bytes
+}
+
+// The GPU writes bytes [`from`, `to`) of `buffer`, as transform feedback does its buffers (feedback.yugo's open_capture):
+// conversions and index scans of it are made again, and its bytes hold contents.
+@inline(.always)
+unsafe func gpu_writes(_ buffer: *mut GlBuffer, _ from: u64, _ to: u64) {
+    buffer.pointee.captured = true
+    buffer.pointee.version &+= 1
+    buffer.pointee.restart = 0
+    widen_valid(buffer, from, to)
+    buffer_changed(buffer)
+}
+
+// The program's set 3 for the buffers and images bound now, as its stages `vertex` and `fragment` read it (a kernel both),
+// those kept for the submission, and the buffers marked GPU-written. `set` nil for a program without storage. 0, or the GL
+// error. Ends the pass for images_part_pass's images alone. Share lock held.
+@inline(.never)
+unsafe func resolve_storage(_ c: *mut Context, _ p: *mut GlCode, _ vertex: *mut target.ShaderHandle, _ fragment: *mut target.ShaderHandle,
+    _ set: *mut *mut Void) -> GLenum {
+    let count = p.pointee.storage.count() + p.pointee.counters.count()
+    let images = p.pointee.image_units.count()
+    if count + images == 0 { return 0 }
+    if count > storage_set_buffers || images > image_unit_count { return GL_INVALID_OPERATION }
+    var layouts = [neutral.empty_set_layout(); 4]
+    _ = stage_layouts(vertex.pointee, &layouts) | stage_layouts(fragment.pointee, &layouts)
+    let mask = layouts[3].bindings[0]
+    if mask == 0 { return 0 }
+    var key = StorageKey(mask: mask, words: 2 * (count + images), ids: [0; 80])
+    var buffers: [*mut GlBuffer; 24] = [nil; 24]
+    var allocations: [*mut Allocation; 24] = [nil; 24]
+    var offsets: [u64; 24] = [0; 24]
+    var ranges: [u64; 24] = [0; 24]
+    for b in 0..<count {
+        if mask & (u64(1) << u64(b)) == 0 { continue }
+        ranges[b] = storage_range(c, p, b, &buffers[b], &allocations[b], &offsets[b])
+        if ranges[b] == 0 { return GL_INVALID_OPERATION }
+        if allocations[b] == nil { return GL_OUT_OF_MEMORY }
+        key.ids[2 * b] = allocations[b].pointee.view_id
+        key.ids[2 * b + 1] = offsets[b] | (ranges[b] << 32)
+    }
+    var views: [*mut target.ResourceHandle; 16] = [nil; 16]
+    var viewed: [*mut Allocation; 16] = [nil; 16]
+    var stands = [no_slice_stand(); 16]
+    var standing = 0
+    for k in 0..<images {
+        if mask & (u64(1) << u64(count + k)) == 0 { continue }
+        views[k] = resolve_image(c, p, k, &key.ids[2 * (count + k)], &viewed[k], &stands, &standing)
+        if views[k] == nil { return GL_OUT_OF_MEMORY }
+    }
+    let s = &c.pointee.compute
+    var slot = no_slot
+    if let found = s.pointee.map.get(key) { slot = found.pointee } else {
+        slot = u32(s.pointee.sets.count())
+        if slot >= storage_pool_sets * u32(storage_pools_most) {
+            if !c.pointee.recorder.retire_pools(&s.pointee.pools) { return GL_OUT_OF_MEMORY }
+            s.pointee.sets.clear()
+            s.pointee.map.clear()
+            slot = 0
+        }
+        if slot % storage_pool_sets == 0 {
+            var sizes: [u32; 11] = [0; 11]
+            sizes[neutral.set_pool_slot(neutral.kind_storage_buffer)] = storage_pool_sets * u32(storage_set_buffers)
+            sizes[neutral.set_pool_slot(neutral.kind_storage_image)] = storage_pool_sets * u32(image_unit_count)
+            sizes[neutral.set_pool_slot(neutral.kind_storage_texel)] = storage_pool_sets * u32(image_unit_count)
+            let pool = device_of(c).pointee.set_pool(storage_pool_sets, sizes)
+            if pool == nil { return GL_OUT_OF_MEMORY }
+            if case .err(_) = s.pointee.pools.try_append(pool) { target.drop_box(pool); return GL_OUT_OF_MEMORY }
+        }
+        let pool = s.pointee.pools.span()[Int(slot / storage_pool_sets)]
+        let index = slot % storage_pool_sets
+        if !pool.pointee.allocate_set(index, layouts[3], false) { return GL_OUT_OF_MEMORY }
+        for b in 0..<count {
+            if mask & (u64(1) << u64(b)) == 0 { continue }
+            if !pool.pointee.write_buffer(index, u32(b), 0, allocations[b].pointee.handle.pointee, offsets[b], ranges[b], neutral.kind_storage_buffer) {
+                return GL_OUT_OF_MEMORY
+            }
+        }
+        for k in 0..<images {
+            let kind = if Int(p.pointee.image_kinds.span()[k] & 15) == Int(texture_kind_buffer) { neutral.kind_storage_texel } else { neutral.kind_storage_image }
+            if views[k] != nil && !pool.pointee.write_image(index, u32(count + k), 0, kind, raw.as_const(views[k]), nil) { return GL_OUT_OF_MEMORY }
+        }
+        if case .err(_) = s.pointee.sets.try_append(pool.pointee.pool_set(index)) { return GL_OUT_OF_MEMORY }
+        if case .err(_) = s.pointee.map.try_insert(key, slot) { return GL_OUT_OF_MEMORY }
+    }
+    for b in 0..<count {
+        if allocations[b] == nil { continue }
+        if !c.pointee.recorder.keep_allocation(allocations[b]) { return GL_OUT_OF_MEMORY }
+        let buffer = buffers[b]
+        if buffer == nil { continue }
+        gpu_writes(buffer, offsets[b], offsets[b] + ranges[b])
+    }
+    for k in 0..<images {
+        if viewed[k] == nil { continue }
+        if !c.pointee.recorder.keep_allocation(viewed[k]) { return GL_OUT_OF_MEMORY }
+        let unit = c.pointee.images.units[Int(p.pointee.image_units.span()[k])]
+        if unit.texture.pointee.kind == texture_kind_buffer && unit.access != GL_READ_ONLY {
+            let from = unit.texture.pointee.buffer_offset
+            gpu_writes(unit.texture.pointee.buffer, from, from + buffer_texture_bytes(unit.texture))
+        }
+    }
+    if standing != 0 && !open_slices(c, &stands, standing) { return GL_OUT_OF_MEMORY }
+    set.pointee = s.pointee.sets.span()[Int(slot)]
+    return 0
+}
+
+// Records what the current compute program's dispatch reads, outside a pass: its pipeline and uniforms (unless this
+// recording's last dispatch left them bound), textures, uniform blocks and storage. 0, or the GL error. Share lock held.
+unsafe func bind_dispatch(_ c: *mut Context, _ p: *mut GlCode) -> GLenum {
+    end_pass(c)
+    if !compute_ready(c, p) { return GL_OUT_OF_MEMORY }
+    if p.pointee.image_units.count() != 0 { _ = images_part_pass(c, p) }
+    // Everything that may submit or wait comes before the first packet, which a submission would forget.
+    var table = -1
+    if p.pointee.units.count() > 0 {
+        table = recent_table(c, p)
+        if table < 0 {
+            var error: GLenum = 0
+            table = resolve_table(c, p, p.pointee.kernel, p.pointee.kernel, &error)
+            if table < 0 { return if error == draw_again { bind_dispatch(c, p) } else { error } }
+        }
+    }
+    let blocks = &c.pointee.blocks.pending
+    if p.pointee.blocks.count() != 0 {
+        let resolved = resolve_blocks(c, p, p.pointee.kernel, p.pointee.kernel, blocks)
+        if resolved != 0 { return resolved }
+    }
+    var storage: *mut Void = nil
+    let stored = resolve_storage(c, p, p.pointee.kernel, p.pointee.kernel, &storage)
+    if stored != 0 { return stored }
+    let s = &c.pointee.compute
+    let r = &c.pointee.recorder
+    let stream = r.pointee.stream
+    let stands = s.pointee.bound_executable == p.pointee.executable_id && s.pointee.bound_submission == r.pointee.submitted && !r.pointee.idle()
+    s.pointee.bound_executable = 0
+    if !stands {
+        // Held for the submission: a program linked again lets its pipeline go.
+        if !r.pointee.hold(p.pointee.compute_pipeline) { return GL_OUT_OF_MEMORY }
+        stream.pointee.compute(.bind_compute, p.pointee.compute_pipeline.pointee.packet(), 0, 0)
+    }
+    if p.pointee.subroutine_uniforms.count() > 0 { write_subroutines(c, p) }
+    let bytes = p.pointee.shadow.count()
+    if bytes > 0 && (!stands || s.pointee.bound_version != p.pointee.uniform_version) {
+        let base = raw.as_const(&p.pointee.shadow.mutable_span()[0])
+        if p.pointee.push {
+            var at = 0
+            while at < bytes {
+                var words: [u32; 8] = [0; 8]
+                let length = core.min(bytes - at, 32)
+                raw.copy_bytes(raw.cast<u32, u8>(&words[0]), from: raw.offset_const(base, by: at), count: length)
+                stream.pointee.compute_words(u32(at), u32(length + 3) / 4, words)
+                at += length
+            }
+        } else {
+            guard let slice = ring_slice(c, u64(bytes)) else { return GL_OUT_OF_MEMORY }
+            raw.copy_bytes(slice.mapping, from: base, count: bytes)
+            let view = c.pointee.draw_state.ring.view(raw.as_const(device_of(c)), slice, u32(bytes))
+            if view == nil { return GL_OUT_OF_MEMORY }
+            stream.pointee.compute(.compute_set, view.pointee.packet(), 0, slice.base)
+        }
+    }
+    if table >= 0 {
+        let t = &c.pointee.sampling
+        let wide = table == recent_tables
+        let count = if wide { t.pointee.wide_count } else { t.pointee.recent[table].count }
+        for b in 0..<Int(count) {
+            let image = if wide { t.pointee.wide_images[b] } else { t.pointee.recent[table].images[b] }
+            if image != nil && !r.pointee.keep_allocation(image) { return GL_OUT_OF_MEMORY }
+        }
+        let slot = if wide { t.pointee.wide_slot } else { t.pointee.recent[table].slot }
+        stream.pointee.compute(.compute_set, t.pointee.sets.span()[Int(slot)], 1, 0)
+    }
+    if p.pointee.blocks.count() != 0 {
+        let n = blocks.pointee.count
+        for k in 0..<n { if !r.pointee.keep_allocation(blocks.pointee.allocations[k]) { return GL_OUT_OF_MEMORY } }
+        if blocks.pointee.view != nil { stream.pointee.compute(.compute_set, blocks.pointee.view.pointee.packet(), 2, u64(blocks.pointee.offsets[0])) } else {
+            let native = c.pointee.blocks.sets.span()[Int(blocks.pointee.slot)]
+            if plain_blocks(p) { stream.pointee.compute(.compute_set, native, 2, 0) } else {
+                // (At most dynamic_blocks_most, 7, offsets: one packet's.)
+                var words: [u32; 8] = [0; 8]
+                words[0] = 2
+                for k in 0..<n { words[1 + k] = blocks.pointee.offsets[k] }
+                stream.pointee.bind_offsets(.compute_set, native, words, u32(n))
+            }
+        }
+    }
+    if storage != nil { stream.pointee.compute(.compute_set, storage, 3, 0) }
+    s.pointee.bound_executable = p.pointee.executable_id
+    s.pointee.bound_submission = r.pointee.submitted
+    s.pointee.bound_version = p.pointee.uniform_version
+    return 0
+}
+
+// Whether the current program dispatches: a linked compute program (GL_INVALID_OPERATION otherwise).
+unsafe func dispatches(_ c: *mut Context) -> *mut GlCode {
+    let p = if c.pointee.draw_checks & draw_check_pipeline != 0 { pipeline_kernel(c) } else { c.pointee.program }
+    if p != nil && p.pointee.compute_source.count() > 0 { return p }
+    record_error(c, GL_INVALID_OPERATION)
+    return nil
+}
+
+public unsafe func dispatch_compute(_ c: *mut Context, _ x: GLuint, _ y: GLuint, _ z: GLuint) {
+    if !es31_api(c, 43) { return }
+    let p = dispatches(c)
+    if p == nil { return }
+    let most = u32(rumi.gl_language_limits(3).work_group_count)
+    if x > most || y > most || z > most { record_error(c, GL_INVALID_VALUE); return }
+    // (Core's conditional rendering discards dispatches too: GL 4.3, 10.10.)
+    if x == 0 || y == 0 || z == 0 || c.pointee.draw_checks & draw_check_skip != 0 || !full_recording(c) { return }
+    if c.pointee.gathered != 0 { gather_dispatch(c, p, [x, y, z]) }
+    let g = c.pointee.share
+    lock_share(g)
+    let error = bind_dispatch(c, p)
+    if error == 0 {
+        c.pointee.recorder.stream.pointee.dispatch(x, y, z)
+        if c.pointee.images.open != 0 { close_slices(c) }
+        c.pointee.recorder.draws += 1
+    }
+    unlock_share(g)
+    if error != 0 { record_error(c, error) }
+}
+
+// glDispatchComputeIndirect: the workgroup counts at byte `offset` of GL_DISPATCH_INDIRECT_BUFFER's buffer.
+public unsafe func dispatch_compute_indirect(_ c: *mut Context, _ offset: GLintptr) {
+    if !es31_api(c, 43) { return }
+    let p = dispatches(c)
+    if p == nil { return }
+    if offset < 0 || offset % 4 != 0 { record_error(c, GL_INVALID_VALUE); return }
+    let b = c.pointee.compute.dispatch_buffer
+    if b == nil { record_error(c, GL_INVALID_OPERATION); return }
+    if c.pointee.draw_checks & draw_check_skip != 0 || !full_recording(c) { return }
+    let g = c.pointee.share
+    lock_share(g)
+    var error: GLenum = 0
+    if b.pointee.mapped || b.pointee.storage == nil || u64(offset) + recording.indirect_dispatch_bytes > b.pointee.size { error = GL_INVALID_OPERATION }
+    else if c.pointee.gathered != 0 && !gather_indirect_dispatch(c, p, b, u64(offset)) { error = GL_OUT_OF_MEMORY }
+    else { error = bind_dispatch(c, p) }
+    if error == 0 {
+        if !c.pointee.recorder.keep_allocation(b.pointee.storage) { error = GL_OUT_OF_MEMORY } else {
+            c.pointee.recorder.stream.pointee.indirect(.dispatch_indirect, b.pointee.storage.pointee.handle.pointee.packet(), u64(offset), 1,
+                u32(recording.indirect_dispatch_bytes))
+            if c.pointee.images.open != 0 { close_slices(c) }
+            c.pointee.recorder.draws += 1
+        }
+    }
+    unlock_share(g)
+    if error != 0 { record_error(c, error) }
+}
+
+// glMemoryBarrier's bits (ES 3.1, 7.11.2), and those glMemoryBarrierByRegion takes.
+let region_barriers: GLbitfield = GL_ATOMIC_COUNTER_BARRIER_BIT | GL_FRAMEBUFFER_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT |
+    GL_SHADER_STORAGE_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT | GL_UNIFORM_BARRIER_BIT
+let memory_barriers: GLbitfield = region_barriers | GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT | GL_ELEMENT_ARRAY_BARRIER_BIT | GL_COMMAND_BARRIER_BIT |
+    GL_PIXEL_BUFFER_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT | GL_TRANSFORM_FEEDBACK_BARRIER_BIT
+
+// glMemoryBarrier and glMemoryBarrierByRegion. The targets order passes, dispatches and copies already, but not the draws of
+// one pass: a pass whose draws bound storage ends, and the next draw begins another.
+unsafe func order_stores(_ c: *mut Context, _ barriers: GLbitfield, _ taken: GLbitfield) {
+    if !es31_api(c, 42) { return }
+    // (GL 4.4's: of what the host maps and of query results, which the frontend writes. Neither asks for more here.)
+    let known = taken | (if c.pointee.core >= 44 { GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT | GL_QUERY_BUFFER_BARRIER_BIT } else { 0 })
+    if barriers != GL_ALL_BARRIER_BITS && barriers & ~known != 0 { record_error(c, GL_INVALID_VALUE); return }
+    if c.pointee.pass != nil && c.pointee.compute.stored_pass == c.pointee.passes { end_pass(c) }
+}
+
+public unsafe func memory_barrier(_ c: *mut Context, _ barriers: GLbitfield) { order_stores(c, barriers, memory_barriers) }
+
+public unsafe func memory_barrier_by_region(_ c: *mut Context, _ barriers: GLbitfield) { order_stores(c, barriers, region_barriers) }
+
+// glGet*'s value of ES 3.1's compute and storage limits and bindings, .none for another name.
+// GL_MAX_COMPUTE_SHARED_MEMORY_SIZE and GL_MAX_SHADER_STORAGE_BLOCK_SIZE: GL 4.3's least value, 32 KiB (what Metal's
+// threadgroup memory holds), and ES 3.1's, 2^27 bytes.
+let shared_memory_bytes: u32 = 32768
+let storage_block_bytes: u32 = 1 << 27
+
+// The core version that has compute_value's name `pname`.
+func compute_value_core(_ pname: GLenum) -> u32 {
+    switch pname {
+        case GL_DRAW_INDIRECT_BUFFER_BINDING, GL_MIN_PROGRAM_TEXTURE_GATHER_OFFSET, GL_MAX_PROGRAM_TEXTURE_GATHER_OFFSET, GL_MAX_GEOMETRY_SHADER_INVOCATIONS,
+            GL_PATCH_VERTICES, GL_MAX_PATCH_VERTICES, GL_MAX_TESS_GEN_LEVEL, GL_MAX_TESS_PATCH_COMPONENTS, GL_MAX_TESS_CONTROL_TOTAL_OUTPUT_COMPONENTS,
+            GL_MAX_TESS_CONTROL_UNIFORM_COMPONENTS, GL_MAX_TESS_EVALUATION_UNIFORM_COMPONENTS, GL_MAX_TESS_CONTROL_TEXTURE_IMAGE_UNITS,
+            GL_MAX_TESS_EVALUATION_TEXTURE_IMAGE_UNITS, GL_MAX_TESS_CONTROL_INPUT_COMPONENTS, GL_MAX_TESS_EVALUATION_INPUT_COMPONENTS,
+            GL_MAX_TESS_CONTROL_OUTPUT_COMPONENTS, GL_MAX_TESS_EVALUATION_OUTPUT_COMPONENTS, GL_MAX_TESS_CONTROL_UNIFORM_BLOCKS,
+            GL_MAX_TESS_EVALUATION_UNIFORM_BLOCKS, GL_MAX_COMBINED_TESS_CONTROL_UNIFORM_COMPONENTS, GL_MAX_COMBINED_TESS_EVALUATION_UNIFORM_COMPONENTS: return 40
+        case GL_PROGRAM_PIPELINE_BINDING, GL_LAYER_PROVOKING_VERTEX: return 41
+        case GL_ATOMIC_COUNTER_BUFFER_BINDING, GL_MAX_VERTEX_ATOMIC_COUNTERS, GL_MAX_FRAGMENT_ATOMIC_COUNTERS, GL_MAX_COMBINED_ATOMIC_COUNTERS,
+            GL_MAX_VERTEX_ATOMIC_COUNTER_BUFFERS, GL_MAX_FRAGMENT_ATOMIC_COUNTER_BUFFERS, GL_MAX_COMBINED_ATOMIC_COUNTER_BUFFERS,
+            GL_MAX_ATOMIC_COUNTER_BUFFER_BINDINGS, GL_MAX_ATOMIC_COUNTER_BUFFER_SIZE, GL_MAX_IMAGE_UNITS, GL_MAX_VERTEX_IMAGE_UNIFORMS,
+            GL_MAX_FRAGMENT_IMAGE_UNIFORMS, GL_MAX_COMBINED_IMAGE_UNIFORMS, GL_MAX_COMBINED_SHADER_OUTPUT_RESOURCES, GL_MAX_GEOMETRY_ATOMIC_COUNTERS,
+            GL_MAX_GEOMETRY_ATOMIC_COUNTER_BUFFERS, GL_MAX_GEOMETRY_IMAGE_UNIFORMS, GL_MAX_TESS_CONTROL_ATOMIC_COUNTERS,
+            GL_MAX_TESS_EVALUATION_ATOMIC_COUNTERS, GL_MAX_TESS_CONTROL_ATOMIC_COUNTER_BUFFERS, GL_MAX_TESS_EVALUATION_ATOMIC_COUNTER_BUFFERS,
+            GL_MAX_TESS_CONTROL_IMAGE_UNIFORMS, GL_MAX_TESS_EVALUATION_IMAGE_UNIFORMS, GL_MAX_IMAGE_SAMPLES, GL_MIN_MAP_BUFFER_ALIGNMENT: return 42
+        // (Named by GL 4.4: KHR-GL43's vertex_attrib_binding reads it in 4.3.)
+        case GL_MAX_VERTEX_ATTRIB_STRIDE: return 43
+        case GL_QUERY_BUFFER_BINDING: return 44
+        default: return 43
+    }
+}
+
+unsafe func compute_value(_ c: *mut Context, _ pname: GLenum) -> Optional<i64> {
+    if !has(c, compute_value_core(pname)) { return .none }
+    let s = &c.pointee.compute
+    let limits = rumi.gl_language_limits(3)
+    switch pname {
+        case GL_SHADER_STORAGE_BUFFER_BINDING: return .some(i64(buffer_name(s.pointee.storage_buffer)))
+        case GL_ATOMIC_COUNTER_BUFFER_BINDING: return .some(i64(buffer_name(s.pointee.counter_buffer)))
+        case GL_PROGRAM_PIPELINE_BINDING: return .some(if c.pointee.pipeline != nil { i64(c.pointee.pipeline.pointee.name) } else { 0 })
+        case GL_DISPATCH_INDIRECT_BUFFER_BINDING: return .some(i64(buffer_name(s.pointee.dispatch_buffer)))
+        case GL_QUERY_BUFFER_BINDING: return if c.pointee.core < 44 { .none } else { .some(i64(buffer_name(s.pointee.query_buffer))) }
+        case GL_DRAW_INDIRECT_BUFFER_BINDING: return .some(i64(buffer_name(s.pointee.draw_buffer)))
+        case GL_MAX_FRAMEBUFFER_WIDTH, GL_MAX_FRAMEBUFFER_HEIGHT: return .some(i64(max_texture_size))
+        case GL_MAX_FRAMEBUFFER_SAMPLES: return .some(i64(max_samples))
+        case GL_MAX_COMPUTE_SHARED_MEMORY_SIZE: return .some(i64(shared_memory_bytes))
+        case GL_MAX_COMPUTE_UNIFORM_COMPONENTS: return .some(1024)
+        case GL_MAX_COMBINED_COMPUTE_UNIFORM_COMPONENTS: return .some(i64(1024 + stage_blocks_most * Int(uniform_block_bytes) / 4))
+        case GL_MIN_PROGRAM_TEXTURE_GATHER_OFFSET: return .some(i64(limits.min_texel_offset))
+        case GL_MAX_PROGRAM_TEXTURE_GATHER_OFFSET: return .some(i64(limits.max_texel_offset))
+        case GL_MAX_SHADER_STORAGE_BLOCK_SIZE: return .some(i64(storage_block_bytes))
+        case GL_MAX_VERTEX_ATTRIB_BINDINGS: return .some(i64(vertex_binding_count))
+        case GL_MAX_VERTEX_ATTRIB_RELATIVE_OFFSET: return .some(i64(max_relative_offset))
+        case GL_MAX_VERTEX_ATTRIB_STRIDE: return .some(i64(max_binding_stride))
+        case GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS: return .some(i64(limits.work_group_invocations))
+        case GL_MAX_COMPUTE_UNIFORM_BLOCKS: return .some(i64(stage_blocks_most))
+        case GL_MAX_COMPUTE_TEXTURE_IMAGE_UNITS: return .some(i64(limits.texture_units))
+        case GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS, GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS, GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS: return .some(i64(limits.storage_blocks))
+        case GL_MAX_COMBINED_SHADER_STORAGE_BLOCKS: return .some(i64(limits.combined_storage_blocks))
+        case GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS: return .some(i64(storage_binding_points))
+        case GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT: return .some(i64(storage_offset_alignment))
+        case GL_MAX_COMPUTE_ATOMIC_COUNTERS, GL_MAX_VERTEX_ATOMIC_COUNTERS, GL_MAX_FRAGMENT_ATOMIC_COUNTERS, GL_MAX_COMBINED_ATOMIC_COUNTERS: return .some(i64(limits.atomic_counters))
+        case GL_MAX_COMPUTE_ATOMIC_COUNTER_BUFFERS, GL_MAX_VERTEX_ATOMIC_COUNTER_BUFFERS, GL_MAX_FRAGMENT_ATOMIC_COUNTER_BUFFERS, GL_MAX_COMBINED_ATOMIC_COUNTER_BUFFERS, GL_MAX_ATOMIC_COUNTER_BUFFER_BINDINGS:
+            return .some(i64(limits.atomic_buffers))
+        case GL_MAX_IMAGE_UNITS, GL_MAX_VERTEX_IMAGE_UNIFORMS, GL_MAX_FRAGMENT_IMAGE_UNIFORMS, GL_MAX_COMPUTE_IMAGE_UNIFORMS, GL_MAX_COMBINED_IMAGE_UNIFORMS:
+            return .some(i64(image_unit_count))
+        case GL_MAX_IMAGE_SAMPLES: return if c.pointee.core < 42 { .none } else { .some(0) }
+        case GL_MIN_MAP_BUFFER_ALIGNMENT: return if c.pointee.core < 42 { .none } else { .some(i64(map_alignment)) }
+        case GL_MAX_ATOMIC_COUNTER_BUFFER_SIZE: return .some(i64(limits.atomic_buffer_bytes))
+        case GL_MAX_UNIFORM_LOCATIONS: return .some(i64(limits.uniform_locations))
+        case GL_MAX_COMBINED_SHADER_OUTPUT_RESOURCES: return .some(i64(limits.output_resources))
+        // The geometry stage's (GL_EXT_geometry_shader): each stage's storage, images and counters; the layers of a
+        // framebuffer without attachments, and which vertex's gl_Layer a primitive takes, which is not said.
+        case GL_MAX_GEOMETRY_SHADER_STORAGE_BLOCKS, GL_MAX_GEOMETRY_ATOMIC_COUNTERS, GL_MAX_GEOMETRY_ATOMIC_COUNTER_BUFFERS, GL_MAX_GEOMETRY_IMAGE_UNIFORMS,
+            GL_MAX_GEOMETRY_SHADER_INVOCATIONS, GL_MAX_FRAMEBUFFER_LAYERS, GL_LAYER_PROVOKING_VERTEX:
+            if !geometry_api(c) { return .none }
+            return .some(switch pname {
+                case GL_MAX_GEOMETRY_SHADER_STORAGE_BLOCKS: i64(limits.storage_blocks)
+                case GL_MAX_GEOMETRY_ATOMIC_COUNTERS: i64(limits.atomic_counters)
+                case GL_MAX_GEOMETRY_ATOMIC_COUNTER_BUFFERS: i64(limits.atomic_buffers)
+                case GL_MAX_GEOMETRY_IMAGE_UNIFORMS: i64(image_unit_count)
+                case GL_MAX_GEOMETRY_SHADER_INVOCATIONS: i64(limits.geometry_invocations)
+                case GL_MAX_FRAMEBUFFER_LAYERS: i64(max_array_layers)
+                default: i64(GL_UNDEFINED_VERTEX)
+            })
+        // The tessellation stages' (GL_EXT_tessellation_shader): Rumi's limits, which are ES 3.2's least.
+        case GL_PATCH_VERTICES, GL_MAX_PATCH_VERTICES, GL_MAX_TESS_GEN_LEVEL, GL_MAX_TESS_PATCH_COMPONENTS, GL_MAX_TESS_CONTROL_TOTAL_OUTPUT_COMPONENTS,
+            GL_MAX_TESS_CONTROL_UNIFORM_COMPONENTS, GL_MAX_TESS_EVALUATION_UNIFORM_COMPONENTS, GL_MAX_TESS_CONTROL_TEXTURE_IMAGE_UNITS,
+            GL_MAX_TESS_EVALUATION_TEXTURE_IMAGE_UNITS, GL_MAX_TESS_CONTROL_INPUT_COMPONENTS, GL_MAX_TESS_EVALUATION_INPUT_COMPONENTS,
+            GL_MAX_TESS_CONTROL_OUTPUT_COMPONENTS, GL_MAX_TESS_EVALUATION_OUTPUT_COMPONENTS, GL_MAX_TESS_CONTROL_UNIFORM_BLOCKS,
+            GL_MAX_TESS_EVALUATION_UNIFORM_BLOCKS, GL_MAX_COMBINED_TESS_CONTROL_UNIFORM_COMPONENTS, GL_MAX_COMBINED_TESS_EVALUATION_UNIFORM_COMPONENTS,
+            GL_MAX_TESS_CONTROL_SHADER_STORAGE_BLOCKS, GL_MAX_TESS_EVALUATION_SHADER_STORAGE_BLOCKS, GL_MAX_TESS_CONTROL_ATOMIC_COUNTERS,
+            GL_MAX_TESS_EVALUATION_ATOMIC_COUNTERS, GL_MAX_TESS_CONTROL_ATOMIC_COUNTER_BUFFERS, GL_MAX_TESS_EVALUATION_ATOMIC_COUNTER_BUFFERS,
+            GL_MAX_TESS_CONTROL_IMAGE_UNIFORMS, GL_MAX_TESS_EVALUATION_IMAGE_UNIFORMS:
+            if !tessellation_api(c) { return .none }
+            return .some(switch pname {
+                case GL_PATCH_VERTICES: i64(c.pointee.core_state.patch_vertices)
+                case GL_MAX_PATCH_VERTICES: i64(limits.patch_vertices)
+                case GL_MAX_TESS_GEN_LEVEL: i64(limits.tess_levels)
+                case GL_MAX_TESS_PATCH_COMPONENTS: i64(limits.patch_output_vectors) * 4
+                case GL_MAX_TESS_CONTROL_TOTAL_OUTPUT_COMPONENTS: i64(limits.control_total_components)
+                case GL_MAX_TESS_CONTROL_UNIFORM_COMPONENTS, GL_MAX_TESS_EVALUATION_UNIFORM_COMPONENTS: 1024
+                case GL_MAX_TESS_CONTROL_TEXTURE_IMAGE_UNITS, GL_MAX_TESS_EVALUATION_TEXTURE_IMAGE_UNITS: 16
+                case GL_MAX_TESS_CONTROL_UNIFORM_BLOCKS, GL_MAX_TESS_EVALUATION_UNIFORM_BLOCKS: i64(stage_blocks_most)
+                case GL_MAX_COMBINED_TESS_CONTROL_UNIFORM_COMPONENTS, GL_MAX_COMBINED_TESS_EVALUATION_UNIFORM_COMPONENTS:
+                    i64(1024 + stage_blocks_most * Int(uniform_block_bytes) / 4)
+                case GL_MAX_TESS_CONTROL_SHADER_STORAGE_BLOCKS, GL_MAX_TESS_EVALUATION_SHADER_STORAGE_BLOCKS: i64(limits.storage_blocks)
+                case GL_MAX_TESS_CONTROL_ATOMIC_COUNTERS, GL_MAX_TESS_EVALUATION_ATOMIC_COUNTERS: i64(limits.atomic_counters)
+                case GL_MAX_TESS_CONTROL_ATOMIC_COUNTER_BUFFERS, GL_MAX_TESS_EVALUATION_ATOMIC_COUNTER_BUFFERS: i64(limits.atomic_buffers)
+                case GL_MAX_TESS_CONTROL_IMAGE_UNIFORMS, GL_MAX_TESS_EVALUATION_IMAGE_UNIFORMS: i64(image_unit_count)
+                // (The components a vertex passes between them: core's least 128, ES's 64.)
+                default: if c.pointee.api == api_core { 128 } else { 64 }
+            })
+        default: return .none
+    }
+}
+
+// indexed_value's names of ES 3.1: 1 with `value`, -1 with the error recorded, 0 for another name.
+unsafe func compute_indexed_value(_ c: *mut Context, _ pname: GLenum, _ index: GLuint, _ value: *mut i64) -> i32 {
+    if has(c, 43) && (pname == GL_MAX_COMPUTE_WORK_GROUP_COUNT || pname == GL_MAX_COMPUTE_WORK_GROUP_SIZE) {
+        if index > 2 { record_error(c, GL_INVALID_VALUE); return -1 }
+        let limits = rumi.gl_language_limits(3)
+        value.pointee = i64(if pname == GL_MAX_COMPUTE_WORK_GROUP_COUNT { limits.work_group_count } else if index == 2 { limits.work_group_size_z }
+            else { limits.work_group_size_xy })
+        return 1
+    }
+    if (pname >= GL_IMAGE_BINDING_NAME && pname <= GL_IMAGE_BINDING_ACCESS) || pname == GL_IMAGE_BINDING_FORMAT {
+        if Int(index) >= image_unit_count { record_error(c, GL_INVALID_VALUE); return -1 }
+        let u = c.pointee.images.units[Int(index)]
+        value.pointee = if pname == GL_IMAGE_BINDING_NAME { if u.texture != nil { i64(u.texture.pointee.name) } else { 0 } }
+            else if pname == GL_IMAGE_BINDING_LEVEL { i64(u.level) } else if pname == GL_IMAGE_BINDING_LAYERED { if u.layered { 1 } else { 0 } }
+            else if pname == GL_IMAGE_BINDING_LAYER { i64(u.layer) } else if pname == GL_IMAGE_BINDING_ACCESS { i64(u.access) } else { i64(u.format) }
+        return 1
+    }
+    let storage = has(c, 43) && (pname == GL_SHADER_STORAGE_BUFFER_BINDING || pname == GL_SHADER_STORAGE_BUFFER_START || pname == GL_SHADER_STORAGE_BUFFER_SIZE)
+    let counter = pname == GL_ATOMIC_COUNTER_BUFFER_BINDING || pname == GL_ATOMIC_COUNTER_BUFFER_START || pname == GL_ATOMIC_COUNTER_BUFFER_SIZE
+    if !storage && !counter { return 0 }
+    if Int(index) >= (if storage { storage_binding_points } else { counter_binding_points }) { record_error(c, GL_INVALID_VALUE); return -1 }
+    let b = if storage { c.pointee.compute.storage[Int(index)] } else { c.pointee.compute.counters[Int(index)] }
+    value.pointee = if pname == GL_SHADER_STORAGE_BUFFER_BINDING || pname == GL_ATOMIC_COUNTER_BUFFER_BINDING { i64(buffer_name(b.buffer)) }
+        else if pname == GL_SHADER_STORAGE_BUFFER_START || pname == GL_ATOMIC_COUNTER_BUFFER_START { i64(b.offset) } else { i64(b.size) }
+    return 1
+}

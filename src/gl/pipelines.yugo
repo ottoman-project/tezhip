@@ -1,0 +1,622 @@
+import conversion.target
+import core
+import raw
+import rumi
+
+// Program pipelines (GL ES 3.1, 7.4): objects of a context holding a separable program for each stage, which
+// draw and dispatch while no program is current.
+//
+// - The draw path draws with one program. A pipeline whose stages are of two programs draws with their pair: a program linked
+//   from the vertex stage of one and the fragment stage of the other (rumi.gl_apart_program), kept by the vertex program for
+//   every pipeline that puts the two together, so changing a pipeline's stages back links nothing.
+// - Uniform values, texture units and block bindings stay the programs' own. A draw copies them to the pair when either
+//   program's uniform_version moved since the last copy.
+// - draw_check_pipeline is on while a pipeline is what draws: other draws pay nothing for it.
+
+// GlCode.held: the stages a program's executable has, each its number's bit (GlslActive.stages').
+let stage_held_vertex: u32 = 1
+let stage_held_fragment: u32 = 2
+let stage_held_geometry: u32 = 4
+let stage_held_compute: u32 = 8
+let stage_held_control: u32 = 16
+let stage_held_evaluation: u32 = 32
+
+// The stages that draw, in pipeline order, each its number less 1 (GlCode.shaders' and GlPipeline.stages' places).
+let drawing_stages: [Int; 5] = [0, 4, 5, 2, 1]
+
+// Pairs a vertex program keeps at most; the oldest goes first (a pipeline drawing with it keeps it).
+let pairs_most: Int = 64
+
+// What a pair takes from one of its programs (`part`, its place in PipelineParts).
+let copy_values: u8 = 0          // `count` bytes of the shadow
+let copy_units: u8 = 1           // `count` samplers' texture units
+let copy_block: u8 = 2           // a uniform block's binding point
+let copy_images: u8 = 3          // `count` images' units
+let copy_storage: u8 = 4         // a storage block's binding point
+struct PairCopy { var part: u8; var kind: u8; var from: i32; var to: i32; var count: i32 }
+
+public struct GlPipeline {
+    var name: GLuint
+    var stages: [*mut GlCode; 6]     // each stage's program at the stage's number less 1: a reference each
+    var active: *mut GlCode          // glActiveShaderProgram's (a reference)
+    // The program its last draw drew with (a reference), nil once its stages changed, and its programs' executables then.
+    var drawn: *mut GlCode
+    var drawn_ids: [u64; 5]
+    var validated: Bool
+    var log: core.Buffer<u8>
+}
+
+// Whether `source`'s #version, which only space and comments may come before, names the ES profile.
+func source_es(_ source: ReadSpan<u8>) -> Bool {
+    var at = 0
+    while at < source.count && source[at] != 35 {        // '#'
+        if source[at] == 47 && at + 1 < source.count && source[at + 1] == 47 { while at < source.count && source[at] != 10 { at += 1 } }
+        else if source[at] == 47 && at + 1 < source.count && source[at + 1] == 42 {
+            at += 2
+            while at + 1 < source.count && !(source[at] == 42 && source[at + 1] == 47) { at += 1 }
+            at += 2
+        } else { at += 1 }
+    }
+    var end = at
+    while end < source.count && source[end] != 10 && source[end] != 13 { end += 1 }
+    return at < source.count && mentions(source[at ..< end], "version") && mentions(source[at ..< end], " es")
+}
+
+// The source of the stage a separable program of one stage lacks: linked in its place, matched with nothing.
+// Of the language `beside`, the stage it has, is in: a core context takes GLSL ES too.
+unsafe func stand_in_stage(_ c: *mut Context, _ vertex: Bool, _ beside: ReadSpan<u8>) -> core.Buffer<u8> {
+    let es = c.pointee.api != api_core || (c.pointee.core >= 45 && source_es(beside))
+    if vertex {
+        return copied_text(core.string_bytes(if es { "#version 310 es\nvoid main() { gl_Position = vec4(0.0); }\n" } else { "#version 330\nvoid main() { gl_Position = vec4(0.0); }\n" }))
+    }
+    return copied_text(core.string_bytes(if es { "#version 310 es\nvoid main() {}\n" } else { "#version 330\nvoid main() {}\n" }))
+}
+
+// Whether a pipeline is what draws now (`on`: one is bound and no program is current), and the program glUniform* sets.
+unsafe func pipeline_current(_ c: *mut Context, _ on: Bool) {
+    c.pointee.draw_checks = (c.pointee.draw_checks & ~draw_check_pipeline) | (if on { draw_check_pipeline } else { 0 })
+    c.pointee.uniform_program = if on { c.pointee.pipeline.pointee.active } else if fixed_current(c) { nil } else { c.pointee.program }
+}
+
+// A pipeline's place for a program: the new one held, the old let go. Share lock held.
+unsafe func hold_code(_ g: *mut ShareGroup, _ place: *mut *mut GlCode, _ p: *mut GlCode) {
+    let old = place.pointee
+    if p != nil { p.pointee.refs += 1 }
+    place.pointee = p
+    if old != nil { release_code(g, old) }
+}
+
+func same_text(_ a: ReadSpan<u8>, _ b: ReadSpan<u8>) -> Bool {
+    if a.count != b.count { return false }
+    for k in 0..<a.count { if a[k] != b[k] { return false } }
+    return true
+}
+
+func name_of(_ names: ReadSpan<u8>, _ first: i32, _ count: i32) -> ReadSpan<u8> from names { return names[Int(first) ..< Int(first + count)] }
+
+// The programs a pipeline draws with, each once: the vertex stage's, the fragment stage's, then those of a tessellation
+// control, an evaluation and a geometry stage that are none before them (nil for none).
+struct PipelineParts { var codes: [*mut GlCode; 5] }
+
+// The part program `p` is.
+func part_of(_ parts: PipelineParts, _ p: *mut GlCode) -> u8 {
+    for k in 0..<5 { if parts.codes[k] == p { return u8(k) } }
+    return 0
+}
+
+// The parts of a pipeline of `stages`, which has a vertex program.
+func pipeline_parts(_ stages: [*mut GlCode; 6]) -> PipelineParts {
+    var parts = PipelineParts(codes: [stages[0], fragment_part(stages), nil, nil, nil])
+    let between: [Int; 3] = [4, 5, 2]
+    for k in 0..<3 {
+        let p = stages[between[k]]
+        if p == nil { continue }
+        var known = false
+        for x in parts.codes { if x == p { known = true } }
+        if !known { parts.codes[2 + k] = p }
+    }
+    return parts
+}
+
+// The part a linked name is of, by its mark: 0 for a name without one.
+func part_named(_ mark: u8) -> Int { return if mark < 5 { Int(mark) } else { 0 } }
+
+// What pair `x` copies from its programs, found once by name: a name of a part past the vertex program's is marked by it
+// (rumi.gl_apart_mark, GlslShader.part).
+unsafe func find_copies(_ x: *mut GlCode, _ parts: PipelineParts) {
+    x.pointee.copies.clear()
+    for u in x.pointee.uniforms.span() {
+        if u.block >= 0 || u.counter >= 0 || u.count == 0 { continue }
+        let part = part_named(x.pointee.names.span()[Int(u.first)])
+        let skip: i32 = if part != 0 { 1 } else { 0 }
+        let p = parts.codes[part]
+        if p == nil { continue }
+        let name = name_of(x.pointee.names.span(), u.first + skip, u.count - skip)
+        // (The old state's are written to the pair itself: old_state.yugo's items.)
+        if name.count > 3 && same_text(name[0..<3], core.string_bytes("gl_")) { continue }
+        for w in p.pointee.uniforms.span() {
+            if w.block >= 0 || w.gl_type != u.gl_type || !same_text(name_of(p.pointee.names.span(), w.first, w.count), name) { continue }
+            let n = core.min(u.size, w.size)
+            if u.sampler >= 0 {
+                x.pointee.copies.append(PairCopy(part: u8(part), kind: copy_units, from: w.sampler, to: u.sampler, count: n))
+            } else if u.image >= 0 {
+                x.pointee.copies.append(PairCopy(part: u8(part), kind: copy_images, from: w.image, to: u.image, count: n))
+            } else if u.offset >= 0 && w.offset >= 0 {
+                // Both laid out by the same rules: the elements, their padding within them, as one run.
+                let shape = uniform_shape(u.gl_type)
+                let last = if shape.base == base_double { (shape.columns - 1) * double_column(shape.components) + 8 * shape.components }
+                    else { component_offset(shape.columns - 1, shape.components) }
+                x.pointee.copies.append(PairCopy(part: u8(part), kind: copy_values, from: w.offset, to: u.offset, count: (n - 1) * u.stride + i32(last)))
+            }
+            break
+        }
+    }
+    for k in 0..<x.pointee.blocks.count() {
+        let b = x.pointee.blocks.span()[k]
+        if b.count == 0 { continue }
+        let part = part_named(x.pointee.names.span()[Int(b.first)])
+        let skip: i32 = if part != 0 { 1 } else { 0 }
+        let p = parts.codes[part]
+        if p == nil { continue }
+        let name = name_of(x.pointee.names.span(), b.first + skip, b.count - skip)
+        for j in 0..<p.pointee.blocks.count() {
+            let w = p.pointee.blocks.span()[j]
+            if !same_text(name_of(p.pointee.names.span(), w.first, w.count), name) { continue }
+            x.pointee.copies.append(PairCopy(part: u8(part), kind: copy_block, from: i32(j), to: i32(k), count: 1))
+            break
+        }
+    }
+    for k in 0..<x.pointee.storage.count() {
+        let b = x.pointee.storage.span()[k]
+        if b.count == 0 { continue }
+        let part = part_named(x.pointee.names.span()[Int(b.first)])
+        let skip: i32 = if part != 0 { 1 } else { 0 }
+        let p = parts.codes[part]
+        if p == nil { continue }
+        let name = name_of(x.pointee.names.span(), b.first + skip, b.count - skip)
+        for j in 0..<p.pointee.storage.count() {
+            let w = p.pointee.storage.span()[j]
+            if !same_text(name_of(p.pointee.names.span(), w.first, w.count), name) { continue }
+            x.pointee.copies.append(PairCopy(part: u8(part), kind: copy_storage, from: i32(j), to: i32(k), count: 1))
+            break
+        }
+    }
+}
+
+// The parts' uniform values now, and their executables (0 for none).
+unsafe func part_versions_of(_ parts: PipelineParts) -> [u64; 5] {
+    var made: [u64; 5] = [0; 5]
+    for k in 0..<5 { if parts.codes[k] != nil { made[k] = parts.codes[k].pointee.uniform_version } }
+    return made
+}
+
+unsafe func part_ids_of(_ parts: PipelineParts) -> [u64; 5] {
+    var made: [u64; 5] = [0; 5]
+    for k in 0..<5 { if parts.codes[k] != nil { made[k] = parts.codes[k].pointee.executable_id } }
+    return made
+}
+
+func same_parts(_ a: [u64; 5], _ b: [u64; 5]) -> Bool { return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] && a[4] == b[4] }
+
+func id_among(_ ids: [u64; 5], _ id: u64) -> Bool {
+    for x in ids { if x == id { return true } }
+    return false
+}
+
+// Pair `x`'s values as its programs have them now. Share lock held.
+unsafe func copy_parts(_ x: *mut GlCode, _ parts: PipelineParts) {
+    let versions = part_versions_of(parts)
+    var units = false
+    var blocks = false
+    for copy in x.pointee.copies.span() {
+        if x.pointee.part_versions[Int(copy.part)] == versions[Int(copy.part)] { continue }
+        let p = parts.codes[Int(copy.part)]
+        if copy.kind == copy_values {
+            if Int(copy.from + copy.count) > p.pointee.shadow.count() || Int(copy.to + copy.count) > x.pointee.shadow.count() { continue }
+            raw.copy_bytes(&x.pointee.shadow.mutable_span()[Int(copy.to)], from: &p.pointee.shadow.span()[Int(copy.from)], count: Int(copy.count))
+        } else if copy.kind == copy_units {
+            for e in 0..<Int(copy.count) {
+                let unit = p.pointee.units.span()[Int(copy.from) + e]
+                if x.pointee.units.span()[Int(copy.to) + e] != unit { x.pointee.units.mutable_span()[Int(copy.to) + e] = unit; units = true }
+            }
+        } else if copy.kind == copy_images {
+            for e in 0..<Int(copy.count) {
+                let unit = p.pointee.image_units.span()[Int(copy.from) + e]
+                if x.pointee.image_units.span()[Int(copy.to) + e] != unit { x.pointee.image_units.mutable_span()[Int(copy.to) + e] = unit; units = true }
+            }
+        } else if copy.kind == copy_storage {
+            x.pointee.storage.mutable_span()[Int(copy.to)].bound = p.pointee.storage.span()[Int(copy.from)].bound
+        } else {
+            let binding = p.pointee.block_bindings.span()[Int(copy.from)]
+            if x.pointee.block_bindings.span()[Int(copy.to)] != binding { x.pointee.block_bindings.mutable_span()[Int(copy.to)] = binding; blocks = true }
+        }
+    }
+    x.pointee.part_versions = versions
+    x.pointee.uniform_version &+= 1
+    if units { x.pointee.units_id = units_ids.fetch_add(1, ordering: .relaxed) }
+    if blocks { blocks_changed() }
+}
+
+// The pair of the programs of a pipeline's `stages`, more than one of them, linked the first time; one that does not link is
+// kept too, its log saying why. nil without memory. Kept by part `keeper`, the vertex program (halves.yugo's by the program
+// object). Share lock held.
+unsafe func pair_of(_ c: *mut Context, _ stages: [*mut GlCode; 6], keeper: Int = 0) -> *mut GlCode {
+    let parts = pipeline_parts(stages)
+    let v = parts.codes[0]
+    let f = parts.codes[1]
+    let ids = part_ids_of(parts)
+    let keeping = parts.codes[keeper]
+    for x in keeping.pointee.pairs.span() { if same_parts(x.pointee.part_ids, ids) { return x } }
+    let g = c.pointee.share
+    let x = make_code(code_program, 0, 0)
+    if x == nil { return nil }
+    x.pointee.named = false
+    x.pointee.part_ids = ids
+    // The vertex program's attribute bindings, the fragment program's output bindings, and the captured varyings of the
+    // program whose stage comes last before the rasterizer.
+    var captured = v
+    for k in drawing_stages { if k != 1 && stages[k] != nil { captured = stages[k] } }
+    let names = copied_text(v.pointee.linked_names.span())
+    var all = consume names
+    let shift = i32(all.count())
+    for b in f.pointee.linked_names.span() { all.append(b) }
+    var captures = core.buffer<rumi.GlslSlot>(capacity: 4)
+    let capture_shift = if captured == v { i32(0) } else { i32(all.count()) }
+    if captured != v { for b in captured.pointee.linked_names.span() { all.append(b) } }
+    for k in captured.pointee.linked_captures.span() { captures.append(rumi.GlslSlot(first: k.first + capture_shift, count: k.count, value: k.value)) }
+    var slots = core.buffer<rumi.GlslSlot>(capacity: 4)
+    for s in v.pointee.linked_slots.span() { if s.value & i32(output_binding_mark) == 0 { slots.append(s) } }
+    for s in f.pointee.linked_slots.span() {
+        if s.value & i32(output_binding_mark) != 0 { slots.append(rumi.GlslSlot(first: s.first + shift, count: s.count, value: s.value)) }
+    }
+    let language = context_language(c) | rumi.gl_apart_program
+    var between = core.buffer<u8>(capacity: 0)
+    for k in drawing_stages {
+        if k == 0 || k == 1 || stages[k] == nil { continue }
+        let source = stages[k].pointee.between.span()
+        var at = 0
+        while at < source.count {
+            let (stage, _, first, end) = rumi.gl_between_at(source, at)
+            if stage == 0 { break }
+            if Int(stage) == k + 1 { rumi.gl_put_between(&between, stage, part_of(parts, stages[k]), source[first..<end]) }
+            at = end
+        }
+    }
+    let linked = target.glsl_link(c.pointee.display.pointee.metal, language, v.pointee.vertex_source.span(), f.pointee.fragment_source.span(),
+        all.span(), slots.span(), captures: captures.span(), separate: captured.pointee.linked_separate, between: between.span())
+    guard let result = consume linked else { release_code(g, x); return nil }
+    for b in result.log.span() { x.pointee.log.append(b) }
+    if result.linked {
+        if !take_executable(x, result, v.pointee.vertex_source.span(), f.pointee.fragment_source.span(), between.span(), language, all.span(), slots.span(),
+            captures.span(), captured.pointee.linked_separate) { release_code(g, x); return nil }
+        x.pointee.linked = true
+        find_copies(x, parts)
+        // (No version copied yet.)
+        let now = part_versions_of(parts)
+        for k in 0..<5 { x.pointee.part_versions[k] = now[k] &- 1 }
+    }
+    // The pairs of the vertex program's earlier executables go, and the oldest past the most kept.
+    guard var kept = core.try_buffer<*mut GlCode>(capacity: keeping.pointee.pairs.count() + 1, allocator: core.system_allocator()) else {
+        release_code(g, x)
+        return nil
+    }
+    let count = keeping.pointee.pairs.count()
+    for k in 0..<count {
+        let old = keeping.pointee.pairs.span()[k]
+        if old.pointee.part_ids[keeper] == ids[keeper] && k > count - pairs_most { kept.append(old) } else { release_code(g, old) }
+    }
+    kept.append(x)
+    core.swap(&keeping.pointee.pairs, &kept)
+    return x
+}
+
+// Whether language word `word` is desktop GLSL's (rumi.gl_language_limits): 2, and 5 on.
+func desktop_language(_ word: u32) -> Bool { return word & 0xf == 2 || word & 0xf >= 5 }
+
+// Why the programs of `stages` cannot run together (ES 3.1, 7.4.1): one was linked again as not separable, or has a stage
+// another program or none takes here. Empty when they can.
+unsafe func stages_refused(_ stages: [*mut GlCode; 6]) -> StaticString {
+    for k in 0..<6 {
+        let p = stages[k]
+        if p == nil { continue }
+        if !p.pointee.separate { return "ERROR: a program of the pipeline is not separable\n" }
+        for j in 0..<6 {
+            if p.pointee.held & (u32(1) << u32(j)) != 0 && stages[j] != p { return "ERROR: a program of the pipeline is not used for each of its stages\n" }
+        }
+    }
+    // ES's tessellation stages come together (ES 3.2, 11.1.3.11); desktop's evaluation stage may come alone (GL 4.0, 2.13).
+    let alone = stages[4] == nil && stages[5] != nil && desktop_language(stages[5].pointee.language)
+    if (stages[4] == nil) != (stages[5] == nil) && !alone { return "ERROR: the pipeline has one tessellation stage without the other\n" }
+    // A program's stages follow each other.
+    for a in 0..<5 {
+        let p = stages[drawing_stages[a]]
+        if p == nil { continue }
+        var left = false
+        for b in (a + 1)..<5 {
+            let q = stages[drawing_stages[b]]
+            if q == nil { continue }
+            if q != p { left = true } else if left { return "ERROR: a program of the pipeline has a stage between two of another's\n" }
+        }
+    }
+    return ""
+}
+
+// The program whose fragment stage a pipeline of `stages` draws with, given a vertex program: without one, that of the last
+// stage it has (its own, or its stand-in, which writes nothing).
+func fragment_part(_ stages: [*mut GlCode; 6]) -> *mut GlCode {
+    var last = stages[0]
+    for k in drawing_stages { if stages[k] != nil { last = stages[k] } }
+    return last
+}
+
+// The program pipeline `o` draws with: the vertex program (with no other's stage), or its pair with the other programs. nil
+// for none, with GL's error in `error` if it is one. Share lock held.
+unsafe func pipeline_program(_ c: *mut Context, _ o: *mut GlPipeline, _ error: *mut GLenum) -> *mut GlCode {
+    let stages = o.pointee.stages
+    if core.string_bytes(stages_refused(stages)).count != 0 { error.pointee = GL_INVALID_OPERATION; return nil }
+    let v = stages[0]
+    // Without a vertex stage GL leaves what a draw does undefined: nothing here. (A stage between without one is an error.)
+    if v == nil { if stages[2] != nil || stages[4] != nil || stages[5] != nil { error.pointee = GL_INVALID_OPERATION }; return nil }
+    if fragment_part(stages) == v { return v }
+    let x = pair_of(c, stages)
+    if x == nil { error.pointee = GL_OUT_OF_MEMORY; return nil }
+    if !x.pointee.linked { error.pointee = GL_INVALID_OPERATION; return nil }
+    return x
+}
+
+// Before a draw while a pipeline is what draws: its program made the context's, with its programs' values. False when nothing
+// is drawn, GL's error recorded if it is one.
+@inline(.never)
+unsafe func pipeline_drawable(_ c: *mut Context) -> Bool {
+    let o = c.pointee.pipeline
+    let parts = pipeline_parts(o.pointee.stages)
+    let v = parts.codes[0]
+    let x = o.pointee.drawn
+    if x != nil && c.pointee.program == x && same_parts(o.pointee.drawn_ids, part_ids_of(parts)) &&
+        (x == v || same_parts(x.pointee.part_versions, part_versions_of(parts))) &&
+        (!capturing(c) || c.pointee.feedback.pointee.program == x) { return true }
+    let g = c.pointee.share
+    lock_share(g)
+    defer { unlock_share(g) }
+    var error: GLenum = 0
+    let p = pipeline_program(c, o, &error)
+    // Transform feedback goes on capturing with the program it began with (ES 3.1, 12.1).
+    if p != nil && capturing(c) && c.pointee.feedback.pointee.program != p { error = GL_INVALID_OPERATION }
+    if error != 0 { record_locked_error(c, error) }
+    if p == nil || error != 0 { return false }
+    if p != v && !same_parts(p.pointee.part_versions, part_versions_of(parts)) { copy_parts(p, parts) }
+    hold_code(g, &o.pointee.drawn, p)
+    o.pointee.drawn_ids = part_ids_of(parts)
+    if c.pointee.program != p {
+        hold_code(g, &c.pointee.program, p)
+        refresh_geometry_check(c)
+    }
+    return true
+}
+
+// The bound pipeline's compute program, nil for none that can run.
+unsafe func pipeline_kernel(_ c: *mut Context) -> *mut GlCode {
+    let stages = c.pointee.pipeline.pointee.stages
+    return if core.string_bytes(stages_refused(stages)).count == 0 { stages[3] } else { nil }
+}
+
+// The objects
+
+// The pipeline `name` names, made if the name is only reserved; nil with `error` recorded for another name.
+unsafe func pipeline_named(_ c: *mut Context, _ name: GLuint, _ error: GLenum) -> *mut GlPipeline {
+    if !c.pointee.pipelines.taken(name) { record_error(c, error); return nil }
+    let found = c.pointee.pipelines.object(name)
+    if found != nil { return found }
+    guard let log = core.try_buffer<u8>(capacity: 0, allocator: core.system_allocator()) else { record_error(c, GL_OUT_OF_MEMORY); return nil }
+    let made = target.box(GlPipeline(name: name, stages: [nil; 6], active: nil, drawn: nil, drawn_ids: [0; 5], validated: false, log: consume log))
+    if made == nil || !c.pointee.pipelines.put(name, made) { target.drop_box(made); record_error(c, GL_OUT_OF_MEMORY); return nil }
+    return made
+}
+
+// Share lock held.
+unsafe func free_pipeline(_ g: *mut ShareGroup, _ o: *mut GlPipeline) {
+    for k in 0..<6 { hold_code(g, &o.pointee.stages[k], nil) }
+    hold_code(g, &o.pointee.active, nil)
+    hold_code(g, &o.pointee.drawn, nil)
+    target.drop_box(o)
+}
+
+// The context's pipelines at its end. Share lock held.
+unsafe func free_pipelines(_ c: *mut Context) {
+    var objects = core.buffer<*mut GlPipeline>(capacity: 4)
+    c.pointee.pipelines.each(&objects)
+    for o in objects.span() { free_pipeline(c.pointee.share, o) }
+}
+
+public unsafe func gen_program_pipelines(_ c: *mut Context, _ n: GLsizei, _ names: *mut GLuint) {
+    if !es31_api(c, 41) { return }
+    if n < 0 { record_error(c, GL_INVALID_VALUE); return }
+    if !c.pointee.pipelines.generate(Int(n), names) { record_error(c, GL_OUT_OF_MEMORY) }
+}
+
+public unsafe func delete_program_pipelines(_ c: *mut Context, _ n: GLsizei, _ names: *GLuint) {
+    if !es31_api(c, 41) { return }
+    if n < 0 { record_error(c, GL_INVALID_VALUE); return }
+    for k in 0..<Int(n) {
+        let name = raw.offset_const(names, by: k).pointee
+        let o = c.pointee.pipelines.object(name)
+        if o != nil && o == c.pointee.pipeline { bind_pipeline(c, nil) }
+        _ = c.pointee.pipelines.free(name)
+        if o == nil { continue }
+        lock_share(c.pointee.share)
+        free_pipeline(c.pointee.share, o)
+        unlock_share(c.pointee.share)
+    }
+}
+
+public unsafe func is_program_pipeline(_ c: *mut Context, _ name: GLuint) -> GLboolean {
+    if !es31_api(c, 41) { return 0 }
+    return if c.pointee.pipelines.object(name) != nil { 1 } else { 0 }
+}
+
+unsafe func bind_pipeline(_ c: *mut Context, _ o: *mut GlPipeline) {
+    // A current program goes on drawing whatever pipeline is bound.
+    let used = c.pointee.program != nil && c.pointee.draw_checks & draw_check_pipeline == 0 && !fixed_current(c)
+    c.pointee.pipeline = o
+    if !used { c.pointee.subroutines.fresh = false }
+    if used { return }
+    lock_share(c.pointee.share)
+    hold_code(c.pointee.share, &c.pointee.program, if o != nil { o.pointee.drawn } else { nil })
+    unlock_share(c.pointee.share)
+    pipeline_current(c, o != nil)
+    refresh_geometry_check(c)
+}
+
+public unsafe func bind_program_pipeline(_ c: *mut Context, _ name: GLuint) {
+    if !es31_api(c, 41) { return }
+    if capturing(c) { record_error(c, GL_INVALID_OPERATION); return }
+    var o: *mut GlPipeline = nil
+    if name != 0 {
+        o = pipeline_named(c, name, GL_INVALID_OPERATION)
+        if o == nil { return }
+    }
+    if o != c.pointee.pipeline { bind_pipeline(c, o) }
+}
+
+public unsafe func use_program_stages(_ c: *mut Context, _ name: GLuint, _ stages: GLbitfield, _ program: GLuint) {
+    if !es31_api(c, 41) { return }
+    let known = GL_VERTEX_SHADER_BIT | GL_FRAGMENT_SHADER_BIT | GL_COMPUTE_SHADER_BIT | (if geometry_api(c) { GL_GEOMETRY_SHADER_BIT } else { 0 }) |
+        (if tessellation_api(c) { GL_TESS_CONTROL_SHADER_BIT | GL_TESS_EVALUATION_SHADER_BIT } else { 0 })
+    if stages != GL_ALL_SHADER_BITS && stages & ~known != 0 { record_error(c, GL_INVALID_VALUE); return }
+    let o = pipeline_named(c, name, GL_INVALID_OPERATION)
+    if o == nil { return }
+    let g = c.pointee.share
+    lock_share(g)
+    defer { unlock_share(g) }
+    var p: *mut GlCode = nil
+    if program != 0 {
+        p = code_named(c, program, code_program)
+        if p == nil { return }
+        if !p.pointee.linked || !p.pointee.separate { record_locked_error(c, GL_INVALID_OPERATION); return }
+    }
+    let bits: [GLbitfield; 6] = [GL_VERTEX_SHADER_BIT, GL_FRAGMENT_SHADER_BIT, GL_GEOMETRY_SHADER_BIT, GL_COMPUTE_SHADER_BIT, GL_TESS_CONTROL_SHADER_BIT,
+        GL_TESS_EVALUATION_SHADER_BIT]
+    for k in 0..<6 {
+        // A stage the program has no code for is left without a program.
+        if stages & bits[k] != 0 && o == c.pointee.pipeline && c.pointee.draw_checks & draw_check_pipeline != 0 { c.pointee.subroutines.executables[k] = 0 }
+        if stages & bits[k] != 0 { hold_code(g, &o.pointee.stages[k], if p != nil && p.pointee.held & (u32(1) << u32(k)) != 0 { p } else { nil }) }
+    }
+    o.pointee.validated = false
+    hold_code(g, &o.pointee.drawn, nil)
+}
+
+public unsafe func active_shader_program(_ c: *mut Context, _ name: GLuint, _ program: GLuint) {
+    if !es31_api(c, 41) { return }
+    let o = pipeline_named(c, name, GL_INVALID_OPERATION)
+    if o == nil { return }
+    let g = c.pointee.share
+    lock_share(g)
+    defer { unlock_share(g) }
+    var p: *mut GlCode = nil
+    if program != 0 {
+        p = code_named(c, program, code_program)
+        if p == nil { return }
+        if !p.pointee.linked { record_locked_error(c, GL_INVALID_OPERATION); return }
+    }
+    hold_code(g, &o.pointee.active, p)
+    if o == c.pointee.pipeline && c.pointee.draw_checks & draw_check_pipeline != 0 { c.pointee.uniform_program = p }
+}
+
+// glCreateShaderProgramv: a separable program of one shader, as the commands it stands for make it; the program's log ends
+// with the shader's.
+public unsafe func create_shader_programv(_ c: *mut Context, _ type_: GLenum, _ count: GLsizei, _ strings: **GLchar) -> GLuint {
+    if !es31_api(c, 41) { return 0 }
+    if type_ != GL_VERTEX_SHADER && type_ != GL_FRAGMENT_SHADER && type_ != GL_COMPUTE_SHADER && !(type_ == GL_GEOMETRY_SHADER && geometry_api(c)) &&
+        !((type_ == GL_TESS_CONTROL_SHADER || type_ == GL_TESS_EVALUATION_SHADER) && tessellation_api(c)) {
+        record_error(c, GL_INVALID_ENUM)
+        return 0
+    }
+    if count < 0 { record_error(c, GL_INVALID_VALUE); return 0 }
+    let shader = create_shader(c, type_)
+    if shader == 0 { return 0 }
+    shader_source(c, shader, count, strings, nil)
+    compile_shader(c, shader)
+    let program = create_program(c)
+    if program == 0 { delete_shader(c, shader); return 0 }
+    var compiled: GLint = 0
+    get_shaderiv(c, shader, GL_COMPILE_STATUS, &compiled)
+    program_parameteri(c, program, GL_PROGRAM_SEPARABLE, 1)
+    if compiled != 0 {
+        attach_shader(c, program, shader)
+        link_program(c, program)
+        detach_shader(c, program, shader)
+    }
+    let g = c.pointee.share
+    lock_share(g)
+    let s = g.pointee.code.object(shader)
+    let p = g.pointee.code.object(program)
+    if s != nil && p != nil { for b in s.pointee.log.span() { p.pointee.log.append(b) } }
+    unlock_share(g)
+    delete_shader(c, shader)
+    return program
+}
+
+public unsafe func get_program_pipelineiv(_ c: *mut Context, _ name: GLuint, _ pname: GLenum, _ params: *mut GLint) {
+    if !es31_api(c, 41) { return }
+    let o = pipeline_named(c, name, GL_INVALID_OPERATION)
+    if o == nil { return }
+    var p: *mut GlCode = nil
+    var value: GLint = 0
+    switch pname {
+        case GL_ACTIVE_PROGRAM: p = o.pointee.active
+        case GL_VERTEX_SHADER: p = o.pointee.stages[0]
+        case GL_FRAGMENT_SHADER: p = o.pointee.stages[1]
+        case GL_COMPUTE_SHADER: p = o.pointee.stages[3]
+        case GL_GEOMETRY_SHADER: {
+            if !geometry_api(c) { record_error(c, GL_INVALID_ENUM); return }
+            p = o.pointee.stages[2]
+        }
+        case GL_TESS_CONTROL_SHADER, GL_TESS_EVALUATION_SHADER: {
+            if !tessellation_api(c) { record_error(c, GL_INVALID_ENUM); return }
+            p = o.pointee.stages[if pname == GL_TESS_CONTROL_SHADER { 4 } else { 5 }]
+        }
+        case GL_VALIDATE_STATUS: value = if o.pointee.validated { 1 } else { 0 }
+        case GL_INFO_LOG_LENGTH: value = if o.pointee.log.count() > 0 { GLint(o.pointee.log.count() + 1) } else { 0 }
+        default: record_error(c, GL_INVALID_ENUM); return
+    }
+    if p != nil { value = GLint(p.pointee.name) }
+    if params != nil { params.pointee = value }
+}
+
+public unsafe func get_program_pipeline_info_log(_ c: *mut Context, _ name: GLuint, _ size: GLsizei, _ length: *mut GLsizei, _ log: *mut GLchar) {
+    if !es31_api(c, 41) { return }
+    if size < 0 { record_error(c, GL_INVALID_VALUE); return }
+    let o = pipeline_named(c, name, GL_INVALID_VALUE)
+    if o != nil { copy_text(o.pointee.log.span(), size, length, log) }
+}
+
+// glValidateProgramPipeline: whether its programs run together, the log saying why not.
+public unsafe func validate_program_pipeline(_ c: *mut Context, _ name: GLuint) {
+    if !es31_api(c, 41) { return }
+    let o = pipeline_named(c, name, GL_INVALID_OPERATION)
+    if o == nil { return }
+    o.pointee.log.clear()
+    o.pointee.validated = false
+    let g = c.pointee.share
+    lock_share(g)
+    defer { unlock_share(g) }
+    var refused = stages_refused(o.pointee.stages)
+    let stages = o.pointee.stages
+    let v = stages[0]
+    if core.string_bytes(refused).count == 0 && v == nil && (stages[1] != nil || stages[2] != nil || stages[4] != nil || stages[5] != nil || stages[3] == nil) {
+        refused = "ERROR: the pipeline has no vertex or compute program\n"
+    }
+    if core.string_bytes(refused).count != 0 {
+        for b in core.string_bytes(refused) { o.pointee.log.append(b) }
+        return
+    }
+    if v != nil && fragment_part(stages) != v {
+        let x = pair_of(c, stages)
+        if x == nil { record_locked_error(c, GL_OUT_OF_MEMORY); return }
+        if !x.pointee.linked {
+            for b in x.pointee.log.span() { o.pointee.log.append(b) }
+            return
+        }
+    }
+    o.pointee.validated = true
+}

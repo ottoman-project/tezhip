@@ -1,0 +1,359 @@
+import conversion.d3d
+import conversion.neutral
+import conversion.target
+import core
+import d3d12_api as dx
+import raw
+
+public const invalid_argument = i32(truncating: u32(0x80070057))
+const unsupported = i32(truncating: u32(0x887a0004))
+
+// The image format a pipeline renders a target of DXGI format `format` in, 0 for one that does not
+// render.
+public func rendered_format(_ format: u32) -> u32 {
+    guard let entry = d3d.dxgi_format(format) else { return 0 }
+    return if d3d.renders(entry) { entry.view } else { 0 }
+}
+
+// The depth format a DSV format renders in (D24S8 as D32S8); 0 for UNKNOWN or a format that is no
+// depth format.
+public func depth_target_format(_ format: u32) -> u32 {
+    if format == dx.DXGI_FORMAT_UNKNOWN { return 0 }
+    guard let entry = d3d.dxgi_format(format) else { return 0 }
+    return if entry.view != 0 && entry.depth != 0 && neutral.depth_slot(entry.depth) != .none { entry.depth } else { 0 }
+}
+
+// What a device's resources may be beyond every device's: textures and pipelines of eight samples, and heaps in memory of the
+// GPU's own (D3D12_MEMORY_POOL_L1), which unified-memory adapters lack.
+public struct ResourceRules {
+    public let eight: Bool
+    public let discrete: Bool
+}
+
+public unsafe func resource_rules(_ device: *target.Device) -> ResourceRules {
+    return ResourceRules(eight: device.pointee.has_eight(), discrete: !device.pointee.unified_memory())
+}
+
+// A quality level multisampled targets take: 0, the one level there is, or D3D11_STANDARD_MULTISAMPLE_QUALITY_PATTERN's
+// 0xffffffff, whose positions (D3D11.3's 19.2.4.1) are those Metal and Vulkan rasterize 2, 4 and 8 samples at. The center
+// pattern (0xfffffffe) is not made.
+func sample_quality(_ samples: u32, _ quality: u32) -> Bool { return quality == 0 || (samples > 1 && quality == 0xffff_ffff) }
+
+public func pipeline_profile(_ p: borrowing dx.D3D12_GRAPHICS_PIPELINE_STATE_DESC, _ rules: ResourceRules) -> Bool {
+    let r = p.RasterizerState
+    // Up to 8 render targets, each of a format that renders or UNKNOWN (none), and a depth-stencil
+    // target of a depth format or none (graphics_state checks); blending, depth and stencil tests, fill, culling, depth
+    // clamp and bias are converted (pipeline.yugo); logic operations are ignored (graphics_state).
+    // Forced sample counts and conservative rasterization are taken (graphics_state's grown triangles).
+    if p.NumRenderTargets > 8 { return false }
+    for i in 0..<Int(p.NumRenderTargets) {
+        if p.RTVFormats[i] != dx.DXGI_FORMAT_UNKNOWN && rendered_format(p.RTVFormats[i]) == 0 { return false }
+    }
+    // Stream output is graphics_state's to check.
+    return p.NodeMask <= 1 && p.Flags == 0 &&
+        p.PrimitiveTopologyType >= 1 && p.PrimitiveTopologyType <= 4 && p.IBStripCutValue <= 2 &&
+        (p.SampleDesc.Count == 1 || p.SampleDesc.Count == 2 || p.SampleDesc.Count == 4 || (p.SampleDesc.Count == 8 && rules.eight)) && sample_quality(p.SampleDesc.Count, p.SampleDesc.Quality) &&
+        r.FillMode >= 2 && r.FillMode <= 3 && r.CullMode >= dx.D3D12_CULL_MODE_NONE && r.CullMode <= dx.D3D12_CULL_MODE_BACK &&
+        // Forced sample counts (1, 2, 4, 8 and 16) and conservative rasterization: graphics_state's grown triangles.
+        (r.ForcedSampleCount == 0 || r.ForcedSampleCount == 1 || r.ForcedSampleCount == 2 || r.ForcedSampleCount == 4 ||
+            r.ForcedSampleCount == 8 || r.ForcedSampleCount == 16) && r.ConservativeRaster <= 1
+}
+
+// A heap's properties: DEFAULT, UPLOAD, READBACK, or a CUSTOM heap of the one memory pool a
+// unified-memory adapter has (L0) or, out of the CPU's reach, a discrete one's second (L1). Whether the CPU maps its resources, or E_INVALIDARG for
+// properties Direct3D refuses (a custom heap in L1 on a UMA adapter among them).
+func heap_mappable(_ heap: borrowing dx.D3D12_HEAP_PROPERTIES, _ rules: ResourceRules) -> Result<Bool, i32> {
+    if heap.CreationNodeMask > 1 || heap.VisibleNodeMask > 1 { return .err(invalid_argument) }
+    if heap.Type == dx.D3D12_HEAP_TYPE_CUSTOM {
+        if heap.CPUPageProperty == dx.D3D12_CPU_PAGE_PROPERTY_UNKNOWN || heap.CPUPageProperty > dx.D3D12_CPU_PAGE_PROPERTY_WRITE_BACK ||
+            (heap.MemoryPoolPreference != dx.D3D12_MEMORY_POOL_L0 && (heap.MemoryPoolPreference != dx.D3D12_MEMORY_POOL_L1 || !rules.discrete ||
+                heap.CPUPageProperty != dx.D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE)) { return .err(invalid_argument) }
+        return .ok(heap.CPUPageProperty != dx.D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE)
+    }
+    if heap.Type < dx.D3D12_HEAP_TYPE_DEFAULT || heap.Type > dx.D3D12_HEAP_TYPE_READBACK ||
+        heap.CPUPageProperty != dx.D3D12_CPU_PAGE_PROPERTY_UNKNOWN || heap.MemoryPoolPreference != dx.D3D12_MEMORY_POOL_UNKNOWN {
+        return .err(invalid_argument)
+    }
+    return .ok(heap.Type != dx.D3D12_HEAP_TYPE_DEFAULT)
+}
+
+// Heap flags a committed resource may take: the deny flags, display and atomics hints, not
+// resident and not zeroed. Shared, protected and write-watched heaps are not offered.
+let heap_flags_known: u32 = 0x4 | 0x8 | 0x40 | 0x80 | 0x400 | 0x800 | 0x1000
+let heap_flags_refused: u32 = 0x1 | 0x2 | 0x20 | 0x100 | 0x200
+// Committed resources may also be SHARED (sharing.yugo), in DEFAULT heaps; heaps may not.
+let committed_refused: u32 = heap_flags_refused & ~u32(0x1)
+
+public unsafe func buffer_profile(_ rules: ResourceRules, _ heap: *dx.D3D12_HEAP_PROPERTIES, _ flags: u32, _ input: *dx.D3D12_RESOURCE_DESC,
+    _ state: u32, _ clear: *dx.D3D12_CLEAR_VALUE) -> i32 {
+    if heap == nil || input == nil || clear != nil { return invalid_argument }
+    let d = input.pointee
+    if d.Width == 0 || d.Dimension != dx.D3D12_RESOURCE_DIMENSION_BUFFER || d.Height != 1 ||
+        d.DepthOrArraySize != 1 || d.MipLevels != 1 || d.SampleDesc.Count != 1 || d.SampleDesc.Quality != 0 ||
+        d.Format != dx.DXGI_FORMAT_UNKNOWN || d.Layout != dx.D3D12_TEXTURE_LAYOUT_ROW_MAJOR ||
+        (d.Alignment != 0 && d.Alignment != UInt(dx.D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)) { return invalid_argument }
+    // Buffers take UAVs (not in UPLOAD or READBACK heaps) and (readback buffers, as vkd3d's tests make
+    // them) a denial of shader resources; Direct3D refuses simultaneous access for buffers.
+    if d.Flags & ~u32(dx.D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | dx.D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0 ||
+        flags & committed_refused != 0 || flags & dx.D3D12_HEAP_FLAG_DENY_BUFFERS != 0 ||
+        (flags & 0x1 != 0 && heap.pointee.Type != dx.D3D12_HEAP_TYPE_DEFAULT) { return invalid_argument }
+    if d.Flags & dx.D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS != 0 &&
+        (heap.pointee.Type == dx.D3D12_HEAP_TYPE_UPLOAD || heap.pointee.Type == dx.D3D12_HEAP_TYPE_READBACK) { return invalid_argument }
+    if flags & ~(heap_flags_known | heap_flags_refused) != 0 { return unsupported }
+    // A buffer's bytes as a buffer of Metal's (4 GiB less 1 at most, 32-bit sizes in shaders).
+    if d.Width > UInt(u32.max_value) { return dx.E_OUTOFMEMORY }
+    guard case .ok(_) = heap_mappable(heap.pointee, rules) else { return invalid_argument }
+    return if resource_state(true, d.Flags, heap.pointee.Type, state) { 0 } else { invalid_argument }
+}
+
+// An sRGB image format's linear one (RGBA8's and BGRA8's), others as they are.
+func linear_view(_ format: u32) -> u32 { return if format == 43 { 37 } else if format == 50 { 44 } else { format } }
+
+// A committed texture's image: its format, its image's format and shape, and its description
+// with a full mip chain's levels for 0. E_INVALIDARG for descriptions Direct3D refuses,
+// DXGI_ERROR_UNSUPPORTED for those it takes that Tezhip does not.
+public struct TexturePlan {
+    public let desc: dx.D3D12_RESOURCE_DESC
+    public let native: u32
+    public let shape: neutral.ImageShape
+}
+
+public unsafe func texture_plan(_ rules: ResourceRules, _ heap: *dx.D3D12_HEAP_PROPERTIES, _ flags: u32, _ input: *dx.D3D12_RESOURCE_DESC,
+    _ state: u32, _ clear: *dx.D3D12_CLEAR_VALUE) -> Result<TexturePlan, i32> {
+    if heap == nil || input == nil { return .err(invalid_argument) }
+    var d = input.pointee
+    let dims: u32 = if d.Dimension == dx.D3D12_RESOURCE_DIMENSION_TEXTURE1D { 1 }
+        else if d.Dimension == dx.D3D12_RESOURCE_DIMENSION_TEXTURE2D { 2 }
+        else if d.Dimension == dx.D3D12_RESOURCE_DIMENSION_TEXTURE3D { 3 } else { 0 }
+    if dims == 0 || d.Width == 0 || d.Height == 0 || d.DepthOrArraySize == 0 || (dims == 1 && d.Height != 1) {
+        return .err(invalid_argument)
+    }
+    let side = if dims == 3 { d3d.volume_side_limit } else { d3d.texture_side_limit }
+    if d.Width > UInt(side) || d.Height > side || (dims == 3 && u32(d.DepthOrArraySize) > d3d.volume_side_limit) ||
+        (dims != 3 && u32(d.DepthOrArraySize) > d3d.texture_layer_limit) { return .err(invalid_argument) }
+    let width = u32(d.Width)
+    let depth: u32 = if dims == 3 { u32(d.DepthOrArraySize) } else { 1 }
+    let chain = d3d.full_chain(width, d.Height, depth)
+    // Levels past the full chain (each 1x1) are taken, as Direct3D 12 takes them; the native texture
+    // has the chain's (texture.yugo numbers subresources by MipLevels).
+    if d.MipLevels == 0 { d.MipLevels = u16(chain) }
+    // Row-major (linear) textures are cross-adapter textures, which Tezhip does not offer.
+    if d.Layout != dx.D3D12_TEXTURE_LAYOUT_UNKNOWN && d.Layout != dx.D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE {
+        return .err(invalid_argument)
+    }
+    if d.Alignment != 0 && d.Alignment != 4096 && d.Alignment != 65536 && d.Alignment != 4194304 { return .err(invalid_argument) }
+    let samples = d.SampleDesc.Count
+    if samples == 0 || (samples > 1 && (dims != 2 || d.MipLevels != 1)) || !sample_quality(samples, d.SampleDesc.Quality) {
+        return .err(invalid_argument)
+    }
+    if samples != 1 && samples != 2 && samples != 4 && (samples != 8 || !rules.eight) { return .err(unsupported) }
+    let rt = d.Flags & dx.D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET != 0
+    let ds = d.Flags & dx.D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL != 0
+    // Multisampled textures are render or depth-stencil targets (Direct3D refuses others).
+    if samples > 1 && !rt && !ds { return .err(invalid_argument) }
+    let uav = d.Flags & dx.D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS != 0
+    let deny = d.Flags & dx.D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE != 0
+    let known = dx.D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | dx.D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+        dx.D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | dx.D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE |
+        dx.D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
+    if d.Flags & ~u32(known) != 0 { return .err(unsupported) }
+    if (ds && (rt || uav || dims == 3 || d.Flags & dx.D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS != 0)) || (deny && !ds) ||
+        (uav && samples > 1) { return .err(invalid_argument) }
+    if flags & committed_refused != 0 || (flags & 0x1 != 0 && heap.pointee.Type != dx.D3D12_HEAP_TYPE_DEFAULT) { return .err(invalid_argument) }
+    if flags & ~(heap_flags_known | heap_flags_refused) != 0 { return .err(unsupported) }
+    // Textures live in device memory: a DEFAULT heap, or a custom one the CPU does not map.
+    guard case .ok(let mappable) = heap_mappable(heap.pointee, rules) else { return .err(invalid_argument) }
+    if mappable { return .err(invalid_argument) }
+    guard let format = d3d.dxgi_format(d.Format) else { return .err(if d.Format == dx.DXGI_FORMAT_UNKNOWN { invalid_argument } else { unsupported }) }
+    // Block-compressed textures are 2D or 3D, of any size (OPTIONS8 reports
+    // UnalignedBlockTexturesSupported; Metal takes them).
+    if d3d.block_side_of(format) > 1 && dims == 1 { return .err(invalid_argument) }
+    // Direct3D 12 binds shader resources unless denied: a depth format's own SRV does not exist
+    // (its typeless family's views read it), so a depth texture binds none.
+    let depth_view = format.view != 0 && neutral.depth_slot(format.view) != .none
+    let bind = (if rt { d3d.bind_render_target } else { 0 }) | (if ds { d3d.bind_depth_stencil } else { 0 }) |
+        (if uav { d3d.bind_unordered_access } else { 0 }) | (if deny || depth_view { 0 } else { d3d.bind_shader_resource })
+    var native = d3d.native_format(format, bind)
+    // A depth format without ALLOW_DEPTH_STENCIL, which Direct3D 12 takes (copies reach it), is made
+    // in its depth format, never bound as a target.
+    if native == 0 && depth_view && !rt && !ds && !uav { native = format.depth }
+    if native == 0 { return .err(invalid_argument) }
+    if clear != nil && !rt && !ds { return .err(invalid_argument) }
+    if !resource_state(false, d.Flags, dx.D3D12_HEAP_TYPE_DEFAULT, state) { return .err(invalid_argument) }
+    // A typeless texture's views may take any format of its family. A multisampled one's seldom take another than its image's
+    // (or its sRGB one), so Metal compresses it until one does (ImageShape.formats), unless its clear value tells at once.
+    var formats: u32 = if format.view == 0 { 1 } else { 0 }
+    // SHARED ones (0x1) are other libraries' too, which cannot follow one to another texture.
+    if formats != 0 && samples > 1 && flags & 0x1 == 0 {
+        var hinted: u32 = 0
+        if clear != nil { if let cleared = d3d.dxgi_format(clear.pointee.Format) { hinted = cleared.view } }
+        if hinted == 0 || hinted == native || ds || linear_view(hinted) == linear_view(native) { formats = 2 }
+    }
+    // Typed RGBA8 and BGRA8 render targets may be rendered or sampled through
+    // their linear/sRGB twin. A storage image also needs a storage-capable format.
+    if formats == 0 && rt && !uav && neutral.color_slot(native) != .none { formats = neutral.srgb_views }
+    let shape = neutral.ImageShape(mips: core.min(u32(d.MipLevels), chain), layers: if dims == 3 { 1 } else { u32(d.DepthOrArraySize) },
+        cube: if dims == 2 && d.DepthOrArraySize >= 6 && d.Width == UInt(d.Height) && samples == 1 { 1 } else { 0 }, dims: dims,
+        depth: depth, samples: samples, storage: if uav { 1 } else { 0 }, formats: formats)
+    return .ok(TexturePlan(desc: d, native: native, shape: shape))
+}
+
+// Resource states, as D3D12_RESOURCE_STATES numbers them.
+let state_vertex_constant: u32 = 0x1
+let state_index: u32 = 0x2
+let state_render_target: u32 = 0x4
+let state_unordered_access: u32 = 0x8
+let state_depth_write: u32 = 0x10
+let state_depth_read: u32 = 0x20
+let state_non_pixel: u32 = 0x40
+let state_pixel: u32 = 0x80
+let state_stream_out: u32 = 0x100
+let state_indirect: u32 = 0x200
+let state_copy_dest: u32 = 0x400
+let state_copy_source: u32 = 0x800
+let state_resolve_dest: u32 = 0x1000
+let state_resolve_source: u32 = 0x2000
+// Where acceleration structures lie, for the life of their buffer.
+let state_structures: u32 = 0x400000
+// The read-only states, any of which combine.
+let read_states: u32 = 0x1 | 0x2 | 0x20 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000
+
+// CPU visibility on a CUSTOM heap does not fix its resource state. Only the
+// UPLOAD and READBACK heap types require a single state throughout their lifetime.
+func heap_allows_transitions(_ heap: u32) -> Bool {
+    return heap == dx.D3D12_HEAP_TYPE_DEFAULT || heap == dx.D3D12_HEAP_TYPE_CUSTOM
+}
+
+// Whether a resource may be in `state`: the common state, one write state its flags allow, or
+// read states it allows. Upload buffers stay in GENERIC_READ and readback buffers in COPY_DEST.
+public func resource_state(_ is_buffer: Bool, _ flags: u32, _ heap: u32, _ state: u32) -> Bool {
+    if is_buffer && heap == dx.D3D12_HEAP_TYPE_UPLOAD { return state == generic_read }
+    if is_buffer && heap == dx.D3D12_HEAP_TYPE_READBACK { return state == copy_dest }
+    if state == common { return true }
+    let uav = flags & dx.D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS != 0
+    let rt = flags & dx.D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET != 0
+    let ds = flags & dx.D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL != 0
+    let deny = flags & dx.D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE != 0
+    if state == state_render_target { return rt }
+    if state == state_unordered_access { return uav }
+    if state == state_depth_write { return ds }
+    if state == state_copy_dest || state == state_resolve_dest { return true }
+    if state == state_stream_out { return is_buffer }
+    if state == state_structures { return is_buffer && uav }
+    if state & ~read_states != 0 { return false }
+    if state & (state_non_pixel | state_pixel) != 0 && deny { return false }
+    if state & state_depth_read != 0 && !ds { return false }
+    // GENERIC_READ (every read state) is taken for textures too, as Direct3D's runtime takes it.
+    if !is_buffer && state != generic_read && state & (state_vertex_constant | state_index | state_indirect) != 0 { return false }
+    return true
+}
+
+public unsafe func render_view(_ resource: borrowing dx.D3D12_RESOURCE_DESC, _ requested: *dx.D3D12_RENDER_TARGET_VIEW_DESC) -> Bool {
+    if resource.Flags & dx.D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET == 0 { return false }
+    if requested == nil { return true }
+    let d = requested.pointee
+    return (d.Format == dx.DXGI_FORMAT_UNKNOWN || d.Format == resource.Format) &&
+        d.ViewDimension == dx.D3D12_RTV_DIMENSION_TEXTURE2D &&
+        d.anonymous_2.Texture2D.MipSlice == 0 && d.anonymous_2.Texture2D.PlaneSlice == 0
+}
+
+public unsafe func sample_view(_ resource: borrowing dx.D3D12_RESOURCE_DESC, _ requested: *dx.D3D12_SHADER_RESOURCE_VIEW_DESC) -> Bool {
+    if resource.Flags & dx.D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE != 0 { return false }
+    if requested == nil { return true }
+    let d = requested.pointee
+    if (d.Format != dx.DXGI_FORMAT_UNKNOWN && d.Format != resource.Format) ||
+        d.ViewDimension != dx.D3D12_SRV_DIMENSION_TEXTURE2D ||
+        d.Shader4ComponentMapping != u32(dx.D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING) { return false }
+    let v = d.anonymous_3.Texture2D
+    return v.MostDetailedMip == 0 && (v.MipLevels == 1 || v.MipLevels == u32.max_value) &&
+        v.PlaneSlice == 0 && v.ResourceMinLODClamp == 0
+}
+
+public func constant_view(_ offset: u64, _ length: u32) -> Bool {
+    return length != 0 && length <= 65536 && length % 256 == 0 && offset % 256 == 0
+}
+
+// GetCopyableFootprints: where subresources [first, first + count) of a resource of `desc` lie in a
+// buffer from `base` (Direct3D's layout: rows 256 bytes apart, subresources at 512-byte
+// boundaries), their rows, the bytes of a row, and the bytes they span. A buffer is one
+// subresource of its width. Each mip level is whole blocks of its format. A planar depth-stencil
+// format has two planes, each of its own subresources: depth as R32_TYPELESS and stencil as
+// R8_TYPELESS, their rows and depth slices 512 bytes apart. A description Direct3D refuses, or
+// subresources it lacks, fill every field asked for with ones (total bytes u64's largest).
+unsafe func footprints(_ desc: *dx.D3D12_RESOURCE_DESC, _ first: u32, _ count: u32, _ base: UInt,
+    _ layout: *mut dx.D3D12_PLACED_SUBRESOURCE_FOOTPRINT, _ rows: *mut u32, _ row_bytes: *mut UInt, _ total: *mut UInt) {
+    if desc == nil || !lay_footprints(desc.pointee, first, count, base, layout, rows, row_bytes, total) {
+        for k in 0..<Int(count) {
+            if layout != nil { raw.fill_bytes(raw.cast<dx.D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u8>(raw.offset(layout, by: k)), with: 0xff,
+                count: raw.size_of<dx.D3D12_PLACED_SUBRESOURCE_FOOTPRINT>()) }
+            if rows != nil { raw.offset(rows, by: k).pointee = u32.max_value }
+            if row_bytes != nil { raw.offset(row_bytes, by: k).pointee = UInt.max_value }
+        }
+        if total != nil { total.pointee = UInt.max_value }
+    }
+}
+
+// The footprints of a description Direct3D takes; false for one it refuses.
+unsafe func lay_footprints(_ d: borrowing dx.D3D12_RESOURCE_DESC, _ first: u32, _ count: u32, _ base: UInt,
+    _ layout: *mut dx.D3D12_PLACED_SUBRESOURCE_FOOTPRINT, _ rows: *mut u32, _ row_bytes: *mut UInt, _ total: *mut UInt) -> Bool {
+    if d.Alignment != 0 && d.Alignment != 4096 && d.Alignment != 65536 && d.Alignment != 4194304 { return false }
+    if d.Dimension == dx.D3D12_RESOURCE_DIMENSION_BUFFER {
+        if first != 0 || count > 1 || d.Width == 0 || d.Height != 1 || d.DepthOrArraySize != 1 || d.MipLevels > 1 { return false }
+        if count == 1 {
+            let pitch = (u64(d.Width) + 255) & ~u64(255)
+            if layout != nil {
+                layout.pointee = dx.D3D12_PLACED_SUBRESOURCE_FOOTPRINT(Offset: base, Footprint: dx.D3D12_SUBRESOURCE_FOOTPRINT(
+                    Format: dx.DXGI_FORMAT_UNKNOWN, Width: u32(truncating: u64(d.Width)), Height: 1, Depth: 1, RowPitch: u32(truncating: pitch)))
+            }
+            if rows != nil { rows.pointee = 1 }
+            if row_bytes != nil { row_bytes.pointee = d.Width }
+        }
+        if total != nil { total.pointee = if count == 1 { d.Width } else { 0 } }
+        return true
+    }
+    guard let format = d3d.dxgi_format(d.Format) else { return false }
+    let dims: u32 = if d.Dimension == dx.D3D12_RESOURCE_DIMENSION_TEXTURE1D { 1 } else if d.Dimension == dx.D3D12_RESOURCE_DIMENSION_TEXTURE2D { 2 }
+        else if d.Dimension == dx.D3D12_RESOURCE_DIMENSION_TEXTURE3D { 3 } else { 0 }
+    if dims == 0 || d.Width == 0 || d.Width > UInt(u32.max_value) || d.Height == 0 || d.DepthOrArraySize == 0 || (dims == 1 && d.Height != 1) {
+        return false
+    }
+    let planar = format.family == 19 || format.family == 44
+    let planes: u32 = if planar { 2 } else { 1 }
+    let depth: u32 = if dims == 3 { u32(d.DepthOrArraySize) } else { 1 }
+    let layers: u32 = if dims == 3 { 1 } else { u32(d.DepthOrArraySize) }
+    let mips: u32 = if d.MipLevels == 0 { d3d.full_chain(u32(d.Width), d.Height, depth) } else { u32(d.MipLevels) }
+    let per_plane = u64(mips) * u64(layers)
+    if u64(first) + u64(count) > per_plane * u64(planes) { return false }
+    let side = d3d.block_side_of(format)
+    // Rows and depth slices align to 256 bytes a plane.
+    let alignment = u64(256) * u64(planes)
+    var offset: u64 = 0
+    var end: u64 = 0
+    for k in 0..<count {
+        let index = first + k
+        let plane = u64(index) / per_plane
+        let level = u32((u64(index) % per_plane) % u64(mips))
+        // A plane's format: depth R32_TYPELESS (39), stencil R8_TYPELESS (60).
+        let plane_format: u32 = if !planar { d.Format } else if plane == 0 { 39 } else { 60 }
+        let texel = if !planar { u64(d3d.texel_bytes(format)) } else if plane == 0 { u64(4) } else { u64(1) }
+        let width = (core.max(u32(d.Width) >> level, 1) + side - 1) / side * side
+        let height = (core.max(d.Height >> level, 1) + side - 1) / side * side
+        let slices = core.max(depth >> level, 1)
+        let row = u64(width / side) * texel
+        let row_count = height / side
+        let pitch = (row + alignment - 1) / alignment * alignment
+        if layout != nil {
+            raw.offset(layout, by: Int(k)).pointee = dx.D3D12_PLACED_SUBRESOURCE_FOOTPRINT(Offset: base &+ UInt(offset),
+                Footprint: dx.D3D12_SUBRESOURCE_FOOTPRINT(Format: plane_format, Width: width, Height: height, Depth: slices,
+                    RowPitch: u32(truncating: pitch)))
+        }
+        if rows != nil { raw.offset(rows, by: Int(k)).pointee = row_count }
+        if row_bytes != nil { raw.offset(row_bytes, by: Int(k)).pointee = UInt(row) }
+        let slice = pitch * u64(row_count - 1) + row
+        let size = u64(slices - 1) * ((slice + alignment - 1) / alignment * alignment) + slice
+        end = offset + size
+        offset = (end + 511) & ~u64(511)
+    }
+    if total != nil { total.pointee = UInt(end) }
+    return true
+}

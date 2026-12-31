@@ -1,0 +1,186 @@
+import conversion.neutral
+import conversion.target
+import core
+import d3d11_api as dx
+import raw
+import recording
+
+// Predication: while SetPredication holds a predicate, draws, dispatches, copies, updates,
+// clears, mip generation and resolves are skipped when its result equals SetPredication's value.
+//
+// - A result the CPU has (its work completed by the first command that asks) decides there, at no cost to the GPU.
+// - A draw whose occlusion predicate is still the GPU's becomes an indirect draw on Metal. Its arguments, and which of
+//   the occlusion pool's slots its predicate sums, go to a slab of upload memory; one kernel before the pass writes the
+//   slab's arguments out, zeros where the predicate skips (recording's indirect_args with a pool). A slab serves every
+//   predicate its pass meets, as long as their queries ended before the pass; the pass ends for one that did not.
+// - Other commands, and draws the slab cannot hold (host Vulkan's, geometry and tessellation, stream output, and those
+//   pipeline statistics count) wait for the result.
+// - A predicate made with D3D11_QUERY_MISC_PREDICATEHINT neither waits nor ends a pass a slab serves: its commands run,
+//   as Direct3D allows.
+
+// A slab's commands: 8 words each to read (a draw's arguments, then the predicate's first slot, its slots and whether a
+// zero result keeps the draw), then 5 each written.
+const slab_input: u32 = 8
+const slab_output: u32 = 5
+const least_slab: u32 = 32
+const most_slab: u32 = 512
+// The segments the kernel sums for a draw; a predicate of more waits.
+const most_predicate_segments: u64 = 64
+
+public struct PredicateSlab {
+    var storage: *mut target.ResourceHandle
+    var words: *mut u32
+    // Its first word in the storage, and its indirect_args packet and begin_pass packet, in the batch of `serial`.
+    var base: u32 = 0
+    var packet: Int = 0
+    var pass_packet: Int = -1
+    var serial: u64 = 0
+    // Commands used, of `capacity`; the next slab's.
+    var used: u32 = 0
+    var capacity: u32 = 0
+    var next: u32 = least_slab
+    // Segments before this one were counted before the pass.
+    var bound: u64 = 0
+}
+
+func empty_slab() -> PredicateSlab { return PredicateSlab(storage: nil, words: nil) }
+
+extension ImmediateContext {
+    // Whether the predicate, which is set, skips a command now.
+    @inline(.never)
+    unsafe mutating func skips() -> Bool {
+        if self.presenting { return false }
+        let query = self.predicate
+        let data = &query.pointee.data
+        // Never issued, or building: Direct3D leaves it undefined, and the command runs.
+        if data.pointee.phase != 2 { return false }
+        if !data.pointee.resolved && !self.settle(query, data.pointee.desc.MiscFlags & u32(dx.D3D11_QUERY_MISC_PREDICATEHINT) == 0) { return false }
+        return self.decided(query)
+    }
+
+    // Whether the resolved predicate skips.
+    unsafe func decided(_ query: *mut QueryObject) -> Bool {
+        return (query.pointee.data.values[0] != 0) == (self.predicate_value != 0)
+    }
+
+    // The issued predicate's result read, waiting for it with `wait`; false when it is not known.
+    @inline(.never)
+    unsafe mutating func settle(_ query: *mut QueryObject, _ wait: Bool) -> Bool {
+        let serial = query.pointee.data.state.serial
+        if serial > self.queue.pointee.retired_serial() {
+            if !wait { return false }
+            if serial >= self.queue.pointee.serial && self.draw.flush(self.queue, self.stream, self.device()) != 0 { return false }
+            if self.queue.pointee.retire(serial, true) != 0 { return false }
+        }
+        self.resolve_query(query)
+        return true
+    }
+
+    // A draw while a predicate is set; true when nothing is left to do for it.
+    @inline(.never)
+    unsafe mutating func predicated_draw(_ command: recording.Draw, _ indexed: Bool) -> Bool {
+        let query = self.predicate
+        let data = &query.pointee.data
+        if data.pointee.phase != 2 || self.presenting { return false }
+        if !data.pointee.resolved {
+            if data.pointee.state.serial <= self.queue.pointee.retired_serial() {
+                self.resolve_query(query)
+            } else {
+                let hint = data.pointee.desc.MiscFlags & u32(dx.D3D11_QUERY_MISC_PREDICATEHINT) != 0
+                if counts_occlusion(data.pointee.kind) && data.pointee.tracked >= 0 && self.statistics_active == 0 && data.pointee.values[0] == 0 &&
+                    data.pointee.last - data.pointee.first <= most_predicate_segments && self.device().pointee.uses_metal() {
+                    let status = self.draw.slab_draw(self.queue, self.stream, self.device(), self.pipelines, self.tables, self.targets, command, indexed,
+                        &self.slab, data.pointee.first, data.pointee.last, self.predicate_value == 0, hint)
+                    if status != slab_refused { return status == slab_drawn }
+                }
+                if !self.settle(query, !hint) { return false }
+            }
+        }
+        return self.decided(query)
+    }
+}
+
+// slab_draw's answers: drawn (or nothing to draw); refused, its predicate to be waited for; or to draw whatever it says.
+const slab_drawn: u32 = 0
+const slab_refused: u32 = 1
+const slab_unpredicated: u32 = 2
+
+extension ImmediateBindings {
+    // Records `command` as an indirect draw which the occlusion segments from `first` to `last` keep where any sample
+    // passed (`visible`), or where none did.
+    @inline(.never)
+    unsafe mutating func slab_draw(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ device: *target.Device,
+        _ pipelines: *mut PipelineCache, _ tables: *mut TableCache, _ cache: *mut TargetsCache, _ command: recording.Draw, _ indexed: Bool,
+        _ slab: *mut PredicateSlab, _ first: u64, _ last: u64, _ visible: Bool, _ hint: Bool) -> u32 {
+        if command.indices == 0 || command.instances == 0 || queue.pointee.lost { return slab_drawn }
+        if neutral_topology(self.topology) > 4 || self.side_bound || self.capturing || self.so_open != 0 { return slab_refused }
+        var index: *mut BufferData = nil
+        if indexed {
+            if self.bound.index == nil { return slab_drawn }
+            index = self.bound.index.pointee.data.handle
+            if index.pointee.mapped || !recording.draw_fits(command.first_index, command.indices, self.index.stride, u64(self.index.offset),
+                u64(index.pointee.desc.bytes)) { return slab_drawn }
+        }
+        guard let viewport = self.viewport, viewport.width != 0, viewport.height != 0 else { return slab_drawn }
+        let targets = if self.targets != nil { self.targets } else { self.free_targets(device, cache, viewport) }
+        if targets == nil { return slab_drawn }
+        if queue.pointee.sealed && self.flush(queue, stream, device) != 0 { return slab_drawn }
+        let occlusion = self.occlusion
+        let going = self.pass != nil && self.pass == targets.pointee.pass() && slab.pointee.serial == queue.pointee.serial &&
+            slab.pointee.pass_packet == self.pass_packet
+        if !going || slab.pointee.used == slab.pointee.capacity || last > slab.pointee.bound {
+            if going && last > slab.pointee.bound && hint { return slab_unpredicated }
+            if going && slab.pointee.used == slab.pointee.capacity { slab.pointee.next = core.min(2 * slab.pointee.capacity, most_slab) }
+            // The pass's submission first, if its queries' slots need one.
+            self.end_pass(stream)
+            if occlusion.pointee.active != 0 && occlusion.pointee.ready(queue) == 1 && self.flush(queue, stream, device) != 0 { return slab_drawn }
+            let capacity = slab.pointee.next
+            guard let slice = queue.pointee.ring.allocate(device, u64(capacity) * u64(slab_input + slab_output) * 4, queue.pointee.retired_serial())
+                else { return slab_refused }
+            if !queue.pointee.keep(slice.chunk) || !queue.pointee.keep(occlusion.pointee.pool) { queue.pointee.lost = true; return slab_drawn }
+            slab.pointee.storage = slice.chunk
+            slab.pointee.words = raw.cast<u8, u32>(slice.mapping)
+            slab.pointee.base = u32(slice.base / 4)
+            slab.pointee.capacity = capacity
+            slab.pointee.used = 0
+            slab.pointee.bound = occlusion.pointee.next
+            slab.pointee.packet = stream.pointee.position()
+            slab.pointee.serial = queue.pointee.serial
+            stream.pointee.push(recording.Packet(op: recording.Opcode.indirect_args.raw_value(), repeats: 1, first: slice.chunk.pointee.packet(),
+                second: occlusion.pointee.pool.pointee.packet(), offset: 0, length: 0, values: [slab.pointee.base,
+                slab.pointee.base + capacity * slab_input, slab_input, slab_output, 0, 0xffff_ffff, 0xffff_ffff, 0]))
+        }
+        if !self.start_pass(queue, stream, targets, raw.as_const(&self.target_images[0]), 9, nil, 0, draw_actions, self.formats.count, self.odd_targets) {
+            queue.pointee.lost = true
+            return slab_drawn
+        }
+        slab.pointee.pass_packet = self.pass_packet
+        if self.dirty & ~(index_changed | compute_changes) != 0 || (indexed && self.dirty & index_changed != 0) {
+            if !self.apply(queue, stream, device, pipelines, tables, index, viewport) { return slab_drawn }
+        }
+        if self.push_words != 0 {
+            self.push_bases(stream, if indexed { u32(truncating: command.base_vertex) } else { command.first_index }, command.first_instance)
+        }
+        let k = slab.pointee.used
+        slab.pointee.used += 1
+        stream.pointee.set_value(slab.pointee.packet, 4, slab.pointee.used)
+        let words = raw.offset(slab.pointee.words, by: Int(k * slab_input))
+        raw.offset(words, by: 0).pointee = command.indices
+        raw.offset(words, by: 1).pointee = command.instances
+        raw.offset(words, by: 2).pointee = command.first_index
+        raw.offset(words, by: 3).pointee = if indexed { u32(truncating: command.base_vertex) } else { command.first_instance }
+        raw.offset(words, by: 4).pointee = if indexed { command.first_instance } else { 0 }
+        raw.offset(words, by: 5).pointee = u32(first % u64(occlusion_slots))
+        raw.offset(words, by: 6).pointee = u32(last - first)
+        raw.offset(words, by: 7).pointee = if visible { 0 } else { 1 }
+        // The slots are read by this submission.
+        var at = first
+        while at < last {
+            occlusion.pointee.serials[Int(at % u64(occlusion_slots) / u64(occlusion_chunk))] = queue.pointee.serial
+            at = (at / u64(occlusion_chunk) + 1) * u64(occlusion_chunk)
+        }
+        stream.pointee.indirect(if indexed { .draw_indexed_indirect } else { .draw_indirect }, slab.pointee.storage.pointee.packet(),
+            4 * u64(slab.pointee.base + slab.pointee.capacity * slab_input + k * slab_output), 1, 4 * slab_output)
+        return slab_drawn
+    }
+}

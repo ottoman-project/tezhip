@@ -1,0 +1,522 @@
+import core
+import rumi.d3d
+import rumi.kir
+
+// A declared resource: its register, variable, image type, the KIR kind of its texels, and
+// its D3D10_SB_RESOURCE_DIMENSION.
+struct DxbcKirResource { let register: Int; let variable: Int; let image: Int; let kind: Int; let dimension: u32 }
+
+// A D3D10_SB_RESOURCE_DIMENSION's KIR dim and arrayed flag, and its coordinate counts: with
+// the array index, and without (as gradients, offsets and sizes take them; a cube's three
+// are a direction; a typed buffer's one is its element index). -1 for any other.
+func dxbc_kir_dimension(_ d: u32) -> (Int, Int, Int, Int) {
+    switch d {
+        case 1: return (5, 0, 1, 1)     // buffer (src/dxbc_kir_buffer.yugo)
+        case 2: return (0, 0, 1, 1)     // texture1d
+        case 3: return (1, 0, 2, 2)     // texture2d
+        case 4: return (1, 0, 2, 2)     // texture2dms
+        case 5: return (2, 0, 3, 3)     // texture3d
+        case 6: return (3, 0, 3, 3)     // texturecube
+        case 7: return (0, 1, 2, 1)     // texture1darray
+        case 8: return (1, 1, 3, 2)     // texture2darray
+        case 9: return (1, 1, 3, 2)     // texture2dmsarray
+        case 10: return (3, 1, 4, 3)    // texturecubearray
+        default: return (-1, 0, 0, 0)
+    }
+}
+
+// dcl_resource (88): an image variable; dcl_sampler (90): a sampler variable. False for any
+// other opcode.
+func dxbc_kir_declare_texture(_ k: inout DxbcKir, _ p: borrowing DxbcProgram, _ i: DxbcInstruction, _ word: Int) -> Result<Bool, kir.ShaderError> {
+    let o = i.opcode
+    if o != 88 && o != 90 { return .ok(false) }
+    if i.operand_count < 1 || (o == 88 && i.trailing_count < 1) { return .err(dxbc_kir_malformed(word)) }
+    let operand = p.operands.span()[i.first_operand]
+    // The register, or shader model 5.1's range ID and its count of registers (dxbc_kir.yugo).
+    let (register, count) = dxbc_kir_declared(k, operand, 127, word)?
+    if o == 90 {
+        // D3D10_SB_SAMPLER_MODE: default (0) and comparison (1); mono (2) is D3D10's alone.
+        let mode = i.controls & 15
+        if mode > 1 { return .err(dxbc_kir_unsupported(word)) }
+        let sampler = kir.kir_intern_type(&k.s, kir.kir_empty_type(.sampler))?
+        let pointer = dxbc_kir_range_pointer(&k, kir.kir_uniform_constant, sampler, count)?
+        let variable = kir.kir_make_variable(&k.s, pointer, set: 2, binding: k.binding_base + register)?
+        dxbc_kir_record_range(&k, variable.index, 2, operand, i, count, word)?
+        k.samplers.append(register); k.samplers.append(variable.index); k.samplers.append(Int(mode))
+        return .ok(true)
+    }
+    let dimension = i.controls & 31
+    let (dim, arrayed, _, _) = dxbc_kir_dimension(dimension)
+    if dim < 0 { return .err(dxbc_kir_unsupported(word)) }
+    // One return type for all four components: UNORM, SNORM and FLOAT read as floats, SINT and
+    // UINT as integers (D3D10_SB_RESOURCE_RETURN_TYPE).
+    let types = i.trailing[0]
+    let first = types & 15
+    for c in 1..<4 { if ((types >> u32(4 * c)) & 15) != first { return .err(dxbc_kir_unsupported(word)) } }
+    let kind = if first == 1 || first == 2 || first == 5 { kir.rumi_kind_float } else if first == 3 { kir.rumi_kind_signed } else if first == 4 { kir.rumi_kind_unsigned } else {
+        return .err(dxbc_kir_unsupported(word)) }
+    // A comparison makes this a depth image even if the shader also reads it without comparison.
+    // Plain reads must return (depth, 0, 0, 1), as for D3D11 R32_FLOAT and R24_UNORM_X8 views.
+    let (compared, _) = dxbc_kir_resource_uses(p, register, if k.sm51 { 2 } else { 1 })
+    if compared && kind != kir.rumi_kind_float { return .err(dxbc_kir_malformed(word)) }
+    var image = kir.kir_empty_type(.image)
+    image.element = k.scalars[kind]; image.dim = dim; image.arrayed = arrayed; image.sampled = 1
+    if compared { image.depth = 1 }
+    if dxbc_kir_multisampled(dimension) { image.multisampled = 1 }
+    if dimension == 4 && k.ms_arrays { image.arrayed = 1 }   // DxbcKir.ms_arrays
+    if dim == 0 { dxbc_kir_capability(&k, 43) }
+    if dim == 5 { dxbc_kir_capability(&k, 46) }   // SampledBuffer
+    if dim == 3 && arrayed == 1 { dxbc_kir_capability(&k, 45) }
+    let image_type = kir.kir_intern_type(&k.s, image)?
+    let pointer = dxbc_kir_range_pointer(&k, kir.kir_uniform_constant, image_type, count)?
+    let variable = kir.kir_make_variable(&k.s, pointer, set: 1, binding: k.binding_base + register)?
+    dxbc_kir_record_range(&k, variable.index, 1, operand, i, count, word)?
+    k.resources.append(DxbcKirResource(register: register, variable: variable.index, image: image_type, kind: kind, dimension: dimension))
+    return .ok(true)
+}
+
+// Whether comparisons read resource t`register` (sample_c 70, sample_c_lz 71, gather4_c 126,
+// gather4_po_c 128), and whether other reads do (the samples, ld, ld2dms, gather4 and
+// gather4_po); size, LOD and sample queries read either.
+func dxbc_kir_resource_uses(_ p: borrowing DxbcProgram, _ register: Int, _ dimension: Int) -> (Bool, Bool) {
+    var compared = false; var plain = false
+    for i in p.instructions.span() {
+        let o = i.opcode
+        let at = if o == 127 || o == 128 { 3 } else { 2 }   // the resource operand, past a gather's offsets
+        let comparison = o == 70 || o == 71 || o == 126 || o == 128
+        let other = o == 69 || o == 72 || o == 73 || o == 74 || o == 45 || o == 46 || o == 109 || o == 127
+        if !(comparison || other) || i.operand_count <= at { continue }
+        let r = p.operands.span()[i.first_operand + at]
+        if r.register_type != dxbc_operand_resource || r.dimension != dimension || r.indices[0].immediate != u64(register) { continue }
+        if comparison { compared = true } else { plain = true }
+    }
+    return (compared, plain)
+}
+
+func dxbc_kir_resource(_ k: borrowing DxbcKir, _ o: DxbcOperand, _ word: Int) -> Result<DxbcKirResource, kir.ShaderError> {
+    if o.register_type != dxbc_operand_resource { return .err(dxbc_kir_unsupported(word)) }
+    guard let key = dxbc_kir_used(k, o, 0) else { return .err(dxbc_kir_unsupported(word)) }
+    for r in k.resources.span() { if u64(r.register) == key { return .ok(r) } }
+    return .err(dxbc_kir_malformed(word))
+}
+
+// Whether a D3D10_SB_RESOURCE_DIMENSION is multisampled: texture2dms (4) and texture2dmsarray (9).
+func dxbc_kir_multisampled(_ d: u32) -> Bool { return d == 4 || d == 9 }
+
+// A sampler's variable and its mode (1 comparison).
+func dxbc_kir_sampler(_ k: borrowing DxbcKir, _ o: DxbcOperand, _ word: Int) -> Result<(Int, Int), kir.ShaderError> {
+    if o.register_type != dxbc_operand_sampler { return .err(dxbc_kir_unsupported(word)) }
+    guard let key = dxbc_kir_used(k, o, 0) else { return .err(dxbc_kir_unsupported(word)) }
+    for t in 0..<(k.samplers.count() / 3) {
+        if u64(k.samplers.span()[3 * t]) == key { return .ok((k.samplers.span()[3 * t + 1], k.samplers.span()[3 * t + 2])) }
+    }
+    return .err(dxbc_kir_malformed(word))
+}
+
+// A texture instruction with image operands `mask` (-1 for none: KIR's form, as the SPIR-V
+// frontend reads OpImage* without the operand).
+func dxbc_kir_tex(_ k: inout DxbcKir, _ op: kir.KirTex, _ type_: Int, _ operands: ReadSpan<kir.KirRef>, _ mask: Int, _ word: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    // A tiled-resource form's (dxbc_kir_feedback): its clamp (MinLod, the mask's last operand) on a
+    // sample at the implicit level, with a bias or with gradients; its residency read.
+    let sampling = switch op { case .sample, .sample_dref: true; case .sample_lod: mask >= 0 && mask & 4 != 0; default: false }
+    let readable = switch op { case .sample, .sample_lod, .sample_dref, .sample_dref_lod, .fetch, .gather, .gather_dref: true; default: false }
+    if k.pending_clamp.kind != .none && sampling {
+        var all = core.buffer<kir.KirRef>(capacity: operands.count + 1)
+        for r in operands { all.append(r) }
+        all.append(k.pending_clamp)
+        let made = kir.kir_make_texture(&k.s, k.block, op, type_, all.span(), mask: (if mask < 0 { 0 } else { mask }) | 0x80, word: word)?
+        if k.wants_residency { dxbc_kir_flag_residency(&k, made) }
+        return .ok(made)
+    }
+    let made = kir.kir_make_texture(&k.s, k.block, op, type_, operands, mask: mask, word: word)?
+    if k.wants_residency && readable { dxbc_kir_flag_residency(&k, made) }
+    return .ok(made)
+}
+
+// Flags texture operation `r` for its residency (kir_flag_residency), dxbc_kir_feedback's to read.
+func dxbc_kir_flag_residency(_ k: inout DxbcKir, _ r: kir.KirRef) {
+    if r.kind != .instruction { return }
+    k.s.instructions.mutable_span()[r.index].flags |= kir.kir_flag_residency
+    k.residency_texel = r
+}
+
+// A SPIR-V capability the module declares, once: ImageQuery (50) for size queries,
+// DerivativeControl (51) for coarse and fine derivatives, Sampled1D (43) and SampledCubeArray
+// (45) for those images, as Tezhip's importer admits them.
+func dxbc_kir_capability(_ k: inout DxbcKir, _ capability: u32) {
+    for c in k.s.capabilities.span() { if c == capability { return } }
+    k.s.capabilities.append(capability)
+}
+
+// An instruction's immediate offsets (_aoffimmi), its first `n` as an int scalar or vector,
+// or none when it has none or all are zero.
+func dxbc_kir_offsets(_ k: inout DxbcKir, _ i: DxbcInstruction, _ n: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    if (i.extended & 2) == 0 { return .ok(kir.kir_none()) }
+    var zero = true
+    for c in 0..<n { if i.offsets[c] != 0 { zero = false } }
+    if zero { return .ok(kir.kir_none()) }
+    var parts: [Int; 3] = [0; 3]
+    for c in 0..<n { parts[c] = kir.kir_scalar_constant(&k.s, k.scalars[kir.rumi_kind_signed], u32(truncating: i32(i.offsets[c])))? }
+    if n == 1 { return .ok(kir.kir_constant_ref(parts[0])) }
+    guard let used = core.slice_read(core.read_span(parts), start: 0, count: n) else { return .err(dxbc_kir_malformed(0)) }
+    return .ok(kir.kir_constant_ref(kir.kir_composite_constant(&k.s, k.vectors[kir.rumi_kind_signed * 5 + n], used, false)?))
+}
+
+// A source's first `n` components, in order, as `kind`.
+func dxbc_kir_first(_ k: inout DxbcKir, _ o: DxbcOperand, _ kind: Int, _ n: Int, _ word: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    return dxbc_kir_source(&k, o, kind, DxbcKirLanes(at: [0, 1, 2, 3], count: n), word)
+}
+
+// A texture instruction's texel (a vec4 of `kind`), its destination lanes picked through the
+// resource operand's swizzle, and stored.
+func dxbc_kir_texel_result(_ k: inout DxbcKir, _ destination: DxbcOperand, _ resource: DxbcOperand, _ texel: kir.KirRef, _ kind: Int, _ saturate: Bool,
+    _ word: Int) -> Result<(), kir.ShaderError> {
+    let lanes = dxbc_kir_destination_lanes(destination, word)?
+    var components: [Int; 4] = [0; 4]
+    for j in 0..<lanes.count { components[j] = dxbc_kir_source_component(resource, lanes.at[j]) }
+    guard let picked = core.slice_read(core.read_span(components), start: 0, count: lanes.count) else { return .err(dxbc_kir_malformed(word)) }
+    let value = dxbc_kir_pick(&k, texel, kind, 4, picked)?
+    if saturate && kind != kir.rumi_kind_float { return .err(dxbc_kir_malformed(word)) }
+    return dxbc_kir_destination(&k, destination, value, kind, lanes, saturate, word)
+}
+
+// The answers of sampleinfo, (the count, 0, 0, 0) as floats or unsigned integers, and samplepos,
+// (x, y, 0, 0) of a sample of the count's standard pattern, zero past the count (22.4.21,
+// 22.4.22), for a texture's sample count or the rasterizer's, through the swizzle of
+// `swizzled`, the texture or rasterizer operand.
+func dxbc_kir_sample_answers(_ k: inout DxbcKir, _ p: borrowing DxbcProgram, _ i: DxbcInstruction, _ count_bits: kir.KirRef, _ swizzled: DxbcOperand,
+    _ saturate: Bool, _ word: Int) -> Result<Bool, kir.ShaderError> {
+    let o = i.opcode
+    let operands = p.operands.span()
+    let destination = operands[i.first_operand]
+    let resource_operand = swizzled
+    let float_type = k.scalars[kir.rumi_kind_float]
+    if o == 111 {
+        let integers = (i.controls & 3) == 1   // D3D10_SB_INSTRUCTION_RETURN_TYPE: 0 float, 1 unsigned integer
+        let kind = if integers { kir.rumi_kind_unsigned } else { kir.rumi_kind_float }
+        let value = if integers { count_bits } else { dxbc_kir_make(&k, .alu(.u2f), float_type, core.read_span([count_bits]))? }
+        let zero = dxbc_kir_constant(&k, kind, 0)?
+        let vector = dxbc_kir_make(&k, .alu(.construct), k.vectors[kind * 5 + 4], core.read_span([value, zero, zero, zero]))?
+        _ = dxbc_kir_texel_result(&k, destination, resource_operand, vector, kind, saturate, word)?
+        return .ok(true)
+    }
+    // The count's standard pattern's position (rumi.d3d), zero for a sample past the count.
+    let sample = dxbc_kir_source(&k, operands[i.first_operand + 2], kir.rumi_kind_unsigned, DxbcKirLanes(at: [0, 0, 0, 0], count: 1), word)?
+    let one_lane = dxbc_kir_lanes(k, 1)
+    let picked = d3d.d3d_sample_position(&k.s, one_lane, k.vectors[kir.rumi_kind_float * 5 + 2], k.bools[2], count_bits, sample)?
+    let fzero = dxbc_kir_constant(&k, kir.rumi_kind_float, 0)?
+    let x = kir.kir_make_extract(&k.s, k.block, float_type, picked, 0)?; let y = kir.kir_make_extract(&k.s, k.block, float_type, picked, 1)?
+    let vector = dxbc_kir_make(&k, .alu(.construct), k.vectors[kir.rumi_kind_float * 5 + 4], core.read_span([x, y, fzero, fzero]))?
+    _ = dxbc_kir_texel_result(&k, destination, resource_operand, vector, kir.rumi_kind_float, saturate, word)?
+    return .ok(true)
+}
+
+// The rasterizer's sample count, a pixel program's: the word the typed module pushes at
+// byte 8, after the vertex program's two bases, the sample count of the draw's targets
+// (1 with none). The push block { uint; uint; uint; } is made at the first read.
+func dxbc_kir_raster_samples(_ k: inout DxbcKir) -> Result<kir.KirRef, kir.ShaderError> {
+    let uint_type = k.scalars[kir.rumi_kind_unsigned]
+    // D3D12's layout knows the pipeline's count (D3D12LayoutPolicy.raster_samples).
+    if k.raster_samples != 0 { return kir.kir_make_constant(&k.s, uint_type, k.raster_samples) }
+    if k.raster.kind == .none {
+        if k.depth_bias { k.raster = kir.kir_depth_bias_block(&k.s)? } else {   // The depth bias block appends bias parameters to the raster constants.
+            let block = kir.kir_make_struct(&k.s, core.read_span([uint_type, uint_type, uint_type]), core.read_span([0, 4, 8]), block: true, buffer_block: false)?
+            let block_pointer = kir.kir_pointer_type(&k.s, kir.kir_push_constant, block)?
+            k.raster = kir.kir_make_variable(&k.s, block_pointer)?
+        }
+    }
+    let member = dxbc_kir_constant(&k, kir.rumi_kind_signed, 2)?
+    let pointer = kir.kir_make_chain(&k.s, k.block, k.raster, core.read_span([member]))?
+    return kir.kir_make_load(&k.s, k.block, uint_type, pointer)
+}
+
+// gather4_po's offsets, its register's .xy, each the signed value of its low six bits, in
+// [-32, 31] (22.4.4). Metal's gather honours offsets in [-8, 7] alone (beyond
+// them it takes their low four bits), so each offset splits into its low four bits' signed
+// value h, the gather's Offset, and the rest r = offset - h, a multiple of 16, which moves the
+// coordinate by r texels of the view's level 0, the level gathers read: (x + r_x / width,
+// y + r_y / height), the layer kept. The move is exact up to float rounding, a few units in the
+// last place of the coordinate, inside the 1/64 texel from boundaries within which Tezhip claims
+// sampling exact. Returns the coordinate and the offset.
+func dxbc_kir_programmable_offset(_ k: inout DxbcKir, _ o: DxbcOperand, _ image: kir.KirRef, _ coordinate: kir.KirRef, _ arrayed: Int, _ word: Int)
+    -> Result<(kir.KirRef, kir.KirRef), kir.ShaderError> {
+    let raw = dxbc_kir_first(&k, o, kir.rumi_kind_unsigned, 2, word)?
+    let high_six = dxbc_kir_shift(&k, .alu(.shl), 2, raw, 26)?; let by_six = dxbc_kir_uint(&k, 2, 26)?
+    let six = dxbc_kir_sar(&k, 2, high_six, by_six)?
+    let high_four = dxbc_kir_shift(&k, .alu(.shl), 2, raw, 28)?; let by_four = dxbc_kir_uint(&k, 2, 28)?
+    let four = dxbc_kir_sar(&k, 2, high_four, by_four)?
+    let difference = dxbc_kir_sub(&k, 2, six, four)?
+    let rest = dxbc_kir_bitcast(&k, difference, kir.rumi_kind_unsigned, kir.rumi_kind_signed, 2)?
+    let offset = dxbc_kir_bitcast(&k, four, kir.rumi_kind_unsigned, kir.rumi_kind_signed, 2)?
+    dxbc_kir_capability(&k, 50)   // ImageQuery
+    let level = dxbc_kir_constant(&k, kir.rumi_kind_signed, 0)?
+    let size = dxbc_kir_tex(&k, .query_size_lod, k.vectors[kir.rumi_kind_signed * 5 + 2 + arrayed], core.read_span([image, level]), -1, word)?
+    let float_type = k.scalars[kir.rumi_kind_float]; let int_type = k.scalars[kir.rumi_kind_signed]
+    var lanes: [kir.KirRef; 3] = [kir.kir_none(); 3]
+    for c in 0..<2 {
+        let size_lane = kir.kir_make_extract(&k.s, k.block, int_type, size, c)?
+        let extent = dxbc_kir_make(&k, .alu(.s2f), float_type, core.read_span([size_lane]))?
+        let rest_lane = kir.kir_make_extract(&k.s, k.block, int_type, rest, c)?
+        let texels = dxbc_kir_make(&k, .alu(.s2f), float_type, core.read_span([rest_lane]))?
+        let shift = dxbc_kir_make(&k, .alu(.fdiv), float_type, core.read_span([texels, extent]))?
+        let at = kir.kir_make_extract(&k.s, k.block, float_type, coordinate, c)?
+        lanes[c] = dxbc_kir_make(&k, .alu(.fadd), float_type, core.read_span([at, shift]))?
+    }
+    let n = 2 + arrayed
+    if arrayed == 1 { lanes[2] = kir.kir_make_extract(&k.s, k.block, float_type, coordinate, 2)? }
+    let all = core.read_span(lanes)
+    let moved = dxbc_kir_make(&k, .alu(.construct), k.vectors[kir.rumi_kind_float * 5 + n], all[0..<n])?
+    return .ok((moved, offset))
+}
+
+func dxbc_kir_texture(_ k: inout DxbcKir, _ p: borrowing DxbcProgram, _ i: DxbcInstruction, _ word: Int) -> Result<Bool, kir.ShaderError> {
+    let o = i.opcode
+    let operands = p.operands.span()
+    let saturate = (i.controls & 4) != 0
+    let derivative = o == 11 || o == 12 || (o >= 122 && o <= 125)
+    let programmable = o == 127 || o == 128   // gather4_po, gather4_po_c, offsets from a register
+    let comparison = o == 70 || o == 71 || o == 126 || o == 128
+    let gather = o == 109 || o == 126 || programmable
+    let samples = o == 46 || o == 110 || o == 111   // ld2dms, samplepos, sampleinfo
+    if !(o == 69 || o == 72 || o == 73 || o == 74 || o == 45 || o == 61 || o == 108 || o == 127 || o == 128 || comparison || gather || derivative || samples) {
+        return .ok(false)
+    }
+    // Extended opcode tokens of resource dimension and return types (SM5's _indexable forms)
+    // restate the declaration; offsets belong to samples and loads alone.
+    if (i.extended & 2) != 0 && (o == 61 || o == 108 || o == 110 || o == 111 || derivative) { return .err(dxbc_kir_malformed(word)) }
+    if derivative {   // deriv_rtx, deriv_rty and their coarse and fine forms (pixel programs)
+        if k.s.entry.stage != .fragment || i.operand_count != 2 { return .err(dxbc_kir_malformed(word)) }
+        let destination = operands[i.first_operand]
+        let lanes = dxbc_kir_destination_lanes(destination, word)?
+        let x = dxbc_kir_source(&k, operands[i.first_operand + 1], kir.rumi_kind_float, lanes, word)?
+        let op: kir.KirIntrinsic = switch o { case 11: .ddx; case 12: .ddy; case 122: .ddx_coarse; case 123: .ddx_fine; case 124: .ddy_coarse; default: .ddy_fine }
+        if o >= 122 { dxbc_kir_capability(&k, 51) }
+        let value = dxbc_kir_make(&k, .intrinsic(op), k.vectors[kir.rumi_kind_float * 5 + lanes.count], core.read_span([x]))?
+        _ = dxbc_kir_destination(&k, destination, value, kir.rumi_kind_float, lanes, saturate, word)?
+        return .ok(true)
+    }
+    // The resource: ld's, resinfo's and the samples' third operand, samplepos's and sampleinfo's
+    // second, gather4_po's fourth (after its offsets), which the instruction must hold before it
+    // is read (each form's count is checked below).
+    let resource_at = if o == 110 || o == 111 { 1 } else if programmable { 3 } else { 2 }
+    if i.operand_count <= resource_at { return .err(dxbc_kir_malformed(word)) }
+    let destination = operands[i.first_operand]
+    let resource_operand = operands[i.first_operand + resource_at]
+    // Sampleinfo and samplepos of the rasterizer, a pixel program's alone.
+    if (o == 110 || o == 111) && resource_operand.register_type == dxbc_operand_rasterizer {
+        if k.s.entry.stage != .fragment || resource_operand.dimension != 0 || i.operand_count != (if o == 111 { 2 } else { 3 }) {
+            return .err(dxbc_kir_malformed(word))
+        }
+        let count_bits = dxbc_kir_raster_samples(&k)?
+        return dxbc_kir_sample_answers(&k, p, i, count_bits, resource_operand, saturate, word)
+    }
+    // resinfo of a typed UAV (dxbc_kir_typed.yugo).
+    if o == 61 && resource_operand.register_type == dxbc_operand_uav {
+        if i.operand_count != 3 { return .err(dxbc_kir_malformed(word)) }
+        return dxbc_kir_uav_resinfo(&k, i, destination, resource_operand, saturate, word)
+    }
+    let resource = dxbc_kir_resource(k, resource_operand, word)?
+    let multisampled = dxbc_kir_multisampled(resource.dimension)
+    if multisampled && o == 45 { return .err(dxbc_kir_unsupported(word)) }   // ld of one sample: ld2dms's
+    // A multisampled texture is read by sample and measured alone; ld2dms, samplepos and
+    // sampleinfo read multisampled textures alone.
+    if (multisampled && !(samples || o == 61)) || (!multisampled && samples) { return .err(dxbc_kir_malformed(word)) }
+    // A typed buffer is read by ld alone (and measured by bufinfo, src/dxbc_kir_buffer.yugo).
+    if resource.dimension == 1 && o != 45 { return .err(dxbc_kir_malformed(word)) }
+    let (dim, arrayed, coordinates, gradients) = dxbc_kir_dimension(resource.dimension)
+    let image_pointer = dxbc_kir_descriptor(&k, resource.variable, resource_operand, word)?
+    let image_value = kir.kir_make_load(&k.s, k.block, resource.image, image_pointer)?
+    let int_type = k.scalars[kir.rumi_kind_signed]
+    let texel_type = k.vectors[resource.kind * 5 + 4]
+    // Offsets: none on a cube (undefined in D3D11), one per coordinate but the array's.
+    let offset = dxbc_kir_offsets(&k, i, gradients)?
+    if dim == 3 && offset.kind != .none { return .err(dxbc_kir_unsupported(word)) }
+    if o == 45 && dim == 5 {   // ld of a typed buffer: the element at .x, no level or offset (22.4.6)
+        if i.operand_count != 3 || offset.kind != .none { return .err(dxbc_kir_malformed(word)) }
+        let address = dxbc_kir_first(&k, operands[i.first_operand + 1], kir.rumi_kind_unsigned, 1, word)?
+        let element = dxbc_kir_bitcast(&k, address, kir.rumi_kind_unsigned, kir.rumi_kind_signed, 1)?
+        let texel = dxbc_kir_tex(&k, .fetch, texel_type, core.read_span([image_value, element]), -1, word)?
+        _ = dxbc_kir_texel_result(&k, destination, resource_operand, texel, resource.kind, saturate, word)?
+        return .ok(true)
+    }
+    if o == 45 {   // ld: integer coordinates, the level in .w
+        if i.operand_count != 3 || dim == 3 { return .err(dxbc_kir_malformed(word)) }   // not a cube
+        var address = dxbc_kir_first(&k, operands[i.first_operand + 1], kir.rumi_kind_unsigned, coordinates, word)?
+        if offset.kind != .none {   // added to the address's texel coordinates, wrapping (22.4.6)
+            var moved: [kir.KirRef; 4] = [kir.kir_none(); 4]
+            for c in 0..<coordinates {
+                let delta = if c < gradients { i.offsets[c] } else { 0 }
+                moved[c] = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, u32(truncating: i32(delta)))?
+            }
+            let all = core.read_span(moved)
+            let deltas = if coordinates == 1 { moved[0] } else { dxbc_kir_make(&k, .alu(.construct), k.vectors[kir.rumi_kind_unsigned * 5 + coordinates], all[0..<coordinates])? }
+            address = dxbc_kir_make(&k, .alu(.iadd), k.vectors[kir.rumi_kind_unsigned * 5 + coordinates], core.read_span([address, deltas]))?
+        }
+        let coordinate = dxbc_kir_bitcast(&k, address, kir.rumi_kind_unsigned, kir.rumi_kind_signed, coordinates)?
+        let mip_lanes = DxbcKirLanes(at: [3, 0, 0, 0], count: 1)
+        let mip = dxbc_kir_source(&k, operands[i.first_operand + 1], kir.rumi_kind_unsigned, mip_lanes, word)?
+        let level = dxbc_kir_bitcast(&k, mip, kir.rumi_kind_unsigned, kir.rumi_kind_signed, 1)?
+        let texel = dxbc_kir_tex(&k, .fetch, texel_type, core.read_span([image_value, coordinate, level]), 2, word)?   // Lod
+        _ = dxbc_kir_texel_result(&k, destination, resource_operand, texel, resource.kind, saturate, word)?
+        return .ok(true)
+    }
+    if o == 46 {   // ld2dms: integer coordinates and a sample index
+        if i.operand_count != 4 { return .err(dxbc_kir_malformed(word)) }
+        var address = dxbc_kir_first(&k, operands[i.first_operand + 1], kir.rumi_kind_unsigned, coordinates, word)?
+        if offset.kind != .none {   // added to the address's texel coordinates, wrapping (22.4.7)
+            var moved: [kir.KirRef; 4] = [kir.kir_none(); 4]
+            for c in 0..<coordinates { moved[c] = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, u32(truncating: i32(if c < gradients { i.offsets[c] } else { 0 })))? }
+            let all = core.read_span(moved)
+            let deltas = dxbc_kir_make(&k, .alu(.construct), k.vectors[kir.rumi_kind_unsigned * 5 + coordinates], all[0..<coordinates])?
+            address = dxbc_kir_make(&k, .alu(.iadd), k.vectors[kir.rumi_kind_unsigned * 5 + coordinates], core.read_span([address, deltas]))?
+        }
+        var coordinate = dxbc_kir_bitcast(&k, address, kir.rumi_kind_unsigned, kir.rumi_kind_signed, coordinates)?
+        if resource.dimension == 4 && k.s.types.span()[resource.image].arrayed == 1 {   // layer 0 of the multisampled array (DxbcKir.ms_arrays)
+            let x = kir.kir_make_extract(&k.s, k.block, int_type, coordinate, 0)?
+            let y = kir.kir_make_extract(&k.s, k.block, int_type, coordinate, 1)?
+            let layer = dxbc_kir_constant(&k, kir.rumi_kind_signed, 0)?
+            coordinate = dxbc_kir_make(&k, .alu(.construct), k.vectors[kir.rumi_kind_signed * 5 + 3], core.read_span([x, y, layer]))?
+        }
+        let index = dxbc_kir_source(&k, operands[i.first_operand + 3], kir.rumi_kind_unsigned, DxbcKirLanes(at: [0, 0, 0, 0], count: 1), word)?
+        let sample = dxbc_kir_bitcast(&k, index, kir.rumi_kind_unsigned, kir.rumi_kind_signed, 1)?
+        let texel = dxbc_kir_tex(&k, .fetch, texel_type, core.read_span([image_value, coordinate, sample]), 0x40, word)?   // Sample
+        _ = dxbc_kir_texel_result(&k, destination, resource_operand, texel, resource.kind, saturate, word)?
+        return .ok(true)
+    }
+    if o == 111 || o == 110 {   // sampleinfo: (count, 0, 0, 0); samplepos: (x, y, 0, 0) of a sample
+        if i.operand_count != (if o == 111 { 2 } else { 3 }) { return .err(dxbc_kir_malformed(word)) }
+        dxbc_kir_capability(&k, 50)
+        let count = dxbc_kir_tex(&k, .query_samples, int_type, core.read_span([image_value]), -1, word)?
+        let count_bits = dxbc_kir_bitcast(&k, count, kir.rumi_kind_signed, kir.rumi_kind_unsigned, 1)?
+        return dxbc_kir_sample_answers(&k, p, i, count_bits, resource_operand, saturate, word)
+    }
+    if o == 61 {   // resinfo: [width, height, depth or array size, levels], each as its form says
+        if i.operand_count != 3 { return .err(dxbc_kir_malformed(word)) }
+        let one = DxbcKirLanes(at: [0, 0, 0, 0], count: 1)
+        let mip = dxbc_kir_source(&k, operands[i.first_operand + 1], kir.rumi_kind_unsigned, one, word)?
+        let level = dxbc_kir_bitcast(&k, mip, kir.rumi_kind_unsigned, kir.rumi_kind_signed, 1)?
+        let sizes = coordinates - (if dim == 3 { 1 } else { 0 })   // a cube's faces are not a coordinate here
+        let size_type = if sizes == 1 { int_type } else { k.vectors[kir.rumi_kind_signed * 5 + sizes] }
+        dxbc_kir_capability(&k, 50)
+        var size = kir.kir_none(); var levels = kir.kir_none()
+        if multisampled {   // one level: its size at level 0, zero at any other
+            var whole = kir.kir_none()
+            if resource.dimension == 4 && k.s.types.span()[resource.image].arrayed == 1 {   // the multisampled array's width and height (DxbcKir.ms_arrays)
+                let layered = dxbc_kir_tex(&k, .query_size, k.vectors[kir.rumi_kind_signed * 5 + 3], core.read_span([image_value]), -1, word)?
+                let width = kir.kir_make_extract(&k.s, k.block, int_type, layered, 0)?
+                let height = kir.kir_make_extract(&k.s, k.block, int_type, layered, 1)?
+                whole = dxbc_kir_make(&k, .alu(.construct), size_type, core.read_span([width, height]))?
+            } else {
+                whole = dxbc_kir_tex(&k, .query_size, size_type, core.read_span([image_value]), -1, word)?
+            }
+            let zero_level = dxbc_kir_constant(&k, kir.rumi_kind_signed, 0)?
+            let first = dxbc_kir_make(&k, .alu(.ieq), k.bools[1], core.read_span([level, zero_level]))?
+            let lanes: [kir.KirRef; 3] = [first; 3]
+            let all = core.read_span(lanes)
+            let condition = dxbc_kir_make(&k, .alu(.construct), k.bools[sizes], all[0..<sizes])?
+            let none = dxbc_kir_splat_constant(&k, kir.rumi_kind_signed, sizes, 0)?
+            size = dxbc_kir_make(&k, .alu(.select), size_type, core.read_span([condition, whole, none]))?
+            levels = dxbc_kir_constant(&k, kir.rumi_kind_signed, 1)?
+        } else {
+            size = dxbc_kir_tex(&k, .query_size_lod, size_type, core.read_span([image_value, level]), -1, word)?
+            levels = dxbc_kir_tex(&k, .query_levels, int_type, core.read_span([image_value]), -1, word)?
+        }
+        let form = i.controls & 3   // 0 float, 1 reciprocal float, 2 unsigned integer
+        let zero = if form == 2 { dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 0)? } else { dxbc_kir_constant(&k, kir.rumi_kind_float, 0)? }
+        var parts: [kir.KirRef; 4] = [zero; 4]
+        for c in 0..<sizes {
+            let raw = if sizes == 1 { size } else { kir.kir_make_extract(&k.s, k.block, int_type, size, c)? }
+            let bits = dxbc_kir_bitcast(&k, raw, kir.rumi_kind_signed, kir.rumi_kind_unsigned, 1)?
+            if form == 2 { parts[c] = bits; continue }
+            let real = dxbc_kir_make(&k, .alu(.u2f), k.scalars[kir.rumi_kind_float], core.read_span([bits]))?
+            // The reciprocal form inverts the dimensions, never an array size (22.4.14).
+            let array_size = arrayed == 1 && c == sizes - 1
+            if form == 1 && !array_size {
+                let unit = dxbc_kir_constant(&k, kir.rumi_kind_float, 0x3f800000)?
+                parts[c] = dxbc_kir_exact(&k, .alu(.fdiv), k.scalars[kir.rumi_kind_float], core.read_span([unit, real]))?
+            } else { parts[c] = real }
+        }
+        let count_bits = dxbc_kir_bitcast(&k, levels, kir.rumi_kind_signed, kir.rumi_kind_unsigned, 1)?
+        parts[3] = if form == 2 { count_bits } else { dxbc_kir_make(&k, .alu(.u2f), k.scalars[kir.rumi_kind_float], core.read_span([count_bits]))? }
+        let kind = if form == 2 { kir.rumi_kind_unsigned } else { kir.rumi_kind_float }
+        let vector = dxbc_kir_make(&k, .alu(.construct), k.vectors[kind * 5 + 4], core.read_span(parts))?
+        _ = dxbc_kir_texel_result(&k, destination, resource_operand, vector, kind, saturate, word)?
+        return .ok(true)
+    }
+    // The samples, comparisons, gathers and LOD queries: an address, the resource, the sampler,
+    // then a level, bias, gradients or reference.
+    let expected_operands = if o == 69 || o == 109 || o == 108 { 4 } else if o == 73 || o == 128 { 6 } else { 5 }
+    if i.operand_count != expected_operands { return .err(dxbc_kir_malformed(word)) }
+    // gather4_po's offsets are its register's alone: immediate offsets too are malformed, as is a
+    // cube (22.4.4: 2D textures and their arrays).
+    if programmable && (offset.kind != .none || dim != 1) { return .err(dxbc_kir_malformed(word)) }
+    // An implicit LOD needs derivatives: sample, sample_b, sample_c and lod are the pixel program's.
+    if (o == 69 || o == 74 || o == 70 || o == 108) && k.s.entry.stage != .fragment { return .err(dxbc_kir_malformed(word)) }
+    if gather && dim != 1 && dim != 3 { return .err(dxbc_kir_malformed(word)) }   // 2D and cube textures and their arrays (22.4.2)
+    let after = if programmable { 1 } else { 0 }   // the operands past gather4_po's offsets
+    let sampler_operand = operands[i.first_operand + 3 + after]
+    let (sampler_variable, mode) = dxbc_kir_sampler(k, sampler_operand, word)?
+    // A comparison sampler serves comparisons alone; an LOD query takes either.
+    if o != 108 && comparison != (mode == 1) { return .err(dxbc_kir_malformed(word)) }
+    let sampler_type = kir.kir_intern_type(&k.s, kir.kir_empty_type(.sampler))?
+    let sampler_pointer = dxbc_kir_descriptor(&k, sampler_variable, sampler_operand, word)?
+    let sampler_value = kir.kir_make_load(&k.s, k.block, sampler_type, sampler_pointer)?
+    var combined = kir.kir_empty_type(.sampled_image); combined.element = resource.image
+    let combined_type = kir.kir_intern_type(&k.s, combined)?
+    let handle = dxbc_kir_tex(&k, .combine, combined_type, core.read_span([image_value, sampler_value]), -1, word)?
+    let float_type = k.scalars[kir.rumi_kind_float]
+    let one = DxbcKirLanes(at: [0, 0, 0, 0], count: 1)
+    if o == 108 {   // lod: (the level a sample would use, the unclamped level, 0, 0), one coordinate per axis but the array's
+        dxbc_kir_capability(&k, 50)
+        let at = dxbc_kir_first(&k, operands[i.first_operand + 1], kir.rumi_kind_float, gradients, word)?
+        let levels = dxbc_kir_tex(&k, .query_lod, k.vectors[kir.rumi_kind_float * 5 + 2], core.read_span([handle, at]), -1, word)?
+        let zero = dxbc_kir_constant(&k, kir.rumi_kind_float, 0)?
+        let used = kir.kir_make_extract(&k.s, k.block, float_type, levels, 0)?
+        let unclamped = kir.kir_make_extract(&k.s, k.block, float_type, levels, 1)?
+        let vector = dxbc_kir_make(&k, .alu(.construct), k.vectors[kir.rumi_kind_float * 5 + 4], core.read_span([used, unclamped, zero, zero]))?
+        _ = dxbc_kir_texel_result(&k, destination, resource_operand, vector, kir.rumi_kind_float, saturate, word)?
+        return .ok(true)
+    }
+    var coordinate = dxbc_kir_first(&k, operands[i.first_operand + 1], kir.rumi_kind_float, coordinates, word)?
+    var register_offset = kir.kir_none()
+    if programmable {
+        let moved = dxbc_kir_programmable_offset(&k, operands[i.first_operand + 2], image_value, coordinate, arrayed, word)?
+        coordinate = moved.0; register_offset = moved.1
+    }
+    // The reference or gather component, then the image operands in mask order, ConstOffset (8)
+    // or Offset (16) last.
+    var parts: [kir.KirRef; 6] = [handle, coordinate, kir.kir_none(), kir.kir_none(), kir.kir_none(), kir.kir_none()]
+    var n = 2; var mask = 0
+    var op: kir.KirTex = .sample
+    var result_type = texel_type
+    if gather {
+        if o == 126 || o == 128 {   // gather4_c, gather4_po_c: the reference, the selected component of its operand
+            parts[2] = dxbc_kir_source(&k, operands[i.first_operand + 4 + after], kir.rumi_kind_float, one, word)?
+            op = .gather_dref; result_type = k.vectors[kir.rumi_kind_float * 5 + 4]
+        } else {   // gather4: the component the sampler operand selects
+            parts[2] = dxbc_kir_constant(&k, kir.rumi_kind_signed, u32(dxbc_kir_source_component(sampler_operand, 0)))?
+            op = .gather
+        }
+        n = 3
+    } else if comparison {   // sample_c at the implicit level; sample_c_lz at Lod (2) 0
+        parts[2] = dxbc_kir_source(&k, operands[i.first_operand + 4], kir.rumi_kind_float, one, word)?
+        n = 3; op = .sample_dref; result_type = float_type
+        if o == 71 { parts[3] = dxbc_kir_constant(&k, kir.rumi_kind_float, 0)?; n = 4; mask = 2; op = .sample_dref_lod }
+    } else if o == 74 || o == 72 {   // sample_b: Bias (1); sample_l: Lod (2), the operand's selected component
+        parts[2] = dxbc_kir_source(&k, operands[i.first_operand + 4], kir.rumi_kind_float, one, word)?
+        n = 3; mask = if o == 74 { 1 } else { 2 }
+        if o == 72 { op = .sample_lod }
+    } else if o == 73 {   // sample_d: Grad (4), the gradients' first components, one per coordinate but the array's
+        parts[2] = dxbc_kir_first(&k, operands[i.first_operand + 4], kir.rumi_kind_float, gradients, word)?
+        parts[3] = dxbc_kir_first(&k, operands[i.first_operand + 5], kir.rumi_kind_float, gradients, word)?
+        n = 4; mask = 4; op = .sample_lod
+    }
+    if offset.kind != .none { parts[n] = offset; n += 1; mask |= 8 }
+    if register_offset.kind != .none { parts[n] = register_offset; n += 1; mask |= 16; dxbc_kir_capability(&k, 25) }   // Offset, ImageGatherExtended
+    let all = core.read_span(parts)
+    var texel = dxbc_kir_tex(&k, op, result_type, all[0..<n], if mask == 0 { -1 } else { mask }, word)?
+    // A comparison's scalar is replicated before the resource operand's swizzle (22.4.19).
+    if comparison && !gather { texel = dxbc_kir_make(&k, .alu(.construct), k.vectors[kir.rumi_kind_float * 5 + 4], core.read_span([texel, texel, texel, texel]))? }
+    _ = dxbc_kir_texel_result(&k, destination, resource_operand, texel, if comparison { kir.rumi_kind_float } else { resource.kind }, saturate, word)?
+    return .ok(true)
+}

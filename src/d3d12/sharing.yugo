@@ -1,0 +1,219 @@
+import conversion.neutral
+import conversion.target
+import core
+import d3d12_api as dx
+import raw
+import sync
+
+// D3D12's shared resources: committed textures and buffers made with D3D12_HEAP_FLAG_SHARED, in
+// libtezhip_dxgi's share registry as D3D11's (src/d3d11/sharing.yugo): a texture's payload is a native record of its
+// image (target.share_native), a buffer's of its buffer (target.share_native_buffer); their descriptions D3D11's (a
+// texture's SharedDesc, a buffer's BufferDesc), as words. CreateSharedHandle registers a resource the first time and
+// gives NT handles; OpenSharedHandle opens textures and buffers D3D11, Direct3D 9Ex or another D3D12 device registered.
+// Every submission of a device with shared resources orders with each through the registry (QueueTimeline.shares).
+// Shared heaps are not offered.
+
+let heap_flag_shared: u32 = 0x1
+let share_texture: u32 = 1
+let share_buffer: u32 = 2
+// D3D11's bind flags (shader resource, render target, depth stencil, unordered access, vertex and index buffers) and
+// misc flags (SHARED, SHARED_NTHANDLE) in the registry's descriptions.
+let bind_vertex: u32 = 0x1
+let bind_index: u32 = 0x2
+let bind_resource: u32 = 0x8
+let bind_target: u32 = 0x20
+let bind_depth: u32 = 0x40
+let bind_unordered: u32 = 0x80
+let misc_shared_nt: u32 = 0x2 | 0x800
+
+unsafe func release_shared_image(_ payload: *mut Void) -> u32 {
+    target.drop_shared_native(payload)
+    return 0
+}
+unsafe func release_shared_buffer(_ payload: *mut Void) -> u32 {
+    target.drop_shared_buffer(payload)
+    return 0
+}
+
+// A texture's registry description: dimensions and depth, then D3D11_TEXTURE2D_DESC's words (Width, Height, MipLevels,
+// ArraySize, Format, SampleDesc, Usage DEFAULT, BindFlags from its flags, CPU access none, MiscFlags shared), then
+// Direct3D 9Ex's three (0).
+func texture_words(_ d: dx.D3D12_RESOURCE_DESC) -> [u32; 16] {
+    let three = d.Dimension == dx.D3D12_RESOURCE_DIMENSION_TEXTURE3D
+    var bind: u32 = if d.Flags & dx.D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE == 0 { bind_resource } else { 0 }
+    if d.Flags & dx.D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET != 0 { bind |= bind_target }
+    if d.Flags & dx.D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL != 0 { bind |= bind_depth }
+    if d.Flags & dx.D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS != 0 { bind |= bind_unordered }
+    return [u32(d.Dimension) - 1, if three { u32(d.DepthOrArraySize) } else { 1 }, u32(d.Width), d.Height, u32(d.MipLevels),
+        if three { 1 } else { u32(d.DepthOrArraySize) }, u32(d.Format), d.SampleDesc.Count, d.SampleDesc.Quality, 0, bind, 0, misc_shared_nt,
+        0, 0, 0]
+}
+
+// The D3D12 description of a registered texture (D3D11's, Direct3D 9Ex's or D3D12's); none for one without a DXGI
+// format (a Direct3D 9Ex format without a twin) or of no known dimension.
+func texture_desc(_ w: [u32; 16]) -> dx.D3D12_RESOURCE_DESC? {
+    if w[6] == 0 || w[0] < 1 || w[0] > 3 { return .none }
+    let three = w[0] == 3
+    var flags: u32 = 0
+    if w[10] & bind_target != 0 { flags |= dx.D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET }
+    if w[10] & bind_depth != 0 { flags |= dx.D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL }
+    if w[10] & bind_unordered != 0 { flags |= dx.D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS }
+    if w[10] & bind_resource == 0 && w[10] & bind_depth != 0 { flags |= dx.D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE }
+    return .some(dx.D3D12_RESOURCE_DESC(Dimension: w[0] + 1, Alignment: 0, Width: UInt(w[2]), Height: w[3],
+        DepthOrArraySize: u16(if three { w[1] } else { w[5] }), MipLevels: u16(w[4]), Format: w[6],
+        SampleDesc: dx.DXGI_SAMPLE_DESC(Count: w[7], Quality: w[8]), Layout: dx.D3D12_TEXTURE_LAYOUT_UNKNOWN, Flags: flags))
+}
+
+// A buffer's registry description: D3D11's BufferDesc (bytes, usage DEFAULT, binds, CPU access none, misc shared, no
+// stride).
+func buffer_words(_ d: dx.D3D12_RESOURCE_DESC) -> [u32; 16] {
+    var bind = bind_vertex | bind_index | bind_resource
+    if d.Flags & dx.D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS != 0 { bind |= bind_unordered }
+    return [u32(truncating: u64(d.Width)), 0, bind, 0, misc_shared_nt, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+func buffer_desc(_ w: [u32; 16]) -> dx.D3D12_RESOURCE_DESC {
+    let flags = if w[2] & bind_unordered != 0 { dx.D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { u32(0) }
+    return dx.D3D12_RESOURCE_DESC(Dimension: dx.D3D12_RESOURCE_DIMENSION_BUFFER, Alignment: 0, Width: UInt(w[0]), Height: 1, DepthOrArraySize: 1,
+        MipLevels: 1, Format: 0, SampleDesc: dx.DXGI_SAMPLE_DESC(Count: 1, Quality: 0), Layout: dx.D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: flags)
+}
+
+// The resource's registry entry, made the first time (whether or not it was made SHARED: 11on12's wrapping shares any);
+// 0 for one that cannot be (a reserved one, a buffer past 4 GiB, no native record).
+unsafe func register_allocation(_ allocation: borrowing sync.Shared<Allocation>) -> u64 {
+    let existing = allocation.pointee.share.load(ordering: .acquiring)
+    if existing != 0 { return existing }
+    if case .some(_) = allocation.pointee.reserved { return 0 }
+    let buffer = allocation.pointee.buffer()
+    if buffer && u64(allocation.pointee.desc.Width) > u64(u32.max_value) { return 0 }
+    let payload = if buffer { target.share_native_buffer(allocation.pointee.storage.pointee) } else { target.share_native(allocation.pointee.storage.pointee) }
+    if payload == nil { return 0 }
+    var words = if buffer { buffer_words(allocation.pointee.desc) } else { texture_words(allocation.pointee.desc) }
+    let token = dxgi_share_register(payload, if buffer { release_shared_buffer } else { release_shared_image }, if buffer { share_buffer } else { share_texture },
+        raw.cast_const<[u32; 16], u8>(raw.as_const(&words)), 64, share_nt)
+    if token == 0 {
+        if buffer { target.drop_shared_buffer(payload) } else { target.drop_shared_native(payload) }
+        return 0
+    }
+    if case .err(let other) = allocation.pointee.share.compare_exchange(expected: 0, desired: token, ordering: .acquiring_and_releasing,
+        failure_ordering: .acquiring) {
+        // Another thread registered it first.
+        dxgi_share_release(token, 0)
+        return other
+    }
+    return token
+}
+
+// CreateSharedHandle's resources: an NT handle to a committed resource made SHARED (on Metal), which the device's
+// submissions then order with others'; E_INVALIDARG for another resource.
+unsafe func share_resource_handle(_ owner: *mut dx.ID3D12Device, _ handle: *AllocationHandle, _ name: *u16, _ output: *mut *mut Void) -> i32 {
+    let allocation = handle.pointee.allocation
+    if !allocation.pointee.shareable { return invalid_argument }
+    return share_allocation(owner, allocation, name, output)
+}
+
+// The resource's NT handle (named `name` when not nil), the device's submissions ordering with it from now on.
+unsafe func share_allocation(_ owner: *mut dx.ID3D12Device, _ allocation: borrowing sync.Shared<Allocation>, _ name: *u16,
+    _ output: *mut *mut Void) -> i32 {
+    let object = device_object(owner)
+    // Metal shares any committed resource; host Vulkan those made for it, or since 11on12 may wrap them (prepare_wrapping).
+    let device = object.pointee.backend.device()
+    if !device.pointee.shares() { return invalid_argument }
+    // Host Vulkan may submit work of the device's to share an image, and Metal move one to another texture (host.mm's widen),
+    // which changes descriptors.
+    let held = core.lock_mutex(object.pointee.state)
+    let tables: MutexGuard<ResourceRegistry>? = if device.pointee.uses_metal() { .some(core.lock_mutex(object.pointee.registry)) } else { .none }
+    let token = register_allocation(allocation)
+    drop(tables)
+    if token == 0 { return if device.pointee.uses_metal() || allocation.pointee.shareable { dx.E_OUTOFMEMORY } else { invalid_argument } }
+    if !held.pointee.timeline.add_share(token) { return dx.E_OUTOFMEMORY }
+    drop(held)
+    return dxgi_share_create_nt(token, name, output)
+}
+
+// OpenSharedHandle's textures and buffers: a committed resource of this device over the entry's native record, with
+// its description, holding the entry (token, a reference the open took); the device's submissions then order with it.
+unsafe func open_shared_resource(_ owner: *mut dx.ID3D12Device, _ token: u64, _ payload: *mut Void, _ kind: u32, _ words: [u32; 16],
+    _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    let object = device_object(owner)
+    let device = object.pointee.backend.device()
+    if !create_iid(id, dx.IID_ID3D12Resource) && !resource_iid(id) {
+        dxgi_share_release(token, 0)
+        return dx.E_NOINTERFACE
+    }
+    if resource_vtable() == nil || !device.pointee.shares() {
+        dxgi_share_release(token, 0)
+        return if device.pointee.shares() { out_of_memory } else { invalid_argument }
+    }
+    var heap = raw.assume_init(raw.zeroed<dx.D3D12_HEAP_PROPERTIES>())
+    heap.Type = dx.D3D12_HEAP_TYPE_DEFAULT
+    heap.CreationNodeMask = 1
+    heap.VisibleNodeMask = 1
+    var made: AllocationHandle? = .none
+    if kind == share_buffer {
+        let native = device.pointee.open_shared_buffer(payload)
+        if native == nil {
+            dxgi_share_release(token, 0)
+            return invalid_argument
+        }
+        made = finish_allocation(device, native, nil, buffer_desc(words), heap, 0, 0, neutral.single_image(), .none, 0, shareable: true)
+    } else {
+        guard let desc = texture_desc(words) else {
+            dxgi_share_release(token, 0)
+            return invalid_argument
+        }
+        var planned = desc
+        switch texture_plan(resource_rules(device), raw.as_const(&heap), 0, raw.as_const(&planned), 0, nil) {
+            case .err(let status):
+                dxgi_share_release(token, 0)
+                return status
+            case .ok(let plan):
+                let native = device.pointee.open_shared_native(payload)
+                if native == nil {
+                    dxgi_share_release(token, 0)
+                    return invalid_argument
+                }
+                made = finish_allocation(device, native, nil, plan.desc, heap, 0, plan.native, plan.shape, .none, 0, shareable: true)
+        }
+    }
+    guard case .some(let allocation) = made else {
+        // finish_allocation dropped the native resource; the entry's reference goes with it.
+        dxgi_share_release(token, 0)
+        return dx.E_OUTOFMEMORY
+    }
+    // The allocation holds the open's reference from here on.
+    allocation.allocation.pointee.share.store(token, ordering: .releasing)
+    let held = core.lock_mutex(object.pointee.state)
+    if !held.pointee.timeline.add_share(token) { return dx.E_OUTOFMEMORY }
+    drop(held)
+    return publish_child(new_child(dx.ID3D12Resource(lpVtbl: resource_vtable()), owner,
+        PublishedResource(allocation: allocation, owner: owner, placed: nil)), output)
+}
+
+// 11on12's wrapping (libtezhip_d3d11, which finds it at run time): an NT handle to any of a device's committed resources,
+// shared as CreateSharedHandle shares SHARED ones, which the caller opens and closes.
+@export("C", name: "tezhip_d3d12_share_resource")
+public unsafe func share_for_wrapping(_ resource: *mut dx.ID3D12Resource, _ output: *mut *mut Void) -> i32 {
+    if resource == nil || output == nil { return invalid_argument }
+    output.pointee = nil
+    if resource.pointee.lpVtbl != resource_vtable() { return invalid_argument }
+    let published = child<dx.ID3D12Resource, PublishedResource>(resource)
+    if published.pointee.data.placed != nil { return invalid_argument }
+    let object = device_object(published.pointee.owner)
+    let result = share_allocation(published.pointee.owner, published.pointee.data.allocation.allocation, nil, output)
+    // One made SHARED was zero before its maker had it (create_committed); another's clear, or its copy to the texture it moved
+    // to, may still wait for this device's next work.
+    object.pointee.backend.device().pointee.finish_zeroing()
+    return result
+}
+
+// Host Vulkan imports only memory exported from the start, so a device exports what it makes once 11on12 may wrap it: from its own
+// creation where Direct3D 11's library is in the process by then, else from D3D11On12CreateDevice on.
+unsafe func expect_wrapping(_ device: *target.Device) {
+    if device.pointee.uses_metal() || !target.finds_symbol(raw.c_string("D3D11On12CreateDevice")) { return }
+    device.pointee.export_all()
+}
+@export("C", name: "tezhip_d3d12_prepare_wrapping")
+public unsafe func prepare_wrapping(_ owner: *mut dx.ID3D12Device) {
+    device_object(owner).pointee.backend.device().pointee.export_all()
+}

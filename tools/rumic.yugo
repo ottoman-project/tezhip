@@ -1,0 +1,1016 @@
+import core
+import dxil
+import io
+import raw
+import system
+import rumi
+import rumi.glsl
+
+const shader_limit = 4194304   // Rumi's SPIR-V limit (a module with its source text)
+
+func is(_ bytes: ReadSpan<u8>, _ value: StaticString) -> Bool {
+    return core.bytes_equal(bytes, core.string_bytes(value))
+}
+
+func ends(_ bytes: ReadSpan<u8>, _ suffix: StaticString) -> Bool {
+    let tail = core.string_bytes(suffix)
+    return bytes.count >= tail.count && core.bytes_equal(bytes[bytes.count - tail.count ..< bytes.count], tail)
+}
+
+func report(_ path: ReadSpan<u8>, _ message: StaticString) {
+    var error = io.stderr()
+    let _ = error.write_all(path)
+    let _ = error.write_all(core.string_bytes(": "))
+    io.eprint_line(message)
+}
+
+// The comma-separated shader files `paths` names, one stage's several shaders (desktop GLSL).
+unsafe func read_stage(_ paths: ReadSpan<u8>, _ allocator: borrowing Allocator) -> glsl.GlslSources? {
+    var sources = glsl.glsl_sources()
+    var start = 0
+    for at in 0...paths.count {
+        if at < paths.count && paths[at] != 44 { continue }
+        guard let data = read_shader(paths[start ..< at], allocator) else { return .none }
+        sources.add(data.span())
+        start = at + 1
+    }
+    return .some(consume sources)
+}
+
+unsafe func read_shader(_ path: ReadSpan<u8>, _ allocator: borrowing Allocator) -> core.Buffer<u8>? {
+    guard case .ok(let file) = system.open(path, mode: .read, allocator: allocator) else {
+        report(path, "could not open shader")
+        return .none
+    }
+    defer { let _ = system.close(file) }
+    guard case .ok(let count) = system.seek(file, offset: 0, origin: .end),
+          count > 0 && count <= shader_limit,
+          case .ok(_) = system.seek(file, offset: 0, origin: .start) else {
+        report(path, "expected 1 to 4194304 bytes of shader bytecode")
+        return .none
+    }
+    guard var data = core.try_buffer_zeroed<u8>(count: count, allocator: allocator) else {
+        report(path, "could not allocate shader input")
+        return .none
+    }
+    var offset = 0
+    while offset < count {
+        var buffer = data.mutable_span()
+        guard case .ok(let size) = system.read(file, inout buffer[offset..<count]), size > 0 else {
+            report(path, "could not read shader")
+            return .none
+        }
+        offset += size
+    }
+    return .some(consume data)
+}
+
+unsafe func write_shader(_ path: ReadSpan<u8>, _ data: ReadSpan<u8>, _ allocator: borrowing Allocator) -> Bool {
+    guard case .ok(let file) = system.open(path, mode: .truncate, allocator: allocator) else { return false }
+    var offset = 0
+    while offset < data.count {
+        guard case .ok(let written) = system.write(file, data[offset..<data.count]), written > 0 else { break }
+        offset += written
+    }
+    guard case .ok(_) = system.close(file) else { return false }
+    return offset == data.count
+}
+
+func put_number(_ out: inout core.Buffer<u8>, _ value: u32) {
+    if value >= 10 { put_number(&out, value / 10) }
+    out.append(u8(48 + value % 10))
+}
+
+func put_text(_ out: inout core.Buffer<u8>, _ text: StaticString) {
+    for b in core.string_bytes(text) { out.append(b) }
+}
+
+// A decimal mask of descriptor sets, 0 to 15.
+func parse_sets(_ text: ReadSpan<u8>) -> u32? {
+    if text.count == 0 || text.count > 2 { return .none }
+    var value: u32 = 0
+    for b in text {
+        if b < 48 || b > 57 { return .none }
+        value = value * 10 + u32(b - 48)
+    }
+    return if value < 16 { .some(value) } else { .none }
+}
+
+// `rumic stage`: a Vulkan stage as the Vulkan frontend translates it, with its
+// reflection on standard output, one fact a line.
+func reflect(_ stage: borrowing rumi.SpirvStage) -> core.Buffer<u8> {
+    var out = core.buffer<u8>(capacity: 256)
+    put_text(&out, if stage.stage == 1 { "stage vertex\nentry " } else if stage.stage == 2 { "stage fragment\nentry " }
+        else if stage.stage == rumi.spirv_geometry { "stage geometry\nentry " } else if stage.stage == rumi.spirv_mesh { "stage mesh\nentry " }
+        else if stage.stage == rumi.spirv_tessellation { "stage tessellation\nentry " }
+        else if stage.stage == rumi.spirv_tess_mesh { "stage tessellation mesh\nentry " }
+        else if stage.stage == rumi.spirv_tess_control { "stage tessellation control\nentry " }
+        else if stage.stage == rumi.spirv_tess_evaluation { "stage tessellation evaluation\nentry " }
+        else { "stage compute\nentry " })
+    for b in stage.entry.span() { out.append(b) }
+    put_text(&out, "\npush "); put_number(&out, stage.push_bytes)
+    put_text(&out, "\ndirect "); put_number(&out, stage.direct_sets)
+    if stage.stage == 3 || stage.stage == rumi.spirv_mesh {
+        put_text(&out, "\nlocal "); put_number(&out, stage.local_size[0]); put_text(&out, " ")
+        put_number(&out, stage.local_size[1]); put_text(&out, " "); put_number(&out, stage.local_size[2])
+    }
+    for r in stage.resources.span() {
+        put_text(&out, "\nresource set="); put_number(&out, r.set)
+        put_text(&out, " binding="); put_number(&out, r.binding)
+        put_text(&out, " kind="); put_number(&out, r.kind)
+    }
+    for i in stage.inputs.span() {
+        put_text(&out, "\ninput location="); put_number(&out, i.location)
+        put_text(&out, " kind="); put_number(&out, i.kind)
+        put_text(&out, " components="); put_number(&out, i.components)
+    }
+    put_text(&out, "\n")
+    return consume out
+}
+
+// A uniform or buffer variable's line.
+func put_active(_ out: inout core.Buffer<u8>, _ kind: StaticString, _ names: ReadSpan<u8>, _ u: glsl.GlslActive) {
+    put_text(&out, kind)
+    for b in names[Int(u.first) ..< Int(u.first + u.count)] { out.append(b) }
+    put_text(&out, " type="); put_number(&out, u.gl_type)
+    put_text(&out, " size="); put_number(&out, u32(u.size))
+    if u.sampler >= 0 { put_text(&out, " sampler="); put_number(&out, u32(u.sampler)) }
+    else if u.image >= 0 { put_text(&out, " image="); put_number(&out, u32(u.image)) }
+    else { put_text(&out, " offset="); put_number(&out, u32(u.offset)); put_text(&out, " stride="); put_number(&out, u32(u.stride)) }
+    if u.counter >= 0 { put_text(&out, " counter="); put_number(&out, u32(u.counter)) }
+    if u.location >= 0 { put_text(&out, " location="); put_number(&out, u32(u.location)) }
+    if u.unit >= 0 { put_text(&out, " unit="); put_number(&out, u32(u.unit)) }
+    if u.block >= 0 {
+        put_text(&out, " block="); put_number(&out, u32(u.block))
+        put_text(&out, " matrix_stride="); put_number(&out, u32(u.matrix_stride))
+        put_text(&out, if u.row_major { " row_major" } else { "" })
+    }
+    if u.top_stride > 0 {
+        put_text(&out, " top="); put_number(&out, u32(u.top_size))
+        put_text(&out, "x"); put_number(&out, u32(u.top_stride))
+    }
+    put_text(&out, "\n")
+}
+
+// A uniform or storage block's, or an atomic counter buffer's.
+func put_block(_ out: inout core.Buffer<u8>, _ kind: StaticString, _ names: ReadSpan<u8>, _ b: glsl.GlslBlock) {
+    put_text(&out, kind)
+    for c in names[Int(b.first) ..< Int(b.first + b.count)] { out.append(c) }
+    put_text(&out, " size="); put_number(&out, u32(b.size))
+    put_text(&out, " binding="); put_number(&out, u32(b.binding))
+    if b.bound >= 0 { put_text(&out, " bound="); put_number(&out, u32(b.bound)) }
+    put_text(&out, " stages="); put_number(&out, u32(b.stages))
+    if b.uniforms >= 0 { put_text(&out, " uniforms="); put_number(&out, u32(b.uniforms)); put_text(&out, "+"); put_number(&out, u32(b.uniform_count)) }
+    put_text(&out, "\n")
+}
+
+// rumic glsl-link, glsl-link-compute (`fragment_paths` empty, the compute stage's in `vertex_paths`) and glsl-link-geometry (`geometry_paths` empty without a geometry stage; `variant` empty for the default
+// policy).
+func glsl_link_command(_ metal: Bool, _ vertex_paths: ReadSpan<u8>, _ geometry_paths: ReadSpan<u8>, _ fragment_paths: ReadSpan<u8>, _ output: ReadSpan<u8>,
+    _ variant: ReadSpan<u8>, _ allocator: borrowing Allocator) -> Int {
+    unsafe {
+        // Each stage one file, or (desktop GLSL) several, comma-separated.
+        let geometry_present = geometry_paths.count > 0
+        let compute = fragment_paths.count == 0
+        var sources = core.buffer<glsl.GlslSources>(capacity: 3)
+        guard var vertex = read_stage(vertex_paths, allocator) else { return 1 }
+        vertex.stage = if compute { glsl.glsl_stage_compute } else { glsl.glsl_stage_vertex }
+        sources.append(consume vertex)
+        if geometry_present {
+            // One stage, or several in pipeline order, colon-separated, named by their suffixes (.tesc, .tese, else geometry).
+            var start = 0
+            for at in 0...geometry_paths.count {
+                if at < geometry_paths.count && geometry_paths[at] != 58 { continue }
+                let path = geometry_paths[start ..< at]
+                guard var middle = read_stage(path, allocator) else { return 1 }
+                middle.stage = if ends(path, ".tesc") { glsl.glsl_stage_control } else if ends(path, ".tese") { glsl.glsl_stage_evaluation } else { glsl.glsl_stage_geometry }
+                sources.append(consume middle)
+                start = at + 1
+            }
+        }
+        if !compute {
+            guard var fragment = read_stage(fragment_paths, allocator) else { return 1 }
+            fragment.stage = glsl.glsl_stage_fragment
+            sources.append(consume fragment)
+        }
+        let bindings = glsl.glsl_interface()
+        var link_limits = glsl.glsl_es31_limits()
+        link_limits.versions = link_limits.versions | glsl.glsl_v_desktop | glsl.glsl_v_400 | glsl.glsl_v_410 | glsl.glsl_v_420 | glsl.glsl_v_430 | glsl.glsl_v_440 | glsl.glsl_v_450 | glsl.glsl_v_460 | glsl.glsl_v_es320 | glsl.glsl_v_110 | glsl.glsl_v_120 | glsl.glsl_v_state
+        let linked = glsl.glsl_link_stages(sources.span(), bindings, link_limits, allocator)
+        guard let program = consume linked else {
+            io.eprint_line("out of memory")
+            return 1
+        }
+        var error = io.stderr()
+        for k in 0..<program.stages.count() { let _ = error.write_all(program.stages.span()[k].unit.log.text.span()) }
+        let _ = error.write_all(program.log.text.span())
+        if !program.linked { return 1 }
+        var policy = glsl.glsl_default_policy()
+        // A variant: `points` (a points variant), `clip` (every clip distance enabled) or `colors` (four draw buffers).
+        if variant.count > 0 {
+            if is(variant, "clip") { policy.clip_distances = 0xff }
+            else if is(variant, "colors") { policy.color_outputs = 4 }
+            else { policy.points = true }
+        }
+        var out = core.buffer<u8>(capacity: 1024)
+        // The stages laid out one by one (0: those before the fragment stage as one module on Metal).
+        var stages = core.buffer<u32>(capacity: 5)
+        for k in 0..<program.stages.count() {
+            if !(geometry_present && metal) || k == program.stages.count() - 1 { stages.append(program.stages.span()[k].unit.stage) }
+            else if k == 0 { stages.append(0) }
+        }
+        for stage in stages.span() {
+            let laid_out = if stage == 0 { rumi.gl_layout_mesh(program, policy, glsl_link_fetch(program, policy, allocator), allocator) }
+                else { rumi.gl_layout_stage(program, stage, metal, policy, allocator) }
+            switch consume laid_out {
+                case .err(let failure):
+                    let (e, message) = failure
+                    io.eprint_line("the stage could not be laid out: \(e.kind) \(e.detail)")
+                    io.eprint_line(message)
+                    return 1
+                case .ok(let laid):
+                    var path = core.buffer<u8>(capacity: 64)
+                    for b in output { path.append(b) }
+                    for b in core.string_bytes(if stage == 1 { ".vert" } else if stage == 3 { ".geom" } else if stage == 0 { ".mesh" } else if stage == 4 { ".comp" }
+                        else if stage == 5 { ".tesc" } else if stage == 6 { ".tese" } else { ".frag" }) {
+                        path.append(b)
+                    }
+                    if !write_shader(path.span(), laid.code.span(), allocator) {
+                        report(path.span(), "could not write the stage")
+                        return 1
+                    }
+                    let summary = reflect(laid)
+                    for b in summary.span() { out.append(b) }
+            }
+        }
+        let names = program.names.span()
+        for u in program.uniforms.span() { put_active(&out, "uniform ", names, u) }
+        for u in program.buffer_variables.span() { put_active(&out, "buffer_variable ", names, u) }
+        for b in program.blocks.span() { put_block(&out, "uniform_block ", names, b) }
+        for b in program.storage.span() { put_block(&out, "storage_block ", names, b) }
+        for b in program.counters.span() { put_block(&out, "counter_buffer ", names, b) }
+        for a in program.attributes.span() {
+            put_text(&out, "attribute ")
+            for b in names[Int(a.first) ..< Int(a.first + a.count)] { out.append(b) }
+            put_text(&out, " type="); put_number(&out, a.gl_type)
+            put_text(&out, " location="); put_number(&out, u32(a.offset))
+            put_text(&out, "\n")
+        }
+        for o in program.outputs.span() {
+            put_text(&out, "output ")
+            for b in names[Int(o.first) ..< Int(o.first + o.count)] { out.append(b) }
+            put_text(&out, " type="); put_number(&out, o.gl_type)
+            put_text(&out, " size="); put_number(&out, u32(o.size))
+            put_text(&out, " location="); put_number(&out, u32(o.offset))
+            put_text(&out, "\n")
+        }
+        put_text(&out, "block "); put_number(&out, u32(program.block_bytes)); put_text(&out, "\n")
+        var printed = io.stdout()
+        let _ = printed.write_all(out.span())
+        return 0
+    }
+}
+
+// The vertex formats a mesh function of `program` pulls (rumic's): each attribute location's from the binding of its
+// number, as a 32-bit four-component attribute of its kind, as the vertex stage's SPIR-V layout reflects them.
+func glsl_link_fetch(_ program: borrowing glsl.GlslProgram, _ policy: glsl.GlslPolicy, _ allocator: borrowing Allocator) -> [rumi.SpirvFetch; 16] {
+    var fetch = rumi.no_fetch()
+    if case .ok(let vertex) = rumi.gl_layout_stage(program, 1, false, policy, allocator) {
+        for i in vertex.inputs.span() {
+            if i.location >= 16 { continue }
+            let format: u32 = if i.kind == 2 { 107 } else if i.kind == 1 { 108 } else { 109 }
+            fetch[Int(i.location)] = rumi.SpirvFetch(binding: i.location, offset: 0, format: format, stride: 16, step: 0)
+        }
+    }
+    return fetch
+}
+
+// rumic d3d12-library: a DXIL library's ray tracing entry points laid out for the root signature at `root` and the local one
+// at `local` (`-` none) for host Vulkan, entry point k as OUTPUT.k.spv; one line an entry point.
+func translate_library(_ input: ReadSpan<u8>, _ root: ReadSpan<u8>, _ local: ReadSpan<u8>, _ output: ReadSpan<u8>, _ allocator: borrowing Allocator) -> Int {
+    unsafe {
+        guard let data = read_shader(input, allocator), let root_data = read_shader(root, allocator) else { return 1 }
+        var local_data = core.buffer<u8>(capacity: 0)
+        if !is(local, "-") {
+            guard let read = read_shader(local, allocator) else { return 1 }
+            local_data = consume read
+        }
+        guard case .ok(let library) = rumi.d3d12_library(data.span()) else {
+            report(input, "no DXIL library")
+            return 1
+        }
+        // Static sampler k at index k.
+        var statics = core.buffer<u32>(capacity: 4)
+        for k in 0..<2 {
+            let bytes = if k == 0 { root_data.span() } else { local_data.span() }
+            if bytes.count == 0 { continue }
+            guard case .ok(let part) = rumi.d3d12_root_part(bytes), case .ok(let read) = rumi.d3d12_root(part, allocator) else {
+                report(if k == 0 { root } else { local }, "no root signature")
+                return 1
+            }
+            for _ in 0..<read.samplers.count() { statics.append(u32(statics.count())) }
+        }
+        var out = core.buffer<u8>(capacity: 256)
+        var failed = 0
+        for k in 0..<library.exports.count() {
+            let e = library.exports.span()[k]
+            for j in 0..<Int(e.name_bytes) { let b = library.names.span()[Int(e.name) + j]; out.append(b) }
+            put_text(&out, " kind="); put_number(&out, e.kind)
+            put_text(&out, " payload="); put_number(&out, e.payload)
+            put_text(&out, " attributes="); put_number(&out, e.attributes)
+            switch rumi.d3d12_ray_stage(data.span(), u32(k), root_data.span(), local_data.span(), statics.span(), rumi.d3d12_ray_queries, allocator) {
+                case .err(let error):
+                    put_text(&out, " refused\n")
+                    io.eprint_line("  \(error)")
+                    failed = 1
+                case .ok(let stage):
+                    put_text(&out, "\n")
+                    var path = core.buffer<u8>(capacity: 64)
+                    for b in output { path.append(b) }
+                    put_text(&path, "."); put_number(&path, u32(k)); put_text(&path, ".spv")
+                    if !write_shader(path.span(), stage.code.span(), allocator) { return 1 }
+            }
+        }
+        var printed = io.stdout()
+        let _ = printed.write_all(out.span())
+        return failed
+    }
+}
+
+// rumic d3d12-library msl: the same library as one Metal kernel, its general entry points groups of their own and its hit stages one
+// procedural hit group.
+func library_kernel(_ input: ReadSpan<u8>, _ root: ReadSpan<u8>, _ local: ReadSpan<u8>, _ output: ReadSpan<u8>, _ allocator: borrowing Allocator) -> Int {
+    unsafe {
+        guard let data = read_shader(input, allocator), let root_data = read_shader(root, allocator) else { return 1 }
+        guard case .ok(let library) = rumi.d3d12_library(data.span()) else {
+            report(input, "no DXIL library")
+            return 1
+        }
+        var p = rumi.d3d12_ray_program()
+        for b in data.span() { p.code.append(b) }
+        p.lengths.append(u32(data.count()))
+        for b in root_data.span() { p.root.append(b) }
+        if !is(local, "-") {
+            guard let local_data = read_shader(local, allocator) else { return 1 }
+            for b in local_data.span() { p.locals.append(b) }
+            p.local_lengths.append(u32(local_data.count()))
+        }
+        for k in 0..<(1 + p.local_lengths.count()) {
+            let bytes = if k == 0 { p.root.span() } else { p.locals.span() }
+            guard case .ok(let part) = rumi.d3d12_root_part(bytes), case .ok(let read) = rumi.d3d12_root(part, allocator) else { return 1 }
+            p.static_counts.append(u32(read.samplers.count()))
+            for _ in 0..<read.samplers.count() { p.statics.append(u32(p.statics.count())) }
+        }
+        let unused = rumi.d3d12_ray_unused
+        var hit: [u32; 6] = [2, unused, unused, unused, unused, 1]
+        for k in 0..<library.exports.count() {
+            let kind = library.exports.span()[k].kind
+            p.stages.append(0); p.stages.append(u32(k)); p.stages.append(if p.local_lengths.count() != 0 { 0 } else { unused })
+            if kind == 7 || kind >= 11 {
+                for w in [u32(0), u32(k), unused, unused, unused, u32(k) + 2] { p.groups.append(w) }
+            } else { hit[if kind == 10 { 2 } else if kind == 9 { 3 } else { 4 }] = u32(k) }
+        }
+        for w in hit { p.groups.append(w) }
+        p.recursion = 2
+        switch rumi.d3d12_ray_kernel(p, allocator) {
+            case .err(let error):
+                report(input, "Rumi could not make the kernel")
+                io.eprint_line("  \(error)")
+                return 1
+            case .ok(let stage): return if write_shader(output, stage.code.span(), allocator) { 0 } else { 1 }
+        }
+    }
+}
+
+func usage() -> Int {
+    io.eprint_line("usage: rumic <spirv|dxbc|dxil> <msl|spirv> INPUT OUTPUT")
+    io.eprint_line("       rumic dxil-dump INPUT OUTPUT")
+    io.eprint_line("       rumic glsl-check <vert|frag|geom|comp|tesc|tese> INPUT")
+    io.eprint_line("       rumic gl-spirv <vert|frag|geom|comp|tesc|tese> INPUT ENTRY")
+    io.eprint_line("       rumic glsl-link <msl|spirv> VERTEX FRAGMENT OUTPUT [points|clip|colors]")
+    io.eprint_line("       rumic glsl-link-compute <msl|spirv> COMPUTE OUTPUT")
+    io.eprint_line("       rumic glsl-link-geometry <msl|spirv> VERTEX GEOMETRY FRAGMENT OUTPUT [points|clip|colors]")
+    io.eprint_line("       rumic stage <msl|spirv> INPUT OUTPUT [DIRECT_SETS]")
+    io.eprint_line("       rumic d3d <msl|spirv> INPUT OUTPUT <vs|ps|cs|gs|hs|ds> [ROBUST-BITS]")
+    io.eprint_line("       rumic d3d9 <msl|spirv> INPUT OUTPUT [VARIANT-FLAGS]")
+    io.eprint_line("       rumic d3d12 <msl|spirv> INPUT ROOT OUTPUT <vs|ps|cs|ms|as>")
+    io.eprint_line("       rumic d3d12-library <msl|spirv> INPUT ROOT <LOCAL-ROOT|-> OUTPUT")
+    io.eprint_line("       rumic d3d12-side msl VS <HS|-> <DS|-> <GS|-> ROOT OUTPUT [CONTROL_POINTS]")
+    io.eprint_line("       rumic mesh VERTEX <GEOMETRY|lines|triangles> OUTPUT")
+    io.eprint_line("       rumic capture VERTEX [GEOMETRY] OUTPUT")
+    io.eprint_line("       rumic ray STAGE... OUTPUT")
+    io.eprint_line("       rumic tess VERTEX CONTROL EVALUATION [GEOMETRY] CONTROL_POINTS OUTPUT")
+    io.eprint_line("       rumic tess-capture VERTEX CONTROL EVALUATION [GEOMETRY] CONTROL_POINTS OUTPUT")
+    return 2
+}
+
+func main() -> Int {
+    let allocator = core.system_allocator()
+    // `ray` takes a pipeline's stages (8,192 at most), the others 12 arguments at most.
+    guard case .ok(let argv) = system.Environment.arguments(allocator: allocator), argv.count() >= 4 && argv.count() <= 8195 else {
+        return usage()
+    }
+    let format = argv.at(1).pointee.span()
+    // A GLSL program linked and laid out: rumic glsl-link <msl|spirv> VERTEX FRAGMENT OUTPUT [VARIANT]
+    // writes OUTPUT.vert and OUTPUT.frag (MSL or SPIR-V) and prints each stage's reflection and the program's uniforms and
+    // attributes. rumic glsl-link-geometry <msl|spirv> VERTEX GEOMETRY FRAGMENT OUTPUT [VARIANT] links a desktop program
+    // with a geometry stage: MSL's OUTPUT.mesh (the vertex and geometry stages' mesh function, which pulls each
+    // attribute from the binding of its location as a 32-bit four-component one) and OUTPUT.frag, or SPIR-V's OUTPUT.vert,
+    // OUTPUT.geom and OUTPUT.frag.
+    if is(format, "glsl-link") && (argv.count() == 6 || argv.count() == 7) {
+        unsafe {
+            let none = core.buffer<u8>(capacity: 0)
+            return glsl_link_command(is(argv.at(2).pointee.span(), "msl"), argv.at(3).pointee.span(), none.span(), argv.at(4).pointee.span(),
+                argv.at(5).pointee.span(), if argv.count() == 7 { argv.at(6).pointee.span() } else { none.span() }, allocator)
+        }
+    }
+    // rumic glsl-link-compute <msl|spirv> COMPUTE OUTPUT: a compute program (GLSL ES 3.10), OUTPUT.comp.
+    if is(format, "glsl-link-compute") && argv.count() == 5 {
+        unsafe {
+            let none = core.buffer<u8>(capacity: 0)
+            return glsl_link_command(is(argv.at(2).pointee.span(), "msl"), argv.at(3).pointee.span(), none.span(), none.span(), argv.at(4).pointee.span(),
+                none.span(), allocator)
+        }
+    }
+    if is(format, "glsl-link-geometry") && (argv.count() == 7 || argv.count() == 8) {
+        unsafe {
+            let none = core.buffer<u8>(capacity: 0)
+            return glsl_link_command(is(argv.at(2).pointee.span(), "msl"), argv.at(3).pointee.span(), argv.at(4).pointee.span(), argv.at(5).pointee.span(),
+                argv.at(6).pointee.span(), if argv.count() == 8 { argv.at(7).pointee.span() } else { none.span() }, allocator)
+        }
+    }
+    // A GLSL ES shader checked as one stage: its info log on stderr, exit 0 when it
+    // compiled, 1 when it has errors (suite X11 compares this with glslang).
+    if is(format, "glsl-check") && argv.count() == 4 {
+        let stage_name = argv.at(2).pointee.span()
+        let stage: u32 = if is(stage_name, "vert") { 1 } else if is(stage_name, "frag") { 2 } else if is(stage_name, "geom") { 3 } else if is(stage_name, "comp") { 4 } else if is(stage_name, "tesc") { 5 } else if is(stage_name, "tese") { 6 } else { 0 }
+        if stage == 0 { return usage() }
+        unsafe {
+            guard let data = read_shader(argv.at(3).pointee.span(), allocator) else { return 1 }
+            // Every version Rumi compiles: GLSL ES 1.00 to 3.10, and desktop 1.10 to 4.60, compatibility shaders with their built-in state.
+            var limits = glsl.glsl_es31_limits()
+            limits.versions = limits.versions | glsl.glsl_v_desktop | glsl.glsl_v_400 | glsl.glsl_v_410 | glsl.glsl_v_420 | glsl.glsl_v_430 | glsl.glsl_v_440 | glsl.glsl_v_450 | glsl.glsl_v_460 | glsl.glsl_v_110 | glsl.glsl_v_120 | glsl.glsl_v_state
+            guard let shader = glsl.glsl_compile(stage, data.span(), limits, allocator) else {
+                io.eprint_line("out of memory")
+                return 1
+            }
+            var error = io.stderr()
+            let _ = error.write_all(shader.unit.log.text.span())
+            return if shader.unit.log.errors == 0 && !shader.unit.failed { 0 } else { 1 }
+        }
+    }
+    // A SPIR-V module's entry point as the GLSL the GL frontend links (GL_ARB_gl_spirv): rumic gl-spirv STAGE INPUT ENTRY, printed.
+    if is(format, "gl-spirv") && argv.count() == 5 {
+        let stage_name = argv.at(2).pointee.span()
+        let stage: u32 = if is(stage_name, "vert") { 1 } else if is(stage_name, "frag") { 2 } else if is(stage_name, "geom") { 3 } else if is(stage_name, "comp") { 4 } else if is(stage_name, "tesc") { 5 } else if is(stage_name, "tese") { 6 } else { 0 }
+        if stage == 0 { return usage() }
+        unsafe {
+            guard let data = read_shader(argv.at(3).pointee.span(), allocator) else { return 1 }
+            let none: [u32; 1] = [0]
+            let empty = raw.anchored_read_span(&none[0], anchor: &none[0], count: 0)
+            let made = rumi.gl_spirv_text(stage, data.span(), argv.at(4).pointee.span(), empty, empty, allocator)
+            var error = io.stderr()
+            let _ = error.write_all(made.log.span())
+            var output = io.stdout()
+            let _ = output.write_all(made.text.span())
+            return if made.status == rumi.gl_spirv_made { 0 } else { 1 }
+        }
+    }
+    // A DXIL program's LLVM IR as text (dxil.ir_dump): the reader's whole parse.
+    if is(format, "dxil-dump") && argv.count() == 4 {
+        unsafe {
+            guard let data = read_shader(argv.at(2).pointee.span(), allocator) else { return 1 }
+            switch dxil.read_ir(data.span()) {
+                case .err(let failure):
+                    report(argv.at(2).pointee.span(), "the DXIL reader refused it")
+                    io.eprint_line("  \(failure.kind)")
+                    return 1
+                case .ok(let module):
+                    let text = dxil.ir_dump(module)
+                    if !write_shader(argv.at(3).pointee.span(), text.span(), allocator) {
+                        report(argv.at(3).pointee.span(), "could not write the dump")
+                        return 1
+                    }
+                    return 0
+            }
+        }
+    }
+    // A ray tracing pipeline's stages as one Metal kernel, each stage a general group of its own.
+    if is(format, "ray") {
+        var modules = core.buffer<u8>(capacity: 4096)
+        var lengths = core.buffer<u32>(capacity: 8)
+        var groups = core.buffer<u32>(capacity: 40)
+        let last = argv.count() - 1
+        let unused: u32 = 0xffff_ffff
+        for k in 2..<last {
+            unsafe {
+                guard let module = read_shader(argv.at(k).pointee.span(), allocator) else { return 1 }
+                for b in module.span() { modules.append(b) }
+                lengths.append(u32(module.count()))
+            }
+            // A stage whose path ends in "rchit.spv" is a triangles hit group's closest hit.
+            let path = argv.at(k).pointee.span()
+            let chit = path.count > 9 && path[path.count - 9] == 114 && path[path.count - 8] == 99 && path[path.count - 7] == 104
+            if chit { groups.append(1); groups.append(unused); groups.append(u32(k - 2)); groups.append(unused); groups.append(unused) }
+            else { groups.append(0); groups.append(u32(k - 2)); groups.append(unused); groups.append(unused); groups.append(unused) }
+            groups.append(u32(k - 1))
+        }
+        return translate_ray(modules.span(), lengths.span(), groups.span(), argv.at(last).pointee.span(), allocator)
+    }
+    if is(format, "d3d12-side") {
+        if !is(argv.at(2).pointee.span(), "msl") || (argv.count() != 9 && argv.count() != 10) { return usage() }
+        var points: u32 = 0
+        if argv.count() == 10 {
+            for c in argv.at(9).pointee.span() {
+                if c < 48 || c > 57 || points > 1000 { return usage() }
+                points = points * 10 + u32(c - 48)
+            }
+        }
+        return translate_d3d12_side(argv.at(3).pointee.span(), argv.at(4).pointee.span(), argv.at(5).pointee.span(), argv.at(6).pointee.span(),
+            argv.at(7).pointee.span(), argv.at(8).pointee.span(), points, allocator)
+    }
+    // A vertex stage with transform feedback as its Metal capture kernel.
+    if is(format, "capture") && argv.count() == 4 {
+        let none = core.buffer<u8>(capacity: 0)
+        return translate_capture(argv.at(2).pointee.span(), none.span(), argv.at(3).pointee.span(), allocator)
+    }
+    // With a geometry stage declaring Xfb: its capture kernel.
+    if is(format, "capture") && argv.count() == 5 {
+        return translate_capture(argv.at(2).pointee.span(), argv.at(3).pointee.span(), argv.at(4).pointee.span(), allocator)
+    }
+    if argv.count() < 5 || argv.count() > 8 { return usage() }
+    // A geometry pipeline's vertex and geometry stages as one Metal mesh function, the vertex
+    // stage pulling each input from the binding of its location as a 32-bit four-component
+    // attribute.
+    if is(format, "mesh") && argv.count() == 5 {
+        return translate_mesh(argv.at(2).pointee.span(), argv.at(3).pointee.span(), argv.at(4).pointee.span(), allocator)
+    }
+    // A tessellation pipeline's stages as its Metal kernel and post-tessellation vertex function,
+    // or with a geometry stage after them, its kernel and mesh function.
+    if is(format, "tess") && argv.count() == 7 {
+        guard let points = parse_sets(argv.at(5).pointee.span()) else { return usage() }
+        let none = core.buffer<u8>(capacity: 0)
+        return translate_tess(argv.at(2).pointee.span(), argv.at(3).pointee.span(), argv.at(4).pointee.span(), none.span(), points,
+            argv.at(6).pointee.span(), allocator)
+    }
+    // A tessellation pipeline's transform feedback capture kernel (its evaluation stage declaring Xfb).
+    if is(format, "tess-capture") && argv.count() == 7 {
+        guard let points = parse_sets(argv.at(5).pointee.span()) else { return usage() }
+        let none = core.buffer<u8>(capacity: 0)
+        return translate_tess_capture(argv.at(2).pointee.span(), argv.at(3).pointee.span(), argv.at(4).pointee.span(), none.span(), points,
+            argv.at(6).pointee.span(), allocator)
+    }
+    // With a geometry stage declaring Xfb after them: its capture kernel.
+    if is(format, "tess-capture") && argv.count() == 8 {
+        guard let points = parse_sets(argv.at(6).pointee.span()) else { return usage() }
+        return translate_tess_capture(argv.at(2).pointee.span(), argv.at(3).pointee.span(), argv.at(4).pointee.span(), argv.at(5).pointee.span(),
+            points, argv.at(7).pointee.span(), allocator)
+    }
+    if is(format, "tess") && argv.count() == 8 {
+        guard let points = parse_sets(argv.at(6).pointee.span()) else { return usage() }
+        return translate_tess(argv.at(2).pointee.span(), argv.at(3).pointee.span(), argv.at(4).pointee.span(), argv.at(5).pointee.span(), points,
+            argv.at(7).pointee.span(), allocator)
+    }
+    let target = argv.at(2).pointee.span()
+    let metal = is(target, "msl")
+    if is(format, "stage") {
+        if !metal && !is(target, "spirv") { return usage() }
+        // The sixth argument is the directly bound sets' mask, or `robust` for a stage of a
+        // device with robustBufferAccess, or `robust-pull` for one whose vertex stage pulls each
+        // input from the binding of its location as a 32-bit four-component attribute.
+        var sets: u32? = .none
+        var robust = false
+        var pull = false
+        if argv.count() == 6 {
+            if is(argv.at(5).pointee.span(), "robust") { robust = true }
+            else if is(argv.at(5).pointee.span(), "robust-pull") { robust = true; pull = true }
+            else {
+                guard let mask = parse_sets(argv.at(5).pointee.span()) else { return usage() }
+                sets = .some(mask)
+            }
+        }
+        return translate_stage(argv.at(3).pointee.span(), argv.at(4).pointee.span(), metal, sets, robust, pull, allocator)
+    }
+    if is(format, "d3d12-library") {
+        if argv.count() != 7 { return usage() }
+        if metal { return library_kernel(argv.at(3).pointee.span(), argv.at(4).pointee.span(), argv.at(5).pointee.span(), argv.at(6).pointee.span(), allocator) }
+        return translate_library(argv.at(3).pointee.span(), argv.at(4).pointee.span(), argv.at(5).pointee.span(), argv.at(6).pointee.span(), allocator)
+    }
+    if is(format, "d3d12") {
+        if (!metal && !is(target, "spirv")) || argv.count() != 7 { return usage() }
+        let which = argv.at(6).pointee.span()
+        let stage: u32 = if is(which, "vs") { 1 } else if is(which, "ps") { 2 } else if is(which, "cs") { 3 }
+            else if is(which, "ms") { rumi.spirv_mesh_shader } else if is(which, "as") { rumi.spirv_task_shader } else { 0 }
+        if stage == 0 { return usage() }
+        return translate_d3d12(argv.at(3).pointee.span(), argv.at(4).pointee.span(), argv.at(5).pointee.span(), metal, stage, allocator)
+    }
+    if is(format, "d3d9") {
+        if (!metal && !is(target, "spirv")) || (argv.count() != 5 && argv.count() != 6) { return usage() }
+        // An optional sixth argument: the variant's flags, in decimal (rumi.D3D9Variant).
+        var flags: u32 = 0
+        if argv.count() == 6 {
+            for c in argv.at(5).pointee.span() {
+                if c < 48 || c > 57 { return usage() }
+                flags = flags &* 10 &+ u32(c - 48)
+            }
+        }
+        return translate_d3d9(argv.at(3).pointee.span(), argv.at(4).pointee.span(), metal, flags, allocator)
+    }
+    if is(format, "d3d") {
+        if (!metal && !is(target, "spirv")) || (argv.count() != 6 && argv.count() != 7) { return usage() }
+        let which = argv.at(5).pointee.span()
+        let stage: u32 = if is(which, "vs") { 1 } else if is(which, "ps") { 2 } else if is(which, "cs") { 3 }
+            else if is(which, "gs") { rumi.spirv_geometry } else if is(which, "hs") { rumi.spirv_tess_control }
+            else if is(which, "ds") { rumi.spirv_tess_evaluation } else { 0 }
+        if stage == 0 { return usage() }
+        // An optional seventh argument: the policy's robust bits, in decimal (rumi.D3DLayoutPolicy.robust; 7 is
+        // D3D11's Metal vertex stage, bounded and adding its samplers' LOD bias).
+        var robust: u32 = 0
+        if argv.count() == 7 {
+            for c in argv.at(6).pointee.span() {
+                if c < 48 || c > 57 { return usage() }
+                robust = robust &* 10 &+ u32(c - 48)
+            }
+        }
+        return translate_d3d(argv.at(3).pointee.span(), argv.at(4).pointee.span(), metal, stage, robust, allocator)
+    }
+    if argv.count() != 5 { return usage() }
+    let spirv = is(format, "spirv")
+    let dxbc = is(format, "dxbc")
+    if (!spirv && !dxbc && !is(format, "dxil")) || (!metal && !is(target, "spirv")) { return usage() }
+    let input = argv.at(3).pointee.span()
+    let output = argv.at(4).pointee.span()
+    unsafe {
+        guard let data = read_shader(input, allocator) else { return 1 }
+        let compiled = if spirv {
+            rumi.compile_spirv(data.span(), metal: metal, allocator: allocator)
+        } else if dxbc {
+            rumi.compile_dxbc(data.span(), metal: metal, allocator: allocator)
+        } else {
+            rumi.compile_dxil(data.span(), metal: metal, allocator: allocator)
+        }
+        switch consume compiled {
+            case .err(let reason):
+                report(input, "Rumi could not compile shader")
+                io.eprint_line("  \(reason)")
+                return 1
+            case .ok(let shader):
+                if !write_shader(output, shader.span(), allocator) {
+                    report(output, "could not write shader")
+                    return 1
+                }
+        }
+    }
+    return 0
+}
+
+func translate_stage(_ input: ReadSpan<u8>, _ output: ReadSpan<u8>, _ metal: Bool, _ sets: u32?, _ robust: Bool, _ pull: Bool,
+    _ allocator: borrowing Allocator) -> Int {
+    unsafe {
+        guard let data = read_shader(input, allocator) else { return 1 }
+        var fetch = rumi.no_fetch()
+        if pull {
+            if case .ok(let first) = rumi.spirv_stage(data.span(), 0, metal, sets, 0, allocator) {
+                for i in first.inputs.span() {
+                    if i.location >= 16 { continue }
+                    // RGBA32 UINT, SINT or SFLOAT (Tezhip's kinds 2, 1, 0).
+                    let format: u32 = if i.kind == 2 { 107 } else if i.kind == 1 { 108 } else { 109 }
+                    fetch[Int(i.location)] = rumi.SpirvFetch(binding: i.location, offset: 0, format: format, stride: 16, step: 0)
+                }
+            }
+        }
+        switch rumi.spirv_stage(data.span(), 0, metal, sets, 0, allocator, robust: robust, fetch: fetch) {
+            case .err(let reason):
+                report(input, "Rumi could not translate the stage")
+                io.eprint_line("  \(reason)")
+                return 1
+            case .ok(let stage):
+                if !write_shader(output, stage.code.span(), allocator) {
+                    report(output, "could not write shader")
+                    return 1
+                }
+                let text = reflect(stage)
+                var out = io.stdout()
+                let _ = out.write_all(text.span())
+        }
+    }
+    return 0
+}
+
+// `rumic d3d`: a D3D11 stage as the D3D11 frontend lays it out (rumi.d3d_layout_stage): the
+// vertex and compute stages' constant buffers in set 0 and table in set 2, the pixel stage's in
+// sets 1 and 3 with its dynamic offsets after the vertex stage's. Its reflection follows the
+// stage's, with each resource's register and the stage's dynamic bindings.
+func translate_d3d(_ input: ReadSpan<u8>, _ output: ReadSpan<u8>, _ metal: Bool, _ stage: u32, _ robust: u32,
+    _ allocator: borrowing Allocator) -> Int {
+    unsafe {
+        guard let data = read_shader(input, allocator) else { return 1 }
+        let policy = if stage == 2 { rumi.D3DLayoutPolicy(constants: 1, table: 3, dynamic_first: 8, robust: robust) }
+            else { rumi.D3DLayoutPolicy(constants: 0, table: 2, dynamic_first: 0, robust: robust) }
+        switch rumi.d3d_layout_stage(data.span(), stage, metal, policy, allocator) {
+            case .err(let reason):
+                report(input, "Rumi could not translate the stage")
+                io.eprint_line("  \(reason)")
+                return 1
+            case .ok(let laid):
+                if !write_shader(output, laid.stage.code.span(), allocator) {
+                    report(output, "could not write shader")
+                    return 1
+                }
+                var text = reflect(laid.stage)
+                put_text(&text, "dynamic "); put_number(&text, u32(truncating: laid.stage.dynamic_bindings))
+                put_text(&text, " "); put_number(&text, u32(laid.stage.dynamic_bindings >> 32))
+                let classes = ["b", "t", "s", "u"]
+                for k in 0..<laid.registers.count() {
+                    let r = laid.registers.span()[k]
+                    let resource = laid.stage.resources.span()[k]
+                    put_text(&text, "\nregister set="); put_number(&text, resource.set)
+                    put_text(&text, " binding="); put_number(&text, resource.binding)
+                    put_text(&text, " ")
+                    let name = classes[Int(r.set)]
+                    put_text(&text, name)
+                    put_number(&text, r.binding)
+                }
+                put_text(&text, "\n")
+                var out = io.stdout()
+                let _ = out.write_all(text.span())
+        }
+    }
+    return 0
+}
+
+// `rumic d3d9`: a Direct3D 9 shader (vs_1_1 to ps_3_0 bytecode; its version token says which stage) as
+// libtezhip_d3d9 lays it out (rumi.d3d9_layout_stage): the vertex stage's constants in set 0 and samplers in
+// set 2, the pixel stage's in sets 1 and 3. Its reflection follows the stage's, with each resource's register,
+// the vertex inputs' usages and the constant rows read.
+func translate_d3d9(_ input: ReadSpan<u8>, _ output: ReadSpan<u8>, _ metal: Bool, _ flags: u32, _ allocator: borrowing Allocator) -> Int {
+    unsafe {
+        guard let data = read_shader(input, allocator) else { return 1 }
+        let bytes = data.span()
+        let pixel = bytes.count >= 4 && bytes[2] == 0xff && bytes[3] == 0xff
+        let stage: u32 = if pixel { 2 } else { 1 }
+        let policy = if pixel { rumi.D3DLayoutPolicy(constants: 1, table: 3, dynamic_first: 8) }
+            else { rumi.D3DLayoutPolicy(constants: 0, table: 2, dynamic_first: 0) }
+        var variant = rumi.d3d9_no_variant()
+        variant.flags = flags
+        switch rumi.d3d9_layout_stage(bytes, stage, metal, policy, variant, allocator) {
+            case .err(let reason):
+                report(input, "Rumi could not translate the stage")
+                io.eprint_line("  \(reason)")
+                return 1
+            case .ok(let laid):
+                if !write_shader(output, laid.stage.code.span(), allocator) {
+                    report(output, "could not write shader")
+                    return 1
+                }
+                var text = reflect(laid.stage)
+                put_text(&text, "dynamic "); put_number(&text, u32(truncating: laid.stage.dynamic_bindings))
+                let classes = ["c", "s"]
+                for k in 0..<laid.registers.count() {
+                    let r = laid.registers.span()[k]
+                    let resource = laid.stage.resources.span()[k]
+                    put_text(&text, "\nregister set="); put_number(&text, resource.set)
+                    put_text(&text, " binding="); put_number(&text, resource.binding)
+                    put_text(&text, " ")
+                    put_text(&text, classes[Int(r.set)])
+                    put_number(&text, r.binding)
+                }
+                for k in 0..<laid.inputs.count() {
+                    let i = laid.inputs.span()[k]
+                    put_text(&text, "\nsemantic usage="); put_number(&text, i.usage)
+                    put_text(&text, " index="); put_number(&text, i.index)
+                    put_text(&text, " location="); put_number(&text, i.location)
+                }
+                put_text(&text, "\nconstants "); put_number(&text, laid.constant_rows)
+                put_text(&text, "\n")
+                var out = io.stdout()
+                let _ = out.write_all(text.span())
+        }
+    }
+    return 0
+}
+
+// `rumic d3d12`: a D3D12 stage laid out for root signature ROOT (rumi.d3d12_layout_stage), the
+// vertex stage with vertex visibility, the pixel stage with pixel visibility, static sampler k at
+// index k of the static sampler heap; its reflection.
+func translate_d3d12(_ input: ReadSpan<u8>, _ root: ReadSpan<u8>, _ output: ReadSpan<u8>, _ metal: Bool, _ stage: u32,
+    _ allocator: borrowing Allocator) -> Int {
+    unsafe {
+        guard let data = read_shader(input, allocator), let signature = read_shader(root, allocator) else { return 1 }
+        let policy = rumi.D3D12LayoutPolicy(visibility: if stage == 1 { 1 } else if stage == 2 { 5 } else if stage == rumi.spirv_task_shader { 6 }
+            else if stage == rumi.spirv_mesh_shader { 7 } else { 0 }, robust: if metal { 3 } else { 8067 | rumi.d3d12_ray_queries | rumi.d3d12_image_atomics | rumi.d3d12_float64 })
+        // Static sampler k at index k of the static sampler heap.
+        var statics = core.buffer<u32>(capacity: 8)
+        if case .ok(let part) = rumi.d3d12_root_part(signature.span()), case .ok(let parsed) = rumi.d3d12_root(part, allocator) {
+            for k in 0..<parsed.samplers.count() { statics.append(u32(k)) }
+        }
+        switch rumi.d3d12_layout_stage(data.span(), stage, metal, signature.span(), statics.span(), policy, allocator) {
+            case .err(let reason):
+                report(input, "Rumi could not lay out the stage")
+                io.eprint_line("  \(reason)")
+                return 1
+            case .ok(let laid):
+                if !write_shader(output, laid.stage.code.span(), allocator) {
+                    report(output, "could not write shader")
+                    return 1
+                }
+                let text = reflect(laid.stage)
+                var out = io.stdout()
+                let _ = out.write_all(text.span())
+        }
+    }
+    return 0
+}
+
+// `rumic d3d12-side`: a D3D12 pipeline's vertex, hull, domain and geometry stages ("-" for a stage
+// it lacks) as one Metal module for root signature ROOT (rumi.d3d12_side_stage), the vertex stage
+// pulling no attributes, patches of CONTROL_POINTS (the hull stage's declared count without), static
+// sampler k at index k of the static sampler heap; its reflection.
+func translate_d3d12_side(_ vertex: ReadSpan<u8>, _ hull: ReadSpan<u8>, _ domain: ReadSpan<u8>, _ geometry: ReadSpan<u8>, _ root: ReadSpan<u8>,
+    _ output: ReadSpan<u8>, _ points: u32, _ allocator: borrowing Allocator) -> Int {
+    unsafe {
+        guard let vs = read_shader(vertex, allocator), let signature = read_shader(root, allocator) else { return 1 }
+        var h = core.buffer<u8>(capacity: 0)
+        var d = core.buffer<u8>(capacity: 0)
+        var g = core.buffer<u8>(capacity: 0)
+        if !is(hull, "-") { guard let read = read_shader(hull, allocator) else { return 1 }; h = consume read }
+        if !is(domain, "-") { guard let read = read_shader(domain, allocator) else { return 1 }; d = consume read }
+        if !is(geometry, "-") { guard let read = read_shader(geometry, allocator) else { return 1 }; g = consume read }
+        var statics = core.buffer<u32>(capacity: 8)
+        if case .ok(let part) = rumi.d3d12_root_part(signature.span()), case .ok(let parsed) = rumi.d3d12_root(part, allocator) {
+            for k in 0..<parsed.samplers.count() { statics.append(u32(k)) }
+        }
+        let fetch = [rumi.SpirvFetch(binding: 0, offset: 0, format: 0, stride: 0, step: 0); 16]
+        let adjacency: u32 = if h.count() == 0 && g.count() == 0 { 2 } else { 0 }
+        switch rumi.d3d12_side_stage(vs.span(), h.span(), d.span(), g.span(), adjacency, points, signature.span(), statics.span(), fetch,
+            allocator) {
+            case .err(let reason):
+                report(vertex, "Rumi could not make the module")
+                io.eprint_line("  \(reason)")
+                return 1
+            case .ok(let stage):
+                if !write_shader(output, stage.code.span(), allocator) {
+                    report(output, "could not write shader")
+                    return 1
+                }
+                let text = reflect(stage)
+                var out = io.stdout()
+                let _ = out.write_all(text.span())
+        }
+    }
+    return 0
+}
+
+// `rumic ray`: a ray tracing pipeline's stages (`lengths` of `modules`) and groups as one kernel.
+func translate_ray(_ modules: ReadSpan<u8>, _ lengths: ReadSpan<u32>, _ groups: ReadSpan<u32>, _ output: ReadSpan<u8>,
+    _ allocator: borrowing Allocator) -> Int {
+    unsafe {
+        switch rumi.spirv_ray_pipeline(modules, lengths, groups, 2, 0, 0, allocator) {
+            case .err(let reason):
+                report(output, "Rumi could not translate the stages")
+                io.eprint_line("  \(reason)")
+                return 1
+            case .ok(let stage):
+                if !write_shader(output, stage.code.span(), allocator) {
+                    report(output, "could not write shader")
+                    return 1
+                }
+                let text = reflect(stage)
+                var out = io.stdout()
+                let _ = out.write_all(text.span())
+        }
+    }
+    return 0
+}
+
+func translate_mesh(_ vertex: ReadSpan<u8>, _ geometry: ReadSpan<u8>, _ output: ReadSpan<u8>, _ allocator: borrowing Allocator) -> Int {
+    unsafe {
+        let adjacent = is(geometry, "lines") || is(geometry, "triangles")
+        guard let vs = read_shader(vertex, allocator), let gs = read_shader(if adjacent { vertex } else { geometry }, allocator) else { return 1 }
+        var fetch = rumi.no_fetch()
+        if case .ok(let first) = rumi.spirv_stage(vs.span(), 0, true, .none, 0, allocator) {
+            for i in first.inputs.span() {
+                if i.location >= 16 { continue }
+                let format: u32 = if i.kind == 2 { 107 } else if i.kind == 1 { 108 } else { 109 }
+                fetch[Int(i.location)] = rumi.SpirvFetch(binding: i.location, offset: 0, format: format, stride: 16, step: 0)
+            }
+        }
+        // `lines` or `triangles` in the geometry stage's place: adjacency drawn without one.
+        let adjacency: u32 = if is(geometry, "lines") { 1 } else if is(geometry, "triangles") { 2 } else { 0 }
+        let translated = if adjacency != 0 { rumi.spirv_adjacency_stage(vs.span(), adjacency, .none, 0, allocator, fetch: fetch) }
+            else { rumi.spirv_mesh_stage(vs.span(), gs.span(), .none, 0, allocator, fetch: fetch) }
+        switch consume translated {
+            case .err(let reason):
+                report(geometry, "Rumi could not translate the stages")
+                io.eprint_line("  \(reason)")
+                return 1
+            case .ok(let stage):
+                if !write_shader(output, stage.code.span(), allocator) {
+                    report(output, "could not write shader")
+                    return 1
+                }
+                let text = reflect(stage)
+                var out = io.stdout()
+                let _ = out.write_all(text.span())
+        }
+    }
+    return 0
+}
+
+func translate_capture(_ vertex: ReadSpan<u8>, _ geometry: ReadSpan<u8>, _ output: ReadSpan<u8>, _ allocator: borrowing Allocator) -> Int {
+    unsafe {
+        guard let vs = read_shader(vertex, allocator) else { return 1 }
+        var gs = core.buffer<u8>(capacity: 0)
+        if geometry.count > 0 {
+            guard let code = read_shader(geometry, allocator) else { return 1 }
+            gs = consume code
+        }
+        var fetch = rumi.no_fetch()
+        if case .ok(let first) = rumi.spirv_stage(vs.span(), 0, true, .none, 0, allocator) {
+            for i in first.inputs.span() {
+                if i.location >= 16 { continue }
+                let format: u32 = if i.kind == 2 { 107 } else if i.kind == 1 { 108 } else { 109 }
+                fetch[Int(i.location)] = rumi.SpirvFetch(binding: i.location, offset: 0, format: format, stride: 16, step: 0)
+            }
+        }
+        switch rumi.spirv_capture_stage(vs.span(), gs.span(), .none, 0, allocator, fetch: fetch) {
+            case .err(let reason):
+                report(vertex, "Rumi could not translate the stage")
+                io.eprint_line("  \(reason)")
+                return 1
+            case .ok(let stage):
+                if !write_shader(output, stage.code.span(), allocator) {
+                    report(output, "could not write shader")
+                    return 1
+                }
+                let text = reflect(stage)
+                var out = io.stdout()
+                let _ = out.write_all(text.span())
+        }
+    }
+    return 0
+}
+
+func translate_tess_capture(_ vertex: ReadSpan<u8>, _ control: ReadSpan<u8>, _ evaluation: ReadSpan<u8>, _ geometry: ReadSpan<u8>,
+    _ points: u32, _ output: ReadSpan<u8>, _ allocator: borrowing Allocator) -> Int {
+    unsafe {
+        guard let vs = read_shader(vertex, allocator), let tcs = read_shader(control, allocator), let tes = read_shader(evaluation, allocator)
+            else { return 1 }
+        var gs = core.buffer<u8>(capacity: 0)
+        if geometry.count > 0 {
+            guard let code = read_shader(geometry, allocator) else { return 1 }
+            gs = consume code
+        }
+        switch rumi.spirv_tess_capture_stage(vs.span(), tcs.span(), tes.span(), gs.span(), points, .none, 0, allocator) {
+            case .err(let reason):
+                report(evaluation, "Rumi could not translate the stages")
+                io.eprint_line("  \(reason)")
+                return 1
+            case .ok(let stage):
+                if !write_shader(output, stage.code.span(), allocator) {
+                    report(output, "could not write shader")
+                    return 1
+                }
+                let text = reflect(stage)
+                var out = io.stdout()
+                let _ = out.write_all(text.span())
+        }
+    }
+    return 0
+}
+
+func translate_tess(_ vertex: ReadSpan<u8>, _ control: ReadSpan<u8>, _ evaluation: ReadSpan<u8>, _ geometry: ReadSpan<u8>, _ points: u32,
+    _ output: ReadSpan<u8>, _ allocator: borrowing Allocator) -> Int {
+    unsafe {
+        guard let vs = read_shader(vertex, allocator), let tcs = read_shader(control, allocator), let tes = read_shader(evaluation, allocator)
+            else { return 1 }
+        var gs = core.buffer<u8>(capacity: 0)
+        if geometry.count > 0 {
+            guard let code = read_shader(geometry, allocator) else { return 1 }
+            gs = consume code
+        }
+        var fetch = rumi.no_fetch()
+        if case .ok(let first) = rumi.spirv_stage(vs.span(), 0, true, .none, 0, allocator) {
+            for i in first.inputs.span() {
+                if i.location >= 16 { continue }
+                let format: u32 = if i.kind == 2 { 107 } else if i.kind == 1 { 108 } else { 109 }
+                fetch[Int(i.location)] = rumi.SpirvFetch(binding: i.location, offset: 0, format: format, stride: 16, step: 0)
+            }
+        }
+        switch rumi.spirv_tess_stage(vs.span(), tcs.span(), tes.span(), gs.span(), points, .none, 0, allocator, fetch: fetch) {
+            case .err(let reason):
+                report(control, "Rumi could not translate the stages")
+                io.eprint_line("  \(reason)")
+                return 1
+            case .ok(let stage):
+                if !write_shader(output, stage.code.span(), allocator) {
+                    report(output, "could not write shader")
+                    return 1
+                }
+                let text = reflect(stage)
+                var out = io.stdout()
+                let _ = out.write_all(text.span())
+        }
+    }
+    return 0
+}

@@ -1,0 +1,992 @@
+import conversion.sharing
+import conversion.d3d
+import conversion.neutral
+import conversion.target
+import core
+import d3d11_api as dx
+import raw
+import recording
+
+// D3D11 1D, 2D and 3D textures: images of every DXGI format Tezhip takes (d3d.dxgi_format), with
+// mip chains, arrays, cubes and samples, placed in memory of their own; or staging textures,
+// buffers holding each subresource's rows (and a 3D one's depth slices). Subresource s is level
+// s % mips of array slice s / mips, as D3D11 numbers them (D3D11CalcSubresource). A texture keeps
+// a 2D description (a 1D texture's height 1, a 3D texture's one layer) with its dimensions and
+// depth in its shape. Transfers name a 3D image's depth slices as layers.
+
+// D3D11's misc flags and limits for 2D textures.
+let misc_generate_mips: u32 = 0x1
+// Tezhip's own flag, past D3D11's: a texture presentation samples (a swap chain's back buffer that
+// is blitted to be presented, present.yugo), which its description does not show.
+public let misc_present_source: u32 = 0x8000_0000
+let misc_cube: u32 = 0x4
+let misc_shared: u32 = 0x2
+let misc_shared_keyed_mutex: u32 = 0x100
+let texture_side_limit: u32 = 16384
+let texture_layer_limit: u32 = 2048
+let volume_side_limit: u32 = 2048
+// Staging rows start 256 bytes apart at most, as copies between buffers and images take them.
+let row_alignment: u32 = 256
+
+// A subresource: its extent, and in a staging texture where its rows are: `pitch` bytes between
+// rows of texels (or of blocks), `slice` bytes between depth slices.
+public struct Subresource {
+    public let offset: u64
+    public let pitch: u32
+    public let slice: u32
+    public let width: u32
+    public let height: u32
+    public let depth: u32
+}
+
+// A dynamic texture's open WRITE_DISCARD map: the staging rows the program writes, which Unmap
+// copies into the image.
+struct DiscardMap {
+    var staged: Staging
+    var pitch: u32
+}
+
+// A staging texture of a depth-stencil family (D24S8, D32S8X24 and their typeless and aspect
+// formats), whose rows D3D11 lays out packed (depth and stencil in a 4- or 8-byte texel), keeps the
+// image's planes apart besides: depth as floats and stencil as bytes, which copies to and from
+// images move, aspect by aspect. A map packs a subresource's planes into its rows once a copy wrote
+// them; a copy to an image unpacks rows the CPU wrote.
+struct Planes {
+    let buffer: *mut target.ResourceHandle
+    // Each subresource's depth plane, then its stencil plane, in `buffer`.
+    let offsets: core.Buffer<u64>
+    // Whether a copy wrote a subresource's planes since a map packed them.
+    var written: core.Buffer<Bool>
+
+    deinit { unsafe { target.drop_box(self.buffer) } }
+}
+
+// The sRGB format of a linear swap chain format, or the linear one of an sRGB format; 0 for others.
+func srgb_twin(_ format: u32) -> u32 {
+    if format == dx.DXGI_FORMAT_R8G8B8A8_UNORM { return dx.DXGI_FORMAT_R8G8B8A8_UNORM_SRGB }
+    if format == dx.DXGI_FORMAT_R8G8B8A8_UNORM_SRGB { return dx.DXGI_FORMAT_R8G8B8A8_UNORM }
+    if format == dx.DXGI_FORMAT_B8G8R8A8_UNORM { return dx.DXGI_FORMAT_B8G8R8A8_UNORM_SRGB }
+    if format == dx.DXGI_FORMAT_B8G8R8A8_UNORM_SRGB { return dx.DXGI_FORMAT_B8G8R8A8_UNORM }
+    return 0
+}
+
+func plane_pitch(_ width: u32, _ bytes: u32) -> u32 { return (width * bytes + row_alignment - 1) / row_alignment * row_alignment }
+
+public struct TextureData {
+    public let desc: dx.D3D11_TEXTURE2D_DESC
+    public let format: d3d.DxgiFormat
+    // The image's format (neutral numbers), or for a staging texture the format its bytes hold.
+    public let native: u32
+    public let shape: neutral.ImageShape
+    let resource: *mut target.ResourceHandle
+    let staging: Bool
+    let subresources: core.Buffer<Subresource>
+    var mapped: core.Buffer<Bool>
+    var discard: DiscardMap? = .none
+    var priority: u32 = 0
+    // A staging texture of a depth-stencil family's planes (Planes), nil for others.
+    let planes: *mut Planes
+    // A swap chain's back buffer of a format with an sRGB twin (srgb_twin), whose render target
+    // views may take the twin, as DXGI's back buffers' do; its image takes views of other formats.
+    var twin: u32 = 0
+    // A shared texture's entry in libtezhip_dxgi's registry (sharing.yugo), 0 for others, and its
+    // object, the keyed mutex's holder.
+    var share: u64 = 0
+    var share_holder: u64 = 0
+    // A RESOURCE_CLAMP texture's minimum LOD (SetResourceMinLOD), which its views' bindings carry (rumi's
+    // KirMsl.texture_min_lod; draw.yugo's clamped views).
+    var min_lod: f32 = 0
+    // A blt-model swap chain's buffer past 0 (presenter.yugo), which only buffer 0's views render to.
+    var further: Bool = false
+    // A tiled texture's tiles (tiles.yugo), nil for others.
+    var tiles: *mut TiledState
+    // An 11on12 wrapped texture's D3D12 resource (on12.yugo), held; nil for others.
+    var wrapped: *mut dx.IUnknown
+    // 8x MSAA on Metal: 2 for a texture of eight samples, whose image is 4x with twice its layers
+    // (layer 2k holding layer k's samples 0 to 3, layer 2k + 1 its 4 to 7); 1 for others.
+    var split: u32 = 1
+    // Unique for the life of the process (next_binding_id), for the typed resolves' targets.
+    let id: u64
+
+    deinit {
+        unsafe {
+            target.drop_box(self.tiles)
+            if self.wrapped != nil { let _ = self.wrapped.pointee.lpVtbl.pointee.Release(self.wrapped) }
+            if self.share != 0 { sharing.dxgi_share_release(self.share, self.share_holder) }
+            if let open = self.discard { open.staged.close() }
+            target.drop_box(self.resource)
+            target.drop_box(self.planes)
+        }
+    }
+
+    public func image() -> *mut target.ResourceHandle { return if self.staging { nil } else { self.resource } }
+    // Whether it was made with RESOURCE_CLAMP, which SetResourceMinLOD applies to.
+    public func clamped() -> Bool { return self.desc.MiscFlags & resource_clamp != 0 }
+    public func count() -> u32 { return u32(self.subresources.count()) }
+    public func subresource(_ index: u32) -> Subresource { return self.subresources.span()[Int(index)] }
+    public func level(_ index: u32) -> u32 { return index % self.shape.mips }
+    public func layer(_ index: u32) -> u32 { return index / self.shape.mips }
+    // The width and height of level `level`, and a 3D texture's depth there (1 for others).
+    public func extent(_ level: u32) -> [u32; 2] {
+        return [core.max(self.desc.Width >> level, 1), core.max(self.desc.Height >> level, 1)]
+    }
+    public func depth_at(_ level: u32) -> u32 { return core.max(self.shape.depth >> level, 1) }
+    // The layer a transfer packet names for depth slice `z` of subresource `index`.
+    public func packet_layer(_ index: u32, _ z: u32) -> u32 { return if self.shape.dims == 3 { z } else { self.layer(index) * self.split } }
+    // The image's sample count: an 8x texture's is 4 (split).
+    public func native_samples() -> u32 { return self.shape.samples / self.split }
+}
+
+// A texel's bytes as the CPU sees them (initial data, updates, maps, staging rows): an R32G32B32 texel's 12, which
+// its image holds in 16 (image_texel_bytes).
+func texel_bytes(_ format: d3d.DxgiFormat) -> u32 { return if rgb32(format) { 12 } else if format.family == 89 { 4 } else { d3d.texel_bytes(format) } }
+func image_texel_bytes(_ format: d3d.DxgiFormat) -> u32 { return d3d.texel_bytes(format) }
+
+// R32G32B32 textures (TYPELESS, FLOAT, UINT, SINT): Metal has no
+// 96-bit formats, so their images are R32G32B32A32's, read with alpha 1, while the CPU's side keeps 12-byte texels:
+// uploads widen them (upload), and a staging texture keeps a plane of 16-byte texels beside its rows (Planes), as a
+// depth-stencil family's does. They render, multisample and take UAVs nowhere, as D3D11 lets hardware refuse.
+let rgb32_family: u32 = 5
+func rgb32(_ format: d3d.DxgiFormat) -> Bool { return format.family == rgb32_family }
+let alpha_one_swizzle: u32 = 0x0205_0403
+
+// A texture's DXGI format as D3D11 takes it: the shared table's, and the R32G32B32 family's.
+func texture_format(_ format: u32) -> d3d.DxgiFormat? {
+    switch format {
+        case 5: return .some(d3d.DxgiFormat(view: 0, family: 5, color: 109, depth: 0, aspect: d3d.aspect_whole, swizzle: 0x0605_0403))
+        case 6: return .some(d3d.DxgiFormat(view: 109, family: 5, color: 109, depth: 0, aspect: d3d.aspect_whole, swizzle: alpha_one_swizzle))
+        case 7: return .some(d3d.DxgiFormat(view: 107, family: 5, color: 109, depth: 0, aspect: d3d.aspect_whole, swizzle: alpha_one_swizzle))
+        case 8: return .some(d3d.DxgiFormat(view: 108, family: 5, color: 109, depth: 0, aspect: d3d.aspect_whole, swizzle: alpha_one_swizzle))
+        // R10G10B10_XR_BIAS_A2_UNORM, Metal's alone (create_texture): its BGR10_XR, a family of its own.
+        case 89: return .some(d3d.DxgiFormat(view: neutral.format_bgr10_xr, family: 89, color: neutral.format_bgr10_xr, depth: 0,
+            aspect: d3d.aspect_whole, swizzle: 0x0605_0403))
+        default: return d3d.dxgi_format(format)
+    }
+}
+
+// Host Vulkan's R10G10B10_XR_BIAS_A2_UNORM, which has no VkFormat: R16G16B16A16_SFLOAT holds the range, -0.75 to 1.25, and
+// its uploads are converted (upload_xr).
+func hosted_xr() -> d3d.DxgiFormat {
+    return d3d.DxgiFormat(view: 97, family: 89, color: 97, depth: 0, aspect: d3d.aspect_whole, swizzle: 0x0605_0403)
+}
+
+// `count` texels of R10G10B10_XR_BIAS_A2_UNORM, (n - 384) / 510 a colour channel, as hosted_xr's half floats.
+@inline(.never)
+unsafe func upload_xr(_ into: *mut u8, _ source: *u8, _ count: Int) {
+    for c in 0..<count {
+        var texel: u32 = 0
+        raw.copy_bytes(raw.cast<u32, u8>(&texel), from: raw.offset_const(source, by: 4 * c), count: 4)
+        var halves: [u16; 4] = [0; 4]
+        for k in 0..<3 {
+            let n = i32((texel >> (10 * u32(k))) & 1023) - 384
+            halves[k] = half_float(f32(n) / 510)
+        }
+        halves[3] = half_float(f32(texel >> 30) / 3)
+        raw.copy_bytes(raw.offset(into, by: 8 * c), from: raw.cast_const<u16, u8>(raw.as_const(&halves[0])), count: 8)
+    }
+}
+
+// The half float nearest a finite `value` of magnitude below 2, one below 2^-14 as 0 (upload_xr's are 1/510 apart).
+func half_float(_ value: f32) -> u16 {
+    let bits = core.bit_pattern32(value)
+    let sign = (bits >> 16) & 0x8000
+    let exponent = (bits >> 23) & 255
+    if exponent < 113 { return u16(truncating: sign) }
+    return u16(truncating: sign | ((((exponent - 112) << 23 | (bits & 0x7f_ffff)) + 0x1000) >> 13))
+}
+
+// Whether a view of a texture of format `resource` may take format `view` (d3d.view_of, and the R32G32B32 family).
+func texture_view_of(_ resource: u32, _ view: u32) -> Bool {
+    if resource == view { return true }
+    guard let r = texture_format(resource), let v = texture_format(view) else { return false }
+    return r.view == 0 && r.family == v.family && v.view != 0
+}
+
+// The aspect buffer-image copies move of `texture`'s image: a depth image's depth, else its color.
+// (D24S8 and D32S8 images, whose staging rows pack depth and stencil, are not copied by aspect.)
+func copy_aspect(_ texture: borrowing TextureData) -> u32 {
+    return if neutral.depth_slot(texture.native) != .none { neutral.copy_depth } else { neutral.copy_color }
+}
+
+func block_side_of(_ format: d3d.DxgiFormat) -> u32 { return d3d.block_side_of(format) }
+
+func full_chain(_ width: u32, _ height: u32, _ depth: u32) -> u32 { return d3d.full_chain(width, height, depth) }
+
+public func texture_access(_ width: u32, _ height: u32, _ usage: u32, _ bind: u32, _ cpu: u32, _ initialized: Bool) -> i32 {
+    if width == 0 || height == 0 || width > texture_side_limit || height > texture_side_limit { return invalid }
+    // Buffers' bindings (vertex, index, constant, stream output) are no texture's: E_INVALIDARG, as
+    // Windows answers; others Tezhip does not offer (video) are unsupported.
+    if bind & 0x17 != 0 { return invalid }
+    let known = dx.D3D11_BIND_SHADER_RESOURCE | dx.D3D11_BIND_RENDER_TARGET | dx.D3D11_BIND_DEPTH_STENCIL | dx.D3D11_BIND_UNORDERED_ACCESS
+    if (bind & ~known) != 0 { return unsupported }
+    if bind & dx.D3D11_BIND_UNORDERED_ACCESS != 0 && bind & dx.D3D11_BIND_DEPTH_STENCIL != 0 { return invalid }
+    switch usage {
+        case 0: return if cpu == 0 { 0 } else { invalid }
+        // IMMUTABLE and DYNAMIC textures are bound (as shader resources alone).
+        case 1: return if initialized && cpu == 0 && bind != 0 &&
+            (bind & (dx.D3D11_BIND_RENDER_TARGET | dx.D3D11_BIND_DEPTH_STENCIL | dx.D3D11_BIND_UNORDERED_ACCESS)) == 0 { 0 } else { invalid }
+        // Dynamic textures: written by the CPU through WRITE_DISCARD maps, read by shaders alone.
+        case 2: return if cpu == write && bind != 0 && (bind & ~dx.D3D11_BIND_SHADER_RESOURCE) == 0 { 0 } else { invalid }
+        case 3: return if bind == 0 && cpu != 0 && (cpu & ~(read | write)) == 0 { 0 } else { invalid }
+        default: return invalid
+    }
+}
+
+// The image format of a texture of `format` bound with `bind` (d3d.native_format; D3D11's bind
+// flags are its numbering).
+func native_format(_ format: d3d.DxgiFormat, _ bind: u32) -> u32 { return d3d.native_format(format, bind) }
+
+// A texture of `dims` dimensions (1, 2 or 3) from a 2D description (`depth` a 3D texture's).
+public unsafe func create_texture(_ draw: *mut ImmediateBindings, _ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream,
+    _ device: *target.Device, _ desc: *dx.D3D11_TEXTURE2D_DESC, _ dims: u32, _ depth: u32, _ initial: *dx.D3D11_SUBRESOURCE_DATA,
+    _ output: *mut *mut TextureData, _ adopt: *mut target.ResourceHandle) -> i32 {
+    // `adopt`: a shared texture's image another device made (OpenSharedResource), which the texture takes,
+    // with its description as the creator's (sharing.yugo); it is dropped on failure.
+    if desc == nil { target.drop_box(adopt); return invalid }
+    var info = desc.pointee
+    let status = texture_access(info.Width, info.Height, info.Usage, info.BindFlags, info.CPUAccessFlags, initial != nil)
+    if status != 0 { return status }
+    guard var format = texture_format(info.Format) else { return if info.Format == 0 { invalid } else { unsupported } }
+    // R10G10B10_XR_BIAS_A2_UNORM: single-sampled 2D textures, rendered, sampled and displayed (support.yugo's
+    // device_format_support); host Vulkan's the GPU's alone, as RGBA16F (hosted_xr).
+    if info.Format == 89 && !device.pointee.uses_metal() {
+        if info.Usage != dx.D3D11_USAGE_DEFAULT || info.MiscFlags & (misc_shared | misc_shared_keyed_mutex) != 0 { return unsupported }
+        format = hosted_xr()
+    }
+    if info.Format == 89 && (dims != 2 || info.SampleDesc.Count != 1 ||
+        info.BindFlags & (dx.D3D11_BIND_DEPTH_STENCIL | dx.D3D11_BIND_UNORDERED_ACCESS) != 0) { return unsupported }
+    // R32G32B32 textures are sampled and copied alone.
+    if rgb32(format) && (info.BindFlags & (dx.D3D11_BIND_RENDER_TARGET | dx.D3D11_BIND_DEPTH_STENCIL | dx.D3D11_BIND_UNORDERED_ACCESS) != 0 ||
+        info.SampleDesc.Count > 1 || info.MiscFlags & misc_generate_mips != 0) { return invalid }
+    let chain = full_chain(info.Width, info.Height, depth)
+    if info.MipLevels == 0 { info.MipLevels = chain }
+    let samples = info.SampleDesc.Count
+    let cube = info.MiscFlags & misc_cube != 0
+    if info.MipLevels > chain || info.ArraySize == 0 || info.ArraySize > texture_layer_limit || samples == 0 ||
+        (cube && (info.ArraySize < 6 || info.Width != info.Height)) { return invalid }
+    // 1D and 3D textures: one sample, no cubes; a 3D texture is one layer of at most 2048 a side,
+    // bound neither as depth-stencil target nor in a depth format.
+    if dims != 2 && (samples != 1 || cube) { return invalid }
+    if dims == 3 && (info.ArraySize != 1 || depth == 0 || info.Width > volume_side_limit || info.Height > volume_side_limit ||
+        depth > volume_side_limit || info.BindFlags & dx.D3D11_BIND_DEPTH_STENCIL != 0) { return invalid }
+    let present_source = info.MiscFlags & misc_present_source != 0
+    info.MiscFlags &= ~misc_present_source
+    // Shared resources: their rules are the object's (sharing.yugo's sharing_of); both kinds at once is no sharing.
+    if info.MiscFlags & (misc_shared | misc_shared_keyed_mutex) == misc_shared | misc_shared_keyed_mutex { return invalid }
+    // Tiled textures (tiles.yugo).
+    let tiled = info.MiscFlags & misc_tiled != 0
+    if tiled {
+        let admitted = admit_tiled_texture(device, info, dims, initial != nil)
+        if admitted != 0 { return admitted }
+    }
+    if info.MiscFlags & ~(misc_cube | misc_generate_mips | misc_shared | misc_shared_keyed_mutex | misc_shared_nthandle | resource_clamp | misc_tiled) != 0 {
+        return unsupported
+    }
+    // Generated levels are rendered from the ones above them.
+    let targets = dx.D3D11_BIND_RENDER_TARGET | dx.D3D11_BIND_SHADER_RESOURCE
+    if info.MiscFlags & misc_generate_mips != 0 && info.BindFlags & targets != targets { return invalid }
+    // Samples: 1, or 2 or 4 for a single-level texture (the standard pattern or quality 0).
+    // Eight where the target has them: a host's own, or Metal's, emulated (TextureData.split).
+    let eight = samples == 8 && device.pointee.uses_metal()
+    if samples != 1 && (samples != 2 && samples != 4 && (samples != 8 || !device.pointee.renders_eight()) || info.MipLevels != 1 || info.SampleDesc.Quality > 0 && info.SampleDesc.Quality != 0xffff_ffff ||
+        info.Usage == dx.D3D11_USAGE_STAGING || info.Usage == dx.D3D11_USAGE_IMMUTABLE) { return invalid }
+    if info.Usage == dx.D3D11_USAGE_DYNAMIC && (info.MipLevels != 1 || info.ArraySize != 1 || samples != 1 || dims == 3) { return invalid }
+    let staging = info.Usage == dx.D3D11_USAGE_STAGING
+    let native = if staging { if format.view != 0 { format.view } else { format.color } } else { native_format(format, info.BindFlags) }
+    if !staging && native == 0 { return invalid }
+    if initial != nil && initial.pointee.pSysMem == nil { return invalid }
+    if output == nil { return 1 }
+
+    // Each subresource's extent and, staging, where its rows are.
+    let texel = u64(texel_bytes(format))
+    let side = block_side_of(format)
+    var subresources = core.buffer<Subresource>(capacity: Int(info.MipLevels * info.ArraySize))
+    var offset: u64 = 0
+    for _ in 0..<info.ArraySize {
+        for level in 0..<info.MipLevels {
+            let width = core.max(info.Width >> level, 1)
+            let height = core.max(info.Height >> level, 1)
+            let row = u64((width + side - 1) / side) * texel
+            let pitch = if staging { u32((row + u64(row_alignment) - 1) / u64(row_alignment) * u64(row_alignment)) } else { u32(row) }
+            let rows = (height + side - 1) / side
+            let slices = if dims == 3 { core.max(depth >> level, 1) } else { u32(1) }
+            subresources.append(Subresource(offset: offset, pitch: pitch, slice: pitch * rows, width: width, height: height, depth: slices))
+            offset += u64(pitch) * u64(rows) * u64(slices)
+        }
+    }
+    let shape = neutral.ImageShape(mips: info.MipLevels, layers: info.ArraySize, cube: if cube { 1 } else { 0 }, dims: dims,
+        depth: if dims == 3 { depth } else { 1 },
+        samples: samples, storage: if info.BindFlags & dx.D3D11_BIND_UNORDERED_ACCESS != 0 { 1 } else { 0 },
+        formats: if format.view == 0 || (present_source && srgb_twin(info.Format) != 0) { 1 } else { 0 }, host: 0)
+    // The image's shape: an 8x texture's is 4x with twice its layers.
+    var image_shape = shape
+    if eight {
+        image_shape.samples = 4
+        image_shape.layers = shape.layers * 2
+    }
+    var resource: *mut target.ResourceHandle = nil
+    var planes: *mut Planes = nil
+    var tiled_state: *mut TiledState = nil
+    if staging && format.depth != 0 && neutral.has_stencil(format.depth) {
+        var offsets = core.buffer<u64>(capacity: 2 * subresources.count())
+        var at: u64 = 0
+        for sub in subresources.span() {
+            offsets.append(at)
+            at += u64(plane_pitch(sub.width, 4)) * u64(sub.height) * u64(sub.depth)
+            offsets.append(at)
+            at += u64(plane_pitch(sub.width, 1)) * u64(sub.height) * u64(sub.depth)
+        }
+        if at > u64(u32.max_value) { return dx.E_OUTOFMEMORY }
+        let buffer = device.pointee.buffer(u32(at))
+        if buffer == nil { return dx.E_OUTOFMEMORY }
+        planes = target.box(Planes(buffer: buffer, offsets: consume offsets, written: core.buffer_repeating(false, count: subresources.count())))
+        if planes == nil { target.drop_box(buffer); return dx.E_OUTOFMEMORY }
+    } else if staging && rgb32(format) {
+        // An R32G32B32 staging texture's plane: each subresource's texels in 16 bytes, as its image's are.
+        var offsets = core.buffer<u64>(capacity: 2 * subresources.count())
+        var at: u64 = 0
+        for sub in subresources.span() {
+            offsets.append(at)
+            offsets.append(at)
+            at += u64(plane_pitch(sub.width, 16)) * u64(sub.height) * u64(sub.depth)
+        }
+        if at > u64(u32.max_value) { return dx.E_OUTOFMEMORY }
+        let buffer = device.pointee.buffer(u32(at))
+        if buffer == nil { return dx.E_OUTOFMEMORY }
+        planes = target.box(Planes(buffer: buffer, offsets: consume offsets, written: core.buffer_repeating(false, count: subresources.count())))
+        if planes == nil { target.drop_box(buffer); return dx.E_OUTOFMEMORY }
+    }
+    if adopt != nil {
+        resource = adopt
+    } else if staging {
+        if offset > u64(u32.max_value) { target.drop_box(planes); return dx.E_OUTOFMEMORY }
+        resource = device.pointee.reachable_buffer(u32(offset))
+    } else {
+        let color = info.BindFlags & (dx.D3D11_BIND_RENDER_TARGET | dx.D3D11_BIND_DEPTH_STENCIL) != 0 ||
+            (samples == 1 && dims == 2 && !tiled && info.Usage == dx.D3D11_USAGE_DEFAULT && d3d.resolves_typed(info.Format))
+        // An 8x image is read by its drawn resolve (both layers' samples averaged) whatever its bindings.
+        let sampled = info.BindFlags & dx.D3D11_BIND_SHADER_RESOURCE != 0 || info.Usage != dx.D3D11_USAGE_DEFAULT || present_source || eight
+        var size: u64 = 0
+        var alignment: u64 = 0
+        if tiled {
+            resource = create_tiled_image(device, info, native, color, sampled, shape, &tiled_state)
+            if resource == nil { return dx.E_OUTOFMEMORY }
+        } else if info.MiscFlags & (misc_shared | misc_shared_keyed_mutex) != 0 && !device.pointee.uses_metal() {
+            resource = device.pointee.shared_image(info.Width, info.Height, native, color, sampled, image_shape)
+            if resource == nil { return dx.E_OUTOFMEMORY }
+        } else {
+            if !device.pointee.image_requirements(info.Width, info.Height, native, color, sampled, image_shape, &size, &alignment) { return unsupported }
+            resource = device.pointee.whole_image(size, info.Width, info.Height, native, color, sampled, image_shape)
+            if resource == nil { return dx.E_OUTOFMEMORY }
+        }
+    }
+    if resource == nil { return queue_allocation_failed }
+    let count = Int(info.MipLevels * info.ArraySize)
+    let texture = target.box(TextureData(desc: info, format: format, native: native, shape: shape, resource: resource, staging: staging,
+        subresources: consume subresources, mapped: core.buffer_repeating(false, count: count), planes: planes, tiles: tiled_state, wrapped: nil, split: if eight { 2 } else { 1 }, id: next_binding_id.fetch_add(1, ordering: .relaxed)))
+    if texture == nil { return queue_allocation_failed }
+    if present_source { texture.pointee.twin = srgb_twin(info.Format) }
+    // An opened shared texture holds what its creator wrote.
+    if adopt != nil { output.pointee = texture; return 0 }
+    if initial != nil {
+        for s in 0..<u32(count) {
+            let data = raw.offset_const(initial, by: Int(s)).pointee
+            if data.pSysMem == nil { target.drop_box(texture); return invalid }
+            let sub = texture.pointee.subresource(s)
+            let full = recording.Box(left: 0, top: 0, front: 0, right: sub.width, bottom: sub.height, back: sub.depth)
+            let source = raw.cast_const<Void, u8>(data.pSysMem)
+            if staging {
+                write_rows(raw.from_void<u8>(resource.pointee.mapping()), sub, full, source, data.SysMemPitch, data.SysMemSlicePitch, texel, side)
+            } else {
+                let uploaded = upload(draw, queue, stream, device, texture.pointee, s, full, source, data.SysMemPitch, data.SysMemSlicePitch,
+                    false)
+                if uploaded != 0 { target.drop_box(texture); return uploaded }
+            }
+        }
+    } else if staging {
+        // Contents start as zeros, as Windows gives new resources (Wine's sample_attached_rtv reads
+        // a texture it never wrote).
+        raw.fill_bytes(raw.from_void<u8>(resource.pointee.mapping()), with: 0, count: Int(offset))
+    } else {
+        let zeroed = zero_texture(draw, queue, stream, device, texture.pointee)
+        if zeroed != 0 { target.drop_box(texture); return zeroed }
+    }
+    output.pointee = texture
+    return 0
+}
+
+// Zeros a new texture's every subresource: a render or depth-stencil target's by clears (depth
+// 0, stencil 0), any other's by uploads of one zero row (pitch 0, as D3D11 lets rows overlap).
+unsafe func zero_texture(_ draw: *mut ImmediateBindings, _ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream,
+    _ device: *target.Device, _ texture: borrowing TextureData) -> i32 {
+    let count = u32(texture.subresources.count())
+    if texture.desc.BindFlags & (dx.D3D11_BIND_RENDER_TARGET | dx.D3D11_BIND_DEPTH_STENCIL) != 0 {
+        let status = draw.pointee.prepare(queue, stream, device)
+        if status != 0 { return status }
+        draw.pointee.end_pass(stream)
+        let image = texture.image()
+        if !queue.pointee.keep(image) { return queue_allocation_failed }
+        let depth = neutral.depth_slot(texture.native) != .none
+        let aspects: u32 = if !depth { 0 } else if neutral.has_stencil(texture.native) { 3 } else { 1 }
+        let mips = texture.desc.MipLevels
+        for s in 0..<count {
+            let level = s % mips
+            let layer = s / mips
+            // A 3D texture's level clears slice by slice.
+            let slices = if texture.shape.dims == 3 { texture.subresource(s).depth } else { u32(1) }
+            for z in 0..<slices {
+                stream.pointee.push(recording.Packet(op: recording.Opcode.clear_image.raw_value(), repeats: 1, first: image.pointee.packet(),
+                    second: nil, offset: 0, length: 0, values: [0, 0, 0, 0, level, layer + z, if depth { 1 } else { 0 }, aspects]))
+            }
+        }
+        return 0
+    }
+    var widest: u64 = 0
+    for s in 0..<count {
+        let sub = texture.subresource(s)
+        let side = block_side_of(texture.format)
+        widest = core.max(widest, u64((sub.width + side - 1) / side) * u64(texel_bytes(texture.format)))
+    }
+    guard let zeros = raw.allocate_bytes(size: Int(core.max(widest, 16)), alignment: 16, allocator: raw.system_allocator()) else {
+        return queue_allocation_failed
+    }
+    defer { raw.deallocate_bytes(zeros, size: Int(core.max(widest, 16)), alignment: 16, allocator: raw.system_allocator()) }
+    raw.fill_bytes(zeros, with: 0, count: Int(core.max(widest, 16)))
+    for s in 0..<count {
+        let sub = texture.subresource(s)
+        let full = recording.Box(left: 0, top: 0, front: 0, right: sub.width, bottom: sub.height, back: sub.depth)
+        let status = upload(draw, queue, stream, device, texture, s, full, raw.as_const(zeros), 0, 0, false)
+        if status != 0 { return status }
+    }
+    return 0
+}
+
+// Copies the rows of `box` (texels, whole blocks for block formats) from `source`, `stride` bytes a
+// row and `slice_stride` a depth slice, into a subresource's rows at `base`.
+unsafe func write_rows(_ base: *mut u8, _ sub: Subresource, _ box: recording.Box, _ source: *u8, _ stride: u32, _ slice_stride: u32,
+    _ texel: u64, _ side: u32) {
+    let rows = (box.bottom - box.top + side - 1) / side
+    let bytes = Int(u64((box.right - box.left + side - 1) / side) * texel)
+    for z in box.front..<box.back {
+        let start = sub.offset + u64(z) * u64(sub.slice) + u64(box.top / side) * u64(sub.pitch) + u64(box.left / side) * texel
+        let from = raw.offset_const(source, by: Int(z - box.front) * Int(slice_stride))
+        for row in 0..<Int(rows) {
+            raw.copy_bytes(raw.offset(base, by: Int(start) + row * Int(sub.pitch)), from: raw.offset_const(from, by: row * Int(stride)), count: bytes)
+        }
+    }
+}
+
+// Whether `box` lies within subresource `sub` and, for block formats, along block edges (or the
+// subresource's edge).
+func box_fits(_ box: recording.Box, _ sub: Subresource, _ side: u32) -> Bool {
+    if box.left >= box.right || box.top >= box.bottom || box.front >= box.back || box.back > sub.depth { return false }
+    if box.right > sub.width || box.bottom > sub.height { return false }
+    if side == 1 { return true }
+    return box.left % side == 0 && box.top % side == 0 && (box.right % side == 0 || box.right == sub.width) &&
+        (box.bottom % side == 0 || box.bottom == sub.height)
+}
+
+// Records an upload of `box` of subresource `index` from host rows `stride` bytes apart (depth
+// slices `slice_stride` apart), through a slice of the upload ring, a packet a depth slice.
+unsafe func upload(_ draw: *mut ImmediateBindings, _ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream,
+    _ device: *target.Device, _ texture: borrowing TextureData, _ index: u32, _ box: recording.Box, _ data: *u8, _ stride: u32,
+    _ slice_stride: u32, _ asynchronous: Bool) -> i32 {
+    let sub = texture.subresource(index)
+    let side = block_side_of(texture.format)
+    let texel = u64(texel_bytes(texture.format))
+    // The staged rows are the image's: an R32G32B32 texel widens to 16 bytes.
+    let staged_texel = u64(image_texel_bytes(texture.format))
+    if data == nil || !box_fits(box, sub, side) { return invalid }
+    let width = box.right - box.left
+    let height = box.bottom - box.top
+    let row = u64((width + side - 1) / side) * staged_texel
+    // Rows may overlap: a pitch of 0 reads every row from the same bytes, as D3D11 allows.
+    let status = draw.pointee.prepare(queue, stream, device)
+    if status != 0 { return status }
+    draw.pointee.end_pass(stream)
+    let pitch = u32((row + u64(row_alignment) - 1) / u64(row_alignment) * u64(row_alignment))
+    let rows = (height + side - 1) / side
+    let slices = box.back - box.front
+    let slice_bytes = u64(pitch) * u64(rows)
+    let staged = open_staging(queue, device, slice_bytes * u64(slices))
+    if staged.handle == nil { return queue_allocation_failed }
+    defer { staged.close() }
+    for z in 0..<Int(slices) {
+        let from = raw.offset_const(data, by: z * Int(slice_stride))
+        for r in 0..<Int(rows) {
+            let into = raw.offset(staged.mapping, by: z * Int(slice_bytes) + r * Int(pitch))
+            let source = raw.offset_const(from, by: r * Int(stride))
+            if texture.native == 97 && texture.format.family == 89 { upload_xr(into, source, Int(width)); continue }
+            if staged_texel == texel { raw.copy_bytes(into, from: source, count: Int(row)); continue }
+            for c in 0..<Int(width) {
+                raw.copy_bytes(raw.offset(into, by: c * Int(staged_texel)), from: raw.offset_const(source, by: c * Int(texel)), count: Int(texel))
+                raw.fill_bytes(raw.offset(into, by: c * Int(staged_texel) + Int(texel)), with: 0, count: Int(staged_texel - texel))
+            }
+        }
+    }
+    if !queue.pointee.keep(staged.handle) || !queue.pointee.keep(texture.resource) {
+        if asynchronous { queue.pointee.lost = true }
+        return queue_allocation_failed
+    }
+    for z in 0..<slices {
+        stream.pointee.push(recording.Packet(op: recording.Opcode.buffer_to_image.raw_value(), repeats: 1, first: staged.handle.pointee.packet(),
+            second: texture.resource.pointee.packet(), offset: staged.base + u64(z) * slice_bytes, length: u64(pitch),
+            values: [box.left, box.top, width, height, copy_aspect(texture), texture.level(index), texture.packet_layer(index, box.front + z), 0]))
+    }
+    return 0
+}
+
+extension TextureData {
+    public unsafe mutating func map(_ draw: *mut ImmediateBindings, _ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream,
+        _ device: *target.Device, _ index: u32, _ mode: u32, _ flags: u32, _ output: *mut dx.D3D11_MAPPED_SUBRESOURCE) -> i32 {
+        if index >= self.count() || self.mapped.span()[Int(index)] { return invalid }
+        let sub = self.subresource(index)
+        if self.desc.Usage == dx.D3D11_USAGE_DYNAMIC {
+            // WRITE_DISCARD into upload rows, which Unmap copies into the image.
+            if mode != 4 || flags != 0 { return invalid }
+            let status = draw.pointee.prepare(queue, stream, device)
+            if status != 0 { return status }
+            let texel = u64(texel_bytes(self.format))
+            let side = block_side_of(self.format)
+            let row = u64((sub.width + side - 1) / side) * texel
+            let pitch = u32((row + u64(row_alignment) - 1) / u64(row_alignment) * u64(row_alignment))
+            let rows = (sub.height + side - 1) / side
+            let staged = open_staging(queue, device, u64(pitch) * u64(rows))
+            if staged.handle == nil { return queue_allocation_failed }
+            output.pointee = dx.D3D11_MAPPED_SUBRESOURCE(pData: raw.erase(staged.mapping), RowPitch: pitch, DepthPitch: pitch * rows)
+            self.discard = .some(DiscardMap(staged: staged, pitch: pitch))
+            self.mapped.mutable_span()[Int(index)] = true
+            return 0
+        }
+        if !self.staging { return invalid }
+        let desc = BufferDesc(bytes: 0, usage: self.desc.Usage, bind: 0, cpu: self.desc.CPUAccessFlags, misc: 0, stride: 0)
+        let result = draw.pointee.prepare_map(queue, stream, device, desc, mode, flags, self.resource.pointee.last_use, true, nil)
+        if result != 0 { return result }
+        if self.planes != nil && self.planes.pointee.written.span()[Int(index)] {
+            self.pack(index)
+            self.planes.pointee.written.mutable_span()[Int(index)] = false
+        }
+        self.mapped.mutable_span()[Int(index)] = true
+        let base = raw.from_void<u8>(self.resource.pointee.mapping())
+        output.pointee = dx.D3D11_MAPPED_SUBRESOURCE(pData: raw.erase(raw.offset(base, by: Int(sub.offset))), RowPitch: sub.pitch,
+            DepthPitch: sub.slice)
+        return 0
+    }
+
+    public unsafe mutating func unmap(_ draw: *mut ImmediateBindings, _ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream,
+        _ device: *target.Device, _ index: u32) {
+        if index >= self.count() || !self.mapped.span()[Int(index)] { return }
+        self.mapped.mutable_span()[Int(index)] = false
+        guard let open = self.discard else { return }
+        self.discard = .none
+        let sub = self.subresource(index)
+        defer { open.staged.close() }
+        // R32G32B32 rows widen on their way (upload).
+        if rgb32(self.format) {
+            let full = recording.Box(left: 0, top: 0, front: 0, right: sub.width, bottom: sub.height, back: 1)
+            if upload(draw, queue, stream, device, self, index, full, raw.as_const(open.staged.mapping), open.pitch, 0, true) == 0 {
+                draw.pointee.end_pass(stream)
+            }
+            return
+        }
+        if draw.pointee.prepare(queue, stream, device) != 0 { return }
+        draw.pointee.end_pass(stream)
+        if !queue.pointee.keep(open.staged.handle) || !queue.pointee.keep(self.resource) { queue.pointee.lost = true; return }
+        stream.pointee.push(recording.Packet(op: recording.Opcode.buffer_to_image.raw_value(), repeats: 1,
+            first: open.staged.handle.pointee.packet(), second: self.resource.pointee.packet(), offset: open.staged.base,
+            length: u64(open.pitch), values: [0, 0, sub.width, sub.height, neutral.copy_color, 0, 0, 0]))
+        // Draws reading the texture bind it again after the copy.
+        draw.pointee.end_pass(stream)
+    }
+
+    // A depth-stencil family's packing of subresource `index`'s planes into its rows (Planes): D24S8's
+    // 24-bit unsigned normalized depth with the stencil above it, or D32S8X24's float depth, then
+    // the stencil byte and three zeros. `unpack` reads rows back into the planes.
+    unsafe func pack(_ index: u32) { self.repack(index, true) }
+    unsafe func unpack(_ index: u32) { self.repack(index, false) }
+
+    unsafe func repack(_ index: u32, _ packing: Bool) {
+        if rgb32(self.format) { self.repack_wide(index, packing); return }
+        let sub = self.subresource(index)
+        let planes = raw.from_void<u8>(self.planes.pointee.buffer.pointee.mapping())
+        let rows = raw.from_void<u8>(self.resource.pointee.mapping())
+        let depth_at = self.planes.pointee.offsets.span()[Int(2 * index)]
+        let stencil_at = self.planes.pointee.offsets.span()[Int(2 * index + 1)]
+        let depth_pitch = u64(plane_pitch(sub.width, 4))
+        let stencil_pitch = u64(plane_pitch(sub.width, 1))
+        let texel = u64(texel_bytes(self.format))
+        for z in 0..<u64(sub.depth) {
+            for r in 0..<u64(sub.height) {
+                let depth_row = raw.offset(planes, by: Int(depth_at + (z * u64(sub.height) + r) * depth_pitch))
+                let stencil_row = raw.offset(planes, by: Int(stencil_at + (z * u64(sub.height) + r) * stencil_pitch))
+                let row = raw.offset(rows, by: Int(sub.offset + z * u64(sub.slice) + r * u64(sub.pitch)))
+                for c in 0..<u64(sub.width) {
+                    let depth = raw.cast<u8, f32>(raw.offset(depth_row, by: Int(4 * c)))
+                    let stencil = raw.offset(stencil_row, by: Int(c))
+                    let out = raw.offset(row, by: Int(texel * c))
+                    if texel == 4 {
+                        let word = raw.cast<u8, u32>(out)
+                        if packing {
+                            // In doubles: 16,777,215.5 rounds up to 2^24 as a float.
+                            let d = f64(core.min(core.max(depth.pointee, 0.0), 1.0))
+                            word.pointee = u32(d * 16777215.0 + 0.5) | (u32(stencil.pointee) << 24)
+                        } else {
+                            depth.pointee = f32(word.pointee & 0xff_ffff) / 16777215.0
+                            stencil.pointee = u8(truncating: word.pointee >> 24)
+                        }
+                    } else {
+                        let value = raw.cast<u8, f32>(out)
+                        if packing {
+                            value.pointee = depth.pointee
+                            raw.offset(out, by: 4).pointee = stencil.pointee
+                            for k in 5..<8 { raw.offset(out, by: k).pointee = 0 }
+                        } else {
+                            depth.pointee = value.pointee
+                            stencil.pointee = raw.offset(out, by: 4).pointee
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // An R32G32B32 staging texture's 12-byte rows from its plane's 16-byte texels, or (`packing` false) the plane
+    // from the rows, its fourth words 0.
+    unsafe func repack_wide(_ index: u32, _ packing: Bool) {
+        let sub = self.subresource(index)
+        let plane = raw.from_void<u8>(self.planes.pointee.buffer.pointee.mapping())
+        let rows = raw.from_void<u8>(self.resource.pointee.mapping())
+        let at = self.planes.pointee.offsets.span()[Int(2 * index)]
+        let pitch = u64(plane_pitch(sub.width, 16))
+        for z in 0..<u64(sub.depth) {
+            for r in 0..<u64(sub.height) {
+                let wide = raw.offset(plane, by: Int(at + (z * u64(sub.height) + r) * pitch))
+                let row = raw.offset(rows, by: Int(sub.offset + z * u64(sub.slice) + r * u64(sub.pitch)))
+                for c in 0..<Int(sub.width) {
+                    if packing { raw.copy_bytes(raw.offset(row, by: 12 * c), from: raw.as_const(raw.offset(wide, by: 16 * c)), count: 12) }
+                    else {
+                        raw.copy_bytes(raw.offset(wide, by: 16 * c), from: raw.as_const(raw.offset(row, by: 12 * c)), count: 12)
+                        raw.fill_bytes(raw.offset(wide, by: 16 * c + 12), with: 0, count: 4)
+                    }
+                }
+            }
+        }
+    }
+
+    public func any_mapped() -> Bool {
+        for m in self.mapped.span() { if m { return true } }
+        return false
+    }
+}
+
+public unsafe func update_texture(_ draw: *mut ImmediateBindings, _ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream,
+    _ device: *target.Device, _ texture: *TextureData, _ index: u32, _ box: *recording.Box, _ data: *u8, _ pitch: u32, _ slice_pitch: u32) {
+    if texture == nil || index >= texture.pointee.count() || texture.pointee.desc.Usage != dx.D3D11_USAGE_DEFAULT ||
+        texture.pointee.shape.samples != 1 || texture.pointee.native == 0 || neutral.depth_slot(texture.pointee.native) != .none { return }
+    let sub = texture.pointee.subresource(index)
+    let region = if box == nil { recording.Box(left: 0, top: 0, front: 0, right: sub.width, bottom: sub.height, back: sub.depth) } else { box.pointee }
+    let _ = upload(draw, queue, stream, device, texture.pointee, index, region, data, pitch, slice_pitch, true)
+}
+
+// Whether copies may move texels between textures of formats `a` and `b`, as D3D11 lets them:
+// formats of one family; R9G9B9E5_SHAREDEXP (67) and the R32 family (39); and a block format and a
+// colour format whose texel is its block's size, of the R32G32B32A32 (1), R16G16B16A16 (9) or
+// R32G32 (15) family.
+func copies_between(_ a: borrowing TextureData, _ b: borrowing TextureData) -> Bool {
+    let fa = a.format.family
+    let fb = b.format.family
+    if fa == fb { return true }
+    if (fa == 67 && fb == 39) || (fa == 39 && fb == 67) { return true }
+    let sa = block_side_of(a.format)
+    let sb = block_side_of(b.format)
+    if sa == sb || texel_bytes(a.format) != texel_bytes(b.format) { return false }
+    let colour = if sa == 1 { fa } else { fb }
+    return colour == 1 || colour == 9 || colour == 15
+}
+
+// Copies `box` of subresource `src_index` of `src` to (x, y) of subresource `dst_index` of `dst`:
+// between images, between an image and a staging texture's rows, or between staging rows.
+public unsafe func copy_texture(_ draw: *mut ImmediateBindings, _ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream,
+    _ device: *target.Device, _ dst: *TextureData, _ dst_index: u32, _ x: u32, _ y: u32, _ z: u32,
+    _ src: *TextureData, _ src_index: u32, _ box: *recording.Box, _ full: Bool) {
+    if src == nil || dst == nil || src.pointee.any_mapped() || dst.pointee.any_mapped() ||
+        dst.pointee.desc.Usage == dx.D3D11_USAGE_IMMUTABLE || !copies_between(src.pointee, dst.pointee) { return }
+    if full {
+        let a = src.pointee.desc
+        let b = dst.pointee.desc
+        // Between a block format and a colour format of its block's size, the colour texture's
+        // texels match the block texture's blocks.
+        let sa = block_side_of(src.pointee.format)
+        let sb = block_side_of(dst.pointee.format)
+        if src == dst || src.pointee.shape.dims != dst.pointee.shape.dims || (a.Width + sa - 1) / sa != (b.Width + sb - 1) / sb ||
+            (a.Height + sa - 1) / sa != (b.Height + sb - 1) / sb || a.MipLevels != b.MipLevels || a.ArraySize != b.ArraySize ||
+            a.SampleDesc.Count != b.SampleDesc.Count || src.pointee.shape.depth != dst.pointee.shape.depth { return }
+        for s in 0..<src.pointee.count() {
+            let sub = src.pointee.subresource(s)
+            copy_subresource(draw, queue, stream, device, dst, s, 0, 0, 0, src, s,
+                recording.Box(left: 0, top: 0, front: 0, right: sub.width, bottom: sub.height, back: sub.depth))
+        }
+        return
+    }
+    if src_index >= src.pointee.count() || dst_index >= dst.pointee.count() || (src == dst && src_index == dst_index) { return }
+    let sub = src.pointee.subresource(src_index)
+    let region = if box != nil { box.pointee } else { recording.Box(left: 0, top: 0, front: 0, right: sub.width, bottom: sub.height, back: sub.depth) }
+    // A depth-stencil or multisampled texture's subresource copies whole, to (0, 0, 0).
+    let whole = dx.D3D11_BIND_DEPTH_STENCIL
+    if (src.pointee.desc.BindFlags & whole != 0 || dst.pointee.desc.BindFlags & whole != 0 || src.pointee.shape.samples != 1 ||
+        dst.pointee.shape.samples != 1) && (x != 0 || y != 0 || z != 0 || region.left != 0 || region.top != 0 || region.front != 0 ||
+        region.right != sub.width || region.bottom != sub.height || region.back != sub.depth) { return }
+    copy_subresource(draw, queue, stream, device, dst, dst_index, x, y, z, src, src_index, region)
+}
+
+// A copy of `region` to (x, y, z), a packet a depth slice (or a row, between staging rows).
+// Between a block format and a colour format of its block's size, each source block becomes a
+// destination texel or the other way (neutral.copy_extent).
+unsafe func copy_subresource(_ draw: *mut ImmediateBindings, _ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream,
+    _ device: *target.Device, _ dst: *TextureData, _ dst_index: u32, _ x: u32, _ y: u32, _ z: u32, _ src: *TextureData, _ src_index: u32,
+    _ region: recording.Box) {
+    let from = src.pointee.subresource(src_index)
+    let to = dst.pointee.subresource(dst_index)
+    let side = block_side_of(src.pointee.format)
+    let target_side = block_side_of(dst.pointee.format)
+    if region.left >= region.right || region.top >= region.bottom || x > to.width || y > to.height { return }
+    let width = region.right - region.left
+    let height = region.bottom - region.top
+    let slices = region.back - region.front
+    guard let target_width = neutral.copy_extent(width, side, target_side, x, to.width),
+        let target_height = neutral.copy_extent(height, side, target_side, y, to.height) else { return }
+    let target_box = recording.Box(left: x, top: y, front: z, right: x + target_width, bottom: y + target_height, back: z + slices)
+    if !box_fits(region, from, side) || !box_fits(target_box, to, target_side) { return }
+    let depth = (!src.pointee.staging && neutral.depth_slot(src.pointee.native) != .none) ||
+        (!dst.pointee.staging && neutral.depth_slot(dst.pointee.native) != .none)
+    // Staging rows hold a D32 or D16 image's depth as it is; D24S8 and D32S8 images, whose rows
+    // pack depth and stencil, copy only between images.
+    if depth && (src.pointee.staging || dst.pointee.staging) {
+        let image = if src.pointee.staging { dst } else { src }
+        if neutral.has_stencil(image.pointee.native) {
+            copy_planes(draw, queue, stream, device, dst, dst_index, x, y, z, src, src_index, region)
+            return
+        }
+    }
+    // R32G32B32 images and staging rows meet through the staging texture's plane of 16-byte texels.
+    if rgb32(src.pointee.format) && src.pointee.staging != dst.pointee.staging {
+        copy_planes(draw, queue, stream, device, dst, dst_index, x, y, z, src, src_index, region)
+        return
+    }
+    if (src.pointee.shape.samples != 1 || dst.pointee.shape.samples != 1) &&
+        (src.pointee.staging || dst.pointee.staging || src.pointee.shape.samples != dst.pointee.shape.samples) { return }
+    if draw.pointee.prepare(queue, stream, device) != 0 { return }
+    draw.pointee.end_pass(stream)
+    if !queue.pointee.keep(src.pointee.resource) || !queue.pointee.keep(dst.pointee.resource) {
+        queue.pointee.lost = true
+        return
+    }
+    let texel = u64(texel_bytes(src.pointee.format))
+    let source = src.pointee.resource.pointee.packet()
+    let target_packet = dst.pointee.resource.pointee.packet()
+    // Images of different types copy directly, but for 1D ones (which Vulkan copies only to 1D
+    // ones), and a depth image and a colour image of its texel's size (D16 and R16_UNORM, D32 and
+    // R32_FLOAT, which neither target copies between): those go through upload rows.
+    let src_depth = neutral.depth_slot(src.pointee.native) != .none
+    let dst_depth = neutral.depth_slot(dst.pointee.native) != .none
+    if !src.pointee.staging && !dst.pointee.staging && ((src.pointee.shape.dims != dst.pointee.shape.dims &&
+        (src.pointee.shape.dims == 1 || dst.pointee.shape.dims == 1)) || src_depth != dst_depth) {
+        if neutral.has_stencil(src.pointee.native) || neutral.has_stencil(dst.pointee.native) || side != 1 || target_side != 1 { return }
+        let row = u64(width) * u64(image_texel_bytes(src.pointee.format))
+        let pitch = (row + u64(row_alignment) - 1) / u64(row_alignment) * u64(row_alignment)
+        let bytes = pitch * u64(height)
+        let staged = open_staging(queue, device, bytes * u64(slices))
+        if staged.handle == nil { return }
+        defer { staged.close() }
+        if !queue.pointee.keep(staged.handle) { queue.pointee.lost = true; return }
+        for k in 0..<slices {
+            let at = staged.base + u64(k) * bytes
+            stream.pointee.push(recording.Packet(op: recording.Opcode.image_to_buffer.raw_value(), repeats: 1, first: staged.handle.pointee.packet(),
+                second: source, offset: at, length: pitch, values: [region.left, region.top, width, height, copy_aspect(src.pointee),
+                    src.pointee.level(src_index), src.pointee.packet_layer(src_index, region.front + k), 0]))
+            stream.pointee.push(recording.Packet(op: recording.Opcode.buffer_to_image.raw_value(), repeats: 1, first: staged.handle.pointee.packet(),
+                second: target_packet, offset: at, length: pitch, values: [x, y, width, height, copy_aspect(dst.pointee),
+                    dst.pointee.level(dst_index), dst.pointee.packet_layer(dst_index, z + k), 0]))
+        }
+        return
+    }
+    for k in 0..<slices {
+        let from_z = region.front + k
+        let to_z = z + k
+        if !src.pointee.staging && !dst.pointee.staging {
+            let aspect = if depth { neutral.copy_all } else { neutral.copy_color }
+            stream.pointee.push(recording.Packet(op: recording.Opcode.copy_image.raw_value(), repeats: 1, first: source, second: target_packet,
+                offset: 0, length: u64(aspect), values: [region.left, region.top, width, height, x, y,
+                    src.pointee.level(src_index) | (src.pointee.packet_layer(src_index, from_z) << 16),
+                    dst.pointee.level(dst_index) | (dst.pointee.packet_layer(dst_index, to_z) << 16)]))
+            // An 8x texture's second layer (split) copies too.
+            if src.pointee.split == 2 { copy_second_half(stream, source, target_packet, aspect, region, width, height, x, y, src, src_index, from_z, dst, dst_index, to_z) }
+        } else if src.pointee.staging && dst.pointee.staging {
+            let rows = (height + side - 1) / side
+            let bytes = u64((width + side - 1) / side) * texel
+            for r in 0..<rows {
+                let at = from.offset + u64(from_z) * u64(from.slice) + u64(region.top / side + r) * u64(from.pitch) + u64(region.left / side) * texel
+                let into = to.offset + u64(to_z) * u64(to.slice) + u64(y / target_side + r) * u64(to.pitch) + u64(x / target_side) * texel
+                stream.pointee.push(recording.Packet(op: recording.Opcode.copy_buffer.raw_value(), repeats: 1, first: source, second: target_packet,
+                    offset: at, length: bytes, values: [u32(truncating: into), u32(into >> 32), 0, 0, 0, 0, 0, 0]))
+            }
+        } else if src.pointee.staging {
+            let at = from.offset + u64(from_z) * u64(from.slice) + u64(region.top / side) * u64(from.pitch) + u64(region.left / side) * texel
+            stream.pointee.push(recording.Packet(op: recording.Opcode.buffer_to_image.raw_value(), repeats: 1, first: source, second: target_packet,
+                offset: at, length: u64(from.pitch), values: [x, y, target_width, target_height, copy_aspect(dst.pointee), dst.pointee.level(dst_index),
+                    dst.pointee.packet_layer(dst_index, to_z), 0]))
+        } else {
+            let into = to.offset + u64(to_z) * u64(to.slice) + u64(y / target_side) * u64(to.pitch) + u64(x / target_side) * texel
+            stream.pointee.push(recording.Packet(op: recording.Opcode.image_to_buffer.raw_value(), repeats: 1, first: target_packet, second: source,
+                offset: into, length: u64(to.pitch), values: [region.left, region.top, width, height, copy_aspect(src.pointee),
+                    src.pointee.level(src_index), src.pointee.packet_layer(src_index, from_z), 0]))
+        }
+    }
+}
+
+// An 8x texture's odd layer of a copy (TextureData.split), kept out of copy_texture.
+@inline(.never)
+unsafe func copy_second_half(_ stream: *mut recording.Stream, _ source: *mut Void, _ target_packet: *mut Void, _ aspect: u32, _ region: recording.Box,
+    _ width: u32, _ height: u32, _ x: u32, _ y: u32, _ src: *TextureData, _ src_index: u32, _ from_z: u32, _ dst: *TextureData, _ dst_index: u32,
+    _ to_z: u32) {
+    stream.pointee.push(recording.Packet(op: recording.Opcode.copy_image.raw_value(), repeats: 1, first: source, second: target_packet,
+        offset: 0, length: u64(aspect), values: [region.left, region.top, width, height, x, y,
+            src.pointee.level(src_index) | ((src.pointee.packet_layer(src_index, from_z) + 1) << 16),
+            dst.pointee.level(dst_index) | ((dst.pointee.packet_layer(dst_index, to_z) + 1) << 16)]))
+}
+
+// A copy between a depth-stencil image and a staging texture's planes (Planes), aspect by aspect:
+// to the planes, which a map then packs; or from them, after unpacking rows the CPU wrote (once the
+// planes are idle).
+unsafe func copy_planes(_ draw: *mut ImmediateBindings, _ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream,
+    _ device: *target.Device, _ dst: *TextureData, _ dst_index: u32, _ x: u32, _ y: u32, _ z: u32, _ src: *TextureData, _ src_index: u32,
+    _ region: recording.Box) {
+    let upload = src.pointee.staging
+    let staging = if upload { src } else { dst }
+    let image = if upload { dst } else { src }
+    let index = if upload { src_index } else { dst_index }
+    let planes = staging.pointee.planes
+    if planes == nil || image.pointee.shape.samples != 1 { return }
+    let sub = staging.pointee.subresource(index)
+    let buffer = planes.pointee.buffer
+    if upload && !planes.pointee.written.span()[Int(index)] {
+        // The planes may still be read by an earlier copy: wait for it, then write them.
+        let desc = BufferDesc(bytes: 0, usage: dx.D3D11_USAGE_STAGING, bind: 0, cpu: read | write, misc: 0, stride: 0)
+        if draw.pointee.prepare_map(queue, stream, device, desc, 3, 0, staging.pointee.resource.pointee.last_use, true, nil) != 0 { return }
+        staging.pointee.unpack(index)
+    }
+    if draw.pointee.prepare(queue, stream, device) != 0 { return }
+    draw.pointee.end_pass(stream)
+    if !queue.pointee.keep(image.pointee.resource) || !queue.pointee.keep(staging.pointee.resource) || !queue.pointee.keep(buffer) {
+        queue.pointee.lost = true
+        return
+    }
+    let width = region.right - region.left
+    let height = region.bottom - region.top
+    let image_index = if upload { dst_index } else { src_index }
+    // A depth-stencil family's two planes, or an R32G32B32 texture's one of 16-byte texels.
+    let wide = rgb32(staging.pointee.format)
+    let aspects = if wide { 1 } else { 2 }
+    for a in 0..<aspects {
+        let aspect = if wide { neutral.copy_color } else if a == 0 { neutral.copy_depth } else { neutral.copy_stencil }
+        let bytes: u32 = if wide { 16 } else if aspect == neutral.copy_depth { 4 } else { 1 }
+        let pitch = u64(plane_pitch(sub.width, bytes))
+        let plane = planes.pointee.offsets.span()[Int(2 * index + (if a == 0 { 0 } else { 1 }))]
+        for k in 0..<(region.back - region.front) {
+            if upload {
+                let at = plane + (u64(region.front + k) * u64(sub.height) + u64(region.top)) * pitch + u64(region.left) * u64(bytes)
+                stream.pointee.push(recording.Packet(op: recording.Opcode.buffer_to_image.raw_value(), repeats: 1, first: buffer.pointee.packet(),
+                    second: image.pointee.resource.pointee.packet(), offset: at, length: pitch, values: [x, y, width, height, aspect,
+                        image.pointee.level(image_index), image.pointee.packet_layer(image_index, z + k), 0]))
+            } else {
+                let into = plane + (u64(z + k) * u64(sub.height) + u64(y)) * pitch + u64(x) * u64(bytes)
+                stream.pointee.push(recording.Packet(op: recording.Opcode.image_to_buffer.raw_value(), repeats: 1, first: buffer.pointee.packet(),
+                    second: image.pointee.resource.pointee.packet(), offset: into, length: pitch, values: [region.left, region.top, width, height,
+                        aspect, image.pointee.level(image_index), image.pointee.packet_layer(image_index, region.front + k), 0]))
+            }
+        }
+    }
+    // The staging rows' last use covers the planes' (maps wait for it).
+    staging.pointee.resource.pointee.last_use = queue.pointee.serial
+    if !upload { planes.pointee.written.mutable_span()[Int(index)] = true }
+}
+
+// Resolves multisampled subresource `src_index` of `src` into single-sampled subresource
+// `dst_index` of `dst`, of one size and family, as `format` (a typed format of both, which is not
+// integer) reads them: through a pass where that is not both images' own format (typeless textures resolved as sRGB). A single-sampled source, which D3D11 does not document, copies whole, as
+// drivers do and games rely on (Unity resolves its camera's texture whatever samples it got).
+public unsafe func resolve_samples(_ draw: *mut ImmediateBindings, _ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream,
+    _ device: *target.Device, _ cache: *mut TargetsCache, _ dst: *TextureData, _ dst_index: u32, _ src: *TextureData, _ src_index: u32, _ format: u32) {
+    if src == nil || dst == nil || src.pointee.staging || dst.pointee.staging ||
+        dst.pointee.shape.samples != 1 || src_index >= src.pointee.count() || dst_index >= dst.pointee.count() ||
+        (src.pointee.shape.samples == 1 && src.pointee.native != dst.pointee.native) || !d3d.view_of(src.pointee.desc.Format, format) ||
+        !d3d.view_of(dst.pointee.desc.Format, format) || neutral.integer_format(src.pointee.native) ||
+        neutral.depth_slot(src.pointee.native) != .none { return }
+    guard let typed = d3d.dxgi_format(format), typed.view != 0 else { return }
+    let from = src.pointee.subresource(src_index)
+    let to = dst.pointee.subresource(dst_index)
+    if from.width != to.width || from.height != to.height { return }
+    if src.pointee.shape.samples == 1 {
+        if from.depth != to.depth || dst.pointee.desc.Usage == dx.D3D11_USAGE_IMMUTABLE || (src == dst && src_index == dst_index) { return }
+        copy_subresource(draw, queue, stream, device, dst, dst_index, 0, 0, 0, src, src_index,
+            recording.Box(left: 0, top: 0, front: 0, right: from.width, bottom: from.height, back: from.depth))
+        return
+    }
+    if draw.pointee.prepare(queue, stream, device) != 0 { return }
+    draw.pointee.end_pass(stream)
+    let typed_as = if typed.view == src.pointee.native && typed.view == dst.pointee.native { u32(0) } else { typed.view }
+    // The rest (a UNORM texture written as such from a typeless FLOAT image) no pass can write, on host Vulkan.
+    let writes = device.pointee.uses_metal() || dst.pointee.desc.BindFlags & dx.D3D11_BIND_RENDER_TARGET != 0 ||
+        (dst.pointee.shape.dims == 2 && dst.pointee.desc.Usage == dx.D3D11_USAGE_DEFAULT && dst.pointee.tiles == nil && d3d.resolves_typed(dst.pointee.desc.Format))
+    if typed_as != 0 && !writes && src.pointee.native != dst.pointee.native { return }
+    if typed_as != 0 && writes && src.pointee.split == 1 {
+        let (level, layer) = (dst.pointee.level(dst_index), dst.pointee.layer(dst_index))
+        var key = TargetsKey(ids: [0; 9], count: resolving_targets)
+        key.ids[0] = src.pointee.id
+        key.ids[1] = dst.pointee.id
+        key.ids[2] = u64(src_index) | (u64(dst_index) << 32)
+        key.ids[3] = u64(typed_as)
+        var targets = cache.pointee.find(key)
+        if targets == nil {
+            targets = device.pointee.resolving_attachments(src.pointee.resource, src.pointee.packet_layer(src_index, 0), dst.pointee.resource, level, layer,
+                from.width, from.height, typed_as)
+            if targets != nil { targets = cache.pointee.insert(key, targets) }
+        }
+        let images: [*mut target.ResourceHandle; 2] = [src.pointee.resource, dst.pointee.resource]
+        if targets == nil || !draw.pointee.start_pass(queue, stream, targets, &images[0], 2, nil, 0, 0, 1, nil) { queue.pointee.lost = true; return }
+        draw.pointee.end_pass(stream)
+        return
+    }
+    if !queue.pointee.keep(src.pointee.resource) || !queue.pointee.keep(dst.pointee.resource) { queue.pointee.lost = true; return }
+    stream.pointee.push(recording.Packet(op: recording.Opcode.resolve_image.raw_value(), repeats: 1, first: src.pointee.resource.pointee.packet(),
+        second: dst.pointee.resource.pointee.packet(), offset: u64(dst.pointee.level(dst_index) | (dst.pointee.layer(dst_index) << 16)),
+        length: u64(typed_as), values: [0, 0, 0, 0, from.width, from.height, src.pointee.packet_layer(src_index, 0), if src.pointee.split == 2 { 1 } else { 0 }]))
+}
+
+// Renders each level a shader resource view covers past its first from the level above it, with
+// linear filtering, in each of its layers: GenerateMips, for a texture made to generate them.
+public unsafe func blit_levels(_ draw: *mut ImmediateBindings, _ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream,
+    _ device: *target.Device, _ texture: *TextureData, _ plan: ViewPlan) {
+    if texture == nil || texture.pointee.desc.MiscFlags & misc_generate_mips == 0 || plan.mips < 2 ||
+        neutral.integer_format(texture.pointee.native) { return }
+    // A 3D texture's levels blit whole, depth slices filtered too.
+    let three = texture.pointee.shape.dims == 3
+    let first_layer = if three { u32(0) } else { plan.base_layer }
+    let layers = if three { u32(1) } else { plan.layers }
+    if draw.pointee.prepare(queue, stream, device) != 0 { return }
+    draw.pointee.end_pass(stream)
+    if !queue.pointee.keep(texture.pointee.resource) { queue.pointee.lost = true; return }
+    let image = texture.pointee.resource.pointee.packet()
+    for layer in first_layer..<(first_layer + layers) {
+        for level in (plan.base_mip + 1)..<(plan.base_mip + plan.mips) {
+            let above = texture.pointee.extent(level - 1)
+            let below = texture.pointee.extent(level)
+            let from = u64((level - 1) | (layer << 16))
+            let to = u64(level | (layer << 16))
+            let depths: [u32; 2] = if three { [texture.pointee.depth_at(level - 1), texture.pointee.depth_at(level)] } else { [1, 1] }
+            stream.pointee.push(recording.Packet(op: recording.Opcode.blit_image.raw_value(), repeats: 1, first: image, second: image,
+                offset: from | (to << 32), length: recording.blit_length(1, [0, depths[0]], [0, depths[1]]),
+                values: [0, 0, above[0], above[1], 0, 0, below[0], below[1]]))
+        }
+    }
+}

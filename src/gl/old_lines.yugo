@@ -1,0 +1,514 @@
+import conversion.target
+import core
+import raw
+import rumi
+
+// The compatibility profile's lines and polygons past what the targets rasterize: wide, smooth and stippled lines, a
+// polygon mode for each face, polygons as points, edge flags, and the polygon stipple.
+//
+// - The targets draw lines a pixel wide. A draw of others has a geometry stage between the program's two, which the link writes
+//   (rumi.gl_lines_mark, glsl_pass_lines.yugo): each line becomes a parallelogram, and the fragment stage keeps what the stipple and
+//   the coverage leave of it. Metal alone has geometry stages; on host Vulkan such lines are a pixel wide.
+// - A draw that needs one of these is taken whole (special_draw) before the ordinary path: it draws once, or once for each face.
+// - Which sides of a polygon are drawn is in the indices of its outline (side_corner): a hidden side's triangle has no area.
+// - The polygon stipple is a discard in the fragment stage: fixed function's text, or a variant of a program's (rumi.gl_old_stipple).
+
+let lines_segments: u32 = 1        // Rumi's kinds, glsl_pass_lines.yugo's
+let lines_sides: u32 = 2
+let lines_corners: u32 = 3
+let lines_thin: u32 = 4            // added to segments and sides that stay the targets' own lines, for their stipple alone
+let lines_stipple: u32 = 4         // LineState.word where it is no kind: filled polygons, stippled
+let lines_dashed: u32 = 8          // ... the stipple's count at each vertex is an input of the vertex stage
+
+// The widest line (GL_ALIASED_LINE_WIDTH_RANGE and GL_SMOOTH_LINE_WIDTH_RANGE), and the step between smooth widths, which nothing rounds.
+let line_width_most: f32 = 64
+let line_width_step: f64 = 0.0001
+
+// arrays_drawable's answer for a draw taken whole here (no_draw's neighbour).
+let special_mode: GLenum = 0xffff_fffe
+
+public struct LineState {
+    var factor: i32                    // glLineStipple's
+    var pattern: u32
+    var stipple: [f32; 32]             // glPolygonStipple's rows from the bottom, the leftmost pixel the top bit, as their bits
+    var modes: [GLenum; 2]             // glPolygonMode's: the front faces', the back faces'
+    var inner: Bool                    // while a special draw makes its ordinary ones
+    var kind: u32                      // what the draw being made has its geometry stage for, 0 without one
+    var word: u32                      // ... with the bits above: what the program is chosen by
+    var rows: [f32; 8]                 // that stage's uniforms (item_line_row)
+    var codes: [*mut GlCode; 6]        // its source as a program part, by kind, for a program object's pair
+    var dash_storage: *mut target.ResourceHandle      // the stipple's counts of a dashed draw
+    var dash_base: u64
+    var dash_location: Int             // the vertex stage's input of them, -1 for none
+    var vertices: *u8                  // glBegin's vertices, or a display list's, while they are drawn
+}
+
+func no_lines() -> LineState {
+    return LineState(factor: 1, pattern: 0xffff, stipple: [core.f32_from_bits(0xffff_ffff); 32], modes: [GL_FILL; 2], inner: false, kind: 0, word: 0, rows: [0; 8],
+        codes: [nil; 6], dash_storage: nil, dash_base: 0, dash_location: -1, vertices: nil)
+}
+
+// Share lock held.
+unsafe func free_lines(_ g: *mut ShareGroup, _ m: *mut CompatState) {
+    for k in 0..<6 { if m.pointee.lines.codes[k] != nil { release_code(g, m.pointee.lines.codes[k]); m.pointee.lines.codes[k] = nil } }
+}
+
+public unsafe func line_stipple(_ c: *mut Context, _ factor: GLint, _ pattern: GLushort) {
+    let m = old_state(c)
+    if m == nil { return }
+    m.pointee.lines.factor = core.min(core.max(factor, 1), 256)
+    m.pointee.lines.pattern = u32(pattern)
+}
+
+public unsafe func polygon_stipple(_ c: *mut Context, _ mask: *GLubyte) {
+    let m = old_state(c)
+    if m == nil { return }
+    var source = UnpackSource(pixels: nil, stride: 0, image_stride: 0)
+    let error = bitmap_rows(c, m, raw.cast_const<GLubyte, Void>(mask), 32, 32, &source)
+    if error != 0 { record_error(c, error); return }
+    if source.pixels == nil { return }
+    var rows: [f32; 32] = [0; 32]
+    for y in 0..<32 {
+        var row: u32 = 0
+        for k in 0..<4 { row = (row << 8) | u32(raw.offset_const(source.pixels, by: y * source.stride + k).pointee) }
+        rows[y] = core.f32_from_bits(row)
+    }
+    set_stipple(m, rows)
+}
+
+unsafe func set_stipple(_ m: *mut CompatState, _ rows: [f32; 32]) {
+    m.pointee.lines.stipple = rows
+    old_changed(m, group_lines)
+}
+
+public unsafe func get_polygon_stipple(_ c: *mut Context, _ mask: *mut GLubyte) { read_stipple(c, -1, mask) }
+public unsafe func getn_polygon_stipple(_ c: *mut Context, _ size: GLsizei, _ mask: *mut GLubyte) { read_stipple(c, core.max(size, 0), mask) }
+
+// `size`: the bytes `mask` has room for, -1 where the caller doesn't say.
+unsafe func read_stipple(_ c: *mut Context, _ size: GLsizei, _ mask: *mut GLubyte) {
+    let m = old_state(c)
+    if m == nil { return }
+    let bits = if c.pointee.pack_row_length > 0 { Int(c.pointee.pack_row_length) } else { 32 }
+    let alignment = Int(c.pointee.state.pack_alignment)
+    let stride = ((bits + 7) / 8 + alignment - 1) / alignment * alignment
+    let skip = Int(c.pointee.pack_skip_pixels)
+    let from = Int(c.pointee.pack_skip_rows) * stride
+    if size >= 0 && from + 31 * stride + (skip + 39) / 8 > Int(size) { record_error(c, GL_INVALID_OPERATION); return }
+    var out = mask
+    let b = c.pointee.pixel_pack_buffer
+    if b != nil {
+        let offset = u64(raw.distance(raw.as_const(mask), from: nil))
+        let end = offset + u64(from + 31 * stride + (skip + 39) / 8)
+        if b.pointee.mapped || b.pointee.storage == nil || end > b.pointee.size { record_error(c, GL_INVALID_OPERATION); return }
+        if !buffer_ready(c, b, offset, end, true) { record_error(c, GL_OUT_OF_MEMORY); return }
+        out = raw.offset(b.pointee.storage.pointee.mapping, by: Int(offset))
+        b.pointee.version &+= 1
+        widen_valid(b, offset, end)
+        buffer_changed(b)
+    }
+    if out == nil { return }
+    let first = c.pointee.core_state.pack_lsb
+    for y in 0..<32 {
+        let row = core.bit_pattern32(m.pointee.lines.stipple[y])
+        for x in 0..<32 {
+            let at = skip + x
+            let byte = raw.offset(out, by: from + y * stride + at / 8)
+            let bit = u8(1) << u8(if first { at % 8 } else { 7 - at % 8 })
+            byte.pointee = if (row >> u32(31 - x)) & 1 != 0 { byte.pointee | bit } else { byte.pointee & ~bit }
+        }
+    }
+}
+
+// glPolygonMode in a compatibility context: the front faces' and the back faces' apart. Core's one mode is theirs where they agree.
+unsafe func set_polygon_modes(_ c: *mut Context, _ m: *mut CompatState, _ front: GLenum, _ back: GLenum) {
+    m.pointee.lines.modes = [front, back]
+    set_polygon_mode(c, if front == back { front } else { GL_FILL })
+}
+
+// What the state asks for
+
+// The width glGet's ranges end at: a pixel but in a compatibility context on Metal.
+unsafe func widest_line(_ c: *mut Context) -> f64 { return if c.pointee.compat != nil && c.pointee.display.pointee.metal { f64(line_width_most) } else { 1 } }
+
+unsafe func line_pixels(_ c: *mut Context) -> f32 { return core.min(core.max(core.floor(c.pointee.state.line_width + 0.5), 1), line_width_most) }
+
+unsafe func lines_differ(_ c: *mut Context, _ m: *mut CompatState) -> Bool {
+    return c.pointee.display.pointee.metal && (m.pointee.caps & old_line_stipple != 0 || c.pointee.state.caps & cap_line_smooth != 0 || line_pixels(c) > 1)
+}
+
+// Whether the edge flags of a draw of `mode` may hide a side: strips and fans have none (GL 2.1, 2.6.2).
+unsafe func edges_hidden(_ c: *mut Context, _ m: *mut CompatState, _ mode: GLenum) -> Bool {
+    if mode != GL_TRIANGLES && mode != GL_QUADS && mode != GL_POLYGON { return false }
+    let i = &m.pointee.immediate
+    if if i.pointee.drawing { i.pointee.kept & (u32(1) << u32(old_edge)) != 0 } else { old_array(c, old_edge).enabled } { return true }
+    return m.pointee.current[4 * old_edge] == 0
+}
+
+// Whether a draw of `mode` is a special one. (Filled polygons, nearly every draw, are told here.)
+@inline(.always)
+unsafe func special_wanted(_ c: *mut Context, _ m: *mut CompatState, _ mode: GLenum) -> Bool {
+    if mode >= GL_TRIANGLES && m.pointee.lines.modes[0] == GL_FILL && m.pointee.lines.modes[1] == GL_FILL && c.pointee.draw_checks & draw_check_select == 0 { return false }
+    return special_drawn(c, m, mode)
+}
+
+@inline(.never)
+unsafe func special_drawn(_ c: *mut Context, _ m: *mut CompatState, _ mode: GLenum) -> Bool {
+    let l = &m.pointee.lines
+    if c.pointee.draw_checks & draw_check_select != 0 { return true }
+    if l.pointee.inner || c.pointee.draw_checks & (draw_check_feedback | draw_check_pipeline) != 0 { return false }
+    let polygons = mode >= GL_TRIANGLES && mode <= GL_POLYGON
+    if polygons {
+        let front = l.pointee.modes[0]
+        if front == l.pointee.modes[1] {
+            if front == GL_POINT { if !c.pointee.display.pointee.metal { return false } }
+            else if !lines_differ(c, m) && !(edges_hidden(c, m, mode) && device_of(c).pointee.has_barycentrics()) { return false }
+        }
+    } else if mode < GL_LINES || mode > GL_LINE_STRIP || !lines_differ(c, m) { return false }
+    // (A program with a geometry stage of its own draws what that makes.)
+    let p = current_program(c)
+    return p == nil || p == m.pointee.fixed.program || p.pointee.between.count() == 0
+}
+
+// Whether a display list's vertices are drawn a primitive at a time.
+unsafe func lists_apart(_ c: *mut Context, _ m: *mut CompatState) -> Bool {
+    return m.pointee.lines.modes[0] != GL_FILL || m.pointee.lines.modes[1] != GL_FILL || c.pointee.draw_checks & draw_check_select != 0 || lines_differ(c, m)
+}
+
+// The program
+
+// The uniforms of the stage that draws lines, before a draw with it.
+unsafe func write_line_rows(_ c: *mut Context, _ m: *mut CompatState) {
+    let l = &m.pointee.lines
+    let s = &c.pointee.state
+    let smooth = s.pointee.caps & cap_line_smooth != 0 && l.pointee.kind != lines_corners
+    let stippled = m.pointee.caps & old_line_stipple != 0
+    var flags: f32 = 0
+    if smooth { flags += 1 }
+    if m.pointee.shade_flat { flags += 2 }
+    if s.pointee.provoking == GL_FIRST_VERTEX_CONVENTION { flags += 4 }
+    if stippled { flags += 8 }
+    let width = if smooth { core.min(s.pointee.line_width, line_width_most) } else { line_pixels(c) }
+    var rows: [f32; 8] = [0.5 * f32(s.pointee.viewport[2]), 0.5 * f32(s.pointee.viewport[3]), width, flags, 1, 65535,
+        core.min(core.max(m.pointee.point_size, 1), max_point_size), 0]
+    if stippled { rows[4] = f32(l.pointee.factor); rows[5] = f32(l.pointee.pattern) }
+    if same(&rows, &l.pointee.rows) { return }
+    l.pointee.rows = rows
+    old_changed(m, group_lines)
+}
+
+// Before the program of a draw of `mode` is chosen.
+@inline(.always)
+unsafe func choose_lines(_ c: *mut Context, _ m: *mut CompatState, _ mode: GLenum) {
+    let l = &m.pointee.lines
+    var word = l.pointee.kind
+    if word == 0 {
+        if m.pointee.caps & old_polygon_stipple != 0 && mode >= GL_TRIANGLES && mode <= GL_POLYGON && c.pointee.core_state.polygon_mode == GL_FILL { word = lines_stipple }
+    } else {
+        if l.pointee.dash_storage != nil { word |= lines_dashed }
+        write_line_rows(c, m)
+    }
+    l.pointee.word = word
+}
+
+// The geometry stage's source for `kind`: what the link takes for one of Rumi's.
+func lines_source(_ kind: u32) -> core.Buffer<u8> {
+    var text = core.buffer<u8>(capacity: 24)
+    for b in core.string_bytes(rumi.gl_lines_mark) { text.append(b) }
+    text.append(48 + u8(kind))
+    text.append(10)
+    return consume text
+}
+
+// The part of a pair that is that stage; nil without memory.
+unsafe func lines_code(_ m: *mut CompatState, _ kind: u32) -> *mut GlCode {
+    let l = &m.pointee.lines
+    let k = Int(kind) - 1
+    if l.pointee.codes[k] == nil {
+        let p = make_code(code_program, 0, 0)
+        if p == nil { return nil }
+        p.pointee.named = false
+        p.pointee.executable_id = executable_ids.fetch_add(1, ordering: .relaxed)
+        let source = lines_source(kind)
+        rumi.gl_put_between(&p.pointee.between, 3, 0, source.span())
+        l.pointee.codes[k] = p
+    }
+    return l.pointee.codes[k]
+}
+
+// Gives program `p` the polygon stipple's pattern, past the alpha test's reference (alpha_program). False without memory.
+@inline(.never)
+unsafe func stipple_program(_ c: *mut Context, _ p: *mut GlCode) -> Bool {
+    if p.pointee.language & rumi.gl_stipple_program != 0 { return true }
+    if !alpha_drawable(c, p) { return false }
+    let g = c.pointee.share
+    lock_share(g)
+    defer { unlock_share(g) }
+    let at = p.pointee.shadow.count()
+    for k in 0..<2 { if case .err(_) = p.pointee.state_items.try_append(state_item(item_stipple_rows, k, i32(at + 64 * k))) { return false } }
+    for _ in 0..<rumi.gl_stipple_bytes { p.pointee.shadow.append(0) }
+    drop_stages(p)
+    p.pointee.language |= rumi.gl_stipple_program
+    p.pointee.push = rumi.gl_pushes(i32(p.pointee.shadow.count()))
+    p.pointee.executable_id = executable_ids.fetch_add(1, ordering: .relaxed)
+    p.pointee.state_version = 0
+    p.pointee.uniform_version &+= 1
+    return true
+}
+
+// The draws
+
+// The state a special draw changes for its ordinary ones, a pipeline's: nothing is looked at again where it stands as it is wanted.
+struct RasterHeld {
+    var caps: u32
+    var cull: GLenum
+    var front: GLenum
+    var mode: GLenum
+    var checks: u32
+}
+
+unsafe func set_raster_state(_ c: *mut Context, _ r: RasterHeld) {
+    let s = &c.pointee.state
+    let x = &c.pointee.core_state
+    c.pointee.draw_checks = (c.pointee.draw_checks & ~draw_check_point_fill) | r.checks
+    if s.pointee.caps == r.caps && s.pointee.cull_mode == r.cull && s.pointee.front_face == r.front && x.pointee.polygon_mode == r.mode { return }
+    s.pointee.caps = r.caps
+    s.pointee.cull_mode = r.cull
+    s.pointee.front_face = r.front
+    x.pointee.polygon_mode = r.mode
+    mark_draw(c, dirty_pipeline)
+}
+
+// A draw's vertices as its command names them: `first` the arrays' first, or the indices' base.
+struct SpecialVertices {
+    var mode: GLenum
+    var arrays: Bool
+    var first: GLint
+    var count: GLsizei
+    var type_: GLenum
+    var indices: *Void
+    var instances: GLsizei
+}
+
+unsafe func special_arrays(_ c: *mut Context, _ mode: GLenum, _ first: GLint, _ count: GLsizei, _ instances: GLsizei) {
+    special_draw(c, SpecialVertices(mode: mode, arrays: true, first: first, count: count, type_: 0, indices: nil, instances: instances))
+}
+
+unsafe func special_elements(_ c: *mut Context, _ mode: GLenum, _ count: GLsizei, _ type_: GLenum, _ indices: *Void, _ instances: GLsizei, _ base: GLint) {
+    special_draw(c, SpecialVertices(mode: mode, arrays: false, first: base, count: count, type_: type_, indices: indices, instances: instances))
+}
+
+@inline(.never)
+unsafe func special_draw(_ c: *mut Context, _ v: SpecialVertices) {
+    let m = c.pointee.compat
+    let l = &m.pointee.lines
+    if v.first < 0 && v.arrays || v.count < 0 || v.instances < 0 { record_error(c, GL_INVALID_VALUE); return }
+    if c.pointee.draw_checks & draw_check_select != 0 { fed_draw(c, m, v); return }
+    let s = &c.pointee.state
+    let held = RasterHeld(caps: s.pointee.caps, cull: s.pointee.cull_mode, front: s.pointee.front_face, mode: c.pointee.core_state.polygon_mode,
+        checks: c.pointee.draw_checks & draw_check_point_fill)
+    l.pointee.inner = true
+    let thin = if line_pixels(c) == 1 && s.pointee.caps & cap_line_smooth == 0 { lines_thin } else { 0 }
+    var r = held
+    r.checks = 0
+    if v.mode < GL_TRIANGLES {
+        // Lines have one side, which nothing culls, and no polygon's offset.
+        r.caps = held.caps & ~(cap_cull_face | cap_polygon_offset_fill)
+        r.front = GL_CCW
+        r.mode = GL_FILL
+        set_raster_state(c, r)
+        l.pointee.kind = lines_segments + thin
+        if v.mode != GL_LINES { write_dashes(c, m, v) }
+        ordinary_draw(c, v)
+        l.pointee.kind = 0
+        forget_dashes(l)
+    } else {
+        let one = l.pointee.modes[0] == l.pointee.modes[1]
+        let culled = if held.caps & cap_cull_face != 0 { faces_of_enum(held.cull) } else { 0 }
+        for face in 0..<(if one { 1 } else { 2 }) {
+            r = held
+            r.checks = 0
+            if !one {
+                if culled & (1 << face) != 0 { continue }
+                r.caps |= cap_cull_face
+                r.cull = if face == 0 { GL_BACK } else { GL_FRONT }
+            }
+            r.mode = l.pointee.modes[face]
+            if r.mode == GL_FILL { set_raster_state(c, r); ordinary_draw(c, v); continue }
+            let points = r.mode == GL_POINT
+            if (points && c.pointee.display.pointee.metal) || (!points && lines_differ(c, m)) {
+                // Filled triangles of the stage's, offset as what they stand for.
+                let offset = if points { cap_polygon_offset_point } else { cap_polygon_offset_line }
+                r.caps = (r.caps & ~cap_polygon_offset_fill) | (if held.caps & offset != 0 { cap_polygon_offset_fill } else { 0 })
+                r.mode = GL_FILL
+                set_raster_state(c, r)
+                l.pointee.kind = if points { lines_corners } else { lines_sides + thin }
+                if !points && v.mode != GL_TRIANGLE_STRIP && v.mode != GL_TRIANGLE_FAN && v.mode != GL_QUAD_STRIP { write_dashes(c, m, v) }
+                sides_draw(c, m, v, false)
+                l.pointee.kind = 0
+                forget_dashes(l)
+                continue
+            }
+            if points { r.checks = draw_check_point_fill }
+            set_raster_state(c, r)
+            if !points && edges_hidden(c, m, v.mode) && device_of(c).pointee.has_barycentrics() { sides_draw(c, m, v, true) } else { ordinary_draw(c, v) }
+        }
+    }
+    set_raster_state(c, held)
+    l.pointee.inner = false
+}
+
+unsafe func ordinary_draw(_ c: *mut Context, _ v: SpecialVertices) {
+    if v.mode >= GL_QUADS {
+        if v.arrays { old_arrays(c, v.mode, v.first, v.count, v.instances) } else { old_elements(c, v.mode, v.count, v.type_, v.indices, v.instances, v.first) }
+    } else if v.arrays { arrays_draw_shared(c, v.mode, v.first, v.count, v.instances) }
+    else { elements_draw_shared(c, v.mode, v.count, v.type_, v.indices, v.instances, v.first) }
+}
+
+// Polygons' sides (or the corners they start at), each a triangle of its own: with the targets' line fill (`native`, old_arrays.yugo's
+// outlines), or the geometry stage's.
+unsafe func sides_draw(_ c: *mut Context, _ m: *mut CompatState, _ v: SpecialVertices, _ native: Bool) {
+    m.pointee.outline = if native { old_stage_outline } else { 0 }
+    let drawn_mode = arrays_drawable(c, GL_TRIANGLES, v.count, v.instances, !v.arrays, v.type_, v.indices)
+    m.pointee.outline = 0
+    if drawn_mode == no_draw { return }
+    if c.pointee.program == nil || v.count == 0 || v.instances == 0 { undrawn(c); return }
+    if !full_recording(c) { return }
+    let g = c.pointee.share
+    lock_share(g)
+    let error = written_elements(c, v.mode, drawn_mode, u32(v.count), v.type_, v.indices, u32(v.instances), v.first, outline: true, arrays: v.arrays,
+        flagged: edges_hidden(c, m, v.mode))
+    drop_client_buffers(c)
+    unlock_share(g)
+    if error != 0 { draw_failed(c, error) }
+}
+
+// The triangles of `count` vertices of `mode`: the vertices of whole primitives, and their indices.
+func side_counts(_ mode: GLenum, _ count: u32) -> (u32, u32) {
+    if mode >= GL_QUADS { return old_counts(mode, count) }
+    if mode == GL_TRIANGLES { return (count - count % 3, count - count % 3) }
+    return if count < 3 { (0, 0) } else { (count, 3 * (count - 2)) }
+}
+
+// Index `k` of the sides of `n` vertices of `mode`: outline_corner's, and triangles' alike, each three times.
+func side_corner(_ mode: GLenum, _ order: Int, _ n: u32, _ k: u32) -> u32 {
+    if mode >= GL_QUADS { return outline_corner(mode, order, n, k) }
+    let t = k / 9
+    // The corner in the order the target takes, and with the flat one last or (first vertex convention) first.
+    let corner = Int(if order == 1 { (k % 3 + 2) % 3 } else { k % 3 })
+    if mode == GL_TRIANGLES { return 3 * t + u32(corner) }
+    if mode == GL_TRIANGLE_FAN {
+        let last: [u32; 3] = [0, t + 1, t + 2]
+        let first: [u32; 3] = [t + 1, t + 2, 0]
+        return if order == 2 { first[corner] } else { last[corner] }
+    }
+    if t % 2 == 0 { return t + u32(corner) }
+    let last: [u32; 3] = [t + 1, t, t + 2]
+    let first: [u32; 3] = [t, t + 2, t + 1]
+    return if order == 2 { first[corner] } else { last[corner] }
+}
+
+// Vertices read here
+
+// The value of conventional attribute `slot` for vertex `index` of what is drawn.
+unsafe func vertex_value(_ c: *mut Context, _ m: *mut CompatState, _ slot: Int, _ index: Int) -> [f32; 4] {
+    let i = &m.pointee.immediate
+    var v: [f32; 4] = [0, 0, 0, 1]
+    if i.pointee.drawing {
+        if i.pointee.kept & (u32(1) << u32(slot)) == 0 || m.pointee.lines.vertices == nil { return current_value(c, m, slot) }
+        let at = raw.offset_const(raw.cast_const<u8, f32>(m.pointee.lines.vertices), by: index * i.pointee.stride + Int(i.pointee.offsets[slot]))
+        for k in 0..<Int(i.pointee.sizes[slot]) { v[k] = raw.offset_const(at, by: k).pointee }
+        return v
+    }
+    var array = old_array(c, slot)
+    if slot == old_vertex && c.pointee.vertex_array.pointee.attribs[0].enabled { array = c.pointee.vertex_array.pointee.attribs[0] }
+    if !array.enabled { return current_value(c, m, slot) }
+    if array.buffer != nil && (array.buffer.pointee.storage == nil || u64(array.pointer) + u64(index + 1) * u64(if array.stride > 0 { u32(array.stride) } else { element_bytes(array) }) > array.buffer.pointee.size + 256) { return v }
+    return element_of(array, index)
+}
+
+// The part of p to q where the distances from a plane at its ends are p and q, as the geometry stage keeps it.
+func keep_inside(_ p: f32, _ q: f32, _ r: inout [f32; 2]) {
+    if p < 0 && q < 0 { r = [1, 0] } else if p < 0 { r[0] = core.max(r[0], p / (p - q)) } else if q < 0 { r[1] = core.min(r[1], p / (p - q)) }
+}
+
+// Whether the pixel of `p` is behind a line going `way` along axis `along` that starts there, or passed by one that ends there
+// (glsl_pass_lines.yugo's passed).
+func passed(_ p: [f32; 2], _ along: Int, _ way: f32) -> Bool {
+    let x = p[0] - core.floor(p[0]) - 0.5
+    let y = p[1] - core.floor(p[1]) - 0.5
+    let k = if along == 0 { x } else { y }
+    return (if way > 0 { k > 0 } else { k <= 0 }) && core.abs(x) + core.abs(y) >= 0.5
+}
+
+unsafe func forget_dashes(_ l: *mut LineState) {
+    l.pointee.dash_storage = nil
+    l.pointee.dash_location = -1
+}
+
+// The stipple goes on from one line of a strip or loop to the next (GL 2.1, 3.4.2), and around a polygon's sides as Apple's OpenGL has it
+// (from the side that closes a triangle or quadrilateral, from the first of GL_POLYGON's), which only the lines before tell: where fixed function places the vertices of a draw of arrays, their pixels
+// are counted here, and the vertex stage has the count at each line's first vertex. (Where a vertex shader places them, and for indices,
+// each line starts the pattern again; a side that polygons of a strip or fan share has no one place in it, and does too.)
+unsafe func write_dashes(_ c: *mut Context, _ m: *mut CompatState, _ v: SpecialVertices) {
+    let l = &m.pointee.lines
+    let n = Int(v.count)
+    let first = Int(v.first)
+    // (From vertex 0 on, though those before the first are not read.)
+    let bytes = 4 * (first + n)
+    // The vertices of each primitive, which starts the pattern: a triangle's or quadrilateral's last is the first.
+    let closed = v.mode == GL_TRIANGLES || v.mode == GL_QUADS
+    let each = if v.mode == GL_TRIANGLES { 3 } else if closed { 4 } else { n }
+    if m.pointee.caps & old_line_stipple == 0 || !v.arrays || n < 3 || bytes > ring_most || m.pointee.caps & old_vertex_program != 0 || !(c.pointee.program == nil || c.pointee.program == m.pointee.fixed.program) { return }
+    if !m.pointee.immediate.drawing && !old_array(c, old_vertex).enabled && !c.pointee.vertex_array.pointee.attribs[0].enabled { return }
+    if !full_recording(c) { return }
+    guard let slice = ring_slice(c, u64(bytes)) else { return }
+    let out = raw.offset(raw.cast<u8, f32>(slice.mapping), by: first)
+    let matrix = product(top_matrix(m, 1).pointee, top_matrix(m, 0).pointee)
+    let s = &c.pointee.state
+    let period = f32(16 * l.pointee.factor)
+    var p: [f32; 4] = [0; 4]
+    var count: f32 = 0
+    for j in 0..<n - n % each {
+        let k = if !closed { j } else if j % each == 0 { j + each - 1 } else { j - 1 }
+        let x = vertex_value(c, m, old_vertex, first + k)
+        var q: [f32; 4] = [0; 4]
+        for row in 0..<4 { q[row] = matrix[row] * x[0] + matrix[4 + row] * x[1] + matrix[8 + row] * x[2] + matrix[12 + row] * x[3] }
+        if j % each == 0 { count = 0 } else {
+            var r: [f32; 2] = [0, 1]
+            keep_inside(p[3] - 1e-6, q[3] - 1e-6, &r)
+            keep_inside(p[2] + p[3], q[2] + q[3], &r)
+            for side in 0..<2 {
+                keep_inside(p[side] + p[3], q[side] + q[3], &r)
+                keep_inside(p[3] - p[side], q[3] - q[side], &r)
+            }
+            // (A line cut at its start begins the pattern, as Apple's OpenGL has it.)
+            if r[0] > 0 {
+                count = 0
+                raw.offset(out, by: if closed && j % each == 1 { j + each - 2 } else { k - 1 }).pointee = 0
+            }
+            if r[0] < r[1] {
+                var from: [f32; 2] = [0; 2]
+                var to: [f32; 2] = [0; 2]
+                for side in 0..<2 {
+                    let half = 0.5 * f32(s.pointee.viewport[side + 2])
+                    let w0 = p[3] + (q[3] - p[3]) * r[0]
+                    let w1 = p[3] + (q[3] - p[3]) * r[1]
+                    from[side] = half + half * (p[side] + (q[side] - p[side]) * r[0]) / w0
+                    to[side] = half + half * (p[side] + (q[side] - p[side]) * r[1]) / w1
+                }
+                let along = if core.abs(to[0] - from[0]) >= core.abs(to[1] - from[1]) { 0 } else { 1 }
+                let way: f32 = if to[along] < from[along] { -1 } else { 1 }
+                let begun = way * core.floor(from[along]) + (if passed(from, along, way) { 1 } else { 0 })
+                let ended = way * core.floor(to[along]) + (if passed(to, along, way) { 1 } else { 0 })
+                count += core.max(ended - begun, 0)
+                count -= period * core.floor(count / period)
+            }
+            if r[1] < 1 { count = 0 }
+        }
+        raw.offset(out, by: k).pointee = count
+        p = q
+    }
+    l.pointee.dash_storage = slice.storage
+    l.pointee.dash_base = slice.base
+    mark_draw(c, dirty_vertex)
+}

@@ -1,0 +1,797 @@
+import core
+import raw
+import rumi
+import conversion.target
+
+// Fixed function (GL 1.5, chapters 2 and 3): where no program is current a compatibility context draws with one
+// written for the state it is in. The state that chooses code (which lights are on and their kinds, each texture unit's function,
+// the fog's mode) is a key; its values (matrices, colors, planes) are rows of the program's one uniform array, written as
+// old_state.yugo writes shaders' own. Programs are kept by key for the context's life.
+
+// The key's words: the vertex and fragment state (the bits below), the lights (four bits each: on, positional, a spot, attenuated)
+// with the coordinates that reach a unit in `lights`' upper half, then each unit's function (unit_word), then the units' coordinate generation (four bits a
+// coordinate: 0 none, 1 object, 2 eye, 3 sphere, 4 reflection, 5 normal), four units a word.
+struct FixedKey: core.Hashable {
+    var words: [u64; 12]
+
+    func hash_into(_ hasher: inout core.Hasher) {
+        var word: u64 = 0
+        for i in 0..<12 { word = (word ^ self.words[i]) &* 0xD6E8_FEB8_6659_FD93; word ^= word >> 32 }
+        hasher.combine_uint(UInt(word))
+    }
+
+    func equals(_ other: borrowing Self) -> Bool {
+        for i in 0..<12 { if self.words[i] != other.words[i] { return false } }
+        return true
+    }
+}
+
+let fixed_lighting: u64 = 1
+let fixed_local_viewer: u64 = 2
+let fixed_two_sides: u64 = 4
+let fixed_separate: u64 = 8
+let fixed_faces: u64 = 4                 // two bits: the faces whose material follows the color, then five for what of it does
+let fixed_follows: u64 = 6               // ambient, diffuse, specular, emission
+let fixed_normalize: u64 = 1 << 10
+let fixed_rescale: u64 = 1 << 11
+let fixed_fog: u64 = 12                  // two bits: 0 none, 1 GL_LINEAR, 2 GL_EXP, 3 GL_EXP2
+let fixed_fog_given: u64 = 1 << 14       // from gl_FogCoord
+let fixed_sum: u64 = 1 << 15             // the secondary color given is added
+let fixed_planes: u64 = 16               // eight bits
+let fixed_flat: u64 = 1 << 24
+let fixed_smooth_points: u64 = 1 << 25
+let fixed_sized_points: u64 = 1 << 26    // the program computes their size
+let fixed_replaces: u64 = 28             // eight bits: units whose coordinates are the point's
+let fixed_given: u64 = 40                // ten bits: material values glBegin's vertices have (immediate.yugo's old_material)
+// A half, beside a program object of one stage (halves.yugo): the vertex stage, giving what the fragment shader reads, or the
+// fragment stage.
+let fixed_half_vertex: u64 = 1 << 50
+let fixed_half_fragment: u64 = 1 << 51
+let fixed_wants_secondary: u64 = 1 << 52
+let fixed_wants_fog: u64 = 1 << 53
+let fixed_halves: u64 = fixed_half_vertex | fixed_half_fragment
+// Pixels in place of primitives (pixels.yugo): what they are (three bits), colors scaled and biased, a quadrilateral for each, colors
+// that are not clamped.
+let fixed_pixels: u64 = 54
+let fixed_pixel_scaled: u64 = 1 << 57
+let fixed_pixel_each: u64 = 1 << 58
+let fixed_pixel_open: u64 = 1 << 59
+// Lines and polygons (old_lines.yugo): LineState.word. What the geometry stage draws (two bits); with it, lines that stay thin, and
+// without it polygons stippled; and the line stipple's count a vertex input.
+let fixed_lines: u64 = 60
+let fixed_stippled: u64 = 1 << 62
+let fixed_dashed: u64 = 1 << 63
+let fixed_alpha: u64 = 36                // three bits: the alpha test's function, 7 (GL_ALWAYS) for none
+
+// A unit's word: on; its sampler's kind (three bits: 1D, 2D, 3D, cube, rectangle), a comparing one; its texture's base format's
+// class (class_* below); a biased LOD; its function; then a combine's: the two functions (4 bits), six sources (5), six operands (2),
+// two scales (2).
+let unit_on: u64 = 1
+let unit_target: u64 = 1
+let unit_compares: u64 = 1 << 4
+let unit_class: u64 = 5
+let unit_biased: u64 = 1 << 7
+let unit_mode: u64 = 8
+let unit_combine: u64 = 11
+let unit_sources: u64 = 19
+let unit_operands: u64 = 49
+let unit_scales: u64 = 61                // 0 one, 1 two, 2 four: the color's here, the alpha's in the lights' word (light_alpha_scales)
+
+let class_alpha: u64 = 0
+let class_color: u64 = 1
+let class_both: u64 = 2
+let class_intensity: u64 = 3
+
+// The lights' word from bit 32: units whose coordinates divide by q, are transformed; from 48 two bits a unit: the alpha scale.
+let light_projects: u64 = 32
+let light_transforms: u64 = 40
+let light_alpha_scales: u64 = 48
+
+public struct FixedState {
+    var programs: core.HashMap<FixedKey, *mut GlCode>
+    var program: *mut GlCode            // the one the context's `program` is now, nil while it is a program object's or none
+    var key: FixedKey
+    var stale: Bool                     // the state the key is of may have changed
+    var epoch: u64                      // the textures' (sampling.yugo's image_epoch) as the key saw them
+    var points: Bool                    // the primitives it is for are points
+    var layout: u64                     // and glBegin's vertices (Immediate.layout), 0 for arrays
+    var lined: u32                      // LineState.word
+}
+
+func open_fixed() -> Optional<FixedState> {
+    guard let programs = core.try_hash_map<FixedKey, *mut GlCode>(capacity: 0, allocator: core.system_allocator()) else { return .none }
+    return .some(FixedState(programs: consume programs, program: nil, key: FixedKey(words: [0; 12]), stale: true, epoch: 0, points: false, layout: 0, lined: 0))
+}
+
+// Whether the context's program is one of fixed function's.
+unsafe func fixed_current(_ c: *mut Context) -> Bool {
+    return c.pointee.compat != nil && c.pointee.program != nil && c.pointee.program == c.pointee.compat.pointee.fixed.program
+}
+
+// Share lock held, the context's `program` let go of already.
+unsafe func free_fixed(_ g: *mut ShareGroup, _ f: *mut FixedState) {
+    var cursor = f.pointee.programs.make_cursor()
+    while let pair = f.pointee.programs.next(&cursor) { release_code(g, pair.pointee.1) }
+    f.pointee.programs.clear()
+    f.pointee.program = nil
+}
+
+// The texture units
+
+func target_of_kind(_ kind: u32) -> u64 {
+    return if kind == texture_kind_1d { 0 } else if kind == texture_kind_2d { 1 } else if kind == texture_kind_3d { 2 } else if kind == texture_kind_cube { 3 } else { 4 }
+}
+
+func class_of(_ base: GLenum, _ depth: GLenum) -> u64 {
+    switch base {
+        case GL_ALPHA: return class_alpha
+        case GL_RED, GL_RG, GL_RGB, GL_LUMINANCE: return class_color
+        case GL_INTENSITY: return class_intensity
+        case GL_DEPTH_COMPONENT, GL_DEPTH_STENCIL: return if depth == GL_ALPHA { class_alpha } else if depth == GL_INTENSITY { class_intensity } else { class_color }
+        default: return class_both
+    }
+}
+
+func combine_word(_ f: GLenum) -> u64 {
+    switch f {
+        case GL_REPLACE: return 0
+        case GL_MODULATE: return 1
+        case GL_ADD: return 2
+        case GL_ADD_SIGNED: return 3
+        case GL_INTERPOLATE: return 4
+        case GL_SUBTRACT: return 5
+        case GL_DOT3_RGB: return 6
+        default: return 7
+    }
+}
+
+func source_word(_ s: GLenum) -> u64 {
+    switch s {
+        case GL_TEXTURE: return 0
+        case GL_CONSTANT: return 1
+        case GL_PRIMARY_COLOR: return 2
+        case GL_PREVIOUS: return 3
+        default: return 8 + u64(s - GL_TEXTURE0)
+    }
+}
+
+func operand_word(_ o: GLenum) -> u64 {
+    return if o == GL_SRC_COLOR { 0 } else if o == GL_ONE_MINUS_SRC_COLOR { 1 } else if o == GL_SRC_ALPHA { 2 } else { 3 }
+}
+
+func scale_word(_ s: f32) -> u64 { return if s == 1 { 0 } else if s == 2 { 1 } else { 2 } }
+
+func mode_word(_ m: GLenum) -> u64 {
+    return if m == GL_REPLACE { 0 } else if m == GL_MODULATE { 1 } else if m == GL_DECAL { 2 } else if m == GL_BLEND { 3 } else if m == GL_ADD { 4 } else { 5 }
+}
+
+// The texture kinds in the order their enables take precedence (GL 1.5, 3.8.15).
+let kinds_by_precedence: [u32; 5] = [texture_kind_cube, texture_kind_3d, texture_kind_rectangle, texture_kind_2d, texture_kind_1d]
+
+// Unit `k`'s function: 0 with no texture enabled, or none of the enabled one's image (its texturing is then off).
+unsafe func unit_word(_ c: *mut Context, _ u: *mut OldUnit, _ k: Int) -> u64 {
+    for kind in kinds_by_precedence {
+        if u.pointee.enabled & (u32(1) << kind) == 0 { continue }
+        let t = unit_texture(c, kind, k)
+        if t == nil { return 0 }
+        let sampler = c.pointee.sampler_units[k]
+        let params = if sampler != nil { sampler.pointee.params } else { t.pointee.params }
+        let base = t.pointee.levels[Int(core.min(t.pointee.base_level, u32(max_levels - 1)))].format
+        if base == 0 { return 0 }
+        let x = level_format(base)
+        let compares = x.sample == class_depth && params.compare_mode != GL_NONE
+        if complete_mips(c, t, params, if compares { class_depth } else { class_float }) == 0 { return 0 }
+        var word = unit_on | (target_of_kind(kind) << unit_target) | (if compares { unit_compares } else { 0 }) |
+            (class_of(x.base, t.pointee.depth_mode) << unit_class) | (if u.pointee.bias != 0 { unit_biased } else { 0 }) | (mode_word(u.pointee.mode) << unit_mode)
+        if u.pointee.mode != GL_COMBINE { return word }
+        word |= (combine_word(u.pointee.combine[0]) | (combine_word(u.pointee.combine[1]) << 4)) << unit_combine
+        // (Those the functions read: a source left from another function chooses no program.)
+        for j in 0..<6 {
+            let f = u.pointee.combine[if j < 3 { 0 } else { 1 }]
+            let reads = if f == GL_REPLACE { 1 } else if f == GL_INTERPOLATE { 3 } else { 2 }
+            if j % 3 >= reads || (j >= 3 && u.pointee.combine[0] == GL_DOT3_RGBA) { continue }
+            word |= (source_word(u.pointee.sources[j]) << (unit_sources + 5 * u64(j))) | (operand_word(u.pointee.operands[j]) << (unit_operands + 2 * u64(j)))
+        }
+        return word | (scale_word(u.pointee.scales[0]) << unit_scales)
+    }
+    return 0
+}
+
+func generation_word(_ mode: GLenum) -> u64 {
+    return if mode == GL_OBJECT_LINEAR { 1 } else if mode == GL_EYE_LINEAR { 2 } else if mode == GL_SPHERE_MAP { 3 } else if mode == GL_REFLECTION_MAP { 4 } else { 5 }
+}
+
+// The key of the context's state, for points or other primitives. `wanted`: the units whose coordinates a fragment shader reads,
+// whatever textures are enabled; -1 for fixed function's own texturing.
+unsafe func fixed_key(_ c: *mut Context, _ m: *mut CompatState, _ points: Bool, wanted: i32 = -1) -> FixedKey {
+    var key = FixedKey(words: [0; 12])
+    let caps = m.pointee.caps
+    var word: u64 = 0
+    var lights: u64 = 0
+    if caps & old_lighting != 0 {
+        word |= fixed_lighting | (if m.pointee.local_viewer { fixed_local_viewer } else { 0 }) | (if m.pointee.two_sides { fixed_two_sides } else { 0 }) |
+            (if m.pointee.separate_specular { fixed_separate } else { 0 })
+        if caps & old_color_material != 0 {
+            word |= u64(faces_of_enum(m.pointee.material_face)) << fixed_faces
+            for k in 0..<4 { if follows(m.pointee.material_mode, k) { word |= u64(1) << (fixed_follows + u64(k)) } }
+        }
+        for k in 0..<old_lights {
+            if caps & (u32(1) << (old_first_light + u32(k))) == 0 { continue }
+            let l = &m.pointee.lights[k]
+            let positional = l.pointee.position[3] != 0
+            let attenuated = positional && (l.pointee.attenuation[0] != 1 || l.pointee.attenuation[1] != 0 || l.pointee.attenuation[2] != 0)
+            let kind: u64 = 1 | (if positional { 2 } else { 0 }) | (if l.pointee.cutoff != 180 { 4 } else { 0 }) | (if attenuated { 8 } else { 0 })
+            lights |= kind << u64(4 * k)
+        }
+    } else if caps & old_color_sum != 0 { word |= fixed_sum }
+    if caps & old_normalize != 0 { word |= fixed_normalize } else if caps & old_rescale != 0 { word |= fixed_rescale }
+    if caps & old_fog_on != 0 {
+        word |= (if m.pointee.fog_mode == GL_LINEAR { u64(1) } else if m.pointee.fog_mode == GL_EXP { 2 } else { 3 }) << fixed_fog
+        if m.pointee.fog_coordinate == GL_FOG_COORD { word |= fixed_fog_given }
+    }
+    word |= u64((c.pointee.state.caps >> clip_distance_shift) & 0xff) << fixed_planes
+    if m.pointee.shade_flat { word |= fixed_flat }
+    let i = &m.pointee.immediate
+    if i.pointee.drawing && i.pointee.materials { word |= u64((i.pointee.kept >> u32(old_material)) & ((1 << u32(material_slots)) - 1)) << fixed_given }
+    word |= (if caps & old_alpha_test != 0 { u64(compare_function(m.pointee.alpha_func)) } else { 7 }) << fixed_alpha
+    if points {
+        if caps & old_point_sprite == 0 && caps & old_point_smooth != 0 { word |= fixed_smooth_points }
+        let a = m.pointee.point_attenuation
+        if a[0] != 1 || a[1] != 0 || a[2] != 0 || m.pointee.point_min > 1 || m.pointee.point_max < max_point_size { word |= fixed_sized_points }
+    }
+    for k in 0..<old_units {
+        let u = &m.pointee.units[k]
+        if wanted < 0 && u.pointee.enabled == 0 { continue }
+        let function = if wanted < 0 { unit_word(c, u, k) } else if (wanted >> i32(k)) & 1 != 0 { unit_on } else { 0 }
+        key.words[2 + k] = function
+        if function == 0 { continue }
+        lights |= scale_word(u.pointee.scales[1]) << (light_alpha_scales + 2 * u64(k))
+        if wanted < 0 && points && caps & old_point_sprite != 0 && u.pointee.replaces { word |= u64(1) << (fixed_replaces + u64(k)); continue }
+        let bit = u64(1) << u64(k)
+        var divides = u.pointee.generated & 8 != 0
+        for j in 0..<4 { if u.pointee.generated & (u32(1) << u32(j)) != 0 { key.words[10 + k / 4] |= generation_word(u.pointee.modes[j]) << u64(16 * (k % 4) + 4 * j) } }
+        // q as given: an array of four, glBegin's of four, or a current value.
+        let slot = old_coordinate + k
+        let array = old_array(c, slot)
+        if m.pointee.immediate.drawing && m.pointee.immediate.kept & (u32(1) << u32(slot)) != 0 { if m.pointee.immediate.sizes[slot] == 4 { divides = true } }
+        else if !m.pointee.immediate.drawing && array.enabled { if array.size == 4 { divides = true } }
+        else if m.pointee.current[4 * slot + 3] != 1 { divides = true }
+        if m.pointee.matrices.changed_textures & u32(bit) != 0 {
+            lights |= bit << light_transforms
+            let t = top_matrix(m, 2 + k)
+            if t.pointee[3] != 0 || t.pointee[7] != 0 || t.pointee[11] != 0 || t.pointee[15] != 1 { divides = true }
+        }
+        if divides { lights |= bit << light_projects }
+    }
+    key.words[0] = word
+    key.words[1] = lights
+    return key
+}
+
+// Fixed function's program for the state as it is made the context's: false when it cannot be made (GL_OUT_OF_MEMORY recorded).
+unsafe func fixed_drawable(_ c: *mut Context, _ m: *mut CompatState, _ mode: GLenum) -> Bool {
+    let f = &m.pointee.fixed
+    let points = mode == GL_POINTS
+    let epoch = image_epoch.load(ordering: .relaxed)
+    // (glBegin's coordinates may have changed size: its layout says.)
+    let layout = if m.pointee.immediate.drawing { m.pointee.immediate.layout } else { u64(0) }
+    if !f.pointee.stale && f.pointee.epoch == epoch && f.pointee.points == points && f.pointee.layout == layout && f.pointee.lined == m.pointee.lines.word &&
+        c.pointee.program != nil { return true }
+    var key = fixed_key(c, m, points)
+    let lined = m.pointee.lines.word
+    key.words[0] |= u64(lined) << fixed_lines
+    f.pointee.lined = lined
+    f.pointee.stale = false
+    f.pointee.epoch = epoch
+    f.pointee.points = points
+    f.pointee.layout = layout
+    if c.pointee.program != nil && key.equals(f.pointee.key) { return true }
+    var p: *mut GlCode = nil
+    if let found = f.pointee.programs.get(key) { p = found.pointee } else {
+        p = make_fixed(c, key)
+        if p == nil { f.pointee.stale = true; record_error(c, GL_OUT_OF_MEMORY); return false }
+        if case .err(_) = f.pointee.programs.try_insert(key, p) { drop_stages(p); target.drop_box(p); f.pointee.stale = true; record_error(c, GL_OUT_OF_MEMORY); return false }
+    }
+    f.pointee.key = key
+    f.pointee.program = p
+    let g = c.pointee.share
+    lock_share(g)
+    hold_code(g, &c.pointee.program, p)
+    unlock_share(g)
+    refresh_geometry_check(c)
+    return true
+}
+
+// The programs' text
+
+struct FixedText {
+    var text: core.Buffer<u8>
+    var items: core.Buffer<StateItem>
+    var rows: Int
+}
+
+func put(_ t: inout FixedText, _ s: StaticString) { for b in core.string_bytes(s) { t.text.append(b) } }
+
+func put_count(_ t: inout FixedText, _ n: Int) {
+    if n >= 10 { put_count(&t, n / 10) }
+    t.text.append(u8(48 + n % 10))
+}
+
+// `text` with each # the number `n`.
+func put_with(_ t: inout FixedText, _ s: StaticString, _ n: Int) {
+    for b in core.string_bytes(s) { if b == 35 { put_count(&t, n) } else { t.text.append(b) } }
+}
+
+// The row of value `kind` of `index` (`rows` of them, a matrix's four), one for all that read it.
+func row_of(_ t: inout FixedText, _ kind: u8, _ index: Int, _ rows: Int) -> Int {
+    for k in 0..<t.items.count() {
+        let item = t.items.span()[k]
+        if item.kind == kind && Int(item.index) == index { return Int(item.offset) / 16 }
+    }
+    let at = t.rows
+    t.items.append(state_item(kind, index, i32(16 * at)))
+    t.rows += rows
+    return at
+}
+
+func put_row(_ t: inout FixedText, _ kind: u8, _ index: Int) {
+    let at = row_of(&t, kind, index, 1)
+    put(&t, "f[")
+    put_count(&t, at)
+    put(&t, "]")
+}
+
+func put_matrix(_ t: inout FixedText, _ kind: u8, _ index: Int) {
+    let at = row_of(&t, kind, index, 4)
+    put(&t, "mat4(f[")
+    for k in 0..<4 { put_count(&t, at + k); put(&t, if k < 3 { "], f[" } else { "])" }) }
+}
+
+// Whether the vertices have material value `which` (4 the shininess) of side `back`.
+func given_material(_ word: u64, _ back: Bool, _ which: Int) -> Bool { return (word >> (fixed_given + u64(which) + (if back { 5 } else { 0 }))) & 1 != 0 }
+
+// A material color of side `back`, following the vertex's color or the material's.
+func put_material(_ t: inout FixedText, _ word: u64, _ back: Bool, _ which: Int) {
+    let face: u64 = if back { 2 } else { 1 }
+    if (word >> fixed_faces) & face != 0 && (word >> (fixed_follows + u64(which))) & 1 != 0 { put(&t, "c"); return }
+    if given_material(word, back, which) { put_with(&t, "m#", (if back { 5 } else { 0 }) + which); return }
+    let kinds: [u8; 4] = [1, 2, 3, 0]
+    put_row(&t, item_material + (if back { 8 } else { 0 }) + kinds[which], 0)
+}
+
+// A material color times light `light`'s: a row holding the product, or the vertex's color times the light's.
+func put_product(_ t: inout FixedText, _ word: u64, _ back: Bool, _ which: Int, _ light: Int) {
+    let face: u64 = if back { 2 } else { 1 }
+    if (word >> fixed_faces) & face != 0 && (word >> (fixed_follows + u64(which))) & 1 != 0 {
+        put(&t, "c.rgb * ")
+        put_row(&t, item_light + u8(which), light)
+    } else if given_material(word, back, which) {
+        put_with(&t, "m#.rgb * ", (if back { 5 } else { 0 }) + which)
+        put_row(&t, item_light + u8(which), light)
+    } else { put_row(&t, item_light_product + (if back { 3 } else { 0 }) + u8(which), light) }
+    put(&t, ".rgb")
+}
+
+// The lit colors (GL 1.5, 2.14.1) of the front side and, for two-sided lighting, the back's.
+func put_lighting(_ t: inout FixedText, _ word: u64, _ lights: u64) {
+    let sides = if word & fixed_two_sides != 0 { 2 } else { 1 }
+    for s in 0..<sides {
+        let back = s == 1
+        put_with(&t, "    vec3 a# = ", s)
+        if (word >> fixed_faces) & (if back { u64(2) } else { 1 }) != 0 && (word >> fixed_follows) & 9 != 0 || given_material(word, back, 0) || given_material(word, back, 3) {
+            put_material(&t, word, back, 3)
+            put(&t, ".rgb + ")
+            put_material(&t, word, back, 0)
+            put(&t, ".rgb * ")
+            put_row(&t, item_model_ambient, 0)
+        } else { put_row(&t, item_scene + (if back { 1 } else { 0 }), 0) }
+        put_with(&t, ".rgb;\n    vec3 s# = vec3(0.0);\n", s)
+    }
+    if word & fixed_local_viewer != 0 { put(&t, "    vec3 w = normalize(-p);\n") }
+    for k in 0..<old_lights {
+        let kind = (lights >> u64(4 * k)) & 15
+        if kind == 0 { continue }
+        put(&t, "    {\n        float q = 1.0;\n")
+        if kind & 2 != 0 {
+            put(&t, "        vec3 l = ")
+            put_row(&t, item_light + 3, k)
+            put(&t, ".xyz / ")
+            put_row(&t, item_light + 3, k)
+            put(&t, ".w - p;\n        float d = length(l);\n        l /= max(d, 1e-20);\n")
+            if kind & 8 != 0 {
+                let at = row_of(&t, item_attenuation_row, k, 1)
+                put_with(&t, "        q = 1.0 / (f[#].x + (f[#].y + f[#].z * d) * d);\n", at)
+            }
+        } else {
+            put(&t, "        vec3 l = ")
+            put_row(&t, item_unit_position, k)
+            put(&t, ".xyz;\n")
+        }
+        if kind & 4 != 0 {
+            let at = row_of(&t, item_spot_row, k, 1)
+            put_with(&t, "        float o = -dot(l, f[#].xyz);\n", at)
+            put_with(&t, "        q *= o < f[#].w ? 0.0 : pow(max(o, 1e-20), ", at)
+            put_row(&t, item_attenuation_row, k)
+            put(&t, ".w);\n")
+        }
+        // Toward the light and the viewer, halfway: a directional light's before a viewer far away is one for the draw.
+        put(&t, "        vec3 h = ")
+        if word & fixed_local_viewer != 0 { put(&t, "normalize(l + w);\n") }
+        else if kind & 2 != 0 { put(&t, "normalize(l + vec3(0.0, 0.0, 1.0));\n") }
+        else { put_row(&t, item_light + 4, k); put(&t, ".xyz;\n") }
+        for s in 0..<sides {
+            let back = s == 1
+            put(&t, if back { "        { float i = -dot(n, l);\n" } else { "        { float i = dot(n, l);\n" })
+            put_with(&t, "        a# += q * (", s)
+            put_product(&t, word, back, 0, k)
+            put(&t, " + max(i, 0.0) * ")
+            put_product(&t, word, back, 1, k)
+            put_with(&t, ");\n        if (i > 0.0) s# += q * pow(max(", s)
+            put(&t, if back { "-dot(n, h), 1e-20), " } else { "dot(n, h), 1e-20), " })
+            if given_material(word, back, 4) { put_with(&t, "m#.x) * ", if back { 9 } else { 4 }) }
+            else { put_row(&t, item_shininess_row, 0); put(&t, if back { ".y) * " } else { ".x) * " }) }
+            put_product(&t, word, back, 2, k)
+            put(&t, "; }\n")
+        }
+        put(&t, "    }\n")
+    }
+    for s in 0..<sides {
+        let back = s == 1
+        put_with(&t, if word & fixed_separate != 0 { "    c# = clamp(vec4(a#, " } else { "    c# = clamp(vec4(a# + s#, " }, s)
+        put_material(&t, word, back, 1)
+        put(&t, ".a), 0.0, 1.0);\n")
+        if word & fixed_separate != 0 { put_with(&t, "    e# = clamp(s#, 0.0, 1.0);\n", s) }
+    }
+}
+
+// Unit `k`'s coordinates as the vertex stage gives them.
+func put_coordinates(_ t: inout FixedText, _ k: Int, _ lights: u64, _ generation: u64) {
+    put_with(&t, "    {\n        vec4 x = gl_MultiTexCoord#;\n", k)
+    let letters: [StaticString; 4] = ["        x.x = ", "        x.y = ", "        x.z = ", "        x.w = "]
+    let parts: [StaticString; 4] = [".x;\n", ".y;\n", ".z;\n", ".w;\n"]
+    for j in 0..<4 {
+        let mode = (generation >> u64(4 * j)) & 15
+        if mode == 0 { continue }
+        put(&t, letters[j])
+        switch mode {
+            case 1: { put(&t, "dot(gl_Vertex, "); put_row(&t, item_object_plane + u8(j), k); put(&t, ");\n") }
+            case 2: { put(&t, "dot(e, "); put_row(&t, item_eye_plane + u8(j), k); put(&t, ");\n") }
+            case 3: { put(&t, "0.5 + 0.5 * r"); put(&t, if j == 0 { ".x" } else { ".y" }); put(&t, " * inversesqrt(max(dot(r + vec3(0.0, 0.0, 1.0), r + vec3(0.0, 0.0, 1.0)), 1e-20));\n") }
+            case 4: { put(&t, "r"); put(&t, parts[j]) }
+            default: { put(&t, "n"); put(&t, parts[j]) }
+        }
+    }
+    if (lights >> (light_transforms + u64(k))) & 1 != 0 { put(&t, "        x = "); put_matrix(&t, item_texture, k); put(&t, " * x;\n") }
+    put_with(&t, "        t# = x;\n    }\n", k)
+}
+
+func generation_of_unit(_ key: FixedKey, _ k: Int) -> u64 { return (key.words[10 + k / 4] >> u64(16 * (k % 4))) & 0xffff }
+
+func put_vertex(_ t: inout FixedText, _ key: FixedKey) {
+    if pixel_kind(key) != 0 { put_pixel_vertex(&t, key); return }
+    let word = key.words[0]
+    let lights = key.words[1]
+    let lit = word & fixed_lighting != 0
+    let fogged = (word >> fixed_fog) & 3 != 0 || word & fixed_wants_fog != 0
+    let planes = (word >> fixed_planes) & 0xff
+    var modes: u64 = 0           // the coordinate generations in use, a bit each
+    for k in 0..<old_units { if key.words[2 + k] != 0 { for j in 0..<4 { modes |= u64(1) << ((generation_of_unit(key, k) >> u64(4 * j)) & 15) } } }
+    var kinds: u64 = 0
+    for k in 0..<old_lights { kinds |= (lights >> u64(4 * k)) & 15 }
+    let normal = lit || modes & 0x38 != 0
+    let place = (lit && (kinds & 2 != 0 || word & fixed_local_viewer != 0)) || modes & 0x18 != 0
+    let eye = place || modes & 4 != 0 || planes != 0 || (fogged && word & fixed_fog_given == 0) || word & fixed_sized_points != 0
+    put(&t, "void main() {\n    gl_Position = ")
+    put_matrix(&t, item_product, 0)
+    put(&t, " * gl_Vertex;\n")
+    if word & fixed_dashed != 0 { put(&t, "    tezhip_base = dq;\n") }
+    if eye { put(&t, "    vec4 e = "); put_matrix(&t, item_model, 0); put(&t, " * gl_Vertex;\n") }
+    if place { put(&t, "    vec3 p = e.xyz / e.w;\n") }
+    if normal {
+        let at = row_of(&t, item_normal_matrix, 0, 3)
+        put_with(&t, "    vec3 n = f[#].xyz * gl_Normal.x + f[", at)
+        put_count(&t, at + 1)
+        put_with(&t, "].xyz * gl_Normal.y + f[#].xyz * gl_Normal.z;\n", at + 2)
+        if word & fixed_normalize != 0 { put(&t, "    n *= inversesqrt(max(dot(n, n), 1e-30));\n") }
+        else if word & fixed_rescale != 0 { put(&t, "    n *= "); put_row(&t, item_normal_scale, 0); put(&t, ".x;\n") }
+    }
+    if modes & 0x18 != 0 { put(&t, "    vec3 r = reflect(normalize(p), n);\n") }
+    if lit { if word & (u64(3) << fixed_faces) != 0 { put(&t, "    vec4 c = gl_Color;\n") }; put_lighting(&t, word, lights) }
+    else { put(&t, "    c0 = clamp(gl_Color, 0.0, 1.0);\n") }
+    // (A secondary color's alpha is 1 to the shader that asks for it.)
+    if word & fixed_wants_secondary != 0 { put(&t, "    gl_FrontSecondaryColor.a = gl_BackSecondaryColor.a = 1.0;\n") }
+    if word & fixed_sum != 0 || (word & fixed_wants_secondary != 0 && !lit) { put(&t, "    e0 = clamp(gl_SecondaryColor.rgb, 0.0, 1.0);\n") }
+    else if word & fixed_wants_secondary != 0 && word & fixed_separate == 0 { put(&t, if word & fixed_two_sides != 0 { "    e0 = e1 = vec3(0.0);\n" } else { "    e0 = vec3(0.0);\n" }) }
+    if fogged { put(&t, if word & fixed_fog_given != 0 { "    fz = gl_FogCoord;\n" } else { if word & fixed_halves != 0 { "    fz = abs(e.z);\n" } else { "    fz = e.z;\n" } }) }
+    for k in 0..<old_units {
+        if key.words[2 + k] == 0 || (word >> (fixed_replaces + u64(k))) & 1 != 0 { continue }
+        put_coordinates(&t, k, lights, generation_of_unit(key, k))
+    }
+    for k in 0..<old_planes {
+        if (planes >> u64(k)) & 1 == 0 { continue }
+        put_with(&t, "    gl_ClipDistance[#] = dot(e, ", k)
+        put_row(&t, item_clip_plane, k)
+        put(&t, ");\n")
+    }
+    if word & fixed_sized_points != 0 {
+        let size = row_of(&t, item_point_row, 0, 1)
+        let by = row_of(&t, item_point_attenuation_row, 0, 1)
+        put_with(&t, "    float d = length(e.xyz);\n    gl_PointSize = clamp(f[#].x * inversesqrt(max(", size)
+        put_with(&t, "f[#].x + (f[#].y + f[#].z * d) * d, 1e-20)), ", by)
+        put_with(&t, "f[#].y, f[#].z);\n", size)
+    }
+    put(&t, "}\n")
+}
+
+// A combine's argument: source and operand of unit `k`, as a color (`alpha` false) or an alpha.
+func put_argument(_ t: inout FixedText, _ key: FixedKey, _ k: Int, _ j: Int) {
+    let function = key.words[2 + k]
+    let source = Int((function >> (unit_sources + 5 * u64(j))) & 31)
+    let operand = (function >> (unit_operands + 2 * u64(j))) & 3
+    if operand & 1 != 0 { put(&t, "(1.0 - ") }
+    if source == 0 { put_with(&t, "x#", k) }
+    else if source == 1 { put_row(&t, item_environment, k) }
+    else if source == 2 { put(&t, "c") }
+    else if source == 3 { put(&t, "v") }
+    else if key.words[2 + source - 8] != 0 { put_with(&t, "x#", source - 8) }
+    else { put(&t, "vec4(0.0, 0.0, 0.0, 1.0)") }
+    put(&t, if j >= 3 || operand >= 2 { ".a" } else { ".rgb" })
+    if operand & 1 != 0 { put(&t, ")") }
+}
+
+// A combine's color (first argument 0) or alpha (3), unscaled.
+func put_combine(_ t: inout FixedText, _ key: FixedKey, _ k: Int, _ first: Int, _ function: u64) {
+    let alpha = first == 3
+    if function >= 6 {
+        put(&t, "4.0 * dot(vec3(")
+        put_argument(&t, key, k, 0)
+        put(&t, ") - 0.5, vec3(")
+        put_argument(&t, key, k, 1)
+        put(&t, ") - 0.5)")
+        return
+    }
+    let open: StaticString = if alpha { "(" } else { "vec3(" }
+    put(&t, open)
+    put_argument(&t, key, k, first)
+    put(&t, ")")
+    if function == 0 { return }
+    put(&t, if function == 1 || function == 4 { " * " } else if function == 5 { " - " } else { " + " })
+    if function == 4 {
+        // The first by the third, the second by the rest.
+        put(&t, open)
+        put_argument(&t, key, k, first + 2)
+        put(&t, ") + ")
+        put(&t, open)
+        put_argument(&t, key, k, first + 1)
+        put(&t, ") * (1.0 - ")
+        put(&t, open)
+        put_argument(&t, key, k, first + 2)
+        put(&t, "))")
+        return
+    }
+    put(&t, open)
+    put_argument(&t, key, k, first + 1)
+    put(&t, ")")
+    if function == 3 { put(&t, " - 0.5") }
+}
+
+// Unit `k`'s function applied to the color so far, `v` (GL 1.5's tables 3.22 to 3.25).
+func put_environment(_ t: inout FixedText, _ key: FixedKey, _ k: Int) {
+    let function = key.words[2 + k]
+    let class_ = (function >> unit_class) & 3
+    let mode = (function >> unit_mode) & 7
+    if mode == 5 {
+        let color = (function >> unit_combine) & 15
+        let scales: [StaticString; 3] = ["", " * 2.0", " * 4.0"]
+        let color_scale = scales[Int((function >> unit_scales) & 3)]
+        put(&t, if color == 7 { "    v = clamp(vec4((" } else { "    v = clamp(vec4(vec3(" })
+        put_combine(&t, key, k, 0, color)
+        put(&t, ")")
+        put(&t, color_scale)
+        if color == 7 { put(&t, "), 0.0, 1.0);\n"); return }
+        put(&t, ", (")
+        put_combine(&t, key, k, 3, (function >> (unit_combine + 4)) & 15)
+        put(&t, ")")
+        put(&t, scales[Int((key.words[1] >> (light_alpha_scales + 2 * u64(k))) & 3)])
+        put(&t, "), 0.0, 1.0);\n")
+        return
+    }
+    // The color, unless the texture has none; then the alpha, unless it has none (or a decal keeps it).
+    if class_ != class_alpha {
+        let blended: StaticString = "    v.rgb = mix(v.rgb, "
+        switch mode {
+            case 0: put_with(&t, "    v.rgb = x#.rgb;\n", k)
+            case 1: put_with(&t, "    v.rgb *= x#.rgb;\n", k)
+            case 2: put_with(&t, if class_ == class_both { "    v.rgb = mix(v.rgb, x#.rgb, x#.a);\n" } else { "    v.rgb = x#.rgb;\n" }, k)
+            case 3: { put(&t, blended); put_row(&t, item_environment, k); put_with(&t, ".rgb, x#.rgb);\n", k) }
+            default: put_with(&t, "    v.rgb = min(v.rgb + x#.rgb, 1.0);\n", k)
+        }
+    }
+    if class_ != class_color && mode != 2 {
+        if mode == 0 { put_with(&t, "    v.a = x#.a;\n", k) }
+        else if class_ == class_intensity && mode == 3 { put(&t, "    v.a = mix(v.a, "); put_row(&t, item_environment, k); put_with(&t, ".a, x#.a);\n", k) }
+        else if class_ == class_intensity && mode == 4 { put_with(&t, "    v.a = min(v.a + x#.a, 1.0);\n", k) }
+        else { put_with(&t, "    v.a *= x#.a;\n", k) }
+    }
+}
+
+// Unit `k`'s texel.
+func put_texel(_ t: inout FixedText, _ key: FixedKey, _ k: Int) {
+    let function = key.words[2 + k]
+    let kind = Int((function >> unit_target) & 7)
+    let compares = function & unit_compares != 0
+    let projects = (key.words[1] >> (light_projects + u64(k))) & 1 != 0 && kind != 3
+    let replaced = (key.words[0] >> (fixed_replaces + u64(k))) & 1 != 0
+    put_with(&t, "    vec4 x# = ", k)
+    let depth = (function >> unit_class) & 3
+    if compares { put(&t, if depth == class_alpha { "vec4(0.0, 0.0, 0.0, 1.0) * " } else if depth == class_intensity { "vec4(1.0) * " } else { "vec4(vec3(" }) }
+    put(&t, if projects { "textureProj(" } else { "texture(" })
+    put_with(&t, "u#, ", k)
+    // The coordinates the lookup takes: by the target, then the reference, then q.
+    if replaced { put(&t, "vec4(gl_PointCoord, 0.0, 1.0)") } else { put_with(&t, "t#", k) }
+    let plain: [StaticString; 5] = [".x", ".xy", ".xyz", ".xyz", ".xy"]
+    let divided: [StaticString; 5] = [".xw", ".xyw", "", "", ".xyw"]
+    put(&t, if compares { if projects || kind == 3 { "" } else { ".xyz" } } else if projects { divided[kind] } else { plain[kind] })
+    // (Rectangles have one level, nothing to bias.)
+    if function & unit_biased != 0 && kind != 4 { put(&t, ", "); put_row(&t, item_bias, k); put(&t, ".x") }
+    put(&t, ")")
+    if compares && depth == class_color { put(&t, "), 1.0)") }
+    put(&t, ";\n")
+}
+
+func put_fragment(_ t: inout FixedText, _ key: FixedKey) {
+    let word = key.words[0]
+    let sides = word & fixed_lighting != 0 && word & fixed_two_sides != 0
+    let separate = word & fixed_lighting != 0 && word & fixed_separate != 0
+    if pixel_kind(key) != 0 { if put_pixel_inputs(&t, key) { return } } else { put(&t, "void main() {\n") }
+    put(&t, "    vec4 c = ")
+    put(&t, if sides { "gl_FrontFacing ? c0 : c1;\n    vec4 v = c;\n" } else { "c0;\n    vec4 v = c;\n" })
+    for k in 0..<old_units { if key.words[2 + k] != 0 { put_texel(&t, key, k) } }
+    for k in 0..<old_units { if key.words[2 + k] != 0 { put_environment(&t, key, k) } }
+    if separate || word & fixed_sum != 0 { put(&t, if sides { "    v.rgb = min(v.rgb + (gl_FrontFacing ? e0 : e1), 1.0);\n" } else { "    v.rgb = min(v.rgb + e0, 1.0);\n" }) }
+    let fog = (word >> fixed_fog) & 3
+    if fog != 0 {
+        // (The distance here, not between the vertices': they may be on both sides of the eye.)
+        let signed = pixel_kind(key) == 0 && word & (fixed_halves | fixed_fog_given) == 0
+        put(&t, if signed { "    float fd = abs(fz);\n" } else { "    float fd = fz;\n" })
+        let at = row_of(&t, item_fog_row, 0, 1)
+        put(&t, "    v.rgb = mix(")
+        put_row(&t, item_fog, 0)
+        put_with(&t, if fog == 1 { ".rgb, v.rgb, clamp((f[#].z - fd) * f[#].w, 0.0, 1.0));\n" } else if fog == 2 { ".rgb, v.rgb, clamp(exp(-f[#].x * fd), 0.0, 1.0));\n" }
+            else { ".rgb, v.rgb, clamp(exp(-(f[#].x * fd) * (f[#].x * fd)), 0.0, 1.0));\n" }, at)
+    }
+    // A smooth point's coverage: a disc, its edge a pixel wide.
+    if word & fixed_smooth_points != 0 {
+        put(&t, "    vec2 g = gl_PointCoord - 0.5;\n    v.a *= clamp((0.5 - length(g)) / max(fwidth(gl_PointCoord.x), 1e-6) + 0.5, 0.0, 1.0);\n")
+    }
+    if word & fixed_stippled != 0 && (word >> fixed_lines) & 3 == 0 {
+        // The stipple's bit: row y from the bottom, column x from the top bit.
+        let at = row_of(&t, item_stipple_rows, 0, 4)
+        _ = row_of(&t, item_stipple_rows, 1, 4)
+        put_with(&t, "    ivec2 z = ivec2(gl_FragCoord.xy) & 31;\n    if (((floatBitsToUint(f[# + (z.y >> 2)][z.y & 3]) >> uint(31 - z.x)) & 1u) == 0u) discard;\n", at)
+    }
+    if (word >> fixed_lines) & 3 != 0 {
+        // A line's coverage and stipple, as glsl_cover_line has them for shaders.
+        put(&t, "    float z = min(tezhip_dash.x - abs(tezhip_edge.x), tezhip_dash.y);\n")
+        put(&t, "    if (z <= 0.0 || ((int(tezhip_dash.w) >> (int(floor(tezhip_edge.y / tezhip_dash.z)) & 15)) & 1) == 0) discard;\n    v.a *= z;\n")
+    }
+    let test = Int((word >> fixed_alpha) & 7)
+    if test != 7 {
+        // Discarded where the test fails: GL_NEVER, LESS, EQUAL, LEQUAL, GREATER, NOTEQUAL, GEQUAL.
+        let kept: [StaticString; 7] = ["false", "v.a < ", "v.a == ", "v.a <= ", "v.a > ", "v.a != ", "v.a >= "]
+        put(&t, "    if (!(")
+        put(&t, kept[test])
+        if test != 0 { put_row(&t, item_alpha, 0); put(&t, ".x") }
+        put(&t, ")) discard;\n")
+    }
+    put(&t, "    o = v;\n}\n")
+}
+
+// The stages' declarations before their main: the varyings (the vertex stage's `out`, or the fragment stage's `in`), then a fragment
+// stage's samplers and output.
+func put_declarations(_ t: inout FixedText, _ key: FixedKey, _ vertex: Bool) {
+    let word = key.words[0]
+    let lit = word & fixed_lighting != 0
+    let sides = lit && word & fixed_two_sides != 0
+    let way: StaticString = if vertex { "out " } else { "in " }
+    put(&t, "#version 330 compatibility\n")
+    let rows = core.max(t.rows, 1)
+    put_with(&t, "uniform vec4 f[#];\n", rows)
+    if vertex {
+        put(&t, "invariant gl_Position;\n")
+        for k in 0..<material_slots { if (word >> (fixed_given + u64(k))) & 1 != 0 { put_with(&t, "in vec4 m#;\n", k) } }
+    }
+    // A half passes the built-in varyings, by the names the code has for its own.
+    let half = word & fixed_halves != 0
+    if half {
+        put(&t, if vertex { "#define c0 gl_FrontColor\n#define c1 gl_BackColor\n#define e0 gl_FrontSecondaryColor.rgb\n#define e1 gl_BackSecondaryColor.rgb\n" }
+            else { "#define c0 gl_Color\n#define e0 gl_SecondaryColor.rgb\n#define o gl_FragColor\n" })
+        put(&t, "#define fz gl_FogFragCoord\n")
+    }
+    if vertex && word & fixed_dashed != 0 { put(&t, "in float dq;\nout float tezhip_base;\n") }
+    if !vertex && (word >> fixed_lines) & 3 != 0 { put(&t, "noperspective in vec2 tezhip_edge;\nflat in vec4 tezhip_dash;\n") }
+    let pixels = pixel_kind(key)
+    for s in 0..<(if half || pixels != 0 { 0 } else if sides { 2 } else { 1 }) {
+        if word & fixed_flat != 0 { put(&t, "flat ") }
+        put(&t, way)
+        put_with(&t, "vec4 c#;\n", s)
+        if !(lit && word & fixed_separate != 0) && word & fixed_sum == 0 { continue }
+        if word & fixed_flat != 0 { put(&t, "flat ") }
+        put(&t, way)
+        put_with(&t, "vec3 e#;\n", s)
+    }
+    if !half && pixels == 0 && (word >> fixed_fog) & 3 != 0 { put(&t, way); put(&t, "float fz;\n") }
+    for k in 0..<old_units {
+        let function = key.words[2 + k]
+        if function == 0 { continue }
+        if (word >> (fixed_replaces + u64(k))) & 1 == 0 {
+            if pixels != 0 && !half {} else if half { put(&t, "#define "); put_with(&t, "t# gl_TexCoord[#]\n", k) } else { put(&t, way); put_with(&t, "vec4 t#;\n", k) }
+        }
+        if vertex { continue }
+        let samplers: [StaticString; 10] = ["sampler1D u#;\n", "sampler2D u#;\n", "sampler3D u#;\n", "samplerCube u#;\n", "sampler2DRect u#;\n",
+            "sampler1DShadow u#;\n", "sampler2DShadow u#;\n", "sampler3D u#;\n", "samplerCubeShadow u#;\n", "sampler2DRectShadow u#;\n"]
+        put(&t, "uniform ")
+        put_with(&t, samplers[Int((function >> unit_target) & 7) + (if function & unit_compares != 0 { 5 } else { 0 })], k)
+    }
+    // The stage that reads the pixels.
+    if pixels > pixels_bitmap && vertex == (word & fixed_pixel_each != 0) { put(&t, if pixels == pixels_image { "uniform sampler2D px;\n" } else { "uniform samplerBuffer px;\n" }) }
+    let planes = (word >> fixed_planes) & 0xff
+    if vertex && planes != 0 { put_with(&t, "out float gl_ClipDistance[#];\n", 64 - Int(core.leading_zeros(planes))) }
+    if !vertex && !half { put(&t, "out vec4 o;\n") }
+}
+
+// The unit of the sampler `name`: u and its number, and px (pixels.yugo).
+func own_unit(_ name: ReadSpan<u8>) -> i32 {
+    if name[0] == 112 { return i32(pixel_unit) }
+    var n: i32 = 0
+    for k in 1..<name.count { n = 10 * n + i32(name[k]) - 48 }
+    return n
+}
+
+// Fixed function's program for `key`: linked, its samplers at their units and its rows' items its state. nil when it cannot be.
+unsafe func make_fixed(_ c: *mut Context, _ key: FixedKey) -> *mut GlCode {
+    var body = FixedText(text: core.buffer<u8>(capacity: 2048), items: core.buffer<StateItem>(capacity: 32), rows: 0)
+    put_vertex(&body, key)
+    let split = body.text.count()
+    put_fragment(&body, key)
+    var whole = FixedText(text: core.buffer<u8>(capacity: 1024), items: core.buffer<StateItem>(capacity: 0), rows: body.rows)
+    put_declarations(&whole, key, true)
+    for k in 0..<split { whole.text.append(body.text.span()[k]) }
+    let second = whole.text.count()
+    put_declarations(&whole, key, false)
+    for k in split..<body.text.count() { whole.text.append(body.text.span()[k]) }
+    let all = whole.text.span()
+    let language: u32 = if c.pointee.core >= 46 { 12 } else { 13 }
+    let kind = if (key.words[0] >> fixed_lines) & 3 != 0 { u32((key.words[0] >> fixed_lines) & 7) } else { 0 }
+    let between = if kind != 0 { lines_source(kind) } else { core.buffer<u8>(capacity: 0) }
+    let p = make_clear_program(c, all[0 ..< second], all[second ..< all.count], language, between.span())
+    if p == nil { return nil }
+    // The rows' place in the block, and each sampler's unit: u0 to u7.
+    var base: i32 = -1
+    let names = p.pointee.names.span()
+    for u in p.pointee.uniforms.span() {
+        let first = names[Int(u.first)]
+        if u.sampler >= 0 { p.pointee.units.mutable_span()[Int(u.sampler)] = own_unit(names[Int(u.first) ..< Int(u.first + u.count)]) }
+        else if first == 102 { base = u.offset }
+    }
+    for a in p.pointee.attributes.span() {
+        // m0 to m9
+        if a.count == 2 && a.offset >= 0 && p.pointee.names.span()[Int(a.first)] == 109 {
+            p.pointee.input_of[Int(a.offset)] = u8(old_material) + p.pointee.names.span()[Int(a.first) + 1] - 48
+        }
+        // dq, the stipple's count (map_inputs): no other input is a color index.
+        if a.count == 2 && a.offset >= 0 && p.pointee.names.span()[Int(a.first)] == 100 { p.pointee.input_of[Int(a.offset)] = u8(old_index) }
+    }
+    p.pointee.units_id = units_ids.fetch_add(1, ordering: .relaxed)
+    p.pointee.state_items.clear()
+    p.pointee.state_version = 0
+    if base >= 0 {
+        for item in body.items.span() {
+            var x = item
+            x.offset += base
+            p.pointee.state_items.append(x)
+        }
+    }
+    if kind != 0 { for u in p.pointee.uniforms.span() { if p.pointee.names.span()[Int(u.first)] == 116 && u.sampler < 0 { take_line_rows(p, u) } } }
+    return p
+}

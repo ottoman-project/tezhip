@@ -1,0 +1,162 @@
+import core
+
+// GLSL's text in Rumi: interned names, and the info log glGetShaderInfoLog and
+// glGetProgramInfoLog return.
+
+// Bounds on one shader's work, so a hostile source fails instead of exhausting memory or time.
+public let glsl_source_limit: Int = 4 << 20        // bytes of source, all strings together
+public let glsl_token_limit: Int = 1 << 20         // tokens after preprocessing
+public let glsl_name_limit: Int = 1 << 16          // distinct identifiers
+public let glsl_expansion_limit: Int = 4 << 20     // tokens macro expansion may produce in all
+public let glsl_nesting_limit: Int = 256           // nested macro expansions, #if groups, parentheses
+
+// Identifiers, each spelled once and numbered from 0. An open-addressed table of FNV-1a hashes
+// finds them; a lookup compares the bytes.
+public struct GlslNames {
+    var bytes: core.Buffer<u8>
+    var starts: core.Buffer<Int>       // name i's bytes are bytes[starts[i] ..< starts[i + 1]]
+    var hashes: core.Buffer<u64>
+    var slots: core.Buffer<i32>        // a power of two of name numbers, -1 empty
+}
+
+public func glsl_names(_ allocator: borrowing Allocator) -> Optional<GlslNames> {
+    guard var starts = core.try_buffer<Int>(capacity: 256, allocator: allocator),
+        let bytes = core.try_buffer<u8>(capacity: 4096, allocator: allocator),
+        let hashes = core.try_buffer<u64>(capacity: 256, allocator: allocator),
+        var slots = core.try_buffer<i32>(capacity: 512, allocator: allocator) else { return .none }
+    starts.append(0)
+    for _ in 0..<512 { slots.append(-1) }
+    return .some(GlslNames(bytes: consume bytes, starts: consume starts, hashes: consume hashes, slots: consume slots))
+}
+
+func glsl_hash(_ text: ReadSpan<u8>) -> u64 {
+    var h: u64 = 0xcbf2_9ce4_8422_2325
+    for b in text { h = (h ^ u64(b)) &* 0x0000_0100_0000_01b3 }
+    return h
+}
+
+extension GlslNames {
+    public func count() -> Int { return self.hashes.count() }
+
+    public func text(_ name: Int) -> ReadSpan<u8> from self {
+        let starts = self.starts.span()
+        let all = self.bytes.span()
+        return all[starts[name] ..< starts[name + 1]]
+    }
+
+    // Whether name `name` is spelled `text`.
+    public func equals(_ name: Int, _ text: ReadSpan<u8>) -> Bool {
+        let mine = self.text(name)
+        if mine.count != text.count { return false }
+        for k in 0..<text.count { if mine[k] != text[k] { return false } }
+        return true
+    }
+
+    public func find(_ text: ReadSpan<u8>) -> Int {
+        let h = glsl_hash(text)
+        let mask = self.slots.count() - 1
+        var at = Int(truncating: h) & mask
+        while true {
+            let n = Int(self.slots.span()[at])
+            if n < 0 { return -1 }
+            if self.hashes.span()[n] == h && self.equals(n, text) { return n }
+            at = (at + 1) & mask
+        }
+    }
+
+    // The number of the name spelled `text`, added if new; -1 past glsl_name_limit or out of memory.
+    public mutating func intern(_ text: ReadSpan<u8>) -> Int {
+        let found = self.find(text)
+        if found >= 0 { return found }
+        let n = self.hashes.count()
+        if n >= glsl_name_limit { return -1 }
+        if (n + 1) * 4 > self.slots.count() * 3 {
+            if !self.grow() { return -1 }
+        }
+        for b in text { self.bytes.append(b) }
+        self.starts.append(self.bytes.count())
+        let h = glsl_hash(text)
+        self.hashes.append(h)
+        let mask = self.slots.count() - 1
+        var at = Int(truncating: h) & mask
+        while self.slots.span()[at] >= 0 { at = (at + 1) & mask }
+        self.slots.mutable_span()[at] = i32(n)
+        return n
+    }
+
+    public mutating func intern_static(_ text: StaticString) -> Int { return self.intern(core.string_bytes(text)) }
+
+    mutating func grow() -> Bool {
+        let size = self.slots.count() * 2
+        guard var slots = core.try_buffer<i32>(capacity: size, allocator: core.allocator()) else { return false }
+        for _ in 0..<size { slots.append(-1) }
+        let mask = size - 1
+        for n in 0..<self.hashes.count() {
+            var at = Int(truncating: self.hashes.span()[n]) & mask
+            while slots.span()[at] >= 0 { at = (at + 1) & mask }
+            slots.mutable_span()[at] = i32(n)
+        }
+        self.slots = consume slots
+        return true
+    }
+}
+
+// The info log: one line a diagnostic, as glslang writes them ("ERROR: 0:12: 'x' : undeclared
+// identifier"), and the counts.
+public struct GlslLog {
+    public var text: core.Buffer<u8>
+    public var errors: Int
+    public var warnings: Int
+    // The source string diagnostics name (#line's second operand).
+    public var source: Int
+}
+
+public func glsl_log() -> GlslLog {
+    return GlslLog(text: core.buffer<u8>(capacity: 0), errors: 0, warnings: 0, source: 0)
+}
+
+// Log lines stop growing past this many bytes; the counts go on.
+let glsl_log_limit: Int = 64 << 10
+
+extension GlslLog {
+    mutating func put(_ bytes: ReadSpan<u8>) {
+        if self.text.count() + bytes.count > glsl_log_limit { return }
+        for b in bytes { self.text.append(b) }
+    }
+
+    mutating func put_static(_ text: StaticString) { self.put(core.string_bytes(text)) }
+
+    mutating func put_number(_ value: Int) {
+        if value < 0 { self.put_static("-"); self.put_number(-value); return }
+        if value >= 10 { self.put_number(value / 10) }
+        let digit: [u8; 1] = [u8(48 + value % 10)]
+        self.put(core.read_span(digit))
+    }
+
+    // `kind` ("ERROR" or "WARNING") at `line`, about `token` (empty for none), then `message`.
+    mutating func entry(_ kind: StaticString, _ line: Int, _ token: ReadSpan<u8>, _ message: StaticString, _ detail: ReadSpan<u8>) {
+        self.put_static(kind); self.put_static(": "); self.put_number(self.source); self.put_static(":"); self.put_number(line)
+        self.put_static(": ")
+        if token.count > 0 { self.put_static("'"); self.put(token); self.put_static("' : ") }
+        self.put_static(message)
+        if detail.count > 0 { self.put_static(" "); self.put(detail) }
+        self.put_static("\n")
+    }
+
+    public mutating func error(_ line: Int, _ token: ReadSpan<u8>, _ message: StaticString) {
+        self.errors += 1
+        let none: [u8; 0] = []
+        self.entry("ERROR", line, token, message, core.read_span(none))
+    }
+
+    public mutating func error_detail(_ line: Int, _ token: ReadSpan<u8>, _ message: StaticString, _ detail: ReadSpan<u8>) {
+        self.errors += 1
+        self.entry("ERROR", line, token, message, detail)
+    }
+
+    public mutating func warning(_ line: Int, _ token: ReadSpan<u8>, _ message: StaticString) {
+        self.warnings += 1
+        let none: [u8; 0] = []
+        self.entry("WARNING", line, token, message, core.read_span(none))
+    }
+}

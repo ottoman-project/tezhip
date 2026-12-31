@@ -1,0 +1,563 @@
+import conversion.d3d
+import conversion.neutral
+import conversion.target
+import core
+import d3d9_api as dx
+import raw
+import recording
+
+// Copies between surfaces and textures: StretchRect (an exact copy between equal rectangles
+// and formats, else a scaled, filtered and converting blit; depth-stencil surfaces whole), ColorFill (a whole
+// surface cleared; a rectangle blitted from a 1x1 image of the colour, cached by format), UpdateSurface and
+// UpdateTexture (system memory staged into the destination's image, so the source can be written at once).
+// A shadowed destination (a DYNAMIC texture's level) is marked stale, so its next lock reads it back.
+
+extension DeviceState {
+    // Copies `rect` of rows `pitch` bytes apart at `source` (in `format`) into `surface`'s image at (x, y), through
+    // staging: a transient slice, or a buffer of its own past 1 MiB that the submission keeps. The rectangle is
+    // on block boundaries or the source's edges.
+    unsafe mutating func upload_from(_ source: *u8, _ pitch_in: u32, _ format: d3d.D3d9Format, _ rect: dx.RECT, _ surface: *mut SurfaceObject,
+        _ x: u32, _ y: u32) -> i32 {
+        return self.upload_region(source, pitch_in, format, rect, surface.pointee.image, surface.pointee.level, surface.pointee.layer, x, y)
+    }
+
+    // upload_from's work, into `image`'s `level` and `layer` (a 3D image's slice).
+    unsafe mutating func upload_region(_ source: *u8, _ pitch_in: u32, _ format: d3d.D3d9Format, _ rect: dx.RECT, _ image: *mut target.ResourceHandle,
+        _ level: u32, _ layer: u32, _ x: u32, _ y: u32) -> i32 {
+        self.end_pass()
+        let side = format.block
+        let left = u32(rect.left)
+        let top = u32(rect.top)
+        let width = u32(rect.right - rect.left)
+        let height = u32(rect.bottom - rect.top)
+        let row_bytes = d3d.d3d9_row_bytes(format, left + width) - d3d.d3d9_row_bytes(format, left)
+        let pitch = (row_bytes + 3) & ~u32(3)
+        let first_row = top / side
+        let rows = (top + height + side - 1) / side - first_row
+        let bytes = u64(pitch) * u64(rows)
+        let platform = self.device_platform()
+        var storage: *mut target.ResourceHandle = nil
+        var mapping: *mut u8 = nil
+        var base: u64 = 0
+        var dedicated = false
+        if let slice = self.ring.allocate(platform, bytes, self.queue.pointee.retired_serial()) {
+            storage = slice.storage
+            mapping = slice.mapping
+            base = slice.base
+        } else {
+            if bytes > u64(u32.max_value) { return out_of_memory }
+            storage = self.platform.pointee.buffer(u32(bytes))
+            if storage == nil { return out_of_memory }
+            mapping = raw.from_void<u8>(storage.pointee.mapping())
+            dedicated = true
+        }
+        let skip = Int(d3d.d3d9_row_bytes(format, left))
+        for r in 0..<Int(rows) {
+            raw.copy_bytes(raw.offset(mapping, by: r * Int(pitch)), from: raw.offset_const(source, by: (Int(first_row) + r) * Int(pitch_in) + skip),
+                count: Int(row_bytes))
+        }
+        let kept = self.queue.pointee.keep(storage) && self.queue.pointee.keep(image)
+        // A YUV image's texels are 4:2:2 pairs: columns halved (image_width_of).
+        let column = if format.kind == d3d.d3d9_yuv { x / 2 } else { x }
+        let columns = image_width_of(format, width)
+        // A depth format's image takes its depth aspect (a DYNAMIC depth texture's level, as Tezhip stores its depth).
+        let aspect = if format.kind == d3d.d3d9_depth { neutral.copy_depth } else { neutral.copy_color }
+        if kept {
+            self.stream.pointee.push(recording.Packet(op: recording.Opcode.buffer_to_image.raw_value(), repeats: 1, first: storage.pointee.packet(),
+                second: image.pointee.packet(), offset: base, length: u64(pitch), values: [column, y, columns, height, aspect, level, layer, 0]))
+        }
+        if dedicated { target.drop_box(storage) }
+        return if kept { ok } else { out_of_memory }
+    }
+
+    // StretchRect: `from_rect` of `from` (all of it for nil) onto `to_rect` of `to`, both DEFAULT-pool surfaces, not one
+    // surface. Depth-stencil surfaces copy whole (rectangles, if given, covering them), at one size and format, unfiltered.
+    unsafe mutating func stretch_rect(_ from: *mut SurfaceObject, _ from_rect: *dx.RECT, _ to: *mut SurfaceObject, _ to_rect: *dx.RECT,
+        _ filter: u32) -> i32 {
+        if from == to || !from.pointee.gpu() || !to.pointee.gpu() || filter > dx.D3DTEXF_LINEAR { return invalid_call }
+        if from.pointee.image == nil || to.pointee.image == nil { return invalid_call }
+        let a = from.pointee.desc
+        let b = to.pointee.desc
+        // MANAGED textures' levels have images too, but Windows copies only between DEFAULT-pool surfaces.
+        if a.Pool != dx.D3DPOOL_DEFAULT || b.Pool != dx.D3DPOOL_DEFAULT { return invalid_call }
+        let source = if from_rect != nil { from_rect.pointee } else { dx.RECT(left: 0, top: 0, right: i32(a.Width), bottom: i32(a.Height)) }
+        let target_rect = if to_rect != nil { to_rect.pointee } else { dx.RECT(left: 0, top: 0, right: i32(b.Width), bottom: i32(b.Height)) }
+        if !inside(source, a.Width, a.Height) || !inside(target_rect, b.Width, b.Height) { return invalid_call }
+        // YUV sources convert into render targets (stretch_yuv); YUV surfaces take nothing else.
+        if from.pointee.format.kind == d3d.d3d9_yuv || to.pointee.format.kind == d3d.d3d9_yuv {
+            if from.pointee.format.kind != d3d.d3d9_yuv || to.pointee.format.kind == d3d.d3d9_yuv || b.Usage & dx.D3DUSAGE_RENDERTARGET == 0 {
+                return invalid_call
+            }
+            self.end_pass()
+            if !self.queue.pointee.keep(from.pointee.image) || !self.queue.pointee.keep(to.pointee.image) { return out_of_memory }
+            return self.stretch_yuv(from, source, to, target_rect)
+        }
+        let depth = from.pointee.format.kind == d3d.d3d9_depth
+        if depth != (to.pointee.format.kind == d3d.d3d9_depth) { return invalid_call }
+        let sw = u32(source.right - source.left)
+        let sh = u32(source.bottom - source.top)
+        let tw = u32(target_rect.right - target_rect.left)
+        let th = u32(target_rect.bottom - target_rect.top)
+        // Depth-stencil surfaces: whole surfaces, given as nil or as rectangles covering them.
+        let whole_source = source.left == 0 && source.top == 0 && sw == a.Width && sh == a.Height
+        let whole_target = target_rect.left == 0 && target_rect.top == 0 && tw == b.Width && th == b.Height
+        if depth && (!whole_source || !whole_target || a.Width != b.Width || a.Height != b.Height || a.Format != b.Format) { return invalid_call }
+        // Multisampled sources resolve before the copy (colour) or as it (depth-stencil: resolve_depth); a multisampled
+        // destination takes an exact copy from a source of its samples, and colour otherwise through a draw
+        // (stretch_into_multisampled).
+        let from_samples = from.pointee.samples()
+        let to_samples = to.pointee.samples()
+        let drawn = to_samples > 1 && (from_samples != to_samples || sw != tw || sh != th || a.Format != b.Format)
+        if drawn && depth { return invalid_call }
+        // Colour destinations are render targets, or offscreen plain surfaces copied unstretched from offscreen plain
+        // surfaces; textures that are not render targets take nothing (Direct3D 9's StretchRect table).
+        if !depth && b.Usage & dx.D3DUSAGE_RENDERTARGET == 0 {
+            let plain_from = from.pointee.container == nil && a.Usage & dx.D3DUSAGE_RENDERTARGET == 0
+            if to.pointee.container != nil || !plain_from || sw != tw || sh != th { return invalid_call }
+        }
+        self.end_pass()
+        if !self.queue.pointee.keep(from.pointee.image) || !self.queue.pointee.keep(to.pointee.image) { return out_of_memory }
+        if drawn { return self.stretch_into_multisampled(from, source, to, target_rect, filter) }
+        if depth && from_samples > 1 && to_samples == 1 { return self.resolve_depth(from, to) }
+        var source_image = from.pointee.image
+        var from_sub = from.pointee.level | (from.pointee.layer << 16)
+        if from_samples > 1 && to_samples == 1 {
+            source_image = self.resolve_surface(from)
+            if source_image == nil { return out_of_memory }
+            from_sub = 0
+        }
+        let to_sub = to.pointee.level | (to.pointee.layer << 16)
+        if depth || (sw == tw && sh == th && from.pointee.format.view == to.pointee.format.view) {
+            let aspect = if depth { neutral.copy_all } else { neutral.copy_color }
+            self.stream.pointee.push(recording.Packet(op: recording.Opcode.copy_image.raw_value(), repeats: 1, first: source_image.pointee.packet(),
+                second: to.pointee.image.pointee.packet(), offset: 0, length: u64(aspect), values: [u32(source.left), u32(source.top), sw, sh,
+                    u32(target_rect.left), u32(target_rect.top), from_sub, to_sub]))
+        } else {
+            self.stream.pointee.push(recording.Packet(op: recording.Opcode.blit_image.raw_value(), repeats: 1, first: source_image.pointee.packet(),
+                second: to.pointee.image.pointee.packet(), offset: u64(from_sub) | (u64(to_sub) << 32),
+                length: recording.blit_length(if filter == dx.D3DTEXF_LINEAR { 1 } else { 0 }, [0, 1], [0, 1]),
+                values: [u32(source.left), u32(source.top), u32(source.right), u32(source.bottom), u32(target_rect.left), u32(target_rect.top),
+                    u32(target_rect.right), u32(target_rect.bottom)]))
+        }
+        to.pointee.stale = to.pointee.shadow
+        return ok
+    }
+
+    // StretchRect of colour into a multisampled surface other than an exact copy, as Windows draws it: `source` of
+    // `from` (resolved first when multisampled) blitted, scaled with `filter`, into a single-sampled image of
+    // `target_rect`'s size in `to`'s format, then drawn into `target_rect` of `to` texel for texel, every sample
+    // written. The draw goes through the device's own pipeline (the blit pixel shader sampling the image, pre-transformed
+    // vertices) between an ALL state block's capture and apply, the render targets and depth surface put back by hand.
+    @inline(.never)
+    unsafe mutating func stretch_into_multisampled(_ from: *mut SurfaceObject, _ source: dx.RECT, _ to: *mut SurfaceObject, _ target_rect: dx.RECT,
+        _ filter: u32) -> i32 {
+        let width = u32(target_rect.right - target_rect.left)
+        let height = u32(target_rect.bottom - target_rect.top)
+        if self.blit_shader == nil {
+            // ps_2_0: dcl t0; dcl_2d s0; texld r0, t0, s0; mov oC0, r0.
+            let tokens: [u32; 15] = [0xffff0200, 0x0200001f, 0x80000000, 0xb00f0000, 0x0200001f, 0x90000000, 0xa00f0800, 0x03000042, 0x800f0000,
+                0xb0e40000, 0xa0e40800, 0x02000001, 0x800f0800, 0x80e40000, 0x0000ffff]
+            var status = ok
+            self.blit_shader = new_shader(self.device, &tokens[0], 15, pixel_stage, true, &status)
+            if self.blit_shader == nil { return out_of_memory }
+        }
+        // The scaled copy.
+        var source_image = from.pointee.image
+        var from_sub = from.pointee.level | (from.pointee.layer << 16)
+        if from.pointee.samples() > 1 {
+            source_image = self.resolve_surface(from)
+            if source_image == nil { return out_of_memory }
+            from_sub = 0
+        }
+        let image = self.single_sampled(width, height, to.pointee.format.view)
+        if image == nil { return out_of_memory }
+        let view = self.platform.pointee.view(image.pointee, neutral.view_2d, 0, 1, 0, 1, false, to.pointee.format.swizzle, 0)
+        let pool = self.platform.pointee.set_pool(1, [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        let sampler = self.point_sampler()
+        var status = if view == nil || pool == nil || sampler == nil || !self.queue.pointee.keep(image) || !self.queue.pointee.keep(view) ||
+            !self.queue.pointee.keep(pool) || !self.queue.pointee.keep(source_image) { out_of_memory } else { ok }
+        if status == ok {
+            self.stream.pointee.push(recording.Packet(op: recording.Opcode.blit_image.raw_value(), repeats: 1, first: source_image.pointee.packet(),
+                second: image.pointee.packet(), offset: u64(from_sub),
+                length: recording.blit_length(if filter == dx.D3DTEXF_LINEAR { 1 } else { 0 }, [0, 1], [0, 1]),
+                values: [u32(source.left), u32(source.top), u32(source.right), u32(source.bottom), 0, 0, width, height]))
+            status = self.draw_blit(to, target_rect, view, sampler, pool, self.blit_shader, [0, 0, 1, 1, 0, 0, 1, 1])
+        }
+        target.drop_box(pool)
+        target.drop_box(view)
+        target.drop_box(image)
+        to.pointee.stale = to.pointee.shadow
+        return status
+    }
+
+    // The sampler blits' draws read with: point sampling, clamped.
+    unsafe mutating func point_sampler() -> *mut target.ResourceHandle {
+        var states = default_sampler_states()
+        states[Int(dx.D3DSAMP_ADDRESSU)] = dx.D3DTADDRESS_CLAMP
+        states[Int(dx.D3DSAMP_ADDRESSV)] = dx.D3DTADDRESS_CLAMP
+        states[Int(dx.D3DSAMP_MAGFILTER)] = dx.D3DTEXF_POINT
+        states[Int(dx.D3DSAMP_MINFILTER)] = dx.D3DTEXF_POINT
+        states[Int(dx.D3DSAMP_MIPFILTER)] = dx.D3DTEXF_NONE
+        return self.keyed_sampler(sampler_key(states))
+    }
+
+    // A draw of `view` into `rect` of `to` through pixel shader `shader` (stretch_into_multisampled's blit shader,
+    // stretch_yuv's conversion), its texture coordinates sets 0 and 1 spanning `coordinates` (left, top, right and
+    // bottom of each) across the rectangle.
+    unsafe mutating func draw_blit(_ to: *mut SurfaceObject, _ rect: dx.RECT, _ view: *mut target.ResourceHandle, _ sampler: *mut target.ResourceHandle,
+        _ pool: *mut target.ResourceHandle, _ shader: *mut ShaderObject, _ coordinates: [f32; 8]) -> i32 {
+        let block = new_state_block(self.device, created_mask(dx.D3DSBT_ALL), false)
+        if block == nil { return out_of_memory }
+        self.capture(block)
+        let recording = self.recording
+        self.recording = nil
+        let targets = self.targets
+        let depth = self.depth
+        for t in targets { hold_surface(t) }
+        hold_surface(depth)
+        // Occlusion queries building do not count the blit's pass (its own, ended with the targets put back).
+        let counting = self.occlusion.active
+        self.occlusion.active = 0
+        // The blit's state: `to` alone, no depth, the rectangle as the viewport, every test and blend off.
+        var status = self.set_render_target(0, to)
+        for k in 1..<4 { let _ = self.set_render_target(u32(k), nil) }
+        let _ = self.set_depth(nil)
+        let viewport = dx.D3DVIEWPORT9(X: u32(rect.left), Y: u32(rect.top), Width: u32(rect.right - rect.left), Height: u32(rect.bottom - rect.top), MinZ: 0,
+            MaxZ: 1)
+        let _ = self.set_viewport(&viewport)
+        let settings: [[u32; 2]; 18] = [[dx.D3DRS_ZENABLE, 0], [dx.D3DRS_ZWRITEENABLE, 0], [dx.D3DRS_STENCILENABLE, 0], [dx.D3DRS_TWOSIDEDSTENCILMODE, 0],
+            [dx.D3DRS_ALPHABLENDENABLE, 0], [dx.D3DRS_ALPHATESTENABLE, 0], [dx.D3DRS_CULLMODE, dx.D3DCULL_NONE], [dx.D3DRS_FOGENABLE, 0],
+            [dx.D3DRS_SCISSORTESTENABLE, 0], [dx.D3DRS_COLORWRITEENABLE, 0xf], [dx.D3DRS_SRGBWRITEENABLE, 0], [dx.D3DRS_CLIPPLANEENABLE, 0],
+            [dx.D3DRS_MULTISAMPLEMASK, 0xffff_ffff], [dx.D3DRS_FILLMODE, dx.D3DFILL_SOLID], [dx.D3DRS_DEPTHBIAS, 0], [dx.D3DRS_SLOPESCALEDEPTHBIAS, 0],
+            [dx.D3DRS_WRAP0, 0], [dx.D3DRS_POINTSPRITEENABLE, 0]]
+        for s in settings { self.store_render_state(s[0], s[1]) }
+        for s in 0..<2 {
+            self.set_stage_state(u32(s), dx.D3DTSS_TEXCOORDINDEX, u32(s))
+            self.set_stage_state(u32(s), dx.D3DTSS_TEXTURETRANSFORMFLAGS, dx.D3DTTFF_DISABLE)
+        }
+        self.set_texture(0, nil)
+        self.set_shader(vertex_stage, nil)
+        self.set_shader(pixel_stage, shader)
+        if status == ok { status = self.set_fvf(dx.D3DFVF_XYZRHW | dx.D3DFVF_TEX2) }
+        // The quad, pixel edges at half coordinates (Direct3D 9's pixel centres are whole), staged as user-pointer
+        // vertices are.
+        if status == ok {
+            let l = f32(rect.left) - 0.5
+            let t = f32(rect.top) - 0.5
+            let r = f32(rect.right) - 0.5
+            let b = f32(rect.bottom) - 0.5
+            let c = coordinates
+            let quad: [f32; 32] = [l, t, 0, 1, c[0], c[1], c[4], c[5], r, t, 0, 1, c[2], c[1], c[6], c[5], l, b, 0, 1, c[0], c[3], c[4], c[7],
+                r, b, 0, 1, c[2], c[3], c[6], c[7]]
+            if let slice = self.ring.allocate(self.device_platform(), 128, self.queue.pointee.retired_serial()) {
+                raw.copy_bytes(slice.mapping, from: raw.cast_const<f32, u8>(&quad[0]), count: 128)
+                self.up_vertices = slice.storage
+                self.up_vertex_base = slice.base
+                self.up_stride = 32
+                self.after_up = true
+                self.dirty |= dirty_vertices | dirty_key
+                self.ready = 0
+                let prepared = self.prepare(dx.D3DPT_TRIANGLESTRIP, false)
+                status = if prepared == prepare_draw { ok } else { out_of_memory }
+                if status == ok && !self.bind_blit_table(view, sampler, pool) { status = out_of_memory }
+                if status == ok { self.stream.pointee.draw_vertices(4, 1, 0, 0) }
+                self.leave_up()
+            } else { status = out_of_memory }
+        }
+        // The state back: targets and depth, then the block (the viewport and scissor among it).
+        for k in 0..<4 {
+            if k == 0 || targets[k] != nil || self.targets[k] != nil { let _ = self.set_render_target(u32(k), targets[k]) }
+        }
+        let _ = self.set_depth(depth)
+        self.end_pass()
+        self.occlusion.active = counting
+        for t in targets { unhold_surface(t) }
+        unhold_surface(depth)
+        self.apply(block)
+        destroy_state_block(raw.erase(block))
+        self.recording = recording
+        self.ready = 0
+        return status
+    }
+
+    // The blit pixel shader's table (set 3): `view` with `sampler`, in `pool`'s one set.
+    unsafe mutating func bind_blit_table(_ view: *mut target.ResourceHandle, _ sampler: *mut target.ResourceHandle, _ pool: *mut target.ResourceHandle) -> Bool {
+        var layouts = [neutral.empty_set_layout(); 4]
+        let _ = stage_layouts(self.pixel_handle.pointee, &layouts)
+        if !pool.pointee.allocate_set(0, layouts[3], false) { return false }
+        if !pool.pointee.write_image(0, 0, 0, neutral.kind_combined, raw.as_const(view), raw.as_const(sampler)) { return false }
+        self.stream.pointee.bind(.bind_set, pool.pointee.pool_set(0), 3, 0)
+        // The next draw binds its own table again.
+        self.dirty |= dirty_pixel_textures
+        return true
+    }
+
+    // ColorFill: `rect` (all of it for nil) of a GPU colour surface set to `color`.
+    unsafe mutating func color_fill(_ surface: *mut SurfaceObject, _ rect: *dx.RECT, _ color: u32) -> i32 {
+        if !surface.pointee.gpu() || surface.pointee.image == nil { return invalid_call }
+        let desc = surface.pointee.desc
+        // A texture's level takes fills only when the texture renders, as Windows has it (a contained surface without
+        // RENDERTARGET usage is a texture's level: swap chains' back buffers render).
+        if surface.pointee.container != nil && desc.Usage & dx.D3DUSAGE_RENDERTARGET == 0 { return invalid_call }
+        var area = if rect != nil { rect.pointee } else { dx.RECT(left: 0, top: 0, right: i32(desc.Width), bottom: i32(desc.Height)) }
+        if !inside(area, desc.Width, desc.Height) { return invalid_call }
+        if surface.pointee.format.kind == d3d.d3d9_block { return self.block_fill(surface, area, color) }
+        // A multisampled surface takes whole fills (a rectangle's would blit into it).
+        let whole_area = area.left == 0 && area.top == 0 && u32(area.right) == desc.Width && u32(area.bottom) == desc.Height
+        if surface.pointee.samples() > 1 && !whole_area { return invalid_call }
+        let yuv = surface.pointee.format.kind == d3d.d3d9_yuv
+        if surface.pointee.format.kind != d3d.d3d9_color && !yuv { return invalid_call }
+        self.end_pass()
+        var words = [color_channel(color, 16), color_channel(color, 8), color_channel(color, 0), color_channel(color, 24)]
+        // A YUV surface's colour is (Y, U, V) in bits 16-23, 8-15 and 0-7, each pair storing Y U Y V (YUY2) or U Y V Y
+        // (UYVY): the image's own channels, its columns halved.
+        if yuv {
+            let (y, u, v) = (color_channel(color, 16), color_channel(color, 8), color_channel(color, 0))
+            words = if desc.Format == 0x3259_5559 { [y, u, y, v] } else { [u, y, v, y] }
+            area = dx.RECT(left: area.left / 2, top: area.top, right: (area.right + 1) / 2, bottom: area.bottom)
+        }
+        let whole = area.left == 0 && area.top == 0 && u32(area.right) == surface.pointee.image_width() && u32(area.bottom) == desc.Height
+        var image = surface.pointee.image
+        var level = surface.pointee.level
+        var layer = surface.pointee.layer
+        if !whole {
+            image = self.fill_image(surface.pointee.format.view)
+            if image == nil { return out_of_memory }
+            level = 0
+            layer = 0
+        }
+        if !self.queue.pointee.keep(image) || !self.queue.pointee.keep(surface.pointee.image) { return out_of_memory }
+        self.stream.pointee.push(recording.Packet(op: recording.Opcode.clear_image.raw_value(), repeats: 1, first: image.pointee.packet(), second: nil,
+            offset: 0, length: 0, values: [words[0], words[1], words[2], words[3], level, layer, 0, 0]))
+        if !whole {
+            let to_sub = surface.pointee.level | (surface.pointee.layer << 16)
+            self.stream.pointee.push(recording.Packet(op: recording.Opcode.blit_image.raw_value(), repeats: 1, first: image.pointee.packet(),
+                second: surface.pointee.image.pointee.packet(), offset: u64(to_sub) << 32, length: recording.blit_length(0, [0, 1], [0, 1]),
+                values: [0, 0, 1, 1, u32(area.left), u32(area.top), u32(area.right), u32(area.bottom)]))
+        }
+        surface.pointee.stale = surface.pointee.shadow
+        return ok
+    }
+
+    // ColorFill of a block-format surface: whole blocks (each edge on a block boundary or the surface's), each a
+    // DXT1-style block of the colour where the format's colour blocks allow (Windows' drivers leave the values
+    // undefined), uploaded.
+    unsafe mutating func block_fill(_ surface: *mut SurfaceObject, _ area: dx.RECT, _ color: u32) -> i32 {
+        let format = surface.pointee.format
+        let side = i32(format.block)
+        let desc = surface.pointee.desc
+        if area.left % side != 0 || area.top % side != 0 || (area.right % side != 0 && u32(area.right) != desc.Width) ||
+            (area.bottom % side != 0 && u32(area.bottom) != desc.Height) { return invalid_call }
+        let columns = Int((u32(area.right - area.left) + format.block - 1) / format.block)
+        let rows = Int((u32(area.bottom - area.top) + format.block - 1) / format.block)
+        let pitch = columns * Int(format.bytes)
+        guard var bytes = core.try_buffer<u8>(capacity: pitch * rows, allocator: core.system_allocator()) else { return out_of_memory }
+        // The colour as RGB565, both endpoints, indices 0: a solid block; a 16-byte block takes it in its colour half.
+        let rgb565 = ((color >> 8) & 0xf800) | ((color >> 5) & 0x07e0) | ((color >> 3) & 0x001f)
+        for _ in 0..<(pitch * rows) { bytes.append(0) }
+        let span = bytes.mutable_span()
+        for b in 0..<(columns * rows) {
+            let at = b * Int(format.bytes) + (if format.bytes == 16 { 8 } else { 0 })
+            span[at] = u8(rgb565 & 0xff)
+            span[at + 1] = u8(rgb565 >> 8)
+            span[at + 2] = u8(rgb565 & 0xff)
+            span[at + 3] = u8(rgb565 >> 8)
+        }
+        let source = raw.offset_const(raw.as_const(&span[0]), by: 0)
+        let local = dx.RECT(left: 0, top: 0, right: area.right - area.left, bottom: area.bottom - area.top)
+        let status = self.upload_from(source, u32(pitch), format, local, surface, u32(area.left), u32(area.top))
+        surface.pointee.stale = surface.pointee.shadow
+        return status
+    }
+
+    // A multisampled colour surface resolved whole into its single-sampled twin (made on first use), which is
+    // returned; nil without memory.
+    unsafe mutating func resolve_surface(_ surface: *mut SurfaceObject) -> *mut target.ResourceHandle {
+        let desc = surface.pointee.desc
+        if surface.pointee.resolved == nil {
+            surface.pointee.resolved = self.single_sampled(desc.Width, desc.Height, surface.pointee.format.view)
+            if surface.pointee.resolved == nil { return nil }
+        }
+        let twin = surface.pointee.resolved
+        if !self.queue.pointee.keep(twin) || !self.queue.pointee.keep(surface.pointee.image) { return nil }
+        self.stream.pointee.push(recording.Packet(op: recording.Opcode.resolve_image.raw_value(), repeats: 1, first: surface.pointee.image.pointee.packet(),
+            second: twin.pointee.packet(), offset: 0, length: 0, values: [0, 0, 0, 0, desc.Width, desc.Height, surface.pointee.layer, 0]))
+        return twin
+    }
+
+    // A multisampled depth-stencil surface resolved into a single-sampled one of its size and format: an empty pass
+    // loading `from`'s depth and stencil whose end resolves them into `to` (sample zero, as Windows' drivers give).
+    @cold
+    unsafe mutating func resolve_depth(_ from: *mut SurfaceObject, _ to: *mut SurfaceObject) -> i32 {
+        let colors: [*mut target.ResourceHandle; 9] = [nil; 9]
+        var resolving: [*mut target.ResourceHandle; 9] = [nil; 9]
+        let none = colors
+        resolving[8] = to.pointee.image
+        let resolves = resolving
+        var levels: [u32; 9] = [0; 9]
+        var layers: [u32; 9] = [0; 9]
+        var resolve_levels: [u32; 9] = [0; 9]
+        var resolve_layers: [u32; 9] = [0; 9]
+        levels[8] = from.pointee.level
+        layers[8] = from.pointee.layer
+        resolve_levels[8] = to.pointee.level
+        resolve_layers[8] = to.pointee.layer
+        let stencil = if neutral.has_stencil(from.pointee.format.view) { neutral.resolve_sample_zero } else { u32(0) }
+        let handle = self.platform.pointee.attachments(&none[0], 0, from.pointee.image, levels, layers, from.pointee.desc.Width,
+            from.pointee.desc.Height, &resolves[0], resolve_levels, resolve_layers, 0, 1, [0; neutral.color_targets],
+            [0; neutral.color_targets], neutral.resolve_depth_modes(neutral.resolve_sample_zero, stencil))
+        if handle == nil { return out_of_memory }
+        let kept = self.queue.pointee.keep(handle)
+        if kept {
+            self.stream.pointee.push(recording.Packet(op: recording.Opcode.begin_pass.raw_value(), repeats: 1, first: handle.pointee.pass(), second: nil,
+                offset: 0, length: 0, values: [0, 0, 0, 0, 1, 1, 0, recording.pass_targets | 1 | 4 | (1 << 3) | 32]))
+            self.stream.pointee.end_pass()
+        }
+        target.drop_box(handle)
+        to.pointee.stale = to.pointee.shadow
+        return if kept { ok } else { out_of_memory }
+    }
+
+    // A single-sampled, sampled image of `width` by `height` in neutral format `view` that renders.
+    @cold
+    unsafe mutating func single_sampled(_ width: u32, _ height: u32, _ view: u32) -> *mut target.ResourceHandle {
+        let shape = neutral_shape(1, 1, 0, 1, false)
+        var size: u64 = 0
+        var alignment: u64 = 0
+        if !self.platform.pointee.image_requirements(width, height, view, true, true, shape, &size, &alignment) { return nil }
+        let image = self.platform.pointee.whole_image(size, width, height, view, true, true, shape)
+        return image
+    }
+
+    // A 1x1 image of neutral format `view` for ColorFill's rectangles, made once a format.
+    @cold
+    unsafe mutating func fill_image(_ view: u32) -> *mut target.ResourceHandle {
+        if let found = self.fill_images.get(view) { return found.pointee }
+        let shape = neutral_shape(1, 1, 0, 1, false)
+        var size: u64 = 0
+        var alignment: u64 = 0
+        if !self.platform.pointee.image_requirements(1, 1, view, true, true, shape, &size, &alignment) { return nil }
+        let image = self.platform.pointee.whole_image(size, 1, 1, view, true, true, shape)
+        if image == nil { return nil }
+        if case .err(_) = self.fill_images.try_insert(view, image) {
+            target.drop_box(image)
+            return nil
+        }
+        return image
+    }
+
+    // UpdateSurface: `from_rect` (all of it for nil) of a system-memory surface into a GPU surface of its
+    // format at `point` (the origin for nil).
+    unsafe mutating func update_surface(_ from: *mut SurfaceObject, _ from_rect: *dx.RECT, _ to: *mut SurfaceObject, _ point: *dx.POINT) -> i32 {
+        if from.pointee.gpu() || !to.pointee.gpu() || from.pointee.desc.Pool != dx.D3DPOOL_SYSTEMMEM || to.pointee.image == nil ||
+            from.pointee.desc.Format != to.pointee.desc.Format || from.pointee.format.kind == d3d.d3d9_depth || from.pointee.locked { return invalid_call }
+        let a = from.pointee.desc
+        let b = to.pointee.desc
+        let rect = if from_rect != nil { from_rect.pointee } else { dx.RECT(left: 0, top: 0, right: i32(a.Width), bottom: i32(a.Height)) }
+        if !inside(rect, a.Width, a.Height) { return invalid_call }
+        let x = if point != nil { point.pointee.x } else { 0 }
+        let y = if point != nil { point.pointee.y } else { 0 }
+        if x < 0 || y < 0 || u64(x) + u64(rect.right - rect.left) > u64(b.Width) || u64(y) + u64(rect.bottom - rect.top) > u64(b.Height) { return invalid_call }
+        // Block formats copy whole blocks: each edge on a block boundary or at its surface's edge, in both surfaces.
+        let side = i32(from.pointee.format.block)
+        if side > 1 {
+            let w = rect.right - rect.left
+            let h = rect.bottom - rect.top
+            if rect.left % side != 0 || rect.top % side != 0 || x % side != 0 || y % side != 0 { return invalid_call }
+            if (rect.right % side != 0 && u32(rect.right) != a.Width) || (rect.bottom % side != 0 && u32(rect.bottom) != a.Height) { return invalid_call }
+            if ((x + w) % side != 0 && u32(x + w) != b.Width) || ((y + h) % side != 0 && u32(y + h) != b.Height) { return invalid_call }
+        }
+        let status = self.upload_from(raw.as_const(from.pointee.memory()), from.pointee.pitch, from.pointee.format, rect, to, u32(x), u32(y))
+        to.pointee.stale = to.pointee.shadow
+        return status
+    }
+
+    // UpdateTexture: a system-memory texture's levels into a GPU texture, the destination's first level from the
+    // source's level of its size. As Windows takes it (Wine's test_updatetexture): formats may differ where only an
+    // alpha or X channel does (the same image layout, copied as it is), and a source with fewer levels than the
+    // destination gives the levels it has. Formats needing conversion copy nothing, as NVIDIA's drivers do (AMD's
+    // convert; the call succeeds on both). A destination of no source level's size takes the source's levels from the
+    // first, each where it overlaps (Windows takes it: visual.c's case 11, device.c's test_update_volumetexture).
+    unsafe mutating func update_texture(_ from: *mut TextureObject, _ to: *mut TextureObject) -> i32 {
+        let same_layout = from.pointee.d3d_format == to.pointee.d3d_format || (from.pointee.format.kind == d3d.d3d9_color &&
+            to.pointee.format.kind == d3d.d3d9_color && from.pointee.format.view == to.pointee.format.view && from.pointee.format.bytes == to.pointee.format.bytes)
+        if from.pointee.pool != dx.D3DPOOL_SYSTEMMEM || to.pointee.pool != dx.D3DPOOL_DEFAULT || from.pointee.kind != to.pointee.kind {
+            return invalid_call
+        }
+        if !same_layout {
+            let images = from.pointee.format.kind != d3d.d3d9_depth && to.pointee.format.kind != d3d.d3d9_depth
+            return if images { ok } else { invalid_call }
+        }
+        var skip: u32 = 0
+        while skip < from.pointee.levels && core.max(from.pointee.width >> skip, u32(1)) != to.pointee.width { skip += 1 }
+        var clipped = false
+        if skip == from.pointee.levels || core.max(from.pointee.height >> skip, u32(1)) != to.pointee.height ||
+            (to.pointee.kind == volume_kind && core.max(from.pointee.depth >> skip, u32(1)) != to.pointee.depth) {
+            if from.pointee.format.block > 1 { return invalid_call }
+            skip = 0
+            clipped = true
+        }
+        let levels = core.min(to.pointee.levels, from.pointee.levels - skip)
+        // Only the source's dirty region is copied, at each level; the source is clean after (dirty.yugo).
+        if to.pointee.kind == volume_kind {
+            if from.pointee.dirty & 1 == 0 { return ok }
+            for level in 0..<levels {
+                let source = from.pointee.volumes[Int(level + skip)]
+                let desc = source.pointee.desc
+                var b = from.pointee.level_box(0, level + skip, desc.Width, desc.Height, desc.Depth, source.pointee.format.block)
+                if clipped {
+                    let d = to.pointee.volumes[Int(level)].pointee.desc
+                    b = [b[0], b[1], b[2], core.min(b[3], d.Width), core.min(b[4], d.Height), core.min(b[5], d.Depth)]
+                    if b[0] >= b[3] || b[1] >= b[4] || b[2] >= b[5] { continue }
+                }
+                // A shadowed destination (a DYNAMIC volume texture's level) takes the bytes into its own copy too, which
+                // its next lock reads (device.c's test_update_texture_pool).
+                let target_volume = to.pointee.volumes[Int(level)]
+                let mirrored = target_volume.pointee.shadow && target_volume.pointee.memory() != nil
+                let side = source.pointee.format.block
+                let row_bytes = Int(d3d.d3d9_row_bytes(source.pointee.format, b[3]) - d3d.d3d9_row_bytes(source.pointee.format, b[0]))
+                for z in b[2]..<b[5] {
+                    let slice = raw.offset_const(raw.as_const(source.pointee.memory()), by: Int(z) * Int(source.pointee.slice_pitch))
+                    let status = self.upload_region(slice, source.pointee.pitch, source.pointee.format,
+                        dx.RECT(left: i32(b[0]), top: i32(b[1]), right: i32(b[3]), bottom: i32(b[4])), to.pointee.image, level, z, b[0], b[1])
+                    if status != ok { return status }
+                    if mirrored {
+                        let into = raw.offset(target_volume.pointee.memory(), by: Int(z) * Int(target_volume.pointee.slice_pitch))
+                        let left = Int(d3d.d3d9_row_bytes(source.pointee.format, b[0]))
+                        for row in (b[1] / side)..<((b[4] + side - 1) / side) {
+                            raw.copy_bytes(raw.offset(into, by: Int(row) * Int(target_volume.pointee.pitch) + left),
+                                from: raw.offset_const(slice, by: Int(row) * Int(source.pointee.pitch) + left), count: row_bytes)
+                        }
+                    }
+                }
+            }
+            from.pointee.dirty = 0
+            return ok
+        }
+        for face in 0..<to.pointee.faces() {
+            if from.pointee.dirty & (u32(1) << face) == 0 { continue }
+            for level in 0..<levels {
+                let source = from.pointee.surface(face, level + skip)
+                let target_surface = to.pointee.surface(face, level)
+                let desc = source.pointee.desc
+                var b = from.pointee.level_box(face, level + skip, desc.Width, desc.Height, 1, source.pointee.format.block)
+                if clipped {
+                    let d = target_surface.pointee.desc
+                    b = [b[0], b[1], b[2], core.min(b[3], d.Width), core.min(b[4], d.Height), b[5]]
+                    if b[0] >= b[3] || b[1] >= b[4] { continue }
+                }
+                let status = self.upload_from(raw.as_const(source.pointee.memory()), source.pointee.pitch, source.pointee.format,
+                    dx.RECT(left: i32(b[0]), top: i32(b[1]), right: i32(b[3]), bottom: i32(b[4])), target_surface, b[0], b[1])
+                if status != ok { return status }
+                target_surface.pointee.stale = target_surface.pointee.shadow
+            }
+        }
+        from.pointee.dirty = 0
+        return ok
+    }
+}
+
+// Whether `r` is a non-empty rectangle within `width` by `height`.
+func inside(_ r: dx.RECT, _ width: u32, _ height: u32) -> Bool {
+    return r.left >= 0 && r.top >= 0 && r.left < r.right && r.top < r.bottom && u32(r.right) <= width && u32(r.bottom) <= height
+}

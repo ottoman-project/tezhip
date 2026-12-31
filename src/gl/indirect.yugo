@@ -1,0 +1,175 @@
+import conversion.target
+import core
+import raw
+import recording
+
+// Indirect draws (GL ES 3.1, 10.5): glDrawArraysIndirect and glDrawElementsIndirect, a draw's parameters
+// at a byte of GL_DRAW_INDIRECT_BUFFER's buffer.
+//
+// - Parameters no GPU work still writes (GlBuffer.captured) are read at the call, and the draw is the direct one: the same
+//   result, with nothing for the GPU to fetch.
+// - Those a dispatch, a draw or transform feedback still writes go to the target's indirect draw, without a wait
+//   (record_draw_indirect), where the draw needs no indices of its own.
+// - The rest (fans, loops, bytes, a program's flat inputs, restart indices the targets take otherwise) wait for the writes,
+//   then draw directly: rewriting indices needs their count.
+
+// Whether the current program's draw of `mode` runs with the buffers' own indices whatever its parameters are, `type_` 0
+// for a draw of arrays: as draw_indexed draws a buffer's 16- and 32-bit indices. Share lock held.
+unsafe func draws_unseen(_ c: *mut Context, _ mode: GLenum, _ type_: GLenum) -> Bool {
+    let p = c.pointee.program
+    // (gl_BaseVertex and gl_BaseInstance, GL 4.6's, are the frontend's to write.)
+    if p != nil && p.pointee.draw_parameters_at >= 0 { return false }
+    if p == nil || mode >= GL_TRIANGLE_FAN || mode == GL_LINE_LOOP || (p.pointee.reads_flat && mode != GL_POINTS) || p.pointee.between.count() > 0 {
+        return false
+    }
+    let restarts = c.pointee.draw_checks & draw_check_restart != 0
+    if c.pointee.draw_checks & ~(draw_check_restart | draw_check_core | draw_check_pipeline) != 0 { return false }
+    if type_ == 0 { return true }
+    if type_ == GL_UNSIGNED_BYTE { return false }
+    let e = c.pointee.element_buffer
+    if e.pointee.storage == nil || e.pointee.mapped { return false }
+    // The targets restart strips at all ones, and lists never: another draw asks that its buffer hold none.
+    let strip = mode == GL_TRIANGLE_STRIP || mode == GL_LINE_STRIP
+    let wide = type_ == GL_UNSIGNED_INT
+    if restarts && restart_value(c, type_) != all_ones(type_) { return false }
+    if (strip && !restarts && !wide) || (!strip && restarts) { return !e.pointee.captured && !holds_all_ones(e, wide) }
+    return true
+}
+
+// The buffer an indirect draw reads `bytes` from at `offset`, checked with the draw's other state (ES 3.1, 10.5: an array
+// object, no client arrays, no capture but where geometry shaders lift that rule); nil with the error recorded.
+unsafe func indirect_buffer(_ c: *mut Context, _ mode: GLenum, _ offset: u64, _ bytes: u64, _ indexed: Bool) -> *mut GlBuffer {
+    if !mode_valid(mode) && !adjacency_drawable(c, mode) { return nil }
+    if offset % 4 != 0 { record_error(c, GL_INVALID_VALUE); return nil }
+    let b = c.pointee.compute.draw_buffer
+    if c.pointee.vertex_array == &c.pointee.default_vertex_array || c.pointee.client_mask != 0 || b == nil || (indexed && c.pointee.element_buffer == nil) ||
+        (capturing(c) && !geometry_api(c)) || b.pointee.mapped || b.pointee.storage == nil || b.pointee.size < bytes || offset > b.pointee.size - bytes {
+        record_error(c, GL_INVALID_OPERATION)
+        return nil
+    }
+    if c.pointee.draw_checks & draw_check_pipeline != 0 && !pipeline_drawable(c) { return nil }
+    return b
+}
+
+// The draw recorded with its parameters unseen when they are the GPU's still: true, its error recorded, or false when the
+// call reads them (`words` then).
+unsafe func drew_unseen(_ c: *mut Context, _ b: *mut GlBuffer, _ mode: GLenum, _ type_: GLenum, _ offset: u64, _ words: *mut [u32; 5], _ count: Int) -> Bool {
+    if !full_recording(c) { return true }
+    let g = c.pointee.share
+    lock_share(g)
+    defer { unlock_share(g) }
+    let storage = b.pointee.storage
+    if b.pointee.captured && storage_busy(storage, queue_of(c)) && draws_unseen(c, mode, type_) {
+        let r = &c.pointee.recorder
+        var indices: *mut target.ResourceHandle = nil
+        if type_ != 0 {
+            let held = c.pointee.element_buffer.pointee.storage
+            if !r.pointee.keep_allocation(held) { record_locked_error(c, GL_OUT_OF_MEMORY); return true }
+            indices = held.pointee.handle
+        }
+        if !r.pointee.keep_allocation(storage) { record_locked_error(c, GL_OUT_OF_MEMORY); return true }
+        let error = record_draw_indirect(c, mode, indices, type_ == GL_UNSIGNED_INT, storage.pointee.handle, offset)
+        if error != 0 { record_locked_error(c, error) }
+        return true
+    }
+    if !settle_captured(c, b) { record_locked_error(c, GL_OUT_OF_MEMORY); return true }
+    let from = raw.cast_const<u8, u32>(raw.offset_const(raw.as_const(storage.pointee.mapping), by: Int(offset)))
+    for k in 0..<count { words.pointee[k] = raw.offset_const(from, by: k).pointee }
+    return false
+}
+
+// A count of the parameters as the direct draws take it: past a GLsizei's range, whose draw GL leaves to memory's end, none.
+func direct_count(_ word: u32) -> GLsizei { return if word > 0x7fff_ffff { 0 } else { GLsizei(word) } }
+
+// glDrawArraysIndirect: count, instances, first, and GL 4.2's base instance (a word ES 3.1 and GL 4.0 reserve).
+public unsafe func draw_arrays_indirect(_ c: *mut Context, _ mode: GLenum, _ indirect: *Void) {
+    if !es31_api(c, 40) { return }
+    let offset = u64(raw.distance(raw.cast_const<Void, u8>(indirect), from: nil))
+    let b = indirect_buffer(c, mode, offset, recording.indirect_draw_bytes, false)
+    if b == nil { return }
+    arrays_indirect(c, b, mode, offset)
+}
+
+unsafe func arrays_indirect(_ c: *mut Context, _ b: *mut GlBuffer, _ mode: GLenum, _ offset: u64) {
+    var words: [u32; 5] = [0; 5]
+    if drew_unseen(c, b, mode, 0, offset, &words, 4) { return }
+    if words[2] > 0x7fff_ffff { return }
+    if c.pointee.core >= 42 { set_base_instance(c, words[3]) }
+    arrays_draw_shared(c, mode, GLint(words[2]), direct_count(words[0]), direct_count(words[1]))
+    set_base_instance(c, 0)
+}
+
+// glDrawElementsIndirect: count, instances, first index, base vertex, and the base instance.
+public unsafe func draw_elements_indirect(_ c: *mut Context, _ mode: GLenum, _ type_: GLenum, _ indirect: *Void) {
+    if !es31_api(c, 40) { return }
+    if !index_type_valid(type_, c.pointee.api) { record_error(c, GL_INVALID_ENUM); return }
+    let offset = u64(raw.distance(raw.cast_const<Void, u8>(indirect), from: nil))
+    let b = indirect_buffer(c, mode, offset, recording.indirect_indexed_bytes, true)
+    if b == nil { return }
+    elements_indirect(c, b, mode, type_, offset)
+}
+
+unsafe func elements_indirect(_ c: *mut Context, _ b: *mut GlBuffer, _ mode: GLenum, _ type_: GLenum, _ offset: u64) {
+    var words: [u32; 5] = [0; 5]
+    if drew_unseen(c, b, mode, type_, offset, &words, 5) { return }
+    var anchor: u8 = 0
+    let indices = raw.cast_const<u8, Void>(raw.as_const(raw.with_address(&anchor, UInt(words[2]) * UInt(index_bytes(type_)))))
+    if c.pointee.core >= 42 { set_base_instance(c, words[4]) }
+    elements_draw_shared(c, mode, direct_count(words[0]), type_, indices, direct_count(words[1]), i32(truncating: words[3]))
+    set_base_instance(c, 0)
+}
+
+// glMultiDrawArraysIndirect and glMultiDrawElementsIndirect (GL 4.3): `draws` commands `stride` bytes apart (0: one after
+// another), each drawn as the single command draws it.
+public unsafe func multi_draw_arrays_indirect(_ c: *mut Context, _ mode: GLenum, _ indirect: *Void, _ draws: GLsizei, _ stride: GLsizei) {
+    if !core43_api(c) { return }
+    multi_indirect(c, mode, 0, indirect, draws, stride, recording.indirect_draw_bytes)
+}
+
+public unsafe func multi_draw_elements_indirect(_ c: *mut Context, _ mode: GLenum, _ type_: GLenum, _ indirect: *Void, _ draws: GLsizei, _ stride: GLsizei) {
+    if !core43_api(c) { return }
+    if !index_type_valid(type_, c.pointee.api) { record_error(c, GL_INVALID_ENUM); return }
+    multi_indirect(c, mode, type_, indirect, draws, stride, recording.indirect_indexed_bytes)
+}
+
+// (`type_` 0: draws of arrays; `bytes`: a command's.)
+unsafe func multi_indirect(_ c: *mut Context, _ mode: GLenum, _ type_: GLenum, _ indirect: *Void, _ draws: GLsizei, _ stride: GLsizei, _ bytes: u64) {
+    if draws < 0 || stride < 0 || stride % 4 != 0 { record_error(c, GL_INVALID_VALUE); return }
+    let step = if stride == 0 { bytes } else { u64(stride) }
+    let offset = u64(raw.distance(raw.cast_const<Void, u8>(indirect), from: nil))
+    // (No draw at all is checked as one that reads nothing.)
+    let b = indirect_buffer(c, mode, offset, if draws == 0 { 0 } else { u64(draws - 1) * step + bytes }, type_ != 0)
+    if b == nil { return }
+    for k in 0..<u64(draws) {
+        c.pointee.draw_id = i32(k)
+        if type_ == 0 { arrays_indirect(c, b, mode, offset + k * step) } else { elements_indirect(c, b, mode, type_, offset + k * step) }
+    }
+    c.pointee.draw_id = 0
+}
+
+// glMultiDrawArraysIndirectCount and glMultiDrawElementsIndirectCount (GL 4.6): as many of `most` commands as the int at byte
+// `count` of GL_PARAMETER_BUFFER's buffer says, read here (waited for while the GPU still writes it).
+public unsafe func multi_draw_arrays_indirect_count(_ c: *mut Context, _ mode: GLenum, _ indirect: *Void, _ count: GLintptr, _ most: GLsizei,
+    _ stride: GLsizei) {
+    if core46_api(c) { counted_indirect(c, mode, 0, indirect, count, most, stride, recording.indirect_draw_bytes) }
+}
+
+public unsafe func multi_draw_elements_indirect_count(_ c: *mut Context, _ mode: GLenum, _ type_: GLenum, _ indirect: *Void, _ count: GLintptr,
+    _ most: GLsizei, _ stride: GLsizei) {
+    if !core46_api(c) { return }
+    if !index_type_valid(type_, c.pointee.api) { record_error(c, GL_INVALID_ENUM); return }
+    counted_indirect(c, mode, type_, indirect, count, most, stride, recording.indirect_indexed_bytes)
+}
+
+unsafe func counted_indirect(_ c: *mut Context, _ mode: GLenum, _ type_: GLenum, _ indirect: *Void, _ count: GLintptr, _ most: GLsizei, _ stride: GLsizei,
+    _ bytes: u64) {
+    if count < 0 || count % 4 != 0 || most < 0 { record_error(c, GL_INVALID_VALUE); return }
+    let b = c.pointee.compute.parameter_buffer
+    if b == nil || b.pointee.mapped || b.pointee.storage == nil || u64(count) + 4 > b.pointee.size { record_error(c, GL_INVALID_OPERATION); return }
+    let g = c.pointee.share
+    lock_share(g)
+    if !settle_captured(c, b) { record_locked_error(c, GL_OUT_OF_MEMORY); unlock_share(g); return }
+    let draws = raw.cast_const<u8, i32>(raw.offset_const(raw.as_const(b.pointee.storage.pointee.mapping), by: Int(count))).pointee
+    unlock_share(g)
+    multi_indirect(c, mode, type_, indirect, core.max(core.min(draws, most), 0), stride, bytes)
+}

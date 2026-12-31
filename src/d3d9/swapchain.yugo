@@ -1,0 +1,364 @@
+import conversion.target
+import core
+import d3d9_api as dx
+import raw
+import sync
+
+// Swap chains (IDirect3DSwapChain9 and 9Ex): the implicit one a device makes.
+// A swap chain counts its program references and the device's holds as a surface does (surface.yugo), holds
+// its device while programs hold it, and owns its back buffers, which count their references in it. Its
+// window's layer is taken from libtezhip_dxgi's window table (tezhip_dxgi_window_use) while it lives.
+
+const swapchain_iid = dx.GUID(Data1: 0x794950f2, Data2: 0xadfc, Data3: 0x458a, Data4: [0x90, 0x5e, 0x10, 0xa1, 0x0b, 0x0b, 0x50, 0x3b])
+const swapchain_ex_iid = dx.GUID(Data1: 0x91886caf, Data2: 0x1c3d, Data3: 0x4d2e, Data4: [0xa0, 0xab, 0x3e, 0x4c, 0x7d, 0x8d, 0x33, 0x03])
+
+@extern("C", name: "tezhip_dxgi_window_use")
+unsafe func dxgi_window_use(_ window: *mut dx.HWND__) -> *mut Void
+@extern("C", name: "tezhip_dxgi_window_unuse")
+unsafe func dxgi_window_unuse(_ window: *mut dx.HWND__)
+
+// A window's use let go, where it was taken (a windowless device's, `layer` nil, took none).
+unsafe func window_unuse(_ window: *mut dx.HWND__, _ layer: *mut Void) { if layer != nil { dxgi_window_unuse(window) } }
+
+@repr(ordered) struct SwapChainObject {
+    let interface: dx.IDirect3DSwapChain9Ex
+    let count: sync.Atomic<u64>
+    let device: *mut DeviceObject
+    let destroy: unsafe (*mut Void) -> Void
+    var parameters: dx.D3DPRESENT_PARAMETERS
+    var buffers: [*mut SurfaceObject; 30]
+    var window: *mut dx.HWND__
+    var layer: *mut Void
+    var presents: u32
+    // The presenter showing it in the window's layer (made on the first Present, again when its size or
+    // vertical sync changes), host Vulkan's surface of the layer, and a B8G8R8A8 image a back buffer of
+    // another format is blitted into first.
+    var presenter: *mut target.ResourceHandle
+    var presenter_size: [u32; 2]
+    var synced: Bool
+    var surface: *mut Void
+    var staging: *mut target.ResourceHandle
+    // The window's contents, once a Present has named rectangles (B8G8R8A8, the window's client size): each Present
+    // blits its source rectangle into its destination rectangle here and shows the whole, so the rest of the window
+    // keeps what earlier presents put there. Every later Present of the chain goes through it.
+    var composed: *mut target.ResourceHandle
+    var composed_size: [u32; 2] = [0, 0]
+    // The device's own swap chain (not an additional one, which blocks Reset).
+    var implicit: Bool = true
+    // Present's window overrides (hDestWindowOverride): the windows other than its own it last presented into, each
+    // with its own presentation (present_override), least recently used first to go.
+    var outputs: [PresentOutput; 3]
+    var output_clock: u64 = 0
+
+    deinit {
+        unsafe {
+            for k in 0..<30 { let_go_back_buffer(self.buffers[k]) }
+            // The presenter's host swap chain lives while submitted work holds it; its surface goes after it.
+            presenter_retired(self.device, self.presenter)
+            target.drop_box(self.presenter)
+            target.drop_box(self.staging)
+            target.drop_box(self.composed)
+            if self.surface != nil { self.device.pointee.platform.pointee.close_surface(self.surface) }
+            if self.layer != nil { dxgi_window_unuse(self.window) }
+            for k in 0..<3 { close_output(self.device, &self.outputs[k]) }
+        }
+    }
+}
+
+// A window a swap chain presents into by Present's override: what its presentation keeps per window (the chain's
+// fields of the same names while it presents there: exchange_output).
+struct PresentOutput {
+    var window: *mut dx.HWND__
+    var layer: *mut Void
+    var presenter: *mut target.ResourceHandle
+    var presenter_size: [u32; 2]
+    var synced: Bool
+    var surface: *mut Void
+    var composed: *mut target.ResourceHandle
+    var composed_size: [u32; 2]
+    var used: u64
+}
+
+func no_output() -> PresentOutput {
+    return PresentOutput(window: nil, layer: nil, presenter: nil, presenter_size: [0, 0], synced: false, surface: nil, composed: nil,
+        composed_size: [0, 0], used: 0)
+}
+
+// An output's presentation let go: its presenter once submitted work is done with it, then its surface and window.
+unsafe func close_output(_ device: *mut DeviceObject, _ output: *mut PresentOutput) {
+    if output.pointee.window == nil { return }
+    presenter_retired(device, output.pointee.presenter)
+    target.drop_box(output.pointee.presenter)
+    target.drop_box(output.pointee.composed)
+    if output.pointee.surface != nil { device.pointee.platform.pointee.close_surface(output.pointee.surface) }
+    window_unuse(output.pointee.window, output.pointee.layer)
+    output.pointee = no_output()
+}
+
+// The chain's presentation and output `k`'s traded, both ways the same.
+unsafe func exchange_output(_ chain: *mut SwapChainObject, _ k: Int) {
+    let o = &chain.pointee.outputs[k]
+    let window = chain.pointee.window; chain.pointee.window = o.pointee.window; o.pointee.window = window
+    let layer = chain.pointee.layer; chain.pointee.layer = o.pointee.layer; o.pointee.layer = layer
+    let presenter = chain.pointee.presenter; chain.pointee.presenter = o.pointee.presenter; o.pointee.presenter = presenter
+    let size = chain.pointee.presenter_size; chain.pointee.presenter_size = o.pointee.presenter_size; o.pointee.presenter_size = size
+    let synced = chain.pointee.synced; chain.pointee.synced = o.pointee.synced; o.pointee.synced = synced
+    let surface = chain.pointee.surface; chain.pointee.surface = o.pointee.surface; o.pointee.surface = surface
+    let composed = chain.pointee.composed; chain.pointee.composed = o.pointee.composed; o.pointee.composed = composed
+    let extent = chain.pointee.composed_size; chain.pointee.composed_size = o.pointee.composed_size; o.pointee.composed_size = extent
+}
+
+// The output presenting into `window` (another than the chain's): found, or made in an empty slot or the least
+// recently used one's; -1 when `window` is no window Tezhip knows (its layer).
+unsafe func override_output(_ chain: *mut SwapChainObject, _ window: *mut dx.HWND__) -> Int {
+    chain.pointee.output_clock += 1
+    var chosen = 0
+    for k in 0..<3 {
+        let o = chain.pointee.outputs[k]
+        if o.window == window {
+            chain.pointee.outputs[k].used = chain.pointee.output_clock
+            return k
+        }
+        if o.used < chain.pointee.outputs[chosen].used { chosen = k }
+    }
+    let layer = dxgi_window_use(window)
+    if layer == nil { return -1 }
+    close_output(chain.pointee.device, &chain.pointee.outputs[chosen])
+    chain.pointee.outputs[chosen] = no_output()
+    chain.pointee.outputs[chosen].window = window
+    chain.pointee.outputs[chosen].layer = layer
+    chain.pointee.outputs[chosen].used = chain.pointee.output_clock
+    return chosen
+}
+
+unsafe func swapchain_of<I>(_ interface: *mut I) -> *mut SwapChainObject { return raw.cast<I, SwapChainObject>(interface) }
+
+// GetRasterStatus: the display's scanline as time places it in the display mode's refresh (Tezhip sees no beam): the
+// frame's height plus a twentieth for the vertical blank, in which InVBlank is TRUE and ScanLine 0. Without an
+// output (no embedder display), the swap chain's height at 60 Hz.
+unsafe func raster_status(_ chain: *mut SwapChainObject, _ output: *mut dx.D3DRASTER_STATUS) -> i32 {
+    if output == nil { return invalid_call }
+    var mode = dx.D3DDISPLAYMODE(Width: 0, Height: 0, RefreshRate: 0, Format: 0)
+    if !display_mode(&mode) {
+        mode.Height = chain.pointee.parameters.BackBufferHeight
+        mode.RefreshRate = 60
+    }
+    let period = u64(1_000_000_000) / u64(core.max(mode.RefreshRate, u32(1)))
+    let lines = u64(mode.Height) + u64(mode.Height) / 20 + 1
+    let now = u64(core.max(0, sync.monotonic_nanoseconds()))
+    let line = (now % period) * lines / period
+    let blank = line >= u64(mode.Height)
+    output.pointee = dx.D3DRASTER_STATUS(InVBlank: if blank { 1 } else { 0 }, ScanLine: if blank { 0 } else { u32(line) })
+    return ok
+}
+
+unsafe func swapchain_raster_status<I>(_ this: *mut I, _ output: *mut dx.D3DRASTER_STATUS) -> i32 { return raster_status(swapchain_of(this), output) }
+
+// GetFrontBufferData: the image last shown (the back buffer presented: a single back buffer, or after the flip
+// chain's move the last) into an A8R8G8B8 SYSTEMMEM surface at its top left, alpha 1. Tezhip sees no desktop, so the
+// window's own image stands for the screen's.
+unsafe func front_buffer_data(_ chain: *mut SwapChainObject, _ destination: *mut dx.IDirect3DSurface9) -> i32 {
+    let device = chain.pointee.device
+    let to = local_surface(destination, device)
+    if to == nil || to.pointee.gpu() || to.pointee.desc.Pool != dx.D3DPOOL_SYSTEMMEM || to.pointee.desc.Format != dx.D3DFMT_A8R8G8B8 ||
+        to.pointee.locked { return invalid_call }
+    let count = Int(chain.pointee.parameters.BackBufferCount)
+    let shown = chain.pointee.buffers[if count > 1 { count - 1 } else { 0 }]
+    if shown == nil { return invalid_call }
+    let state = enter_device(device)
+    // With presents into rectangles, the window shows the composed image.
+    let composed = chain.pointee.composed
+    let size = chain.pointee.composed_size
+    let status = if composed != nil { state.pointee.read_front_image(composed, 0, 0, size[0], size[1], size[0] * 4, to) }
+        else { state.pointee.read_front(shown, to) }
+    leave_device(device)
+    return status
+}
+
+unsafe func swapchain_front_buffer<I>(_ this: *mut I, _ destination: *mut dx.IDirect3DSurface9) -> i32 {
+    return front_buffer_data(swapchain_of(this), destination)
+}
+
+// The device's: its implicit swap chain's (the only one it numbers).
+unsafe func device_raster_status<I>(_ this: *mut I, _ chain: u32, _ output: *mut dx.D3DRASTER_STATUS) -> i32 {
+    let state = device_of(this).pointee.state
+    if chain != 0 || state.pointee.swapchain == nil { return invalid_call }
+    return raster_status(state.pointee.swapchain, output)
+}
+unsafe func device_front_buffer<I>(_ this: *mut I, _ chain: u32, _ destination: *mut dx.IDirect3DSurface9) -> i32 {
+    let state = device_of(this).pointee.state
+    if chain != 0 || state.pointee.swapchain == nil { return invalid_call }
+    return front_buffer_data(state.pointee.swapchain, destination)
+}
+
+// A swap chain of `parameters` (validated by the caller) on `window`'s layer, held by the device, with no
+// program reference.
+unsafe func new_swapchain(_ device: *mut DeviceObject, _ parameters: dx.D3DPRESENT_PARAMETERS, _ window: *mut dx.HWND__,
+    _ layer: *mut Void) -> *mut SwapChainObject {
+    let chain = target.box_object(SwapChainObject(interface: dx.IDirect3DSwapChain9Ex(lpVtbl: swapchain_vtable(device)), count: sync.atomic(hold_unit),
+        device: device, destroy: destroy_swapchain, parameters: parameters, buffers: [nil; 30], window: window, layer: layer, presents: 0,
+        presenter: nil, presenter_size: [0, 0], synced: false, surface: nil, staging: nil, composed: nil,
+        outputs: [no_output(), no_output(), no_output()]))
+    if chain == nil {
+        window_unuse(window, layer)
+        return nil
+    }
+    guard let made = back_buffers(device, chain, parameters) else { target.drop_object(chain); return nil }
+    chain.pointee.buffers = made
+    return chain
+}
+
+// `parameters`' back buffers for `chain`; .none without memory.
+unsafe func back_buffers(_ device: *mut DeviceObject, _ chain: *mut SwapChainObject, _ parameters: dx.D3DPRESENT_PARAMETERS)
+    -> [*mut SurfaceObject; 30]? {
+    guard let format = d3d9_format_of(parameters.BackBufferFormat) else { return .none }
+    let lockable = parameters.Flags & dx.D3DPRESENTFLAG_LOCKABLE_BACKBUFFER != 0
+    let desc = dx.D3DSURFACE_DESC(Format: parameters.BackBufferFormat, Type: dx.D3DRTYPE_SURFACE, Usage: dx.D3DUSAGE_RENDERTARGET,
+        Pool: dx.D3DPOOL_DEFAULT, MultiSampleType: parameters.MultiSampleType, MultiSampleQuality: parameters.MultiSampleQuality,
+        Width: parameters.BackBufferWidth, Height: parameters.BackBufferHeight)
+    var made: [*mut SurfaceObject; 30] = [nil; 30]
+    for k in 0..<Int(parameters.BackBufferCount) {
+        let surface = new_surface(device, desc, format, true, raw.erase(chain), false)
+        if surface == nil {
+            for j in 0..<k { target.drop_object(made[j]) }
+            return .none
+        }
+        surface.pointee.lockable = lockable
+        // The swap chain's hold (back buffers count their own references: surface.yugo's counted).
+        hold_resource(raw.erase(surface))
+        made[k] = surface
+    }
+    return .some(made)
+}
+
+// Waits for the submitted work that last used `presenter` (submitting what is recorded first), so that letting it go
+// destroys its host swap chain before its surface is closed (VUID-vkDestroySurfaceKHR-surface-01266). Nothing to wait
+// for once the device's work is retired (as when the device itself goes).
+unsafe func presenter_retired(_ device: *mut DeviceObject, _ presenter: *mut target.ResourceHandle) {
+    let state = device.pointee.state
+    if presenter == nil || state == nil { return }
+    if presenter.pointee.last_use <= state.pointee.queue.pointee.retired_serial() { return }
+    let _ = state.pointee.finish()
+}
+
+// A Reset of the implicit swap chain, kept as the same object: back buffers for `parameters` on `window`'s
+// `layer` (whose use the caller took), the old ones freed, or kept while the program holds the chain; the
+// presenter made again on the next Present.
+unsafe func remake_swapchain(_ chain: *mut SwapChainObject, _ parameters: dx.D3DPRESENT_PARAMETERS, _ window: *mut dx.HWND__,
+    _ layer: *mut Void) -> Bool {
+    guard let made = back_buffers(chain.pointee.device, chain, parameters) else { return false }
+    for k in 0..<30 { let_go_back_buffer(chain.pointee.buffers[k]) }
+    chain.pointee.buffers = made
+    chain.pointee.parameters = parameters
+    // Work in flight would keep it, and a window takes no new host swap chain while it has one.
+    presenter_retired(chain.pointee.device, chain.pointee.presenter)
+    target.drop_box(chain.pointee.presenter)
+    chain.pointee.presenter = nil
+    target.drop_box(chain.pointee.staging)
+    chain.pointee.staging = nil
+    if window != chain.pointee.window {
+        if chain.pointee.surface != nil { chain.pointee.device.pointee.platform.pointee.close_surface(chain.pointee.surface) }
+        chain.pointee.surface = nil
+        target.drop_box(chain.pointee.composed)
+        chain.pointee.composed = nil
+        window_unuse(chain.pointee.window, chain.pointee.layer)
+        chain.pointee.window = window
+        chain.pointee.layer = layer
+    } else {
+        window_unuse(window, layer)
+    }
+    return true
+}
+
+unsafe func destroy_swapchain(_ object: *mut Void) { target.drop_object(raw.from_void<SwapChainObject>(object)) }
+
+// A back buffer its swap chain lets go of (at a Reset, or as the chain goes): detached (its container now the device)
+// and unheld, so it lives on while the program or a binding holds it.
+unsafe func let_go_back_buffer(_ surface: *mut SurfaceObject) {
+    if surface == nil { return }
+    surface.pointee.detached = true
+    unhold_resource(raw.erase(surface))
+}
+unsafe func unhold_swapchain(_ chain: *mut SwapChainObject) { if chain != nil { unhold_resource(raw.erase(chain)) } }
+unsafe func swapchain_add_ref<I>(_ this: *mut I) -> u32 { return resource_add_ref(raw.erase(swapchain_of(this))) }
+unsafe func swapchain_release<I>(_ this: *mut I) -> u32 { return resource_release(raw.erase(swapchain_of(this))) }
+
+unsafe func swapchain_query<I>(_ this: *mut I, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if output == nil { return bad_pointer }
+    output.pointee = nil
+    if id == nil { return invalid_call }
+    let guid = id.pointee
+    let extended = swapchain_of(this).pointee.device.pointee.extended
+    if !same_iid(guid, swapchain_iid) && !same_iid(guid, unknown_iid) && !(extended && same_iid(guid, swapchain_ex_iid)) { return no_interface }
+    let _ = swapchain_add_ref(this)
+    output.pointee = raw.erase(this)
+    return ok
+}
+
+unsafe func swapchain_present<I>(_ this: *mut I, _ source: *dx.RECT, _ destination: *dx.RECT, _ window: *mut dx.HWND__,
+    _ dirty: *dx.RGNDATA, _ flags: u32) -> i32 {
+    let chain = swapchain_of(this)
+    return device_present(chain.pointee.device, chain, source, destination, window, dirty, flags)
+}
+
+unsafe func swapchain_back_buffer<I>(_ this: *mut I, _ index: u32, _ kind: u32, _ output: *mut *mut dx.IDirect3DSurface9) -> i32 {
+    if output == nil { return invalid_call }
+    let chain = swapchain_of(this)
+    // The type is ignored, as Windows ignores it; a refusal leaves the output as it was (the device's GetBackBuffer
+    // clears it first).
+    if index >= chain.pointee.parameters.BackBufferCount { return invalid_call }
+    let surface = chain.pointee.buffers[Int(index)]
+    let _ = surface_add_ref(surface)
+    output.pointee = surface_interface(surface)
+    return ok
+}
+
+unsafe func swapchain_display_mode<I>(_ this: *mut I, _ output: *mut dx.D3DDISPLAYMODE) -> i32 {
+    if output == nil { return invalid_call }
+    return if display_mode(output) { ok } else { not_available }
+}
+
+unsafe func swapchain_device<I>(_ this: *mut I, _ output: *mut *mut dx.IDirect3DDevice9) -> i32 {
+    if output == nil { return invalid_call }
+    let device = swapchain_of(this).pointee.device
+    let _ = device_add_ref(device)
+    output.pointee = raw.cast<DeviceObject, dx.IDirect3DDevice9>(device)
+    return ok
+}
+
+unsafe func swapchain_parameters<I>(_ this: *mut I, _ output: *mut dx.D3DPRESENT_PARAMETERS) -> i32 {
+    if output == nil { return invalid_call }
+    output.pointee = swapchain_of(this).pointee.parameters
+    return ok
+}
+
+unsafe func swapchain_present_count<I>(_ this: *mut I, _ output: *mut u32) -> i32 {
+    if output == nil { return invalid_call }
+    output.pointee = swapchain_of(this).pointee.presents
+    return ok
+}
+
+unsafe func swapchain_display_mode_ex<I>(_ this: *mut I, _ output: *mut dx.D3DDISPLAYMODEEX, _ rotation: *mut dx.D3DDISPLAYROTATION) -> i32 {
+    if output == nil || output.pointee.Size != 24 { return invalid_call }
+    var mode = dx.D3DDISPLAYMODE(Width: 0, Height: 0, RefreshRate: 0, Format: 0)
+    if !display_mode(&mode) { return not_available }
+    output.pointee = dx.D3DDISPLAYMODEEX(Size: 24, Width: mode.Width, Height: mode.Height, RefreshRate: mode.RefreshRate, Format: mode.Format,
+        ScanLineOrdering: dx.D3DSCANLINEORDERING_PROGRESSIVE)
+    if rotation != nil { rotation.pointee = dx.D3DDISPLAYROTATION_IDENTITY }
+    return ok
+}
+
+static let swapchain_methods: dx.IDirect3DSwapChain9ExVtbl = dx.IDirect3DSwapChain9ExVtbl(
+    QueryInterface: swapchain_query<dx.IDirect3DSwapChain9Ex>,
+    AddRef: swapchain_add_ref<dx.IDirect3DSwapChain9Ex>,
+    Release: swapchain_release<dx.IDirect3DSwapChain9Ex>,
+    Present: swapchain_present<dx.IDirect3DSwapChain9Ex>,
+    GetFrontBufferData: swapchain_front_buffer<dx.IDirect3DSwapChain9Ex>,
+    GetBackBuffer: swapchain_back_buffer<dx.IDirect3DSwapChain9Ex>,
+    GetRasterStatus: swapchain_raster_status<dx.IDirect3DSwapChain9Ex>,
+    GetDisplayMode: swapchain_display_mode<dx.IDirect3DSwapChain9Ex>,
+    GetDevice: swapchain_device<dx.IDirect3DSwapChain9Ex>,
+    GetPresentParameters: swapchain_parameters<dx.IDirect3DSwapChain9Ex>,
+    GetLastPresentCount: swapchain_present_count<dx.IDirect3DSwapChain9Ex>,
+    GetPresentStats: refuse1<dx.IDirect3DSwapChain9Ex, *mut dx.D3DPRESENTSTATS>,
+    GetDisplayModeEx: swapchain_display_mode_ex<dx.IDirect3DSwapChain9Ex>)

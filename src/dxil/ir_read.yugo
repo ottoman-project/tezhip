@@ -1,0 +1,983 @@
+import core
+
+// Reading a DXIL program's bitstream records into an IrModule (ir_module.yugo). Block and record
+// codes follow LLVM 3.7's LLVMBitCodes.h.
+let block_module: Int = 8
+let block_paramattr: Int = 9
+let block_paramattr_group: Int = 10
+let block_constants: Int = 11
+let block_function: Int = 12
+let block_symtab: Int = 14
+let block_metadata: Int = 15
+let block_attachment: Int = 16
+let block_types: Int = 17
+let block_uselist: Int = 18
+let block_bundles: Int = 21
+let block_md_kind: Int = 22
+
+struct Pending { let id: Int; let type_: Int }
+
+struct Reader {
+    var m: IrModule
+    var numentry: Int
+    var struct_name: IrName
+    var const_type: Int
+    var md_name: IrName
+    var md_named: Bool
+    // The function being read (-1 before the first body), its bitstream block, its block being
+    // appended to, and forward references to check at its end.
+    var function: Int
+    var function_block: Int
+    var block: Int
+    var pending: core.Buffer<Pending>
+    var constants_from: Int        // the function's first constant
+    var defined: core.Buffer<Int>  // functions with bodies, in order
+    var next_body: Int
+    var types_done: Bool
+}
+
+// The type table closes before the first record that refers to types outside it.
+func finish_types(_ r: inout Reader) -> Result<(), Failure> {
+    if r.types_done { return .ok(()) }
+    check_types(r)?
+    r.types_done = true
+    return .ok(())
+}
+
+func bad() -> Failure { return failure(0) }
+func unsupported() -> Failure { return failure(0, .unsupported) }
+
+func name_of(_ r: inout Reader, _ bytes: ReadSpan<u64>) -> Result<IrName, Failure> {
+    let first = r.m.names.count()
+    if bytes.count > 65536 || first > 4194304 { return .err(failure(0, .budget)) }
+    for b in bytes {
+        if b > 255 { return .err(bad()) }
+        r.m.names.append(u8(b))
+    }
+    return .ok(IrName(first: first, count: bytes.count))
+}
+
+func type_ok(_ r: borrowing Reader, _ id: u64) -> Result<Int, Failure> {
+    if id >= u64(r.m.types.count()) { return .err(bad()) }
+    return .ok(Int(id))
+}
+
+// A type records imply but the module's type table leaves out. LLVM's reader derives these itself, so a
+// writer need not list them: DXC does, Mesa's writer lists only the types its records name.
+func derive_type(_ r: inout Reader, _ t: IrType) -> Result<Int, Failure> {
+    if r.m.types.count() >= 65536 { return .err(failure(0, .budget)) }
+    r.m.types.append(t)
+    return .ok(r.m.types.count() - 1)
+}
+
+// The pointer type to `pointee` in address `space`.
+func pointer_to(_ r: inout Reader, _ pointee: Int, _ space: Int) -> Result<Int, Failure> {
+    for k in 0..<r.m.types.count() {
+        let t = r.m.types.span()[k]
+        if t.kind == .pointer && t.element == pointee && t.space == space { return .ok(k) }
+    }
+    let p = r.m.types.span()[pointee].kind
+    if p == .void_ || p == .label || p == .metadata { return .err(bad()) }
+    return derive_type(&r, of_element(.pointer, pointee, 0, space))
+}
+
+// The one-bit integer type, comparisons' result.
+func i1_type(_ r: inout Reader) -> Result<Int, Failure> {
+    let k = ir_find_type(r.m, .integer, 1, -1, 0)
+    return if k >= 0 { .ok(k) } else { derive_type(&r, plain(.integer, 1)) }
+}
+
+func vector_of(_ r: inout Reader, _ element: Int, _ count: Int) -> Result<Int, Failure> {
+    let k = ir_find_type(r.m, .vector, 0, element, count)
+    return if k >= 0 { .ok(k) } else { derive_type(&r, of_element(.vector, element, count, 0)) }
+}
+
+func add_type(_ r: inout Reader, _ t: IrType) -> Result<(), Failure> {
+    if r.m.types.count() >= r.numentry || r.m.types.count() >= 65536 { return .err(failure(0, .budget)) }
+    r.m.types.append(t)
+    return .ok(())
+}
+
+// A pointer to, or a vector or array of, one element type.
+func of_element(_ kind: IrTypeKind, _ element: Int, _ count: Int, _ space: Int) -> IrType {
+    return IrType(kind: kind, width: 0, element: element, count: count, first: 0, space: space, name: ir_no_name(), packed: false, vararg: false)
+}
+
+func plain(_ kind: IrTypeKind, _ width: Int) -> IrType {
+    return IrType(kind: kind, width: width, element: -1, count: 0, first: 0, space: 0, name: ir_no_name(), packed: false, vararg: false)
+}
+
+// TYPE_BLOCK_ID_NEW. Element types may refer forward (below `numentry`); checked at the block's end.
+func read_type(_ r: inout Reader, _ code: u64, _ a: ReadSpan<u64>) -> Result<(), Failure> {
+    switch code {
+        case 1:   // NUMENTRY
+            if a.count != 1 || a[0] > 65536 || r.m.types.count() != 0 { return .err(bad()) }
+            r.numentry = Int(a[0])
+        case 2: add_type(&r, plain(.void_, 0))?
+        case 3: add_type(&r, plain(.float_, 32))?
+        case 4: add_type(&r, plain(.double_, 64))?
+        case 5: add_type(&r, plain(.label, 0))?
+        case 10: add_type(&r, plain(.half, 16))?
+        case 16: add_type(&r, plain(.metadata, 0))?
+        case 6:   // OPAQUE, named by STRUCT_NAME
+            var t = plain(.opaque, 0)
+            t.name = r.struct_name
+            r.struct_name = ir_no_name()
+            add_type(&r, t)?
+        case 7:   // INTEGER [width]
+            if a.count != 1 || a[0] < 1 || a[0] > 64 { return .err(if a.count == 1 && a[0] > 64 { unsupported() } else { bad() }) }
+            add_type(&r, plain(.integer, Int(a[0])))?
+        case 8:   // POINTER [pointee, address space]
+            if a.count < 1 || a.count > 2 || a[0] >= u64(r.numentry) || (a.count == 2 && a[1] > 255) { return .err(bad()) }
+            add_type(&r, IrType(kind: .pointer, width: 0, element: Int(a[0]), count: 0, first: 0,
+                space: if a.count == 2 { Int(a[1]) } else { 0 }, name: ir_no_name(), packed: false, vararg: false))?
+        case 11, 12:   // ARRAY, VECTOR [count, element]
+            if a.count != 2 || a[1] >= u64(r.numentry) || a[0] > 0xffff_ffff || (code == 12 && (a[0] == 0 || a[0] > 64)) { return .err(bad()) }
+            add_type(&r, IrType(kind: if code == 11 { .array } else { .vector }, width: 0, element: Int(a[1]), count: Int(a[0]), first: 0,
+                space: 0, name: ir_no_name(), packed: false, vararg: false))?
+        case 18, 20:   // STRUCT_ANON, STRUCT_NAMED [packed, members...]
+            if a.count < 1 || a[0] > 1 || a.count > 4097 { return .err(bad()) }
+            let first = r.m.type_lists.count()
+            for k in 1..<a.count {
+                if a[k] >= u64(r.numentry) { return .err(bad()) }
+                r.m.type_lists.append(Int(a[k]))
+            }
+            var t = IrType(kind: .struct_, width: 0, element: -1, count: a.count - 1, first: first, space: 0, name: ir_no_name(),
+                packed: a[0] == 1, vararg: false)
+            if code == 20 { t.name = r.struct_name; r.struct_name = ir_no_name() }
+            add_type(&r, t)?
+        case 19:   // STRUCT_NAME [chars]
+            r.struct_name = name_of(&r, a)?
+        case 21:   // FUNCTION [vararg, result, parameters...]
+            if a.count < 2 || a[0] > 1 || a.count > 258 { return .err(bad()) }
+            if a[1] >= u64(r.numentry) { return .err(bad()) }
+            let first = r.m.type_lists.count()
+            for k in 2..<a.count {
+                if a[k] >= u64(r.numentry) { return .err(bad()) }
+                r.m.type_lists.append(Int(a[k]))
+            }
+            add_type(&r, IrType(kind: .function, width: 0, element: Int(a[1]), count: a.count - 2, first: first, space: 0,
+                name: ir_no_name(), packed: false, vararg: a[0] == 1))?
+        case 13, 14, 15, 17: return .err(unsupported())   // x86_fp80, fp128, ppc_fp128, x86_mmx
+        default: return .err(unsupported())
+    }
+    return .ok(())
+}
+
+// The type table complete: every forward reference defined, elements of value types, and no
+// struct or array holding itself by value.
+func check_types(_ r: borrowing Reader) -> Result<(), Failure> {
+    let n = r.m.types.count()
+    if n != r.numentry { return .err(bad()) }
+    for k in 0..<n {
+        let t = r.m.types.span()[k]
+        switch t.kind {
+            case .pointer:
+                let p = r.m.types.span()[t.element].kind
+                if p == .void_ || p == .label || p == .metadata { return .err(bad()) }
+            case .array, .vector:
+                let e = r.m.types.span()[t.element].kind
+                if e == .void_ || e == .label || e == .metadata || e == .function || e == .opaque { return .err(bad()) }
+                if t.kind == .vector && e != .integer && e != .half && e != .float_ && e != .double_ && e != .pointer { return .err(bad()) }
+            case .struct_:
+                for m in 0..<t.count {
+                    let e = r.m.types.span()[r.m.type_lists.span()[t.first + m]].kind
+                    if e == .void_ || e == .label || e == .metadata || e == .function { return .err(bad()) }
+                }
+            case .function:
+                for p in 0..<t.count {
+                    let e = r.m.types.span()[r.m.type_lists.span()[t.first + p]].kind
+                    if e == .void_ || e == .function { return .err(bad()) }
+                }
+            default: {}
+        }
+    }
+    // Value containment is acyclic: each type's depth through arrays, vectors and struct members
+    // settles within `n` rounds.
+    var depth = core.buffer<Int>(capacity: n)
+    for _ in 0..<n { depth.append(0) }
+    var changed = true
+    var rounds = 0
+    while changed {
+        changed = false
+        rounds += 1
+        if rounds > n + 1 { return .err(bad()) }
+        for k in 0..<n {
+            let t = r.m.types.span()[k]
+            var d = 0
+            if t.kind == .array || t.kind == .vector { d = depth.span()[t.element] + 1 }
+            if t.kind == .struct_ {
+                for m in 0..<t.count { d = core.max(d, depth.span()[r.m.type_lists.span()[t.first + m]] + 1) }
+            }
+            if d > depth.span()[k] {
+                if d > 64 { return .err(failure(0, .budget)) }
+                depth.mutable_span()[k] = d; changed = true
+            }
+        }
+    }
+    return .ok(())
+}
+
+// A constant's integer value from a signed VBR, truncated to `width` bits.
+func signed_bits(_ v: u64, _ width: Int) -> u64 {
+    var bits: u64 = 0
+    if v == 1 { bits = 0x8000_0000_0000_0000 }
+    else if (v & 1) == 0 { bits = v >> 1 }
+    else { bits = ~(v >> 1) + 1 }
+    return if width >= 64 { bits } else { bits & ((u64(1) << u64(width)) - 1) }
+}
+
+func add_constant(_ r: inout Reader, _ c: IrConst) -> Result<(), Failure> {
+    if r.m.constants.count() >= 1048576 { return .err(failure(0, .budget)) }
+    let index = r.m.constants.count()
+    r.m.constants.append(c)
+    let v = IrValue(kind: .constant, type_: c.type_, index: index)
+    if r.function < 0 { r.m.values.append(v) } else {
+        r.m.locals.append(v)
+        r.m.functions.mutable_span()[r.function].local_count += 1
+    }
+    return .ok(())
+}
+
+func words_of(_ r: inout Reader, _ a: ReadSpan<u64>) -> Int {
+    let first = r.m.words.count()
+    for w in a { r.m.words.append(w) }
+    return first
+}
+
+// The number of elements an aggregate of `type_` takes, or -1 for a type that is none.
+func aggregate_count(_ r: borrowing Reader, _ type_: Int) -> Int {
+    let t = r.m.types.span()[type_]
+    return if t.kind == .struct_ || t.kind == .array || t.kind == .vector { t.count } else { -1 }
+}
+
+// CONSTANTS_BLOCK_ID: value operands are absolute; checked once their scope is complete.
+func read_constant(_ r: inout Reader, _ code: u64, _ a: ReadSpan<u64>) -> Result<(), Failure> {
+    if code == 1 {   // SETTYPE
+        if a.count != 1 { return .err(bad()) }
+        r.const_type = type_ok(r, a[0])?
+        let k = r.m.types.span()[r.const_type].kind
+        if k == .void_ || k == .label || k == .metadata || k == .function || k == .opaque { return .err(bad()) }
+        return .ok(())
+    }
+    let type_ = r.const_type
+    if type_ < 0 { return .err(bad()) }
+    let t = r.m.types.span()[type_]
+    switch code {
+        case 2, 3:   // NULL, UNDEF
+            if a.count != 0 { return .err(bad()) }
+            add_constant(&r, IrConst(kind: if code == 2 { .null } else { .undef }, type_: type_, bits: 0, first: 0, count: 0, code: 0, flags: 0))?
+        case 4:   // INTEGER [signed VBR]
+            if a.count != 1 || t.kind != .integer { return .err(bad()) }
+            add_constant(&r, IrConst(kind: .integer, type_: type_, bits: signed_bits(a[0], t.width), first: 0, count: 0, code: 0, flags: 0))?
+        case 5: return .err(unsupported())   // WIDE_INTEGER
+        case 6:   // FLOAT [bits]
+            if a.count != 1 || (t.kind != .half && t.kind != .float_ && t.kind != .double_) { return .err(bad()) }
+            if t.width < 64 && (a[0] >> u64(t.width)) != 0 { return .err(bad()) }
+            add_constant(&r, IrConst(kind: .float_, type_: type_, bits: a[0], first: 0, count: 0, code: 0, flags: 0))?
+        case 7:   // AGGREGATE [values...]
+            if a.count != aggregate_count(r, type_) { return .err(bad()) }
+            let first = words_of(&r, a)
+            add_constant(&r, IrConst(kind: .aggregate, type_: type_, bits: 0, first: first, count: a.count, code: 0, flags: 0))?
+        case 8, 9:   // STRING, CSTRING [bytes]
+            if t.kind != .array || r.m.types.span()[t.element].kind != .integer || r.m.types.span()[t.element].width != 8 { return .err(bad()) }
+            if a.count + (if code == 9 { 1 } else { 0 }) != t.count { return .err(bad()) }
+            for b in a { if b > 255 { return .err(bad()) } }
+            let first = words_of(&r, a)
+            if code == 9 { r.m.words.append(0) }
+            add_constant(&r, IrConst(kind: .string, type_: type_, bits: 0, first: first, count: t.count, code: 0, flags: 0))?
+        case 22:   // DATA [elements...]
+            if (t.kind != .array && t.kind != .vector) || a.count != t.count { return .err(bad()) }
+            let e = r.m.types.span()[t.element]
+            if e.kind != .integer && e.kind != .half && e.kind != .float_ && e.kind != .double_ { return .err(bad()) }
+            for w in a { if e.width < 64 && (w >> u64(e.width)) != 0 { return .err(bad()) } }
+            let first = words_of(&r, a)
+            add_constant(&r, IrConst(kind: .data, type_: type_, bits: 0, first: first, count: a.count, code: 0, flags: 0))?
+        case 10:   // CE_BINOP [opcode, lhs, rhs, (flags)]
+            if a.count < 3 || a.count > 4 || a[0] > 12 { return .err(bad()) }
+            let first = words_of(&r, a[1..<3])
+            add_constant(&r, IrConst(kind: .binop, type_: type_, bits: 0, first: first, count: 2, code: a[0],
+                flags: if a.count == 4 { a[3] } else { 0 }))?
+        case 11:   // CE_CAST [opcode, source type, value]
+            if a.count != 3 || a[0] > 12 { return .err(bad()) }
+            _ = type_ok(r, a[1])?
+            let first = words_of(&r, a[2..<3])
+            add_constant(&r, IrConst(kind: .cast, type_: type_, bits: 0, first: first, count: 1, code: a[0], flags: 0))?
+        case 12, 20:   // CE_GEP, CE_INBOUNDS_GEP [(source type), (type, value)...]
+            var at = 0
+            var source: u64 = 0xffff_ffff
+            if a.count % 2 == 1 { source = u64(type_ok(r, a[0])?); at = 1 }
+            if a.count - at < 2 { return .err(bad()) }
+            let first = r.m.words.count()
+            while at < a.count {
+                _ = type_ok(r, a[at])?
+                r.m.words.append(a[at + 1])
+                at += 2
+            }
+            let count = r.m.words.count() - first
+            add_constant(&r, IrConst(kind: .gep, type_: type_, bits: 0, first: first, count: count, code: source,
+                flags: if code == 20 { 1 } else { 0 }))?
+        case 13:   // CE_SELECT [condition, true, false]
+            if a.count != 3 { return .err(bad()) }
+            let first = words_of(&r, a)
+            add_constant(&r, IrConst(kind: .select, type_: type_, bits: 0, first: first, count: 3, code: 0, flags: 0))?
+        case 14:   // CE_EXTRACTELT [vector type, vector, (index type), index]
+            if a.count != 3 && a.count != 4 { return .err(bad()) }
+            _ = type_ok(r, a[0])?
+            let first = r.m.words.count()
+            r.m.words.append(a[1]); r.m.words.append(a[a.count - 1])
+            add_constant(&r, IrConst(kind: .extract_element, type_: type_, bits: 0, first: first, count: 2, code: 0, flags: 0))?
+        case 17:   // CE_CMP [operand type, lhs, rhs, predicate]
+            if a.count != 4 || (a[3] > 15 && (a[3] < 32 || a[3] > 41)) { return .err(bad()) }
+            _ = type_ok(r, a[0])?
+            let first = words_of(&r, a[1..<3])
+            add_constant(&r, IrConst(kind: .cmp, type_: type_, bits: 0, first: first, count: 2, code: a[3], flags: 0))?
+        default: return .err(unsupported())   // shuffles, inline assembly, blockaddress
+    }
+    return .ok(())
+}
+
+// Constants `from..<to` name values below `limit`.
+func check_constants(_ r: borrowing Reader, _ from: Int, _ to: Int, _ limit: Int) -> Result<(), Failure> {
+    for k in from..<to {
+        let c = r.m.constants.span()[k]
+        if c.kind == .data || c.kind == .string { continue }
+        let words = r.m.words.span()
+        for w in words[c.first..<c.first + c.count] { if w >= u64(limit) { return .err(bad()) } }
+    }
+    return .ok(())
+}
+
+func add_md(_ r: inout Reader, _ md: IrMd) -> Result<(), Failure> {
+    if r.m.metadata.count() >= 1048576 { return .err(failure(0, .budget)) }
+    r.m.metadata.append(md)
+    return .ok(())
+}
+
+// METADATA_BLOCK_ID (the module's) and METADATA_KIND_BLOCK_ID.
+func read_metadata(_ r: inout Reader, _ code: u64, _ a: ReadSpan<u64>) -> Result<(), Failure> {
+    switch code {
+        case 1:   // STRING [bytes]
+            let name = name_of(&r, a)?
+            add_md(&r, IrMd(kind: .string, first: name.first, count: name.count, type_: -1, value: -1))?
+        case 2:   // VALUE [type, value]
+            if a.count != 2 { return .err(bad()) }
+            let type_ = type_ok(r, a[0])?
+            if a[1] > 0xffff_ffff { return .err(bad()) }
+            add_md(&r, IrMd(kind: .value, first: 0, count: 0, type_: type_, value: Int(a[1])))?
+        case 3, 5:   // NODE, DISTINCT_NODE [ids + 1, 0 for null]
+            let first = r.m.md_operands.count()
+            for w in a {
+                if w > 0xffff_ffff { return .err(bad()) }
+                r.m.md_operands.append(Int(w) - 1)
+            }
+            add_md(&r, IrMd(kind: .node, first: first, count: a.count, type_: -1, value: -1))?
+        case 4:   // NAME [chars], for the NAMED_NODE after it
+            r.md_name = name_of(&r, a)?
+            r.md_named = true
+        case 6:   // KIND [id, name]
+            if a.count < 1 { return .err(bad()) }
+            let name = name_of(&r, a[1..<a.count])?
+            r.m.kinds.append(IrKind(id: a[0], name: name))
+        case 10:   // NAMED_NODE [ids]
+            if !r.md_named { return .err(bad()) }
+            let first = r.m.md_operands.count()
+            for w in a {
+                if w > 0xffff_ffff { return .err(bad()) }
+                r.m.md_operands.append(Int(w))
+            }
+            r.m.named.append(IrNamed(name: r.md_name, first: first, count: a.count))
+            r.md_named = false
+        case 7, 8, 9: add_md(&r, IrMd(kind: .other, first: 0, count: 0, type_: -1, value: -1))?
+        default:
+            // Debug information (GENERIC_DEBUG 12 to MODULE 32) defines nodes Tezhip does not read.
+            if code >= 12 && code <= 32 { add_md(&r, IrMd(kind: .other, first: 0, count: 0, type_: -1, value: -1))? }
+            else { return .err(unsupported()) }
+    }
+    return .ok(())
+}
+
+// The module's records: version, global variables and functions.
+func read_module_record(_ r: inout Reader, _ code: u64, _ a: ReadSpan<u64>) -> Result<(), Failure> {
+    switch code {
+        case 1:   // VERSION: 1, relative value numbers
+            if a.count != 1 { return .err(bad()) }
+            if a[0] != 1 { return .err(unsupported()) }
+        case 2, 3, 5, 6, 11, 12, 13, 16, 17: {}   // triple, data layout, sections, GC names, comdats, VST offset, names, hashes
+        case 4: if a.count != 0 { return .err(unsupported()) }   // module assembly
+        case 7:   // GLOBALVAR [type, constant | explicit << 1 | space << 2, initializer + 1, linkage, ...]
+            finish_types(&r)?
+            if a.count < 6 || a[1] > 0xffff_ffff { return .err(bad()) }
+            let explicit = ((a[1] >> 1) & 1) == 1
+            var value_type = type_ok(r, a[0])?
+            var space = 0
+            var pointer = -1
+            if explicit {
+                space = Int(a[1] >> 2)
+                if space > 255 { return .err(bad()) }
+                pointer = pointer_to(&r, value_type, space)?
+            } else {
+                pointer = value_type
+                let p = r.m.types.span()[pointer]
+                if p.kind != .pointer { return .err(bad()) }
+                value_type = p.element; space = p.space
+            }
+            if a[2] > 0xffff_ffff { return .err(bad()) }
+            let index = r.m.globals.count()
+            r.m.globals.append(IrGlobal(type_: value_type, pointer: pointer, space: space, constant: (a[1] & 1) == 1,
+                initializer: Int(a[2]) - 1, linkage: a[3], name: ir_no_name()))
+            r.m.values.append(IrValue(kind: .global, type_: pointer, index: index))
+        case 8:   // FUNCTION [type, calling convention, prototype, linkage, ...]
+            finish_types(&r)?
+            if a.count < 8 { return .err(bad()) }
+            var type_ = type_ok(r, a[0])?
+            if r.m.types.span()[type_].kind == .pointer { type_ = r.m.types.span()[type_].element }
+            if r.m.types.span()[type_].kind != .function { return .err(bad()) }
+            let pointer = pointer_to(&r, type_, 0)?
+            let index = r.m.functions.count()
+            let value = r.m.values.count()
+            r.m.functions.append(IrFunction(type_: type_, pointer: pointer, declaration: a[2] != 0, value: value, name: ir_no_name(),
+                blocks: 0, block_count: 0, locals: 0, local_count: 0, instructions: 0, instruction_count: 0, read: false))
+            r.m.values.append(IrValue(kind: .function, type_: pointer, index: index))
+            if a[2] == 0 { r.defined.append(index) }
+        default: return .err(unsupported())   // aliases and later records
+    }
+    return .ok(())
+}
+
+// The module's VALUE_SYMTAB: names of functions and globals.
+func read_symbol(_ r: inout Reader, _ code: u64, _ a: ReadSpan<u64>) -> Result<(), Failure> {
+    if code != 1 && code != 3 { return .ok(()) }   // ENTRY [value, name], FNENTRY [value, offset, name]
+    let skip = if code == 3 { 2 } else { 1 }
+    if a.count < skip || a[0] >= u64(r.m.values.count()) { return .err(bad()) }
+    let name = name_of(&r, a[skip..<a.count])?
+    let v = r.m.values.span()[Int(a[0])]
+    if v.kind == .function { r.m.functions.mutable_span()[v.index].name = name }
+    if v.kind == .global { r.m.globals.mutable_span()[v.index].name = name }
+    return .ok(())
+}
+
+// A function body starts: its arguments, then its blocks.
+func begin_function(_ r: inout Reader, _ bitstream_block: Int, _ blocks: u64, _ records: Int) -> Result<(), Failure> {
+    if r.next_body >= r.defined.count() { return .err(bad()) }
+    if blocks == 0 || blocks > u64(records) { return .err(bad()) }
+    let f = r.defined.span()[r.next_body]
+    r.next_body += 1
+    r.function = f
+    r.function_block = bitstream_block
+    let type_ = r.m.types.span()[r.m.functions.span()[f].type_]
+    var entry = r.m.functions.span()[f]
+    entry.locals = r.m.locals.count(); entry.local_count = type_.count
+    entry.blocks = r.m.blocks.count(); entry.block_count = Int(blocks)
+    entry.instructions = r.m.instructions.count()
+    entry.read = true
+    r.m.functions.mutable_span()[f] = entry
+    for p in 0..<type_.count { r.m.locals.append(IrValue(kind: .argument, type_: r.m.type_lists.span()[type_.first + p], index: p)) }
+    for _ in 0..<Int(blocks) { r.m.blocks.append(IrBlock(function: f, first: r.m.instructions.count(), count: 0)) }
+    r.block = 0
+    r.pending = core.buffer<Pending>(capacity: 8)
+    r.constants_from = r.m.constants.count()
+    return .ok(())
+}
+
+// The body read: every block ends in a terminator, forward references are defined with the type
+// their uses gave them, and its constants name its values.
+func end_function(_ r: inout Reader) -> Result<(), Failure> {
+    if r.function < 0 { return .ok(()) }
+    let f = r.m.functions.span()[r.function]
+    if r.block != f.block_count { return .err(bad()) }
+    let total = r.m.value_count(r.function)
+    for p in r.pending.span() {
+        if p.id >= total { return .err(bad()) }
+        if r.m.value(r.function, p.id).type_ != p.type_ { return .err(bad()) }
+    }
+    check_constants(r, r.constants_from, r.m.constants.count(), total)?
+    var done = f
+    done.instruction_count = r.m.instructions.count() - f.instructions
+    r.m.functions.mutable_span()[r.function] = done
+    r.function = -1
+    return .ok(())
+}
+
+func next_value(_ r: borrowing Reader) -> Int { return r.m.value_count(r.function) }
+
+// A value number relative to the next value (32-bit, as LLVM 3.7 writes it).
+func relative(_ r: borrowing Reader, _ raw: u64) -> Result<Int, Failure> {
+    if raw > 0xffff_ffff { return .err(bad()) }
+    let next = u64(next_value(r))
+    return .ok(Int((next + 0x1_0000_0000 - raw) & 0xffff_ffff))
+}
+
+func type_of(_ r: borrowing Reader, _ id: Int) -> Int { return r.m.value(r.function, id).type_ }
+
+// An operand with its type: defined, or a forward reference followed by its type.
+func value_and_type(_ r: inout Reader, _ a: ReadSpan<u64>, _ at: inout Int) -> Result<(Int, Int), Failure> {
+    if at >= a.count { return .err(bad()) }
+    let id = relative(r, a[at])?
+    at += 1
+    if id < next_value(r) { return .ok((id, type_of(r, id))) }
+    if at >= a.count { return .err(bad()) }
+    let type_ = type_ok(r, a[at])?
+    at += 1
+    r.pending.append(Pending(id: id, type_: type_))
+    return .ok((id, type_))
+}
+
+// An operand of a known type.
+func value_of(_ r: inout Reader, _ a: ReadSpan<u64>, _ at: inout Int, _ type_: Int) -> Result<Int, Failure> {
+    if at >= a.count { return .err(bad()) }
+    let id = relative(r, a[at])?
+    at += 1
+    if id < next_value(r) {
+        if type_of(r, id) != type_ { return .err(bad()) }
+    } else { r.pending.append(Pending(id: id, type_: type_)) }
+    return .ok(id)
+}
+
+func block_of(_ r: borrowing Reader, _ raw: u64) -> Result<Int, Failure> {
+    if raw >= u64(r.m.functions.span()[r.function].block_count) { return .err(bad()) }
+    return .ok(Int(raw))
+}
+
+func bool_type(_ r: inout Reader, _ like: Int) -> Result<Int, Failure> {
+    let i1 = i1_type(&r)?
+    let t = r.m.types.span()[like]
+    if t.kind != .vector { return .ok(i1) }
+    return vector_of(&r, i1, t.count)
+}
+
+func add_instruction(_ r: inout Reader, _ op: IrOp, _ type_: Int, _ operands: ReadSpan<Int>, _ code: u64, _ flags: u64) -> Result<(), Failure> {
+    let f = r.m.functions.span()[r.function]
+    if r.block >= f.block_count { return .err(bad()) }
+    if r.m.instructions.count() >= 1048576 || r.m.operands.count() > 8388608 { return .err(failure(0, .budget)) }
+    let void_ = type_ < 0 || r.m.types.span()[type_].kind == .void_
+    let value = if void_ { -1 } else { next_value(r) }
+    let first = r.m.operands.count()
+    for o in operands { r.m.operands.append(o) }
+    let index = r.m.instructions.count()
+    r.m.instructions.append(IrInst(op: op, type_: if void_ { -1 } else { type_ }, first: first, count: operands.count, code: code,
+        flags: flags, block: r.block, value: value))
+    let b = f.blocks + r.block
+    r.m.blocks.mutable_span()[b].count += 1
+    if !void_ {
+        r.m.locals.append(IrValue(kind: .instruction, type_: type_, index: index))
+        r.m.functions.mutable_span()[r.function].local_count += 1
+    }
+    let terminator = op == .ret || op == .br || op == .switch_ || op == .unreachable
+    if terminator {
+        r.block += 1
+        if r.block < f.block_count { r.m.blocks.mutable_span()[f.blocks + r.block].first = r.m.instructions.count() }
+    }
+    return .ok(())
+}
+
+// The type an aggregate's literal indices select.
+func indexed_type(_ r: borrowing Reader, _ aggregate: Int, _ indices: ReadSpan<u64>) -> Result<Int, Failure> {
+    var t = aggregate
+    if indices.count == 0 { return .err(bad()) }
+    for i in indices {
+        let ty = r.m.types.span()[t]
+        if ty.kind == .struct_ {
+            if i >= u64(ty.count) { return .err(bad()) }
+            t = r.m.type_lists.span()[ty.first + Int(i)]
+        } else if ty.kind == .array {
+            if i >= u64(ty.count) { return .err(bad()) }
+            t = ty.element
+        } else { return .err(bad()) }
+    }
+    return .ok(t)
+}
+
+// The type a GEP's indices after the first select, from `source`: struct members by constant
+// index, array and vector elements.
+func gep_type(_ r: borrowing Reader, _ source: Int, _ indices: ReadSpan<Int>) -> Result<Int, Failure> {
+    var t = source
+    for k in 1..<indices.count {
+        let ty = r.m.types.span()[t]
+        if ty.kind == .struct_ {
+            guard let member = r.m.constant_integer(r.function, indices[k]) else { return .err(bad()) }
+            if member >= u64(ty.count) { return .err(bad()) }
+            t = r.m.type_lists.span()[ty.first + Int(member)]
+        } else if ty.kind == .array || ty.kind == .vector {
+            t = ty.element
+        } else { return .err(bad()) }
+    }
+    return .ok(t)
+}
+
+// FUNCTION_BLOCK_ID's instruction records.
+func read_instruction(_ r: inout Reader, _ code: u64, _ a: ReadSpan<u64>) -> Result<(), Failure> {
+    var at = 0
+    switch code {
+        case 33, 35: {}   // DEBUG_LOC_AGAIN, DEBUG_LOC
+        case 2:   // BINOP [lhs (+type), rhs, opcode, (flags)]
+            let (x, type_) = value_and_type(&r, a, &at)?
+            let y = value_of(&r, a, &at, type_)?
+            if at >= a.count || a[at] > 12 { return .err(bad()) }
+            let opcode = a[at]
+            let flags = if at + 1 < a.count { a[at + 1] } else { 0 }
+            if at + 2 < a.count { return .err(bad()) }
+            if ir_is_float(r.m, type_) {
+                if opcode != 0 && opcode != 1 && opcode != 2 && opcode != 4 && opcode != 6 { return .err(bad()) }
+            } else if !ir_is_integer(r.m, type_) { return .err(bad()) }
+            add_instruction(&r, .binop, type_, core.read_span([x, y]), opcode, flags)?
+        case 3:   // CAST [value (+type), destination type, opcode]
+            let (x, _) = value_and_type(&r, a, &at)?
+            if at + 2 != a.count || a[at + 1] > 12 { return .err(bad()) }
+            let to = type_ok(r, a[at])?
+            add_instruction(&r, .cast, to, core.read_span([x]), a[at + 1], 0)?
+        case 6:   // EXTRACTELT [vector (+type), index (+type)]
+            let (v, vt) = value_and_type(&r, a, &at)?
+            let (i, _) = value_and_type(&r, a, &at)?
+            if at != a.count || r.m.types.span()[vt].kind != .vector { return .err(bad()) }
+            add_instruction(&r, .extract_element, r.m.types.span()[vt].element, core.read_span([v, i]), 0, 0)?
+        case 7:   // INSERTELT [vector (+type), element, index (+type)]
+            let (v, vt) = value_and_type(&r, a, &at)?
+            if r.m.types.span()[vt].kind != .vector { return .err(bad()) }
+            let e = value_of(&r, a, &at, r.m.types.span()[vt].element)?
+            let (i, _) = value_and_type(&r, a, &at)?
+            if at != a.count { return .err(bad()) }
+            add_instruction(&r, .insert_element, vt, core.read_span([v, e, i]), 0, 0)?
+        case 8:   // SHUFFLEVEC [vector (+type), vector, mask (+type)]
+            let (v, vt) = value_and_type(&r, a, &at)?
+            let w = value_of(&r, a, &at, vt)?
+            let (mask, mt) = value_and_type(&r, a, &at)?
+            if at != a.count || r.m.types.span()[vt].kind != .vector || r.m.types.span()[mt].kind != .vector { return .err(bad()) }
+            let element = r.m.types.span()[vt].element
+            let lanes = r.m.types.span()[mt].count
+            let result = vector_of(&r, element, lanes)?
+            add_instruction(&r, .shuffle, result, core.read_span([v, w, mask]), 0, 0)?
+        case 9, 28:   // CMP, CMP2 [lhs (+type), rhs, predicate, (flags)]
+            let (x, type_) = value_and_type(&r, a, &at)?
+            let y = value_of(&r, a, &at, type_)?
+            if at >= a.count || at + 2 < a.count { return .err(bad()) }
+            let predicate = a[at]
+            let float_ = ir_is_float(r.m, type_)
+            if float_ && predicate > 15 { return .err(bad()) }
+            if !float_ && (predicate < 32 || predicate > 41) { return .err(bad()) }
+            let result = bool_type(&r, type_)?
+            let flags = if at + 1 < a.count { a[at + 1] } else { 0 }
+            add_instruction(&r, .cmp, result, core.read_span([x, y]), predicate, flags)?
+        case 10:   // RET [] or [value (+type)]
+            let result = r.m.types.span()[r.m.functions.span()[r.function].type_].element
+            if a.count == 0 {
+                if r.m.types.span()[result].kind != .void_ { return .err(bad()) }
+                let none: [Int; 0] = []
+                add_instruction(&r, .ret, -1, core.read_span(none), 0, 0)?
+            } else {
+                let (v, vt) = value_and_type(&r, a, &at)?
+                if at != a.count || vt != result { return .err(bad()) }
+                add_instruction(&r, .ret, -1, core.read_span([v]), 0, 0)?
+            }
+        case 11:   // BR [block] or [true block, false block, condition]
+            if a.count == 1 {
+                let target = block_of(r, a[0])?
+                add_instruction(&r, .br, -1, core.read_span([target]), 0, 0)?
+            } else if a.count == 3 {
+                let t = block_of(r, a[0])?
+                let f = block_of(r, a[1])?
+                at = 2
+                let i1 = i1_type(&r)?
+                let c = value_of(&r, a, &at, i1)?
+                add_instruction(&r, .br, -1, core.read_span([t, f, c]), 0, 0)?
+            } else { return .err(bad()) }
+        case 12:   // SWITCH [type, condition, default, (case value, block)...]
+            if a.count < 3 || a.count % 2 == 0 { return .err(bad()) }
+            if (a[0] >> 16) == 0x4b5 { return .err(unsupported()) }   // case ranges
+            let type_ = type_ok(r, a[0])?
+            if r.m.types.span()[type_].kind != .integer { return .err(bad()) }
+            at = 1
+            let c = value_of(&r, a, &at, type_)?
+            var operands = core.buffer<Int>(capacity: a.count)
+            operands.append(c)
+            operands.append(block_of(r, a[2])?)
+            var k = 3
+            while k < a.count {
+                // Case values are absolute: constants of the condition's type.
+                if a[k] >= u64(next_value(r)) { return .err(bad()) }
+                let value = Int(a[k])
+                if r.m.value(r.function, value).kind != .constant || type_of(r, value) != type_ { return .err(bad()) }
+                operands.append(value)
+                operands.append(block_of(r, a[k + 1])?)
+                k += 2
+            }
+            add_instruction(&r, .switch_, -1, operands.span(), 0, 0)?
+        case 15:   // UNREACHABLE
+            let none: [Int; 0] = []
+            add_instruction(&r, .unreachable, -1, core.read_span(none), 0, 0)?
+        case 16:   // PHI [type, (signed relative value, block)...]
+            if a.count < 3 || a.count % 2 == 0 { return .err(bad()) }
+            let type_ = type_ok(r, a[0])?
+            var operands = core.buffer<Int>(capacity: a.count)
+            var k = 1
+            while k < a.count {
+                let v = a[k]
+                if v > 0xffff_ffff_ff { return .err(bad()) }
+                let magnitude = Int(v >> 1)
+                let id = if (v & 1) == 0 { next_value(r) - magnitude } else { next_value(r) + magnitude }
+                if id < 0 { return .err(bad()) }
+                if id < next_value(r) {
+                    if type_of(r, id) != type_ { return .err(bad()) }
+                } else { r.pending.append(Pending(id: id, type_: type_)) }
+                operands.append(id)
+                operands.append(block_of(r, a[k + 1])?)
+                k += 2
+            }
+            add_instruction(&r, .phi, type_, operands.span(), 0, 0)?
+        case 19:   // ALLOCA [type, size type, size (absolute), alignment]
+            if a.count != 4 || a[2] >= u64(next_value(r)) || a[3] > 0xff { return .err(bad()) }
+            var allocated = type_ok(r, a[0])?
+            _ = type_ok(r, a[1])?
+            let explicit = ((a[3] >> 6) & 1) == 1
+            var pointer = -1
+            if explicit { pointer = pointer_to(&r, allocated, 0)? } else {
+                pointer = allocated
+                if r.m.types.span()[pointer].kind != .pointer { return .err(bad()) }
+                allocated = r.m.types.span()[pointer].element
+            }
+            guard let count = r.m.constant_integer(r.function, Int(a[2])) else { return .err(unsupported()) }
+            if count != 1 { return .err(unsupported()) }
+            add_instruction(&r, .alloca, pointer, core.read_span([Int(a[2])]), u64(allocated), a[3] & 0x3f)?
+        case 20:   // LOAD [pointer (+type), (type), alignment, volatile]
+            let (p, pt) = value_and_type(&r, a, &at)?
+            if r.m.types.span()[pt].kind != .pointer { return .err(bad()) }
+            let type_ = r.m.types.span()[pt].element
+            if a.count - at == 3 {
+                if type_ok(r, a[at])? != type_ { return .err(bad()) }
+                at += 1
+            }
+            if a.count - at != 2 || a[at] > 0x3f || a[at + 1] > 1 { return .err(bad()) }
+            add_instruction(&r, .load, type_, core.read_span([p]), 0, a[at] | (a[at + 1] << 8))?
+        case 44, 24:   // STORE [pointer (+type), value (+type), alignment, volatile]; STORE_OLD's value has no type
+            let (p, pt) = value_and_type(&r, a, &at)?
+            if r.m.types.span()[pt].kind != .pointer { return .err(bad()) }
+            let pointee = r.m.types.span()[pt].element
+            var v = -1
+            if code == 44 {
+                let (value, vt) = value_and_type(&r, a, &at)?
+                if vt != pointee { return .err(bad()) }
+                v = value
+            } else { v = value_of(&r, a, &at, pointee)? }
+            if a.count - at != 2 || a[at] > 0x3f || a[at + 1] > 1 { return .err(bad()) }
+            add_instruction(&r, .store, -1, core.read_span([p, v]), 0, a[at] | (a[at + 1] << 8))?
+        case 26:   // EXTRACTVAL [aggregate (+type), indices...]
+            let (v, vt) = value_and_type(&r, a, &at)?
+            let type_ = indexed_type(r, vt, a[at..<a.count])?
+            var operands = core.buffer<Int>(capacity: a.count)
+            operands.append(v)
+            for i in a[at..<a.count] { operands.append(Int(i)) }
+            add_instruction(&r, .extract_value, type_, operands.span(), 0, 0)?
+        case 27:   // INSERTVAL [aggregate (+type), value (+type), indices...]
+            let (v, vt) = value_and_type(&r, a, &at)?
+            let (e, et) = value_and_type(&r, a, &at)?
+            if indexed_type(r, vt, a[at..<a.count])? != et { return .err(bad()) }
+            var operands = core.buffer<Int>(capacity: a.count)
+            operands.append(v); operands.append(e)
+            for i in a[at..<a.count] { operands.append(Int(i)) }
+            add_instruction(&r, .insert_value, vt, operands.span(), 0, 0)?
+        case 29:   // VSELECT [true (+type), false, condition (+type)]
+            let (t, type_) = value_and_type(&r, a, &at)?
+            let f = value_of(&r, a, &at, type_)?
+            let (c, ct) = value_and_type(&r, a, &at)?
+            if at != a.count { return .err(bad()) }
+            let i1 = ir_find_type(r.m, .integer, 1, -1, 0)
+            let cond = r.m.types.span()[ct]
+            if ct != i1 && !(cond.kind == .vector && cond.element == i1) { return .err(bad()) }
+            add_instruction(&r, .select, type_, core.read_span([c, t, f]), 0, 0)?
+        case 34:   // CALL [attributes, calling convention, (function type), callee (+type), arguments...]
+            if a.count < 3 { return .err(bad()) }
+            let explicit = ((a[1] >> 15) & 1) == 1
+            at = 2
+            var fn_type = -1
+            if explicit { fn_type = type_ok(r, a[2])?; at = 3 }
+            let (callee, ct) = value_and_type(&r, a, &at)?
+            let c = r.m.types.span()[ct]
+            if c.kind != .pointer || r.m.types.span()[c.element].kind != .function { return .err(bad()) }
+            if explicit && fn_type != c.element { return .err(bad()) }
+            fn_type = c.element
+            let ft = r.m.types.span()[fn_type]
+            if ft.vararg || a.count - at != ft.count { return .err(if ft.vararg { unsupported() } else { bad() }) }
+            var operands = core.buffer<Int>(capacity: a.count)
+            operands.append(callee)
+            for p in 0..<ft.count {
+                let pt = r.m.type_lists.span()[ft.first + p]
+                if r.m.types.span()[pt].kind == .label { return .err(unsupported()) }
+                operands.append(value_of(&r, a, &at, pt)?)
+            }
+            add_instruction(&r, .call, ft.element, operands.span(), 0, 0)?
+        case 36:   // FENCE [ordering, scope]
+            if a.count != 2 || a[0] > 7 || a[1] > 1 { return .err(bad()) }
+            let none: [Int; 0] = []
+            add_instruction(&r, .fence, -1, core.read_span(none), 0, a[0] | (a[1] << 8))?
+        case 38:   // ATOMICRMW [pointer (+type), value, operation, volatile, ordering, scope]
+            let (p, pt) = value_and_type(&r, a, &at)?
+            if r.m.types.span()[pt].kind != .pointer { return .err(bad()) }
+            let type_ = r.m.types.span()[pt].element
+            let v = value_of(&r, a, &at, type_)?
+            if a.count - at != 4 || a[at] > 10 || a[at + 1] > 1 || a[at + 2] > 7 || a[at + 3] > 1 { return .err(bad()) }
+            add_instruction(&r, .atomic_rmw, type_, core.read_span([p, v]), a[at], a[at + 2] | (a[at + 3] << 8) | (a[at + 1] << 16))?
+        case 46:   // CMPXCHG [pointer (+type), compared (+type), new, volatile, success, scope, failure, weak]
+            let (p, pt) = value_and_type(&r, a, &at)?
+            let (cmp, type_) = value_and_type(&r, a, &at)?
+            if r.m.types.span()[pt].kind != .pointer || r.m.types.span()[pt].element != type_ { return .err(bad()) }
+            let n = value_of(&r, a, &at, type_)?
+            if a.count - at < 3 || a.count - at > 5 { return .err(bad()) }
+            // The result {type, i1}: an anonymous struct.
+            let i1 = i1_type(&r)?
+            var result = -1
+            for k in 0..<r.m.types.count() {
+                let t = r.m.types.span()[k]
+                if t.kind == .struct_ && t.name.count == 0 && t.count == 2 && r.m.type_lists.span()[t.first] == type_ &&
+                    r.m.type_lists.span()[t.first + 1] == i1 { result = k }
+            }
+            if result < 0 {
+                let first = r.m.type_lists.count()
+                r.m.type_lists.append(type_); r.m.type_lists.append(i1)
+                result = derive_type(&r, IrType(kind: .struct_, width: 0, element: -1, count: 2, first: first, space: 0, name: ir_no_name(),
+                    packed: false, vararg: false))?
+            }
+            add_instruction(&r, .cmpxchg, result, core.read_span([p, cmp, n]), 0, a[at + 1] | (a[at + 2] << 8))?
+        case 43:   // GEP [inbounds, source type, base (+type), indices (+type)...]
+            if a.count < 3 || a[0] > 1 { return .err(bad()) }
+            let source = type_ok(r, a[1])?
+            at = 2
+            var operands = core.buffer<Int>(capacity: a.count)
+            let (base, bt) = value_and_type(&r, a, &at)?
+            let b = r.m.types.span()[bt]
+            if b.kind != .pointer || b.element != source { return .err(if b.kind == .vector { unsupported() } else { bad() }) }
+            operands.append(base)
+            while at < a.count {
+                let (i, it) = value_and_type(&r, a, &at)?
+                if r.m.types.span()[it].kind != .integer { return .err(bad()) }
+                operands.append(i)
+            }
+            if operands.count() < 2 { return .err(bad()) }
+            let listed = operands.span()
+            let selected = gep_type(r, source, listed[1..<listed.count])?
+            let result = pointer_to(&r, selected, b.space)?
+            add_instruction(&r, .gep, result, operands.span(), u64(source), a[0])?
+        default: return .err(unsupported())   // invoke, indirectbr, landing pads, va_arg, old forms
+    }
+    return .ok(())
+}
+
+// METADATA_ATTACHMENT_ID: instruction attachments [instruction, (kind, node)...].
+func read_attachment(_ r: inout Reader, _ code: u64, _ a: ReadSpan<u64>) -> Result<(), Failure> {
+    if code != 11 { return .err(unsupported()) }
+    if a.count % 2 == 0 { return .ok(()) }   // the function's own
+    let f = r.m.functions.span()[r.function]
+    if a[0] >= u64(r.m.instructions.count() - f.instructions) { return .err(bad()) }
+    var k = 1
+    while k < a.count {
+        if a[k + 1] >= u64(r.m.metadata.count()) { return .err(bad()) }
+        r.m.attachments.append(IrAttachment(instruction: f.instructions + Int(a[0]), kind: a[k], md: Int(a[k + 1])))
+        k += 2
+    }
+    return .ok(())
+}
+
+func empty_ir(_ p: Program) -> IrModule {
+    return IrModule(program: p, types: core.buffer<IrType>(capacity: 32), type_lists: core.buffer<Int>(capacity: 64),
+        names: core.buffer<u8>(capacity: 512), values: core.buffer<IrValue>(capacity: 64), globals: core.buffer<IrGlobal>(capacity: 4),
+        functions: core.buffer<IrFunction>(capacity: 16), constants: core.buffer<IrConst>(capacity: 64), words: core.buffer<u64>(capacity: 64),
+        metadata: core.buffer<IrMd>(capacity: 64), md_operands: core.buffer<Int>(capacity: 128), named: core.buffer<IrNamed>(capacity: 8),
+        kinds: core.buffer<IrKind>(capacity: 8), attachments: core.buffer<IrAttachment>(capacity: 8), blocks: core.buffer<IrBlock>(capacity: 16),
+        instructions: core.buffer<IrInst>(capacity: 128), operands: core.buffer<Int>(capacity: 512), locals: core.buffer<IrValue>(capacity: 128))
+}
+
+// Reads a DXIL container's program into its IR.
+public func read_ir(_ data: ReadSpan<u8>) -> Result<IrModule, Failure> {
+    let b = read_module(data)?
+    var module_block = -1
+    for k in 0..<b.blocks.count() {
+        let block = b.blocks.span()[k]
+        if block.parent < 0 && block.id == block_module { module_block = k }
+    }
+    if module_block < 0 { return .err(bad()) }
+    let m = empty_ir(b.program)
+    var r = Reader(m: consume m, numentry: 0, struct_name: ir_no_name(), const_type: -1, md_name: ir_no_name(), md_named: false,
+        function: -1, function_block: -1, block: 0, pending: core.buffer<Pending>(capacity: 0), constants_from: 0,
+        defined: core.buffer<Int>(capacity: 4), next_body: 0, types_done: false)
+    let records = b.records.count()
+    for record in b.records.span() {
+        let block = b.blocks.span()[record.block]
+        let all = b.operands.span()
+        let a = all[record.first..<record.first + record.count]
+        // The function block a record lies in, directly or one block down.
+        var body = -1
+        if block.id == block_function && block.parent == module_block { body = record.block }
+        else if block.parent >= 0 && b.blocks.span()[block.parent].id == block_function && b.blocks.span()[block.parent].parent == module_block {
+            body = block.parent
+        }
+        if body >= 0 && body != r.function_block {
+            end_function(&r)?
+            if block.id != block_function || record.code != 1 || a.count != 1 { return .err(bad()) }   // DECLAREBLOCKS first
+            finish_types(&r)?
+            begin_function(&r, body, a[0], records)?
+            continue
+        }
+        if body < 0 && r.function >= 0 { end_function(&r)?; r.function_block = -1 }
+        if record.block == module_block { read_module_record(&r, record.code, a)?; continue }
+        if block.id == 0 { continue }   // BLOCKINFO, applied by the bitstream reader
+        let parent_id = if block.parent >= 0 { b.blocks.span()[block.parent].id } else { -1 }
+        if body >= 0 {
+            if block.id == block_function { read_instruction(&r, record.code, a)?; continue }
+            switch block.id {
+                case 11: read_constant(&r, record.code, a)?
+                case 16: read_attachment(&r, record.code, a)?
+                case 14, 18: {}   // the function's names, use lists
+                case 15:
+                    // Function-local metadata (debug values) is refused; kinds are not local.
+                    if record.code != 6 { return .err(unsupported()) }
+                    read_metadata(&r, record.code, a)?
+                default: return .err(unsupported())
+            }
+            continue
+        }
+        if block.parent != module_block { return .err(if parent_id < 0 { bad() } else { unsupported() }) }
+        switch block.id {
+            case 17:
+                if r.types_done { return .err(bad()) }
+                read_type(&r, record.code, a)?
+            case 11:
+                finish_types(&r)?
+                read_constant(&r, record.code, a)?
+            case 15, 22:
+                finish_types(&r)?
+                read_metadata(&r, record.code, a)?
+            case 14:
+                finish_types(&r)?
+                read_symbol(&r, record.code, a)?
+            case 9, 10, 18, 21: {}   // attributes, use lists, operand bundle tags
+            default: return .err(unsupported())
+        }
+    }
+    end_function(&r)?
+    finish_types(&r)?
+    if r.next_body != r.defined.count() { return .err(bad()) }
+    // Module-level references: initializers, constants, metadata values and nodes.
+    let module_values = r.m.values.count()
+    // A module constant names module values alone.
+    for v in r.m.values.span() {
+        if v.kind != .constant { continue }
+        let c = r.m.constants.span()[v.index]
+        if c.kind == .data || c.kind == .string { continue }
+        let words = r.m.words.span()
+        for w in words[c.first..<c.first + c.count] { if w >= u64(module_values) { return .err(bad()) } }
+    }
+    for g in r.m.globals.span() {
+        if g.initializer >= module_values { return .err(bad()) }
+        if g.initializer >= 0 {
+            let v = r.m.values.span()[g.initializer]
+            if v.kind != .constant || v.type_ != g.type_ { return .err(bad()) }
+        }
+    }
+    let md_count = r.m.metadata.count()
+    for md in r.m.metadata.span() {
+        if md.kind == .value && md.value >= module_values { return .err(bad()) }
+        if md.kind == .value && r.m.values.span()[md.value].type_ != md.type_ { return .err(bad()) }
+    }
+    for o in r.m.md_operands.span() { if o >= md_count { return .err(bad()) } }
+    let empty = empty_ir(r.m.program)
+    return .ok(core.replace(&r.m, consume empty))
+}

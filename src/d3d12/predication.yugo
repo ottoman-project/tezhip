@@ -1,0 +1,258 @@
+import conversion.neutral
+import conversion.target
+import core
+import d3d12_api as dx
+import raw
+import recording
+import sync
+
+// Predication and indirect arguments prepared on the GPU: SetPredication,
+// predicated draws, dispatches and ExecuteIndirect, and ExecuteIndirect's count buffers.
+//
+// - Scratch: a list records into memory its allocator owns (ScratchPool), chunks of an UPLOAD heap
+//   the CPU writes as it records and the GPU reads and writes as it runs. Allocator Reset, which
+//   Tezhip takes only once the allocator's work completes, hands the chunks out again, as Direct3D's
+//   allocators own their lists' memory; each flight also retains the chunks its list used.
+// - SetPredication latches the predicate: its 8 bytes copied into scratch where the list sets it,
+//   as Direct3D reads the value when predication begins.
+// - A command to predicate or to count gets its arguments prepared outside passes by recording's
+//   indirect_args (a kernel): copied from the program's buffer (ExecuteIndirect) or written by
+//   the CPU (a predicated draw or dispatch), zeroed past the count or when the latched predicate
+//   skips them, then read by indirect draws and dispatches. A predicated draw therefore ends its
+//   pass. Clears, copies and resolves are not predicated (vkd3d's tests mark them todo).
+// - Host Vulkan's kernel reads by address (conversion/vulkan/arguments.yugo): without VK_KHR_buffer_device_address, predication
+//   and count buffers are E_NOTIMPL.
+
+let scratch_chunk: u64 = 65536
+// D3D12_RESOURCE_STATE_PREDICATION.
+let state_predication: u32 = 0x200
+let no_word: u32 = 0xffff_ffff
+
+struct ScratchPool {
+    var chunks: core.Buffer<AllocationHandle>
+    // The chunk handed out from, and the bytes of it taken.
+    var current: Int = 0
+    var used: u64 = 0
+}
+
+func create_scratch_pool() -> Mutex<ScratchPool>? {
+    guard let chunks = core.try_buffer<AllocationHandle>(capacity: 0, allocator: core.system_allocator()) else { return .none }
+    guard case .ok(let pool) = core.try_mutex(ScratchPool(chunks: consume chunks), allocator: core.system_allocator()) else { return .none }
+    return .some(consume pool)
+}
+
+// Bytes of scratch: the chunk's allocation, its packet, the offset, and its CPU address there.
+struct ScratchSpan {
+    let allocation: sync.Shared<Allocation>
+    let packet: *mut Void
+    let offset: u64
+    let cpu: *mut u8
+}
+
+extension AllocatorState {
+    // `bytes` of scratch, 16-aligned; .none without memory.
+    unsafe func take_scratch(_ device: *target.Device, _ bytes: u64) -> ScratchSpan? {
+        let size = (core.max(bytes, 1) + 15) / 16 * 16
+        let held = core.lock_mutex(self.scratch)
+        guard let span = take_span(&held.pointee, size, 16) else {
+            guard let made = scratch_chunk_of(device, core.max(scratch_chunk, size)) else { return .none }
+            if case .err(_) = held.pointee.chunks.try_append(made) { return .none }
+            return take_span(&held.pointee, size, 16)
+        }
+        return .some(span)
+    }
+
+    // `bytes` of the driver's memory for generated commands, `alignment`-aligned, which the CPU does not reach (cpu nil).
+    unsafe func take_generated(_ device: *target.Device, _ bytes: u64, _ alignment: u64) -> ScratchSpan? {
+        let held = core.lock_mutex(self.generated)
+        guard let span = take_span(&held.pointee, bytes, alignment) else {
+            guard let made = generated_chunk_of(device, core.max(scratch_chunk, bytes)) else { return .none }
+            if case .err(_) = held.pointee.chunks.try_append(made) { return .none }
+            return take_span(&held.pointee, bytes, alignment)
+        }
+        return .some(span)
+    }
+
+    // Reset: the chunks are handed out again from the first.
+    func rewind_scratch() {
+        let held = core.lock_mutex(self.scratch)
+        held.pointee.current = 0
+        held.pointee.used = 0
+        let generated = core.lock_mutex(self.generated)
+        generated.pointee.current = 0
+        generated.pointee.used = 0
+    }
+}
+
+// `size` bytes of a pool's chunks at a multiple of `alignment`, moving on from those without room; .none past the last.
+unsafe func take_span(_ pool: *mut ScratchPool, _ size: u64, _ alignment: u64) -> ScratchSpan? {
+    while pool.pointee.current < pool.pointee.chunks.count() {
+        let chunk = pool.pointee.chunks.at(pool.pointee.current)
+        let offset = (pool.pointee.used + alignment - 1) / alignment * alignment
+        if offset + size <= u64(chunk.pointee.allocation.pointee.desc.Width) {
+            pool.pointee.used = offset + size
+            let base = raw.cast<Void, u8>(chunk.pointee.mapping())
+            return .some(ScratchSpan(allocation: chunk.pointee.allocation, packet: chunk.pointee.allocation.pointee.storage.pointee.packet(),
+                offset: offset, cpu: if base != nil { raw.offset(base, by: Int(offset)) } else { nil }))
+        }
+        pool.pointee.current += 1
+        pool.pointee.used = 0
+    }
+    return .none
+}
+
+unsafe func scratch_chunk_of(_ device: *target.Device, _ bytes: u64) -> AllocationHandle? {
+    let heap = scratch_heap(dx.D3D12_HEAP_TYPE_UPLOAD)
+    let desc = scratch_desc(bytes)
+    return allocate_resource(device, &heap, &desc, dx.D3D12_RESOURCE_STATE_GENERIC_READ, nil)
+}
+
+unsafe func generated_chunk_of(_ device: *target.Device, _ bytes: u64) -> AllocationHandle? {
+    if bytes > u64(u32.max_value) { return .none }
+    let native = device.pointee.generated_buffer(u32(bytes))
+    if native == nil { return .none }
+    return finish_allocation(device, native, nil, scratch_desc(bytes), scratch_heap(dx.D3D12_HEAP_TYPE_DEFAULT), 0, 0, neutral.single_image(),
+        .none, 0)
+}
+
+func scratch_heap(_ kind: u32) -> dx.D3D12_HEAP_PROPERTIES {
+    return dx.D3D12_HEAP_PROPERTIES(Type: kind, CPUPageProperty: 0, MemoryPoolPreference: 0, CreationNodeMask: 0, VisibleNodeMask: 0)
+}
+
+unsafe func scratch_desc(_ bytes: u64) -> dx.D3D12_RESOURCE_DESC {
+    var desc = raw.assume_init(raw.zeroed<dx.D3D12_RESOURCE_DESC>())
+    desc.Dimension = dx.D3D12_RESOURCE_DIMENSION_BUFFER
+    desc.Width = UInt(bytes)
+    desc.Height = 1
+    desc.DepthOrArraySize = 1
+    desc.MipLevels = 1
+    desc.SampleDesc.Count = 1
+    desc.Layout = dx.D3D12_TEXTURE_LAYOUT_ROW_MAJOR
+    return desc
+}
+
+// The latched predicate: its 8 bytes in scratch, and whether a zero (0) or a nonzero (1) value skips.
+struct Predicate {
+    let packet: *mut Void
+    let offset: u64
+    let op: u32
+}
+
+// Where prepared arguments went: the scratch buffer's packet and the first command's offset.
+struct Prepared {
+    let packet: *mut Void
+    let offset: u64
+    let allocation: sync.Shared<Allocation>
+}
+
+// Arguments to prepare: from a buffer (its packet and offset, commands `stride` bytes apart), or
+// one command's words the CPU knows.
+struct ArgumentSource {
+    let packet: *mut Void
+    let offset: u64
+    let stride: u32
+    let words: [u32; 8]
+}
+
+extension RecordedList {
+    // Scratch for this list, its chunk retained by the list's executions.
+    unsafe mutating func scratch(_ device: *target.Device, _ bytes: u64) -> ScratchSpan? {
+        if self.allocator_state == nil { return .none }
+        guard let span = self.allocator_state.pointee.take_scratch(device, bytes) else { return .none }
+        let id = span.allocation.pointee.id
+        if id != self.scratch_retained {
+            if self.work.use_scratch(span.allocation) != 0 { return .none }
+            self.scratch_retained = id
+        }
+        return .some(span)
+    }
+
+    // SetPredication: a buffer's 64-bit predicate at `offset`, latched now; nil ends predication.
+    public unsafe mutating func set_predication(_ device: *target.Device, _ buffer: *AllocationHandle, _ offset: u64, _ op: u32) -> i32 {
+        self.predicate = .none
+        if buffer == nil { return 0 }
+        let owner = buffer.pointee.allocation
+        if op > 1 || offset % 8 != 0 || !owner.pointee.buffer() || offset + 8 > u64(owner.pointee.desc.Width) { return invalid_argument }
+        if !device.pointee.prepares_arguments() { return not_implemented }
+        let used = self.work.use_resource(owner, state_predication)
+        if used != 0 { return used }
+        self.draw.end_pass(self.stream)
+        guard let span = self.scratch(device, 8) else { return out_of_memory }
+        if self.stream.pointee.copy_buffer(span.packet, owner.pointee.storage.pointee.packet(), span.offset, offset, 8) != 0 {
+            return out_of_memory
+        }
+        self.predicate = .some(Predicate(packet: span.packet, offset: span.offset, op: op))
+        return 0
+    }
+
+    // Prepares `commands` commands of `words` words each: from `source`, zeros past the count at
+    // `count_packet` + `count_offset` (nil: none) or when the latched predicate skips them. Outside
+    // passes; .none without memory.
+    unsafe mutating func prepare_args(_ device: *target.Device, _ words: u32, _ commands: u32, _ source: ArgumentSource,
+        _ count_packet: *mut Void, _ count_offset: u64) -> Prepared? {
+        // Header (count word, then the predicate's two), the inputs, then the outputs.
+        let input_bytes = if source.packet != nil { u64(commands - 1) * u64(source.stride) + u64(words) * 4 } else { u64(words) * 4 }
+        let input_padded = (input_bytes + 15) / 16 * 16
+        let output_bytes = u64(commands) * u64(words) * 4
+        self.draw.end_pass(self.stream)
+        guard let span = self.scratch(device, 16 + input_padded + output_bytes) else { return .none }
+        let base = span.offset
+        if source.packet != nil {
+            if self.stream.pointee.copy_buffer(span.packet, source.packet, base + 16, source.offset, input_bytes) != 0 { return .none }
+        } else {
+            let into = raw.cast<u8, u32>(raw.offset(span.cpu, by: 16))
+            for w in 0..<Int(words) { raw.offset(into, by: w).pointee = source.words[w] }
+        }
+        var count_word = no_word
+        if count_packet != nil {
+            if self.stream.pointee.copy_buffer(span.packet, count_packet, base, count_offset, 4) != 0 { return .none }
+            count_word = u32(base / 4)
+        }
+        var predicate_word = no_word
+        var op: u32 = 0
+        if case .some(let latch) = self.predicate {
+            if self.stream.pointee.copy_buffer(span.packet, latch.packet, base + 8, latch.offset, 8) != 0 { return .none }
+            predicate_word = u32((base + 8) / 4)
+            op = latch.op
+        }
+        let stride_words = if source.packet != nil { source.stride / 4 } else { words }
+        let output = base + 16 + input_padded
+        self.stream.pointee.push(recording.Packet(op: recording.Opcode.indirect_args.raw_value(), repeats: 1, first: span.packet, second: nil,
+            offset: 0, length: 0, values: [u32((base + 16) / 4), u32(output / 4), stride_words, words, commands, count_word, predicate_word, op]))
+        return .some(Prepared(packet: span.packet, offset: output, allocation: span.allocation))
+    }
+
+    // A predicated DrawInstanced or DrawIndexedInstanced: its words prepared, drawn indirectly.
+    @inline(.never)
+    unsafe mutating func predicated_draw(_ device: *target.Device, _ words: [u32; 8], _ indexed: Bool) -> i32 {
+        let source = ArgumentSource(packet: nil, offset: 0, stride: 0, words: words)
+        guard let prepared = self.prepare_args(device, if indexed { 5 } else { 4 }, 1, source, nil, 0) else { return out_of_memory }
+        if self.draw.target_pass == nil {
+            let status = self.bare_pass(device)
+            if status != 0 { return status }
+        }
+        return self.draw.draw_indirect(self.stream, device, self.graphics_state.pointee, self.root_layout, prepared.packet, prepared.offset, 1,
+            if indexed { 20 } else { 16 }, indexed, &self.work)
+    }
+
+    // A predicated DispatchMesh: its group counts prepared, drawn indirectly.
+    @inline(.never)
+    unsafe mutating func predicated_mesh(_ device: *target.Device, _ x: u32, _ y: u32, _ z: u32) -> i32 {
+        let source = ArgumentSource(packet: nil, offset: 0, stride: 0, words: [x, y, z, 0, 0, 0, 0, 0])
+        guard let prepared = self.prepare_args(device, 3, 1, source, nil, 0) else { return out_of_memory }
+        if self.draw.target_pass == nil {
+            let status = self.bare_pass(device)
+            if status != 0 { return status }
+        }
+        return self.draw.dispatch_mesh_indirect(self.stream, device, self.graphics_state.pointee, self.root_layout, prepared.packet,
+            prepared.offset, 1, 12, &self.work)
+    }
+
+    // A predicated Dispatch: its group counts prepared, dispatched indirectly.
+    @inline(.never)
+    unsafe mutating func predicated_dispatch(_ device: *target.Device, _ x: u32, _ y: u32, _ z: u32) -> i32 {
+        let source = ArgumentSource(packet: nil, offset: 0, stride: 0, words: [x, y, z, 0, 0, 0, 0, 0])
+        guard let prepared = self.prepare_args(device, 3, 1, source, nil, 0) else { return out_of_memory }
+        return self.dispatch_indirect(prepared.packet, prepared.offset, 1, 12)
+    }
+}

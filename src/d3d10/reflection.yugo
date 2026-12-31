@@ -1,0 +1,537 @@
+import d3d10_api as d10
+import raw
+import sync
+
+// D3D10ReflectShader: ID3D10ShaderReflection over a Shader Model 4 program's DXBC container,
+// read from a copy of it (names and default values point into the copy, as long as the object lives):
+// - RDEF: the constant buffers, their variables and the variables' types (members included), the bound resources,
+//   the compiler's name and flags;
+// - ISGN and OSGN: the input and output parameters;
+// - STAT: the instruction counts (zero without one);
+// - SHDR: the version (a program type and shader model, as its version token holds them).
+// As d3d10.dll's (Wine's d3d10 tests, d3dcompiler_43's reflection.c with D3D_COMPILER_VERSION 0):
+// - a container without RDEF, a compute, hull or domain program, or Shader Model 5 is E_INVALIDARG;
+// - the object answers ID3D10ShaderReflection alone (ID3D10ShaderReflection1 is d3d10_1.dll's);
+// - descriptions are written at Direct3D 10's sizes; a resource's flags leave out the texture component bits
+//   (D3D10_SIF_TEXTURE_COMPONENTS, which d3d10.dll does not report);
+// - lookups that find nothing answer placeholder objects whose GetDesc fails (E_FAIL), and whose members are
+//   placeholders too; a type's member name past its members is NULL ("$Invalid" for the placeholder type).
+// The container is untrusted: every offset and count is checked against its chunk, names must end inside it, and
+// types nest at most 64 deep and number at most 4096 a shader.
+
+let reflection_iid: d10.GUID = d10.GUID(Data1: 0xd40e20b6, Data2: 0xf8f7, Data3: 0x42ad, Data4: [0xab, 0x20, 0x4b, 0xaf, 0x8f, 0x15, 0xdf, 0xaa])
+let max_types: Int = 4096
+let max_depth: Int = 64
+let max_entries: u32 = 1024
+
+// A type (ID3D10ShaderReflectionType): its description, its members' types (consecutive in the object's types),
+// and its name as a member of its parent's (nil for a variable's own type).
+@repr(ordered) struct ReflectedType {
+    var lpVtbl: *d10.ID3D10ShaderReflectionTypeVtbl
+    var owner: *mut ReflectionObject
+    var desc: d10.D3D10_SHADER_TYPE_DESC
+    var members: *mut ReflectedType
+    var name: *u8
+}
+@repr(ordered) struct ReflectedVariable {
+    var lpVtbl: *d10.ID3D10ShaderReflectionVariableVtbl
+    var owner: *mut ReflectionObject
+    var desc: d10.D3D10_SHADER_VARIABLE_DESC
+    var type_: *mut ReflectedType
+}
+@repr(ordered) struct ReflectedBuffer {
+    var lpVtbl: *d10.ID3D10ShaderReflectionConstantBufferVtbl
+    var owner: *mut ReflectionObject
+    var desc: d10.D3D10_SHADER_BUFFER_DESC
+    var variables: *mut ReflectedVariable
+}
+
+@repr(ordered) struct ReflectionObject {
+    var lpVtbl: *d10.ID3D10ShaderReflectionVtbl
+    var refs: sync.Atomic<u32>
+    var bytes: *mut u8
+    var size: Int
+    var desc: d10.D3D10_SHADER_DESC
+    var buffers: *mut ReflectedBuffer
+    var buffer_count: Int
+    var variables: *mut ReflectedVariable
+    var variable_count: Int
+    var types: *mut ReflectedType
+    var type_count: Int
+    var bindings: *mut d10.D3D10_SHADER_INPUT_BIND_DESC
+    var binding_count: Int
+    var inputs: *mut d10.D3D10_SIGNATURE_PARAMETER_DESC
+    var input_count: Int
+    var outputs: *mut d10.D3D10_SIGNATURE_PARAMETER_DESC
+    var output_count: Int
+    // The placeholders failed lookups answer.
+    var null_buffer: ReflectedBuffer
+    var null_variable: ReflectedVariable
+    var null_type: ReflectedType
+}
+
+unsafe func allocate_zeroed<T>(_ count: Int) -> *mut T {
+    if count == 0 { return nil }
+    let address = allocate<T>(count)
+    if address == nil { return nil }
+    raw.fill_bytes(raw.cast<T, u8>(address), with: 0, count: count * raw.size_of<T>())
+    return address
+}
+unsafe func free_array<T>(_ address: *mut T, _ count: Int) {
+    if address != nil { free(address, count) }
+}
+
+// Reading the copy: words within a chunk, and names ending inside it.
+struct Reader {
+    let bytes: *u8
+    let start: Int       // the chunk's data
+    let size: Int
+}
+unsafe func reader_word(_ r: Reader, _ at: Int) -> u32? {
+    if at < 0 || at > r.size - 4 { return nil }
+    return word_at(raw.anchored_read_span(r.bytes, anchor: r.bytes, count: r.start + r.size), r.start + at)
+}
+unsafe func reader_half(_ r: Reader, _ at: Int, _ high: Bool) -> u32? {
+    guard let w = reader_word(r, at) else { return nil }
+    return .some(if high { w >> 16 } else { w & 0xffff })
+}
+// A name at `at` in the chunk, NUL-terminated inside it, or nil.
+unsafe func reader_name(_ r: Reader, _ at: Int) -> *u8 {
+    if at < 0 || at >= r.size { return nil }
+    var n = at
+    while n < r.size {
+        if raw.offset_const(r.bytes, by: r.start + n).pointee == 0 { return raw.offset_const(r.bytes, by: r.start + at) }
+        n += 1
+    }
+    return nil
+}
+
+// Whether two NUL-terminated names are the same.
+unsafe func same_name(_ a: *u8, _ b: *u8) -> Bool {
+    if a == nil || b == nil { return false }
+    var k = 0
+    while true {
+        let x = raw.offset_const(a, by: k).pointee
+        if x != raw.offset_const(b, by: k).pointee { return false }
+        if x == 0 { return true }
+        k += 1
+    }
+}
+
+// Types: counted first (to size the array, refusing cycles and floods), then filled depth first, each type's members
+// after it.
+unsafe func count_types(_ r: Reader, _ at: Int, _ depth: Int, _ total: *mut Int) -> Bool {
+    if depth > max_depth || total.pointee >= max_types { return false }
+    total.pointee += 1
+    guard let members = reader_half(r, at + 8, true), let member_at = reader_word(r, at + 12) else { return false }
+    if members == 0 { return true }
+    if members > max_entries { return false }
+    for m in 0..<Int(members) {
+        guard let member_type = reader_word(r, Int(member_at) + 12 * m + 4) else { return false }
+        if !count_types(r, Int(member_type), depth + 1, total) { return false }
+    }
+    return true
+}
+// Fills the type at `at` into slot `next` (and its members after it); returns the next free slot.
+unsafe func fill_type(_ object: *mut ReflectionObject, _ r: Reader, _ at: Int, _ offset: u32, _ name: *u8, _ slot: Int, _ next: Int) -> Int {
+    let types = object.pointee.types
+    guard let kinds = reader_word(r, at), let shape = reader_word(r, at + 4), let counts = reader_word(r, at + 8),
+        let member_at = reader_word(r, at + 12) else { return next }
+    let members = Int(counts >> 16)
+    let entry = raw.offset(types, by: slot)
+    entry.pointee.lpVtbl = &type_methods
+    entry.pointee.owner = object
+    entry.pointee.desc = d10.D3D10_SHADER_TYPE_DESC(Class: kinds & 0xffff, Type: kinds >> 16, Rows: shape & 0xffff, Columns: shape >> 16,
+        Elements: counts & 0xffff, Members: u32(members), Offset: offset)
+    entry.pointee.name = name
+    if members == 0 { return next }
+    // Members take the next slots, then their own members follow.
+    entry.pointee.members = raw.offset(types, by: next)
+    var free = next + members
+    for m in 0..<members {
+        let place = Int(member_at) + 12 * m
+        let member_name = reader_name(r, Int(reader_word(r, place) ?? 0xffff_ffff))
+        let member_type = Int(reader_word(r, place + 4) ?? 0)
+        let member_offset = reader_word(r, place + 8) ?? 0
+        free = fill_type(object, r, member_type, member_offset, member_name, next + m, free)
+    }
+    return free
+}
+
+unsafe func signature(_ object: *mut ReflectionObject, _ chunks: borrowing Chunks, _ tag: u32, _ output: *mut *mut d10.D3D10_SIGNATURE_PARAMETER_DESC,
+    _ count: *mut Int) -> Bool {
+    guard let k = chunk_index(chunks, tag) else { return true }
+    let r = Reader(bytes: raw.as_const(object.pointee.bytes), start: chunks.list[k].offset, size: chunks.list[k].size)
+    guard let elements = reader_word(r, 0), let first = reader_word(r, 4) else { return false }
+    if elements > max_entries { return false }
+    let n = Int(elements)
+    let descs = allocate_zeroed<d10.D3D10_SIGNATURE_PARAMETER_DESC>(n)
+    if n > 0 && descs == nil { return false }
+    output.pointee = descs
+    count.pointee = n
+    for e in 0..<n {
+        let at = Int(first) + 24 * e
+        guard let name = reader_word(r, at), let index = reader_word(r, at + 4), let system = reader_word(r, at + 8),
+            let component = reader_word(r, at + 12), let register = reader_word(r, at + 16), let masks = reader_word(r, at + 20) else { return false }
+        let semantic = reader_name(r, Int(name))
+        if semantic == nil { return false }
+        raw.offset(descs, by: e).pointee = d10.D3D10_SIGNATURE_PARAMETER_DESC(SemanticName: raw.cast_const<u8, i8>(semantic), SemanticIndex: index,
+            Register: register, SystemValueType: system, ComponentType: component, Mask: u8(truncating: masks), ReadWriteMask: u8(truncating: masks >> 8))
+    }
+    return true
+}
+
+// Reads the copied container into the object; false for one Direct3D 10's reflection refuses.
+unsafe func read_shader(_ object: *mut ReflectionObject) -> Bool {
+    let bytes = raw.as_const(object.pointee.bytes)
+    guard let chunks = dxbc_chunks(raw.anchored_read_span(bytes, anchor: bytes, count: object.pointee.size)) else { return false }
+    guard let rdef = chunk_index(chunks, tag_rdef) else { return false }
+    let r = Reader(bytes: bytes, start: chunks.list[rdef].offset, size: chunks.list[rdef].size)
+    guard let buffer_count = reader_word(r, 0), let buffer_at = reader_word(r, 4), let binding_count = reader_word(r, 8),
+        let binding_at = reader_word(r, 12), let target = reader_word(r, 16), let flags = reader_word(r, 20),
+        let creator_at = reader_word(r, 24) else { return false }
+    // Shader Model 4 vertex, geometry and pixel programs alone (RDEF's target: the program kind, then the model's
+    // major and minor numbers a byte each).
+    let kind = target >> 16
+    let major = (target >> 8) & 0xff
+    let minor = target & 0xff
+    if (kind != 0xfffe && kind != 0xffff && kind != 0x4753) || major != 4 || minor > 1 { return false }
+    if buffer_count > max_entries || binding_count > max_entries { return false }
+
+    var desc = raw.assume_init(raw.zeroed<d10.D3D10_SHADER_DESC>())
+    // The version as the program's token holds it, else as RDEF's target names it.
+    var program = chunk_index(chunks, tag_shdr)
+    if program == nil { program = chunk_index(chunks, tag_shex) }
+    let program_type: u32 = if kind == 0xfffe { 1 } else if kind == 0xffff { 0 } else { 2 }
+    desc.Version = (program_type << 16) | (major << 4) | minor
+    if let p = program {
+        let pr = Reader(bytes: bytes, start: chunks.list[p].offset, size: chunks.list[p].size)
+        if let token = reader_word(pr, 0) { desc.Version = token }
+    }
+    desc.Creator = raw.cast_const<u8, i8>(reader_name(r, Int(creator_at)))
+    desc.Flags = flags
+    desc.ConstantBuffers = buffer_count
+    desc.BoundResources = binding_count
+
+    let bindings = allocate_zeroed<d10.D3D10_SHADER_INPUT_BIND_DESC>(Int(binding_count))
+    if binding_count > 0 && bindings == nil { return false }
+    object.pointee.bindings = bindings
+    object.pointee.binding_count = Int(binding_count)
+    for b in 0..<Int(binding_count) {
+        let at = Int(binding_at) + 32 * b
+        guard let name = reader_word(r, at), let type_ = reader_word(r, at + 4), let returns = reader_word(r, at + 8),
+            let dimension = reader_word(r, at + 12), let samples = reader_word(r, at + 16), let point = reader_word(r, at + 20),
+            let count = reader_word(r, at + 24), let binding_flags = reader_word(r, at + 28) else { return false }
+        let named = reader_name(r, Int(name))
+        if named == nil { return false }
+        raw.offset(bindings, by: b).pointee = d10.D3D10_SHADER_INPUT_BIND_DESC(Name: raw.cast_const<u8, i8>(named), Type: type_, BindPoint: point,
+            BindCount: count, uFlags: binding_flags & 0x3, ReturnType: returns, Dimension: dimension, NumSamples: samples)
+    }
+
+    // Constant buffers, their variables, and the variables' types.
+    var variable_total = 0
+    var type_total = 0
+    for c in 0..<Int(buffer_count) {
+        let at = Int(buffer_at) + 24 * c
+        guard let variables = reader_word(r, at + 4), let variable_at = reader_word(r, at + 8) else { return false }
+        if variables > max_entries { return false }
+        variable_total += Int(variables)
+        for v in 0..<Int(variables) {
+            guard let type_at = reader_word(r, Int(variable_at) + 24 * v + 16) else { return false }
+            if !count_types(r, Int(type_at), 0, &type_total) { return false }
+        }
+    }
+    let buffers = allocate_zeroed<ReflectedBuffer>(Int(buffer_count))
+    let variables = allocate_zeroed<ReflectedVariable>(variable_total)
+    let types = allocate_zeroed<ReflectedType>(type_total)
+    object.pointee.buffers = buffers
+    object.pointee.buffer_count = Int(buffer_count)
+    object.pointee.variables = variables
+    object.pointee.variable_count = variable_total
+    object.pointee.types = types
+    object.pointee.type_count = type_total
+    if (buffer_count > 0 && buffers == nil) || (variable_total > 0 && variables == nil) || (type_total > 0 && types == nil) { return false }
+    var next_variable = 0
+    var next_type = 0
+    for c in 0..<Int(buffer_count) {
+        let at = Int(buffer_at) + 24 * c
+        guard let name = reader_word(r, at), let count = reader_word(r, at + 4), let variable_at = reader_word(r, at + 8),
+            let size = reader_word(r, at + 12), let buffer_flags = reader_word(r, at + 16), let type_ = reader_word(r, at + 20) else { return false }
+        let named = reader_name(r, Int(name))
+        if named == nil { return false }
+        let buffer = raw.offset(buffers, by: c)
+        buffer.pointee.lpVtbl = &buffer_methods
+        buffer.pointee.owner = object
+        buffer.pointee.desc = d10.D3D10_SHADER_BUFFER_DESC(Name: raw.cast_const<u8, i8>(named), Type: type_, Variables: count, Size: size,
+            uFlags: buffer_flags)
+        buffer.pointee.variables = raw.offset(variables, by: next_variable)
+        for v in 0..<Int(count) {
+            let place = Int(variable_at) + 24 * v
+            guard let variable_name = reader_word(r, place), let start = reader_word(r, place + 4), let variable_size = reader_word(r, place + 8),
+                let variable_flags = reader_word(r, place + 12), let type_at = reader_word(r, place + 16),
+                let default_at = reader_word(r, place + 20) else { return false }
+            let variable_named = reader_name(r, Int(variable_name))
+            if variable_named == nil { return false }
+            // A default value inside the chunk, else none.
+            var default_value: *mut Void = nil
+            if default_at != 0 && Int(default_at) <= r.size && Int(variable_size) <= r.size - Int(default_at) {
+                default_value = raw.erase(raw.offset(object.pointee.bytes, by: r.start + Int(default_at)))
+            }
+            let variable = raw.offset(variables, by: next_variable)
+            variable.pointee.lpVtbl = &variable_methods
+            variable.pointee.owner = object
+            variable.pointee.desc = d10.D3D10_SHADER_VARIABLE_DESC(Name: raw.cast_const<u8, i8>(variable_named), StartOffset: start,
+                Size: variable_size, uFlags: variable_flags, DefaultValue: default_value)
+            variable.pointee.type_ = raw.offset(types, by: next_type)
+            next_type = fill_type(object, r, Int(type_at), 0, nil, next_type, next_type + 1)
+            next_variable += 1
+        }
+    }
+
+    if !signature(object, chunks, tag_isgn, &object.pointee.inputs, &object.pointee.input_count) ||
+        !signature(object, chunks, tag_osgn, &object.pointee.outputs, &object.pointee.output_count) { return false }
+    desc.InputParameters = u32(object.pointee.input_count)
+    desc.OutputParameters = u32(object.pointee.output_count)
+
+    // Statistics: STAT's words in Direct3D 10's order of them.
+    if let s = chunk_index(chunks, tag_stat) {
+        let st = Reader(bytes: bytes, start: chunks.list[s].offset, size: chunks.list[s].size)
+        desc.InstructionCount = stat(st, 0)
+        desc.TempRegisterCount = stat(st, 1)
+        desc.DefCount = stat(st, 2)
+        desc.DclCount = stat(st, 3)
+        desc.FloatInstructionCount = stat(st, 4)
+        desc.IntInstructionCount = stat(st, 5)
+        desc.UintInstructionCount = stat(st, 6)
+        desc.StaticFlowControlCount = stat(st, 7)
+        desc.DynamicFlowControlCount = stat(st, 8)
+        desc.MacroInstructionCount = stat(st, 9)
+        desc.TempArrayCount = stat(st, 10)
+        desc.ArrayInstructionCount = stat(st, 11)
+        desc.CutInstructionCount = stat(st, 12)
+        desc.EmitInstructionCount = stat(st, 13)
+        desc.TextureNormalInstructions = stat(st, 14)
+        desc.TextureLoadInstructions = stat(st, 15)
+        desc.TextureCompInstructions = stat(st, 16)
+        desc.TextureBiasInstructions = stat(st, 17)
+        desc.TextureGradientInstructions = stat(st, 18)
+        desc.GSOutputTopology = stat(st, 24)
+        desc.GSMaxOutputVertexCount = stat(st, 25)
+    }
+    object.pointee.desc = desc
+    return true
+}
+
+// STAT's word `k`, 0 past its end.
+unsafe func stat(_ st: Reader, _ k: Int) -> u32 { return reader_word(st, 4 * k) ?? 0 }
+
+unsafe func release_reflection(_ object: *mut ReflectionObject) {
+    free_array(object.pointee.buffers, object.pointee.buffer_count)
+    free_array(object.pointee.variables, object.pointee.variable_count)
+    free_array(object.pointee.types, object.pointee.type_count)
+    free_array(object.pointee.bindings, object.pointee.binding_count)
+    free_array(object.pointee.inputs, object.pointee.input_count)
+    free_array(object.pointee.outputs, object.pointee.output_count)
+    free_array(object.pointee.bytes, object.pointee.size)
+    raw.destroy(object)
+    free(object, 1)
+}
+
+public unsafe func reflect_shader(_ shader: *Void, _ size: UInt, _ output: *mut *mut d10.ID3D10ShaderReflection) -> i32 {
+    if output == nil { return d10.E_INVALIDARG }
+    output.pointee = nil
+    if shader == nil || size < 32 || size > 0x1000_0000 { return d10.E_INVALIDARG }
+    let object = allocate_zeroed<ReflectionObject>(1)
+    if object == nil { return d10.E_OUTOFMEMORY }
+    object.pointee.lpVtbl = &reflection_methods
+    object.pointee.refs.store(1, ordering: .relaxed)
+    object.pointee.null_buffer.lpVtbl = &null_buffer_methods
+    object.pointee.null_buffer.owner = object
+    object.pointee.null_variable.lpVtbl = &null_variable_methods
+    object.pointee.null_variable.owner = object
+    object.pointee.null_type.lpVtbl = &null_type_methods
+    object.pointee.null_type.owner = object
+    let copy = allocate_zeroed<u8>(Int(size))
+    if copy == nil {
+        release_reflection(object)
+        return d10.E_OUTOFMEMORY
+    }
+    raw.copy_bytes(copy, from: raw.cast_const<Void, u8>(shader), count: Int(size))
+    object.pointee.bytes = copy
+    object.pointee.size = Int(size)
+    if !read_shader(object) {
+        release_reflection(object)
+        return d10.E_INVALIDARG
+    }
+    output.pointee = raw.cast<ReflectionObject, d10.ID3D10ShaderReflection>(object)
+    return 0
+}
+
+unsafe func reflection_of(_ object: *mut d10.ID3D10ShaderReflection) -> *mut ReflectionObject {
+    return raw.cast<d10.ID3D10ShaderReflection, ReflectionObject>(object)
+}
+unsafe func reflection_query(_ object: *mut d10.ID3D10ShaderReflection, _ id: *d10.GUID, _ output: *mut *mut Void) -> i32 {
+    if output == nil { return d10.E_POINTER }
+    if id != nil && (same_guid(id.pointee, reflection_iid) || same_guid(id.pointee, unknown_iid)) {
+        let _ = reflection_add_ref(object)
+        output.pointee = raw.erase(object)
+        return 0
+    }
+    output.pointee = nil
+    return d10.E_NOINTERFACE
+}
+unsafe func reflection_add_ref(_ object: *mut d10.ID3D10ShaderReflection) -> u32 {
+    return reflection_of(object).pointee.refs.fetch_add(1, ordering: .relaxed) + 1
+}
+unsafe func reflection_release(_ object: *mut d10.ID3D10ShaderReflection) -> u32 {
+    let reflection = reflection_of(object)
+    let left = reflection.pointee.refs.fetch_subtract(1, ordering: .acquiring_and_releasing) - 1
+    if left == 0 { release_reflection(reflection) }
+    return left
+}
+unsafe func reflection_desc(_ object: *mut d10.ID3D10ShaderReflection, _ desc: *mut d10.D3D10_SHADER_DESC) -> i32 {
+    if desc == nil { return e_fail }
+    desc.pointee = reflection_of(object).pointee.desc
+    return 0
+}
+unsafe func buffer_by_index(_ object: *mut d10.ID3D10ShaderReflection, _ index: u32) -> *mut d10.ID3D10ShaderReflectionConstantBuffer {
+    let reflection = reflection_of(object)
+    let found = if Int(index) < reflection.pointee.buffer_count { raw.offset(reflection.pointee.buffers, by: Int(index)) }
+        else { &reflection.pointee.null_buffer }
+    return raw.cast<ReflectedBuffer, d10.ID3D10ShaderReflectionConstantBuffer>(found)
+}
+unsafe func buffer_by_name(_ object: *mut d10.ID3D10ShaderReflection, _ name: *i8) -> *mut d10.ID3D10ShaderReflectionConstantBuffer {
+    let reflection = reflection_of(object)
+    for c in 0..<reflection.pointee.buffer_count {
+        let buffer = raw.offset(reflection.pointee.buffers, by: c)
+        if same_name(raw.cast_const<i8, u8>(buffer.pointee.desc.Name), raw.cast_const<i8, u8>(name)) {
+            return raw.cast<ReflectedBuffer, d10.ID3D10ShaderReflectionConstantBuffer>(buffer)
+        }
+    }
+    return raw.cast<ReflectedBuffer, d10.ID3D10ShaderReflectionConstantBuffer>(&reflection.pointee.null_buffer)
+}
+unsafe func binding_desc(_ object: *mut d10.ID3D10ShaderReflection, _ index: u32, _ desc: *mut d10.D3D10_SHADER_INPUT_BIND_DESC) -> i32 {
+    let reflection = reflection_of(object)
+    if desc == nil || Int(index) >= reflection.pointee.binding_count { return d10.E_INVALIDARG }
+    desc.pointee = raw.offset(reflection.pointee.bindings, by: Int(index)).pointee
+    return 0
+}
+unsafe func input_desc(_ object: *mut d10.ID3D10ShaderReflection, _ index: u32, _ desc: *mut d10.D3D10_SIGNATURE_PARAMETER_DESC) -> i32 {
+    let reflection = reflection_of(object)
+    if desc == nil || Int(index) >= reflection.pointee.input_count { return d10.E_INVALIDARG }
+    desc.pointee = raw.offset(reflection.pointee.inputs, by: Int(index)).pointee
+    return 0
+}
+unsafe func output_desc(_ object: *mut d10.ID3D10ShaderReflection, _ index: u32, _ desc: *mut d10.D3D10_SIGNATURE_PARAMETER_DESC) -> i32 {
+    let reflection = reflection_of(object)
+    if desc == nil || Int(index) >= reflection.pointee.output_count { return d10.E_INVALIDARG }
+    desc.pointee = raw.offset(reflection.pointee.outputs, by: Int(index)).pointee
+    return 0
+}
+static let reflection_methods: d10.ID3D10ShaderReflectionVtbl = d10.ID3D10ShaderReflectionVtbl(QueryInterface: reflection_query,
+    AddRef: reflection_add_ref, Release: reflection_release, GetDesc: reflection_desc, GetConstantBufferByIndex: buffer_by_index,
+    GetConstantBufferByName: buffer_by_name, GetResourceBindingDesc: binding_desc, GetInputParameterDesc: input_desc,
+    GetOutputParameterDesc: output_desc)
+
+unsafe func buffer_of(_ object: *mut d10.ID3D10ShaderReflectionConstantBuffer) -> *mut ReflectedBuffer {
+    return raw.cast<d10.ID3D10ShaderReflectionConstantBuffer, ReflectedBuffer>(object)
+}
+unsafe func buffer_desc(_ object: *mut d10.ID3D10ShaderReflectionConstantBuffer, _ desc: *mut d10.D3D10_SHADER_BUFFER_DESC) -> i32 {
+    if desc == nil { return e_fail }
+    desc.pointee = buffer_of(object).pointee.desc
+    return 0
+}
+unsafe func variable_by_index(_ object: *mut d10.ID3D10ShaderReflectionConstantBuffer, _ index: u32) -> *mut d10.ID3D10ShaderReflectionVariable {
+    let buffer = buffer_of(object)
+    let found = if index < buffer.pointee.desc.Variables { raw.offset(buffer.pointee.variables, by: Int(index)) }
+        else { &buffer.pointee.owner.pointee.null_variable }
+    return raw.cast<ReflectedVariable, d10.ID3D10ShaderReflectionVariable>(found)
+}
+unsafe func variable_by_name(_ object: *mut d10.ID3D10ShaderReflectionConstantBuffer, _ name: *i8) -> *mut d10.ID3D10ShaderReflectionVariable {
+    let buffer = buffer_of(object)
+    for v in 0..<Int(buffer.pointee.desc.Variables) {
+        let variable = raw.offset(buffer.pointee.variables, by: v)
+        if same_name(raw.cast_const<i8, u8>(variable.pointee.desc.Name), raw.cast_const<i8, u8>(name)) {
+            return raw.cast<ReflectedVariable, d10.ID3D10ShaderReflectionVariable>(variable)
+        }
+    }
+    return raw.cast<ReflectedVariable, d10.ID3D10ShaderReflectionVariable>(&buffer.pointee.owner.pointee.null_variable)
+}
+static let buffer_methods: d10.ID3D10ShaderReflectionConstantBufferVtbl = d10.ID3D10ShaderReflectionConstantBufferVtbl(GetDesc: buffer_desc,
+    GetVariableByIndex: variable_by_index, GetVariableByName: variable_by_name)
+unsafe func null_buffer_desc(_ object: *mut d10.ID3D10ShaderReflectionConstantBuffer, _ desc: *mut d10.D3D10_SHADER_BUFFER_DESC) -> i32 { return e_fail }
+unsafe func null_variable_by_index(_ object: *mut d10.ID3D10ShaderReflectionConstantBuffer, _ index: u32) -> *mut d10.ID3D10ShaderReflectionVariable {
+    return raw.cast<ReflectedVariable, d10.ID3D10ShaderReflectionVariable>(&buffer_of(object).pointee.owner.pointee.null_variable)
+}
+unsafe func null_variable_by_name(_ object: *mut d10.ID3D10ShaderReflectionConstantBuffer, _ name: *i8) -> *mut d10.ID3D10ShaderReflectionVariable {
+    return raw.cast<ReflectedVariable, d10.ID3D10ShaderReflectionVariable>(&buffer_of(object).pointee.owner.pointee.null_variable)
+}
+static let null_buffer_methods: d10.ID3D10ShaderReflectionConstantBufferVtbl = d10.ID3D10ShaderReflectionConstantBufferVtbl(
+    GetDesc: null_buffer_desc, GetVariableByIndex: null_variable_by_index, GetVariableByName: null_variable_by_name)
+
+unsafe func variable_of(_ object: *mut d10.ID3D10ShaderReflectionVariable) -> *mut ReflectedVariable {
+    return raw.cast<d10.ID3D10ShaderReflectionVariable, ReflectedVariable>(object)
+}
+unsafe func variable_desc(_ object: *mut d10.ID3D10ShaderReflectionVariable, _ desc: *mut d10.D3D10_SHADER_VARIABLE_DESC) -> i32 {
+    if desc == nil { return e_fail }
+    desc.pointee = variable_of(object).pointee.desc
+    return 0
+}
+unsafe func variable_type(_ object: *mut d10.ID3D10ShaderReflectionVariable) -> *mut d10.ID3D10ShaderReflectionType {
+    return raw.cast<ReflectedType, d10.ID3D10ShaderReflectionType>(variable_of(object).pointee.type_)
+}
+static let variable_methods: d10.ID3D10ShaderReflectionVariableVtbl = d10.ID3D10ShaderReflectionVariableVtbl(GetDesc: variable_desc,
+    GetType: variable_type)
+unsafe func null_variable_desc(_ object: *mut d10.ID3D10ShaderReflectionVariable, _ desc: *mut d10.D3D10_SHADER_VARIABLE_DESC) -> i32 { return e_fail }
+unsafe func null_variable_type(_ object: *mut d10.ID3D10ShaderReflectionVariable) -> *mut d10.ID3D10ShaderReflectionType {
+    return raw.cast<ReflectedType, d10.ID3D10ShaderReflectionType>(&variable_of(object).pointee.owner.pointee.null_type)
+}
+static let null_variable_methods: d10.ID3D10ShaderReflectionVariableVtbl = d10.ID3D10ShaderReflectionVariableVtbl(GetDesc: null_variable_desc,
+    GetType: null_variable_type)
+
+unsafe func type_of(_ object: *mut d10.ID3D10ShaderReflectionType) -> *mut ReflectedType {
+    return raw.cast<d10.ID3D10ShaderReflectionType, ReflectedType>(object)
+}
+unsafe func null_type_for(_ object: *mut d10.ID3D10ShaderReflectionType) -> *mut d10.ID3D10ShaderReflectionType {
+    return raw.cast<ReflectedType, d10.ID3D10ShaderReflectionType>(&type_of(object).pointee.owner.pointee.null_type)
+}
+unsafe func type_desc(_ object: *mut d10.ID3D10ShaderReflectionType, _ desc: *mut d10.D3D10_SHADER_TYPE_DESC) -> i32 {
+    if desc == nil { return e_fail }
+    desc.pointee = type_of(object).pointee.desc
+    return 0
+}
+unsafe func member_by_index(_ object: *mut d10.ID3D10ShaderReflectionType, _ index: u32) -> *mut d10.ID3D10ShaderReflectionType {
+    let t = type_of(object)
+    if index >= t.pointee.desc.Members { return null_type_for(object) }
+    return raw.cast<ReflectedType, d10.ID3D10ShaderReflectionType>(raw.offset(t.pointee.members, by: Int(index)))
+}
+unsafe func member_by_name(_ object: *mut d10.ID3D10ShaderReflectionType, _ name: *i8) -> *mut d10.ID3D10ShaderReflectionType {
+    let t = type_of(object)
+    for m in 0..<Int(t.pointee.desc.Members) {
+        let member = raw.offset(t.pointee.members, by: m)
+        if same_name(member.pointee.name, raw.cast_const<i8, u8>(name)) {
+            return raw.cast<ReflectedType, d10.ID3D10ShaderReflectionType>(member)
+        }
+    }
+    return null_type_for(object)
+}
+unsafe func member_name(_ object: *mut d10.ID3D10ShaderReflectionType, _ index: u32) -> *i8 {
+    let t = type_of(object)
+    if index >= t.pointee.desc.Members { return nil }
+    return raw.cast_const<u8, i8>(raw.offset(t.pointee.members, by: Int(index)).pointee.name)
+}
+static let type_methods: d10.ID3D10ShaderReflectionTypeVtbl = d10.ID3D10ShaderReflectionTypeVtbl(GetDesc: type_desc,
+    GetMemberTypeByIndex: member_by_index, GetMemberTypeByName: member_by_name, GetMemberTypeName: member_name)
+static let invalid_name: [u8; 9] = [0x24, 0x49, 0x6e, 0x76, 0x61, 0x6c, 0x69, 0x64, 0x00]   // "$Invalid"
+unsafe func null_type_desc(_ object: *mut d10.ID3D10ShaderReflectionType, _ desc: *mut d10.D3D10_SHADER_TYPE_DESC) -> i32 { return e_fail }
+unsafe func null_member_by_index(_ object: *mut d10.ID3D10ShaderReflectionType, _ index: u32) -> *mut d10.ID3D10ShaderReflectionType {
+    return null_type_for(object)
+}
+unsafe func null_member_by_name(_ object: *mut d10.ID3D10ShaderReflectionType, _ name: *i8) -> *mut d10.ID3D10ShaderReflectionType {
+    return null_type_for(object)
+}
+unsafe func null_member_name(_ object: *mut d10.ID3D10ShaderReflectionType, _ index: u32) -> *i8 {
+    return raw.cast_const<[u8; 9], i8>(&invalid_name)
+}
+static let null_type_methods: d10.ID3D10ShaderReflectionTypeVtbl = d10.ID3D10ShaderReflectionTypeVtbl(GetDesc: null_type_desc,
+    GetMemberTypeByIndex: null_member_by_index, GetMemberTypeByName: null_member_by_name, GetMemberTypeName: null_member_name)

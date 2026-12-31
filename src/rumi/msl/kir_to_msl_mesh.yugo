@@ -1,0 +1,987 @@
+import core
+import rumi.kir
+
+// Geometry pipelines on Metal: the vertex and geometry stages run as one
+// mesh function inside the render pass. Each mesh thread runs one geometry invocation of one input
+// primitive: it pulls the primitive's vertices (kir_msl_mesh_helpers' rumi_vertex_id), runs the
+// vertex stage for each (a function in namespace tezhip_vs, kir_msl_vertex_call), then the geometry
+// stage, whose emits write the mesh's vertices and its strips' primitives (rumi_emit). A mesh
+// threadgroup runs `mesh_group` invocations in order, each with its own range of the mesh's
+// vertices and primitives; Metal keeps primitives in threadgroup and index order (probed on the M2
+// Pro: build/tools/probe/mesh_order.m), as Vulkan's rasterization order asks.
+
+// The mesh function's draw (RumiMeshDraw, set for each draw) and index buffer.
+public let kir_msl_mesh_draw_buffer: Int = 19
+public let kir_msl_mesh_index_buffer: Int = 20
+
+// Metal's mesh limits (probed by compiling, Xcode 26): 256 vertices and 512 primitives a mesh.
+// Its threadgroup's mesh holds 32 KiB (the mesh_io probe); Tezhip counts each vertex's position and
+// varyings in 16-byte slots, which bounds what it asks.
+public let kir_msl_mesh_max_vertices: Int = 256
+let kir_msl_mesh_max_primitives: Int = 512
+let kir_msl_mesh_bytes: Int = 32768
+
+// Invocations a mesh threadgroup runs at most, within the mesh's limits: four SIMD groups. A
+// geometry stage's invocations share nothing (no barriers, no subgroup operations), each writes its
+// own range of the mesh, so a threadgroup is only a batch; larger ones amortize each threadgroup's
+// cost (a vertex stage and a pass-through geometry stage over 2.1 million triangles, M2 Pro: 4.9 ms
+// at 32 invocations, 4.1 at 64, 3.9 at 85, the most 256 vertices allow; build/tools/tessgs/time).
+let kir_msl_mesh_max_group: Int = 128
+
+// The invocations a pass-through mesh function (adjacency without a geometry stage, isolines and
+// points after tessellation) runs a threadgroup for primitives of `corners` vertices: as many as
+// Metal's 256 mesh vertices and its mesh's bytes allow (`s`, the stage whose outputs the vertices are), at most
+// kir_msl_mesh_max_group.
+package func kir_msl_passthrough_group(_ s: borrowing kir.KirShader, _ corners: Int) -> Int {
+    let vertex_bytes = kir_msl_mesh_vertex_bytes(s) + (if corners == 1 { 4 } else { 0 })
+    return kir_msl_mesh_fit(core.min(kir_msl_mesh_max_group, kir_msl_mesh_max_vertices / corners), corners, vertex_bytes, 1, 4 + 3)
+}
+
+// The bytes Tezhip counts for a mesh vertex of stage `s`'s outputs: its position's 16 and a location's member 16, a
+// three-component vector's 32 (Metal's count of a mesh vertex takes such a vector after a four-component one as 32: a
+// float4, float3 pair 48 bytes a vertex; probed, M2 Pro, macOS 26.3), and fewer for others, which this count takes as 16.
+func kir_msl_mesh_vertex_bytes(_ s: borrowing kir.KirShader) -> Int {
+    var bytes = 16
+    for v in 0..<s.variables.count() {
+        let variable = s.variables.span()[v]
+        if variable.function >= 0 || variable.storage != 3 { continue }
+        let pointee = s.types.span()[variable.type_].element
+        if variable.location >= 0 {
+            for slot in 0..<kir_msl_slot_count(s, pointee) {
+                let t = s.types.span()[kir_msl_slot_type_at(s, pointee, slot)]
+                bytes += if t.kind == .vector && t.count == 3 { 32 } else { 16 }
+            }
+        } else if variable.builtin == 3 || variable.builtin == 4 {
+            let t = s.types.span()[pointee]
+            if t.kind == .array { bytes += 8 * t.count }   // the distance and its varying
+        }
+    }
+    return bytes
+}
+
+// The most of `group` invocations, one at least, whose `vertices` and `primitives` each fit Metal's mesh, which counts them
+// in eights (a mesh of 105 vertices of 304 bytes is too large, of 104 not).
+func kir_msl_mesh_fit(_ group: Int, _ vertices: Int, _ vertex_bytes: Int, _ primitives: Int, _ primitive_bytes: Int) -> Int {
+    var most = group
+    while most > 1 && kir_msl_eights(most * vertices) * vertex_bytes + kir_msl_eights(most * primitives) * primitive_bytes > kir_msl_mesh_bytes { most -= 1 }
+    return most
+}
+
+// Begins a parameter of main0, returning where its declaration starts.
+func kir_msl_param_start(_ m: inout KirMsl, _ separator: inout Bool) -> Int {
+    if separator { kir_msl_put(&m, ", ") }
+    separator = true
+    return m.out.count()
+}
+
+// Ends the main0 parameter declared from `start` (its name from `name`) with its Metal attribute: a
+// buffer's, texture's or sampler's at `index` (kinds 1 to 4, KirMslParam), or a value's
+// `attribute`. A vertex call writes none: its geometry stage binds the resources and passes the
+// values; nor does an evaluation stage's call (tess_call). They and a geometry stage record the
+// parameter (KirMsl.params).
+func kir_msl_attribute(_ m: inout KirMsl, _ kind: Int, _ index: Int, _ start: Int, _ name: Int, _ attribute: StaticString) {
+    let call = m.role == kir_msl_vertex_call || m.tess_call || m.role == kir_msl_ray_call
+    if call || m.role == kir_msl_geometry || m.role == kir_msl_tess_control {
+        let end = m.out.count()
+        m.params.append(KirMslParam(kind: kind, index: index, start: start, name: name, end: end))
+    }
+    if call { return }
+    if kind == 0 { kir_msl_put(&m, " "); kir_msl_put(&m, attribute); return }
+    kir_msl_put(&m, if kind == 2 { " [[texture(" } else if kind == 3 { " [[sampler(" } else { " [[buffer(" })
+    kir_msl_int(&m, index); kir_msl_put(&m, ")]]")
+}
+
+// A main0 parameter of `type_` named `name` (with `number` after it, unless negative).
+func kir_msl_param(_ m: inout KirMsl, _ separator: inout Bool, _ type_: StaticString, _ name: StaticString, _ number: Int,
+    _ kind: Int, _ index: Int, _ attribute: StaticString) {
+    let start = kir_msl_param_start(&m, &separator)
+    kir_msl_put(&m, type_)
+    let at = m.out.count()
+    kir_msl_put(&m, name)
+    if number >= 0 { kir_msl_int(&m, number) }
+    kir_msl_attribute(&m, kind, index, start, at, attribute)
+}
+
+// Bytes `start..<end` of the module's text written again.
+func kir_msl_copy(_ m: inout KirMsl, _ start: Int, _ end: Int) {
+    for k in start..<end { let b = m.out.span()[k]; m.out.append(b) }
+}
+
+// The Metal binding a parameter takes: 1 a buffer (a set's argument buffer too), 2 a texture, 3 a
+// sampler, 0 none (a value).
+func kir_msl_param_class(_ kind: Int) -> Int { return if kind == 4 { 1 } else { kind } }
+
+// The geometry stage's own parameter at the binding of its vertex call's `c`, or -1.
+func kir_msl_param_bound(_ m: borrowing KirMsl, _ c: KirMslParam) -> Int {
+    let binding = kir_msl_param_class(c.kind)
+    if binding == 0 { return -1 }
+    for k in 0..<m.params.count() {
+        let p = m.params.span()[k]
+        if kir_msl_param_class(p.kind) == binding && p.index == c.index { return k }
+    }
+    return -1
+}
+
+// The vertices a geometry stage's input primitive has (its input execution mode), 0 for none.
+package func kir_msl_input_vertex_count(_ s: borrowing kir.KirShader) -> Int {
+    return switch s.entry.geometry_input { case 19: 1; case 20: 2; case 21: 4; case 22: 3; case 23: 6; default: 0 }
+}
+
+// `count` rounded up to a multiple of 8.
+func kir_msl_eights(_ count: Int) -> Int { return (count + 7) / 8 * 8 }
+
+// The mesh a geometry stage writes: each invocation's vertices (its OutputVertices) and primitives
+// (what a strip of them makes at most), and the invocations a threadgroup runs, as many as fit
+// Metal's mesh: 256 vertices, 512 primitives and its bytes.
+func kir_msl_mesh_shape(_ m: inout KirMsl, _ s: borrowing kir.KirShader) -> Result<(), kir.ShaderError> {
+    let inputs = kir_msl_input_vertex_count(s)
+    let output = s.entry.geometry_output
+    // (GL's max_vertices may be 0, a stage that emits none: a mesh of one it never fills.)
+    let vertices = core.max(s.entry.output_vertices, 1)
+    if inputs == 0 || output < 27 || output > 29 || vertices > kir_msl_mesh_max_vertices {
+        return .err(kir.spv_error(.unsupported, .entry_point))
+    }
+    let primitives = if output == 27 { vertices } else if output == 28 { core.max(vertices - 1, 1) } else { core.max(vertices - 2, 1) }
+    let vertex_bytes = kir_msl_mesh_vertex_bytes(s) + (if output == 27 { 4 } else { 0 })
+    var primitive_bytes = 4 + 3   // the culled flag, and a triangle's indices
+    for v in 0..<s.variables.count() {
+        let variable = s.variables.span()[v]
+        if variable.function >= 0 || variable.storage != 3 { continue }
+        if variable.location < 0 && (variable.builtin == 7 || variable.builtin == 9 || variable.builtin == 10) { primitive_bytes += 4 }
+    }
+    let bytes = vertices * vertex_bytes + primitives * primitive_bytes
+    var group = core.min(core.min(kir_msl_mesh_max_group, kir_msl_mesh_max_vertices / vertices),
+        core.min(kir_msl_mesh_max_primitives / primitives, kir_msl_mesh_bytes / bytes))
+    if group > 1 { group = kir_msl_mesh_fit(group, vertices, vertex_bytes, primitives, primitive_bytes) }
+    // A capture kernel runs an invocation a thread, its mesh none.
+    if m.capture_geometry { group = 1 }
+    if group < 1 { return .err(kir.spv_error(.budget, .interface)) }
+    m.mesh_group = group; m.mesh_vertices = vertices; m.mesh_primitives = primitives
+    m.input_vertices = inputs
+    return .ok(())
+}
+
+// What a geometry stage's functions write its mesh with, before them: its vertex (main0_out) and
+// primitive (rumi_primitive: Layer, ViewportIndex and PrimitiveId where it writes them, and
+// whether Metal culls it), the mesh, each invocation's strip (RumiStrip), the draw
+// (RumiMeshDraw), and the helpers.
+func kir_msl_mesh_helpers(_ m: inout KirMsl, _ s: borrowing kir.KirShader) -> Result<(), kir.ShaderError> {
+    kir_msl_mesh_shape(&m, s)?
+    kir_msl_output_struct(&m, s)
+    kir_msl_put(&m, "struct rumi_primitive {")
+    for v in 0..<s.variables.count() {
+        let variable = s.variables.span()[v]
+        if variable.function >= 0 || variable.storage != 3 { continue }
+        if variable.builtin == 9 { kir_msl_put(&m, "\n    uint gl_Layer [[render_target_array_index]];") }
+        if variable.builtin == 10 { kir_msl_put(&m, "\n    uint gl_ViewportIndex [[viewport_array_index]];") }
+        if variable.builtin == 7 { kir_msl_put(&m, "\n    uint gl_PrimitiveID [[primitive_id]];") }
+    }
+    kir_msl_put(&m, "\n    bool rumi_culled [[primitive_culled]];\n};\n")
+    let output = s.entry.geometry_output
+    let corners = if output == 27 { 1 } else if output == 28 { 2 } else { 3 }
+    // A capture kernel's helpers instead (kir_msl_capture_geometry_helpers).
+    if m.capture_geometry { return kir_msl_capture_geometry_helpers(&m, s, corners) }
+    let group = m.mesh_group; let vertices = m.mesh_vertices; let primitives = m.mesh_primitives
+    kir_msl_name(&m, "using rumi_mesh_t = metal::mesh<main0_out, rumi_primitive, ", group * vertices)
+    kir_msl_name(&m, ", ", group * primitives)
+    kir_msl_put(&m, if corners == 1 { ", topology::point>;\n" } else if corners == 2 { ", topology::line>;\n" } else { ", topology::triangle>;\n" })
+    // The invocation's first vertex and primitive in the mesh, those it has written, the vertices
+    // of its strip so far, and the primitives of its strip's last two vertices.
+    kir_msl_put(&m, "struct RumiStrip { uint vertex_base; uint primitive_base; uint vertices; uint primitives; uint run; rumi_primitive last[2]; };\n")
+    // The draw (Tezhip's replay): the first vertex or index, their count, the vertex offset (a
+    // non-indexed draw's first vertex), the first instance, the instances, an instance's input
+    // primitives (as though its strips never restarted), VkPrimitiveTopology, an index's bytes (0
+    // for a non-indexed draw), the index buffer's from its offset, and whether an indexed line
+    // strip, triangle strip or line strip with adjacency restarts at the index of all ones.
+    kir_msl_put(&m, "struct RumiMeshDraw { uint first; uint count; int base_vertex; uint first_instance; uint instance_count; uint primitives; uint topology; uint index_width; uint index_bytes; uint restart; };\n")
+    // After tessellation: the tessellated draw (kir_msl_tess_helpers).
+    if m.callee_tes { kir_msl_tess_draw_struct(&m) }
+    // An emitted vertex: past the invocation's OutputVertices it is dropped (Vulkan leaves those
+    // undefined). A strip's primitive i takes its vertices in Vulkan's order (i, i + 1 + i % 2,
+    // i + 2 - i % 2 for triangles), the first of them provoking: Metal's flat varyings and the
+    // primitive's built-ins take its values. With the last provoking (KirMsl.provoking_last) that order
+    // starts at the strip's newest vertex instead, keeping its winding, and the primitive takes its values.
+    kir_msl_put(&m, "static void rumi_emit(thread rumi_mesh_t& mesh, thread RumiStrip& strip, thread const main0_out& v, thread const rumi_primitive& p)\n{")
+    kir_msl_name(&m, "\n    if (strip.vertices >= ", vertices); kir_msl_put(&m, "u) { return; }")
+    kir_msl_put(&m, "\n    uint i = strip.vertex_base + strip.vertices;\n    mesh.set_vertex(i, v);\n    strip.vertices += 1u;\n    strip.run += 1u;")
+    kir_msl_put(&m, "\n    uint q = strip.primitive_base + strip.primitives;")
+    if corners == 1 {
+        kir_msl_put(&m, "\n    mesh.set_index(q, i);\n    mesh.set_primitive(q, p);\n    strip.primitives += 1u;")
+    } else if corners == 2 {
+        if m.provoking_last {
+            kir_msl_put(&m, "\n    if (strip.run >= 2u) { mesh.set_index(2u * q, i); mesh.set_index(2u * q + 1u, i - 1u); mesh.set_primitive(q, p); strip.primitives += 1u; }")
+        } else {
+            kir_msl_put(&m, "\n    if (strip.run >= 2u) { mesh.set_index(2u * q, i - 1u); mesh.set_index(2u * q + 1u, i); mesh.set_primitive(q, strip.last[1]); strip.primitives += 1u; }")
+        }
+        kir_msl_put(&m, "\n    strip.last[1] = p;")
+    } else {
+        kir_msl_put(&m, "\n    if (strip.run >= 3u)\n    {")
+        kir_msl_put(&m, "\n        bool odd = ((strip.run - 3u) & 1u) != 0u;")
+        if m.provoking_last {
+            // Vulkan's (i - 2, i - 1, i) as (i, i - 2, i - 1), and its odd (i - 2, i, i - 1) as (i, i - 1, i - 2).
+            kir_msl_put(&m, "\n        mesh.set_index(3u * q, i);\n        mesh.set_index(3u * q + 1u, odd ? i - 1u : i - 2u);\n        mesh.set_index(3u * q + 2u, odd ? i - 2u : i - 1u);")
+            kir_msl_put(&m, "\n        mesh.set_primitive(q, p);\n        strip.primitives += 1u;\n    }")
+        } else {
+            kir_msl_put(&m, "\n        mesh.set_index(3u * q, i - 2u);\n        mesh.set_index(3u * q + 1u, odd ? i : i - 1u);\n        mesh.set_index(3u * q + 2u, odd ? i - 1u : i);")
+            kir_msl_put(&m, "\n        mesh.set_primitive(q, strip.last[0]);\n        strip.primitives += 1u;\n    }")
+        }
+        kir_msl_put(&m, "\n    strip.last[0] = strip.last[1];\n    strip.last[1] = p;")
+    }
+    kir_msl_put(&m, "\n}\n")
+    // The invocation's end: a threadgroup of one invocation counts its primitives; one of several
+    // has counted every invocation's whole range, and culls what its own leaves unwritten. Lines
+    // are left as lines of one vertex instead, which draw nothing: Apple's GPU (M2 Pro, macOS 26.3)
+    // culling line primitive k of a mesh also drops primitive k + 1 (build/tools/probe/mesh_cull.m:
+    // culling line 1 of 4 left lines 0 and 3; triangles cull alone); and points as points outside
+    // the clip volume (below).
+    kir_msl_put(&m, "static void rumi_finish(thread rumi_mesh_t& mesh, thread RumiStrip& strip)\n{")
+    if group == 1 { kir_msl_put(&m, "\n    mesh.set_primitive_count(strip.primitives);") }
+    else {
+        // The vertex the unwritten lines and triangles name is written (zeros) where the invocation
+        // wrote none: a mesh's unwritten vertices hold an earlier one's values, and culled points naming
+        // them dropped points other threads wrote (CTS geometry.input.basic_primitive.points after
+        // two line cases lost 13 of 36).
+        // Unwritten points are not culled: Apple's GPU culling point primitives drops drawn points of other
+        // invocations too (M2 Pro, macOS 26.3: a geometry stage emitting one of its two points lost every third
+        // invocation's, one of its three or more two of every three; CTS
+        // transform_feedback.primitives_generated_query.concurrent.two_xfbq_inside_pgq). They name the
+        // invocation's first unwritten vertex instead (an invocation leaving points unwritten leaves as many
+        // vertices), written outside the clip volume, which drops them.
+        let unused = if corners == 1 { "strip.vertex_base + strip.vertices" } else { "strip.vertex_base" }
+        if corners == 1 {
+            kir_msl_name(&m, "\n    if (strip.vertices < ", vertices)
+            kir_msl_put(&m, "u) { main0_out unused = {}; unused.gl_Position = float4(2.0, 2.0, 0.5, 1.0); mesh.set_vertex(strip.vertex_base + strip.vertices, unused); }")
+        } else {
+            kir_msl_put(&m, "\n    if (strip.vertices == 0u) { main0_out unused = {}; mesh.set_vertex(strip.vertex_base, unused); }")
+        }
+        kir_msl_put(&m, if corners != 3 { "\n    rumi_primitive culled = {};" } else { "\n    rumi_primitive culled = {};\n    culled.rumi_culled = true;" })
+        kir_msl_name(&m, "\n    for (uint k = strip.primitives; k < ", primitives); kir_msl_put(&m, "u; ++k)\n    {")
+        kir_msl_put(&m, "\n        uint q = strip.primitive_base + k;")
+        for c in 0..<corners {
+            kir_msl_name(&m, "\n        mesh.set_index(", corners); kir_msl_name(&m, "u * q + ", c); kir_msl_put(&m, "u, "); kir_msl_put(&m, unused)
+            kir_msl_put(&m, ");")
+        }
+        kir_msl_put(&m, "\n        mesh.set_primitive(q, culled);\n    }")
+    }
+    kir_msl_put(&m, "\n}\n")
+    kir_msl_index_helpers(&m, kir_msl_reads_primitive(s))
+    return .ok(())
+}
+
+// The mesh function's helpers that read the draw's vertices: a triangle strip with adjacency's
+// vertices, indices, restarts, and each input primitive's vertex indices. `counted`: a restarting
+// strip's primitives are counted for their ids.
+func kir_msl_index_helpers(_ m: inout KirMsl, _ counted: Bool) {
+    // Vertex k of input primitive i of a triangle strip with adjacency of `primitives` triangles:
+    // Vulkan's table (Triangle Strips With Adjacency), the geometry stage's inputs in the order
+    // vertex 0, its edge's adjacent vertex, vertex 1, its edge's, vertex 2, its edge's.
+    kir_msl_put(&m, "static uint rumi_strip_adjacency(uint i, uint k, uint primitives)\n{")
+    kir_msl_put(&m, "\n    bool last = i + 1u == primitives;\n    bool odd = (i & 1u) != 0u;")
+    kir_msl_put(&m, "\n    uint v0 = odd ? 2u * i + 2u : 2u * i;\n    uint v1 = odd ? 2u * i : 2u * i + 2u;\n    uint v2 = 2u * i + 4u;")
+    kir_msl_put(&m, "\n    uint a01 = i == 0u ? 1u : 2u * i - 2u;")
+    kir_msl_put(&m, "\n    uint a12 = i == 0u ? (last ? 5u : 6u) : (odd ? 2u * i + 3u : (last ? 2u * i + 5u : 2u * i + 6u));")
+    kir_msl_put(&m, "\n    uint a20 = i == 0u ? 3u : (odd ? (last ? 2u * i + 5u : 2u * i + 6u) : 2u * i + 3u);")
+    kir_msl_put(&m, "\n    switch (k) { case 0u: return v0; case 1u: return a01; case 2u: return v1; case 3u: return a12; case 4u: return v2; default: return a20; }\n}\n")
+    // An indexed draw's index at `position` (0 past the buffer's bytes).
+    kir_msl_put(&m, "static uint rumi_index(constant RumiMeshDraw& draw, const device uchar* indices, uint position)\n{")
+    kir_msl_put(&m, "\n    ulong offset = ulong(position) * ulong(draw.index_width);")
+    kir_msl_put(&m, "\n    if (offset + ulong(draw.index_width) > ulong(draw.index_bytes)) { return 0u; }")
+    kir_msl_put(&m, "\n    if (draw.index_width == 4u) { return *(const device uint*)(indices + offset); }")
+    kir_msl_put(&m, "\n    if (draw.index_width == 2u) { return uint(*(const device ushort*)(indices + offset)); }")
+    kir_msl_put(&m, "\n    return uint(indices[offset]);\n}\n")
+    kir_msl_put(&m, "static bool rumi_restarts(constant RumiMeshDraw& draw, const device uchar* indices, uint position)\n{")
+    kir_msl_put(&m, "\n    uint all = draw.index_width == 4u ? 0xffffffffu : (draw.index_width == 2u ? 0xffffu : 0xffu);")
+    kir_msl_put(&m, "\n    return rumi_index(draw, indices, position) == all;\n}\n")
+    // A restarting strip's primitive at window i (its vertices from i on, as though nothing
+    // restarted, past the draw's first index, draw.first, which an indirect draw sets and a direct
+    // one folds into the index buffer's offset): none where an index there restarts; else its place in its own strip (`local`,
+    // past the last restart before it, by which a triangle's winding alternates) and, where the
+    // stage reads it, its primitive id, the primitives the draw's earlier strips made before it.
+    kir_msl_put(&m, "static bool rumi_strip_window(constant RumiMeshDraw& draw, const device uchar* indices, uint i, thread uint& local, thread uint& primitive)\n{")
+    kir_msl_put(&m, "\n    uint n = draw.topology == 2u ? 2u : (draw.topology == 4u || draw.topology == 5u ? 3u : (draw.topology == 7u ? 4u : (draw.topology == 9u ? 6u : 0u)));")
+    // A strip with adjacency starts a triangle at every second vertex.
+    kir_msl_put(&m, "\n    uint step = draw.topology == 9u ? 2u : 1u;")
+    kir_msl_put(&m, "\n    if (draw.restart == 0u || draw.index_width == 0u || n == 0u) { return true; }")
+    kir_msl_put(&m, "\n    for (uint k = 0u; k < n; ++k) { if (rumi_restarts(draw, indices, draw.first + i + k)) { return false; } }")
+    kir_msl_put(&m, "\n    uint start = i;\n    while (start > 0u && !rumi_restarts(draw, indices, draw.first + start - 1u)) { start -= 1u; }")
+    kir_msl_put(&m, "\n    if ((i - start) % step != 0u) { return false; }\n    local = (i - start) / step;\n    primitive = local;")
+    if counted {
+        kir_msl_put(&m, "\n    uint run = 0u;\n    for (uint q = 0u; q < start; ++q)\n    {")
+        kir_msl_put(&m, "\n        if (rumi_restarts(draw, indices, draw.first + q)) { primitive += run >= n ? (run - n) / step + 1u : 0u; run = 0u; } else { run += 1u; }\n    }")
+    }
+    kir_msl_put(&m, "\n    return true;\n}\n")
+    // The vertex index of vertex k of input primitive i (`local` in its strip): its place in the
+    // draw's vertices by the topology (Vulkan's primitive topologies, provoking vertex first; a
+    // fan's center its strip's first vertex, i - local), and an indexed draw's index there plus its
+    // vertex offset.
+    kir_msl_put(&m, "static uint rumi_vertex_id(constant RumiMeshDraw& draw, const device uchar* indices, uint i, uint local, uint k)\n{")
+    kir_msl_put(&m, "\n    uint at = 0u;\n    switch (draw.topology)\n    {")
+    kir_msl_put(&m, "\n        case 0u: at = i; break;\n        case 1u: at = 2u * i + k; break;\n        case 2u: at = i + k; break;\n        case 3u: at = 3u * i + k; break;")
+    let gl_order = m.gl_order
+    kir_msl_put(&m, if gl_order { "\n        case 4u: at = i + (k == 2u ? 2u : k ^ (local & 1u)); break;" }
+        else { "\n        case 4u: at = i + (k == 0u ? 0u : (k == 1u ? 1u + (local & 1u) : 2u - (local & 1u))); break;" })
+    // (A fan's center: GL's first vertex, Vulkan's last.)
+    kir_msl_put(&m, if gl_order { "\n        case 5u: at = k == 0u ? i - local : i + k; break;" } else { "\n        case 5u: at = k == 2u ? i - local : i + 1u + k; break;" })
+    kir_msl_put(&m, "\n        case 6u: at = 4u * i + k; break;\n        case 7u: at = i + k; break;\n        case 8u: at = 6u * i + k; break;")
+    // A restarting strip's window starts at its triangle's first vertex. The strip goes on past this triangle when two
+    // more vertices follow its six.
+    kir_msl_put(&m, "\n        default:\n            if (draw.restart != 0u && draw.index_width != 0u)\n            {")
+    kir_msl_put(&m, "\n                bool last = i + 7u >= draw.count || rumi_restarts(draw, indices, draw.first + i + 6u) || rumi_restarts(draw, indices, draw.first + i + 7u);")
+    kir_msl_put(&m, "\n                at = i - 2u * local + rumi_strip_adjacency(local, k, last ? local + 1u : local + 2u);\n            }")
+    kir_msl_put(&m, "\n            else { at = rumi_strip_adjacency(i, k, draw.primitives); }\n            break;\n    }")
+    kir_msl_put(&m, "\n    uint position = draw.first + at;\n    if (draw.index_width == 0u) { return position; }")
+    kir_msl_put(&m, "\n    return as_type<uint>(as_type<int>(rumi_index(draw, indices, position)) + draw.base_vertex);\n}\n")
+}
+
+// A geometry stage's mesh function's parameters after its own: its vertex stage's resources it
+// does not bind itself (a set's argument buffer as bytes, cast to the vertex stage's struct), its
+// draw and index buffer, and its threadgroup and thread.
+func kir_msl_mesh_parameters(_ m: inout KirMsl) {
+    kir_msl_callee_parameters(&m)
+    // A capture kernel's: the draw, index buffer and capture, its thread's place in the grid its item; after
+    // tessellation, the tessellated draw and the tessellator's output where the mesh function takes them, its capture at
+    // the index buffer's place.
+    if m.capture_geometry && m.callee_tes {
+        kir_msl_name(&m, ", constant RumiTessDraw& rumi_tess_draw [[buffer(", kir_msl_tess_draw_buffer)
+        kir_msl_name(&m, ")]], const device uchar* rumi_tess_out [[buffer(", kir_msl_tess_records_buffer)
+        kir_msl_name(&m, ")]], constant RumiCapture& rumi_capture [[buffer(", kir_msl_tess_capture_buffer)
+        kir_msl_put(&m, ")]], uint rumi_thread [[thread_position_in_grid]]")
+        return
+    }
+    if m.capture_geometry {
+        kir_msl_name(&m, ", constant RumiMeshDraw& rumi_mesh_draw [[buffer(", kir_msl_mesh_draw_buffer)
+        kir_msl_name(&m, ")]], const device uchar* rumi_indices [[buffer(", kir_msl_mesh_index_buffer)
+        kir_msl_name(&m, ")]], constant RumiCapture& rumi_capture [[buffer(", kir_msl_capture_buffer)
+        kir_msl_put(&m, ")]], uint rumi_thread [[thread_position_in_grid]]")
+        return
+    }
+    // After tessellation: the tessellated draw and its records and tessellator's output.
+    if m.callee_tes {
+        kir_msl_name(&m, ", constant RumiTessDraw& rumi_tess_draw [[buffer(", kir_msl_tess_draw_buffer)
+        kir_msl_name(&m, ")]], const device uchar* rumi_tess_out [[buffer(", kir_msl_tess_records_buffer)
+        kir_msl_put(&m, ")]], uint rumi_group [[threadgroup_position_in_grid]], uint rumi_lane [[thread_index_in_threadgroup]]")
+        return
+    }
+    kir_msl_name(&m, ", constant RumiMeshDraw& rumi_mesh_draw [[buffer(", kir_msl_mesh_draw_buffer)
+    kir_msl_name(&m, ")]], const device uchar* rumi_indices [[buffer(", kir_msl_mesh_index_buffer)
+    kir_msl_put(&m, ")]], uint rumi_group [[threadgroup_position_in_grid]], uint rumi_lane [[thread_index_in_threadgroup]]")
+}
+
+// The vertex call's resources a geometry or tessellation stage's function does not bind itself (a
+// set's argument buffer as bytes, cast to the vertex stage's struct).
+func kir_msl_callee_parameters(_ m: inout KirMsl) {
+    for k in 0..<m.callee.count() {
+        let c = m.callee.span()[k]
+        if c.kind == 0 || kir_msl_param_bound(m, c) >= 0 { continue }
+        if c.kind == 4 { kir_msl_name(&m, ", constant uchar* rumi_vs_b", c.index) }
+        else { kir_msl_put(&m, ", "); kir_msl_copy(&m, c.start, c.end) }
+        kir_msl_put(&m, if c.kind == 2 { " [[texture(" } else if c.kind == 3 { " [[sampler(" } else { " [[buffer(" })
+        kir_msl_int(&m, c.index); kir_msl_put(&m, ")]]")
+    }
+}
+
+// A geometry stage's work before its own code: its invocation's strip, its place in the draw
+// (instance, input primitive and invocation, in Vulkan's order: instances, then primitives, then
+// invocations), and its vertex stage run for each of its input primitive's vertices.
+func kir_msl_mesh_prologue(_ m: inout KirMsl, _ s: borrowing kir.KirShader) {
+    let group = m.mesh_group; let vertices = m.mesh_vertices; let primitives = m.mesh_primitives
+    let invocations = core.max(s.entry.invocations, 1)
+    // A capture kernel's: its item the thread's, its first primitive on each stream (pass 1) Tezhip's sum of the counts
+    // before it, its strips the mesh's (rumi_strip stream 0's).
+    if m.capture_geometry {
+        kir_msl_line(&m); kir_msl_put(&m, "rumi_mesh_t rumi_mesh = {};")
+        kir_msl_line(&m); kir_msl_put(&m, "rumi_mesh.capture = &rumi_capture;")
+        kir_msl_line(&m); kir_msl_put(&m, "rumi_mesh.item = rumi_thread;")
+        kir_msl_line(&m); kir_msl_put(&m, "rumi_mesh.items = rumi_capture.items;")
+        let streams = m.capture_streams
+        kir_msl_line(&m); kir_msl_name(&m, "for (uint rumi_s = 0u; rumi_capture.pass != 0u && rumi_s < ", streams)
+        kir_msl_put(&m, "u; ++rumi_s) { rumi_mesh.first[rumi_s] = rumi_capture.counts[rumi_s * rumi_capture.items + rumi_thread]; }")
+        kir_msl_line(&m); kir_msl_put(&m, "thread RumiStrip& rumi_strip = rumi_mesh.strips[0];")
+        kir_msl_line(&m); kir_msl_put(&m, "uint rumi_item = rumi_thread;")
+    } else {
+        kir_msl_line(&m); kir_msl_put(&m, "RumiStrip rumi_strip = {};")
+    }
+    if !m.capture_geometry {
+        kir_msl_line(&m); kir_msl_name(&m, "rumi_strip.vertex_base = rumi_lane * ", vertices); kir_msl_put(&m, "u;")
+        kir_msl_line(&m); kir_msl_name(&m, "rumi_strip.primitive_base = rumi_lane * ", primitives); kir_msl_put(&m, "u;")
+    }
+    if group > 1 && !m.capture_geometry {
+        kir_msl_line(&m); kir_msl_name(&m, "if (rumi_lane == 0u) { rumi_mesh.set_primitive_count(", group * primitives); kir_msl_put(&m, "u); }")
+    }
+    if m.callee_tes { kir_msl_tess_mesh_prologue(&m, invocations); return }
+    if !m.capture_geometry { kir_msl_line(&m); kir_msl_name(&m, "uint rumi_item = rumi_group * ", group); kir_msl_put(&m, "u + rumi_lane;") }
+    kir_msl_line(&m); kir_msl_name(&m, "uint rumi_per_instance = rumi_mesh_draw.primitives * ", invocations); kir_msl_put(&m, "u;")
+    kir_msl_line(&m); kir_msl_put(&m, "if (rumi_item >= rumi_per_instance * rumi_mesh_draw.instance_count) { rumi_finish(rumi_mesh, rumi_strip); return; }")
+    kir_msl_line(&m); kir_msl_put(&m, "uint rumi_instance = rumi_item / rumi_per_instance;")
+    kir_msl_line(&m); kir_msl_name(&m, "uint rumi_primitive_in = (rumi_item - rumi_instance * rumi_per_instance) / ", invocations); kir_msl_put(&m, "u;")
+    kir_msl_line(&m); kir_msl_name(&m, "uint rumi_invocation = rumi_item % ", invocations); kir_msl_put(&m, "u;")
+    // A restarting strip's window that holds a restart makes no primitive.
+    kir_msl_line(&m); kir_msl_put(&m, "uint rumi_local = rumi_primitive_in;")
+    kir_msl_line(&m); kir_msl_put(&m, "uint rumi_primitive_id = rumi_primitive_in;")
+    kir_msl_line(&m); kir_msl_put(&m, "if (!rumi_strip_window(rumi_mesh_draw, rumi_indices, rumi_primitive_in, rumi_local, rumi_primitive_id)) { rumi_finish(rumi_mesh, rumi_strip); return; }")
+    let inputs = m.input_vertices
+    kir_msl_line(&m); kir_msl_name(&m, "tezhip_vs::main0_out rumi_vin[", inputs); kir_msl_put(&m, "];")
+    kir_msl_line(&m); kir_msl_name(&m, "for (uint rumi_k = 0u; rumi_k < ", inputs); kir_msl_put(&m, "u; ++rumi_k)")
+    kir_msl_line(&m); kir_msl_put(&m, "{")
+    m.indent += 1
+    kir_msl_line(&m); kir_msl_put(&m, "uint gl_VertexIndex = rumi_vertex_id(rumi_mesh_draw, rumi_indices, rumi_primitive_in, rumi_local, rumi_k);")
+    kir_msl_line(&m); kir_msl_put(&m, "uint gl_InstanceIndex = rumi_mesh_draw.first_instance + rumi_instance;")
+    kir_msl_line(&m); kir_msl_put(&m, "uint gl_BaseVertex = as_type<uint>(rumi_mesh_draw.base_vertex);")
+    kir_msl_line(&m); kir_msl_put(&m, "uint gl_BaseInstance = rumi_mesh_draw.first_instance;")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_vin[rumi_k] = tezhip_vs::vertex_call(")
+    kir_msl_vertex_arguments(&m)
+    kir_msl_put(&m, ");")
+    m.indent -= 1
+    kir_msl_line(&m); kir_msl_put(&m, "}")
+}
+
+// After tessellation (callee_tes): the invocation's tessellated primitive (Tezhip's tessellator's,
+// rumi_tess_out: the draw's totals, each patch's first point, the domain points and the
+// primitives, kir_msl_tess_primitive), its invocation, its primitive id (its patch's index in its instance,
+// the evaluation stage's, as D3D11's and the CTS's geometry.builtin_variable.primitive_id.matching
+// have it), and the evaluation stage called for each of its vertices at its point (a triangle's
+// third coordinate 1 - u - v, exact for the tessellator's 16.16 coordinates).
+func kir_msl_tess_mesh_prologue(_ m: inout KirMsl, _ invocations: Int) {
+    let group = m.mesh_group; let inputs = m.input_vertices
+    // A capture kernel's item is its thread's (kir_msl_mesh_prologue).
+    if !m.capture_geometry { kir_msl_line(&m); kir_msl_name(&m, "uint rumi_item = rumi_group * ", group); kir_msl_put(&m, "u + rumi_lane;") }
+    kir_msl_line(&m); kir_msl_put(&m, "const device uint* rumi_totals = (const device uint*)(rumi_tess_out + rumi_tess_draw.totals_offset);")
+    kir_msl_line(&m); kir_msl_name(&m, "if (ulong(rumi_item) >= ulong(rumi_totals[1]) * ", invocations)
+    kir_msl_put(&m, "ul) { rumi_finish(rumi_mesh, rumi_strip); return; }")
+    kir_msl_line(&m); kir_msl_name(&m, "uint rumi_tessellated = rumi_item / ", invocations); kir_msl_put(&m, "u;")
+    kir_msl_line(&m); kir_msl_name(&m, "uint rumi_invocation = rumi_item % ", invocations); kir_msl_put(&m, "u;")
+    kir_msl_tess_primitive(&m, "rumi_tessellated")
+    kir_msl_line(&m); kir_msl_put(&m, "uint rumi_primitive_id = rumi_tess_patch % max(rumi_tess_draw.patches, 1u);")
+    kir_msl_line(&m); kir_msl_put(&m, "const device float2* rumi_uv = (const device float2*)(rumi_tess_out + rumi_tess_draw.coords_offset);")
+    kir_msl_line(&m); kir_msl_name(&m, "tezhip_tes::main0_out rumi_vin[", inputs); kir_msl_put(&m, "];")
+    kir_msl_line(&m); kir_msl_name(&m, "for (uint rumi_k = 0u; rumi_k < ", inputs); kir_msl_put(&m, "u; ++rumi_k)")
+    kir_msl_line(&m); kir_msl_put(&m, "{")
+    m.indent += 1
+    kir_msl_line(&m); kir_msl_put(&m, "float2 rumi_at = rumi_uv[rumi_first + rumi_local[rumi_k]];")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_vin[rumi_k] = tezhip_tes::eval_call(")
+    kir_msl_vertex_arguments(&m)
+    kir_msl_put(&m, ", *(constant tezhip_tes::RumiTessDraw*)&rumi_tess_draw, rumi_tess_out, rumi_tess_patch, ")
+    let triangles = m.tess_domain == 22
+    kir_msl_put(&m, if triangles { "float3(rumi_at, 1.0 - rumi_at.x - rumi_at.y));" } else { "float3(rumi_at, 0.0));" })
+    m.indent -= 1
+    kir_msl_line(&m); kir_msl_put(&m, "}")
+}
+
+// The vertex call's arguments: its values (the caller's locals of their names) and its resources,
+// the mesh function's own parameter at a binding where it has one (an evaluation call's, after
+// tessellation, in namespace tezhip_tes).
+func kir_msl_vertex_arguments(_ m: inout KirMsl) {
+    for k in 0..<m.callee.count() {
+        let c = m.callee.span()[k]
+        if k > 0 { kir_msl_put(&m, ", ") }
+        let bound = kir_msl_param_bound(m, c)
+        if c.kind == 4 {
+            let evaluation = m.callee_tes
+            kir_msl_name(&m, if evaluation { "*(constant tezhip_tes::RumiSet" } else { "*(constant tezhip_vs::RumiSet" }, c.index - kir_msl_argument_base)
+            kir_msl_put(&m, "*)")
+            if bound < 0 { kir_msl_name(&m, "rumi_vs_b", c.index); continue }
+            let p = m.params.span()[bound]
+            if p.kind == 4 && !kir_msl_is_bytes(m, p) { kir_msl_put(&m, "&") }
+            kir_msl_copy(&m, p.name, p.end)
+            continue
+        }
+        if bound < 0 { kir_msl_copy(&m, c.name, c.end); continue }
+        let p = m.params.span()[bound]
+        kir_msl_copy(&m, p.name, p.end)
+    }
+}
+
+// Whether main0's parameter `p` is a set's argument buffer as bytes (kir_msl_byte_set): its declaration `constant uchar*`.
+func kir_msl_is_bytes(_ m: borrowing KirMsl, _ p: KirMslParam) -> Bool {
+    let text = m.out.span()
+    return p.name >= 2 && text[p.name - 2] == 42      // "*", before the space
+}
+
+// A geometry stage's per-vertex input `v`, an array of an element a vertex, from its vertex stage's
+// outputs (rumi_vin): a located variable's slots, or its built-ins (a block's members).
+func kir_msl_geometry_input(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ v: Int) -> Result<(), kir.ShaderError> {
+    let variable = s.variables.span()[v]
+    if variable.builtin == 7 || variable.builtin == 8 { return .ok(()) }
+    let pointee = s.types.span()[variable.type_].element
+    let outer = s.types.span()[pointee]
+    // A geometry stage's arrays are its input primitive's, or shorter (VK-GL-CTS's stream query
+    // stages read gl_in[0] of lines from a one-element array): the elements it declares are copied. A
+    // tessellation stage's may be longer (gl_MaxPatchVertices), the rest left zero. With the draw's
+    // patch size (KirMsl.runtime_points) an array may be shorter than the most a patch holds: its
+    // elements are copied (Vulkan has the draw's patch no larger).
+    if outer.kind != .array || outer.count < 1 || (outer.count < m.input_vertices && !m.runtime_points && m.role != kir_msl_geometry) ||
+        (outer.count > m.input_vertices && m.role == kir_msl_geometry) { return .err(kir.spv_error(.unsupported, .interface, 0, v)) }
+    let element = outer.element
+    for k in 0..<core.min(m.input_vertices, outer.count) {
+        if variable.location >= 0 {
+            m.input_vertex = k
+            for slot in 0..<kir_msl_slot_count(s, element) {
+                kir_msl_line(&m); kir_msl_name(&m, "g", v); kir_msl_name(&m, "[", k); kir_msl_put(&m, "]"); kir_msl_slot_path(&m, s, element, slot)
+                kir_msl_put(&m, " = ")
+                let location = kir_msl_slot_location(s, element, variable.location, slot)
+                let slot_type = kir_msl_slot_type_at(s, element, slot)
+                let component = kir_msl_element_component(s, v, element, slot)
+                // A slot past component 0 of its location: its own components of the vertex stage's
+                // member there, which holds them all (packed, its width the furthest one's).
+                let width = kir_msl_width_at(m.callee_widths, location)
+                if component > 0 && m.input_source == 1 && !kir_msl_wide_slot(s, slot_type) {
+                    // An evaluation stage's: its lanes of the control point record's word.
+                    let word = k * m.tess_point_words + m.tess_base + location
+                    kir_msl_tess_word_read(&m, s, "rumi_cps[", word, slot_type, component)
+                } else if component > 0 && width > 1 && !kir_msl_wide_slot(s, slot_type) {
+                    let lanes = kir_msl_lanes(s, slot_type)
+                    if component + lanes > width { kir_msl_zero(&m, s, slot_type) } else {
+                        kir_msl_type(&m, s, slot_type); kir_msl_name(&m, "(rumi_vin[", k); kir_msl_name(&m, "].o", location); kir_msl_put(&m, ".")
+                        for c in component..<(component + lanes) { kir_msl_put(&m, switch c { case 0: "x"; case 1: "y"; case 2: "z"; default: "w" }) }
+                        kir_msl_put(&m, ")")
+                    }
+                } else { kir_msl_input_read(&m, s, location, slot_type) }
+                kir_msl_put(&m, ";")
+            }
+            m.input_vertex = -1
+            continue
+        }
+        if variable.builtin >= 0 { kir_msl_geometry_builtin(&m, s, variable.builtin, element, v, k, -1)?; continue }
+        let t = s.types.span()[element]
+        if t.kind != .struct_ { return .err(kir.spv_error(.unsupported, .interface, 0, v)) }
+        for j in 0..<t.count {
+            let member = s.members.span()[t.first + j]
+            if member.builtin < 0 { return .err(kir.spv_error(.unsupported, .interface, 0, v)) }
+            kir_msl_geometry_builtin(&m, s, member.builtin, member.type_, v, k, j)?
+        }
+    }
+    return .ok(())
+}
+
+// Built-in `builtin` (of `type_`) of input vertex `k` of variable `v`, or of its member `member`:
+// Position, PointSize, and the clip and cull distances its vertex stage writes (0 past them).
+func kir_msl_geometry_builtin(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ builtin: Int, _ type_: Int, _ v: Int, _ k: Int,
+    _ member: Int) -> Result<(), kir.ShaderError> {
+    let t = s.types.span()[type_]
+    // A tessellation evaluation stage's from its control point records.
+    let records = m.input_source == 1
+    let words = m.tess_point_words
+    switch builtin {
+        case 0, 1:
+            kir_msl_line(&m); kir_msl_geometry_target(&m, v, k, member)
+            if records {
+                kir_msl_name(&m, if builtin == 0 { " = as_type<float4>(rumi_cps[" } else { " = as_type<float>(rumi_cps[" }, k * words + builtin)
+                kir_msl_put(&m, if builtin == 0 { "]);" } else { "].x);" })
+            } else {
+                kir_msl_name(&m, " = rumi_vin[", k); kir_msl_put(&m, if builtin == 0 { "].gl_Position;" } else { "].gl_PointSize;" })
+            }
+        case 3, 4:
+            if t.kind != .array { return .err(kir.spv_error(.unsupported, .interface, 0, v)) }
+            let written = if records { if builtin == 3 { m.tess_clip } else { m.tess_cull } } else if builtin == 3 { m.callee_clip } else { m.callee_cull }
+            let clip_words = (m.tess_clip + 3) / 4
+            for c in 0..<t.count {
+                kir_msl_line(&m); kir_msl_geometry_target(&m, v, k, member); kir_msl_name(&m, "[", c); kir_msl_put(&m, "] = ")
+                if c >= written { kir_msl_put(&m, "0.0;"); continue }
+                if records {
+                    kir_msl_name(&m, "as_type<float>(rumi_cps[", k * words + 2 + (if builtin == 3 { 0 } else { clip_words }) + c / 4)
+                    kir_msl_name(&m, "][", c % 4); kir_msl_put(&m, "]);")
+                    continue
+                }
+                kir_msl_name(&m, "rumi_vin[", k); kir_msl_put(&m, if builtin == 3 { "].rumi_clip" } else { "].rumi_cull" })
+                kir_msl_int(&m, c); kir_msl_put(&m, ";")
+            }
+        default: return .err(kir.spv_error(.unsupported, .interface, 0, v))
+    }
+    return .ok(())
+}
+
+func kir_msl_geometry_target(_ m: inout KirMsl, _ v: Int, _ k: Int, _ member: Int) {
+    kir_msl_name(&m, "g", v); kir_msl_name(&m, "[", k); kir_msl_put(&m, "]")
+    if member >= 0 { kir_msl_name(&m, ".m", member) }
+}
+
+// Whether a geometry stage reads its input primitive's id (PrimitiveId, an input).
+func kir_msl_reads_primitive(_ s: borrowing kir.KirShader) -> Bool {
+    for v in 0..<s.variables.count() {
+        let variable = s.variables.span()[v]
+        if variable.function < 0 && variable.storage == 1 && variable.builtin == 7 { return true }
+    }
+    return false
+}
+
+// Metal culls by no distance: a primitive is culled when a cull distance of it is negative (or not a number) at every vertex.
+// Each cull distance is one more clip distance after the clip distances, 1 where it is not negative and next to nothing below
+// 0 where it is: interpolated, that is negative over the whole of a primitive to cull, and over none of another (but its edge
+// opposite the one vertex kept, by a part in 1e30 of its height, which no float tells from the edge). Clip and cull distances
+// are at most 8 together in every API, which is Metal's limit for clip distances.
+let kir_msl_distances_most: Int = 8
+let kir_msl_cull_sign: StaticString = "] >= 0.0 ? 1.0 : -1e-30;"
+
+// The clip distance member of a rasterized vertex, of `count` distances (cull distances' among them).
+func kir_msl_clip_array(_ m: inout KirMsl, _ count: Int) {
+    if count == 0 { return }
+    kir_msl_name(&m, "\n    float gl_ClipDistance [[clip_distance]] [", core.min(count, kir_msl_distances_most)); kir_msl_put(&m, "];")
+}
+
+// The clip (builtin 3) or cull (4) distances a stage writes.
+func kir_msl_distances(_ s: borrowing kir.KirShader, _ builtin: Int) -> Int {
+    let (count, _, _) = kir_msl_output_distances(s, builtin)
+    return count
+}
+
+// A stage's clip (builtin 3) or cull (4) distance outputs: their count, the variable holding them, and their member
+// of it where they are a block's (gl_PerVertex; -1 for the variable itself); (0, -1, -1) without them.
+package func kir_msl_output_distances(_ s: borrowing kir.KirShader, _ builtin: Int) -> (Int, Int, Int) {
+    for v in 0..<s.variables.count() {
+        let variable = s.variables.span()[v]
+        if variable.function >= 0 || variable.storage != 3 { continue }
+        let pointee = s.types.span()[s.types.span()[variable.type_].element]
+        if variable.builtin == builtin && pointee.kind == .array { return (pointee.count, v, -1) }
+        if pointee.kind != .struct_ { continue }
+        for k in 0..<pointee.count {
+            let member = s.members.span()[pointee.first + k]
+            let t = s.types.span()[member.type_]
+            // A block's members are declared whether or not the stage uses them (glslang's gl_PerVertex holds both
+            // distance arrays, of 1 when unused): those it stores to alone.
+            if member.builtin == builtin && t.kind == .array && kir_msl_stores_member(s, v, k) { return (t.count, v, k) }
+        }
+    }
+    return (0, -1, -1)
+}
+
+// Whether a stage stores to member `member` of output block variable `v` (or to the whole block).
+func kir_msl_stores_member(_ s: borrowing kir.KirShader, _ v: Int, _ member: Int) -> Bool {
+    for at in 0..<s.instructions.count() {
+        let i = s.instructions.span()[at]
+        if i.block < 0 { continue }
+        guard case .intrinsic(let intrinsic) = i.op else { continue }
+        guard case .store = intrinsic else { continue }
+        var current = s.operands.span()[i.first]
+        var stored = -1
+        var whole = true
+        while kir.kir_is_deref(s, current) {
+            let d = s.instructions.span()[current.index]
+            guard case .deref(let kind) = d.op else { break }
+            let base = s.operands.span()[d.first]
+            // The member index taken from the block itself (the deref nearest the variable).
+            if case .struct_ = kind { stored = kir_msl_constant_index(s, s.operands.span()[d.first + 1]) }
+            whole = false
+            current = base
+        }
+        if current.kind == .variable && current.index == v && (whole || stored == member) { return true }
+    }
+    return false
+}
+
+// The mesh function of a pipeline drawing adjacency without a geometry stage (`adjacency` 1 for
+// lines with adjacency, 2 for triangles), triangle fans (3; Metal draws none), or plain lines (4) or
+// triangles (5; a pipeline whose primitives start at their last vertex, for its indirect draws), after its vertex
+// call (`m.callee`): each thread draws one input primitive of one instance (32 a threadgroup),
+// running the vertex stage for the primitive's own vertices alone (a line's 1 and 2, a triangle's 0,
+// 2 and 4 of its six, a fan's three, as rumi_vertex_id orders them, the first provoking) and
+// writing its line or triangle with its primitive id. A thread past the draw, or at a strip's restart, writes zeroed vertices and a line
+// of one vertex or a culled triangle.
+func kir_msl_adjacency_mesh(_ m: inout KirMsl, _ adjacency: Int, _ counted: Bool, _ vs: borrowing kir.KirShader) {
+    let corners = if adjacency == 1 || adjacency == 4 { 2 } else { 3 }
+    if m.grow_word >= 0 && adjacency == 5 { kir_msl_grow_mesh(&m, counted, vs); return }
+    let group = kir_msl_passthrough_group(vs, corners)
+    kir_msl_put(&m, "struct rumi_primitive {\n    uint gl_PrimitiveID [[primitive_id]];\n    bool rumi_culled [[primitive_culled]];\n};\n")
+    kir_msl_name(&m, "using rumi_mesh_t = metal::mesh<tezhip_vs::main0_out, rumi_primitive, ", group * corners)
+    kir_msl_name(&m, ", ", group)
+    kir_msl_put(&m, if corners == 2 { ", topology::line>;\n" } else { ", topology::triangle>;\n" })
+    kir_msl_put(&m, "struct RumiMeshDraw { uint first; uint count; int base_vertex; uint first_instance; uint instance_count; uint primitives; uint topology; uint index_width; uint index_bytes; uint restart; };\n")
+    kir_msl_index_helpers(&m, counted)
+    kir_msl_put(&m, "[[mesh]] void main0(rumi_mesh_t rumi_mesh")
+    kir_msl_mesh_parameters(&m)
+    kir_msl_put(&m, ")\n{")
+    m.indent = 1
+    kir_msl_line(&m); kir_msl_name(&m, "if (rumi_lane == 0u) { rumi_mesh.set_primitive_count(", group); kir_msl_put(&m, "u); }")
+    kir_msl_line(&m); kir_msl_name(&m, "uint rumi_item = rumi_group * ", group); kir_msl_put(&m, "u + rumi_lane;")
+    kir_msl_line(&m); kir_msl_put(&m, "uint rumi_per_instance = rumi_mesh_draw.primitives;")
+    kir_msl_line(&m); kir_msl_put(&m, "bool rumi_drawn = rumi_item < rumi_per_instance * rumi_mesh_draw.instance_count;")
+    kir_msl_line(&m); kir_msl_put(&m, "uint rumi_instance = rumi_drawn ? rumi_item / rumi_per_instance : 0u;")
+    kir_msl_line(&m); kir_msl_put(&m, "uint rumi_primitive_in = rumi_drawn ? rumi_item - rumi_instance * rumi_per_instance : 0u;")
+    kir_msl_line(&m); kir_msl_put(&m, "uint rumi_local = rumi_primitive_in;")
+    kir_msl_line(&m); kir_msl_put(&m, "uint rumi_primitive_id = rumi_primitive_in;")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_drawn = rumi_drawn && rumi_strip_window(rumi_mesh_draw, rumi_indices, rumi_primitive_in, rumi_local, rumi_primitive_id);")
+    kir_msl_line(&m); kir_msl_name(&m, "uint rumi_base = rumi_lane * ", corners); kir_msl_put(&m, "u;")
+    kir_msl_line(&m); kir_msl_name(&m, "for (uint rumi_k = 0u; rumi_k < ", corners); kir_msl_put(&m, "u; ++rumi_k)")
+    kir_msl_line(&m); kir_msl_put(&m, "{")
+    m.indent += 1
+    kir_msl_line(&m); kir_msl_put(&m, "tezhip_vs::main0_out rumi_v = {};")
+    kir_msl_line(&m); kir_msl_put(&m, "if (rumi_drawn)")
+    kir_msl_line(&m); kir_msl_put(&m, "{")
+    m.indent += 1
+    kir_msl_line(&m)
+    kir_msl_put(&m, if adjacency >= 3 { "uint gl_VertexIndex = rumi_vertex_id(rumi_mesh_draw, rumi_indices, rumi_primitive_in, rumi_local, rumi_k);" }
+        else if corners == 2 { "uint gl_VertexIndex = rumi_vertex_id(rumi_mesh_draw, rumi_indices, rumi_primitive_in, rumi_local, 1u + rumi_k);" }
+        else { "uint gl_VertexIndex = rumi_vertex_id(rumi_mesh_draw, rumi_indices, rumi_primitive_in, rumi_local, 2u * rumi_k);" })
+    kir_msl_line(&m); kir_msl_put(&m, "uint gl_InstanceIndex = rumi_mesh_draw.first_instance + rumi_instance;")
+    kir_msl_line(&m); kir_msl_put(&m, "uint gl_BaseVertex = as_type<uint>(rumi_mesh_draw.base_vertex);")
+    kir_msl_line(&m); kir_msl_put(&m, "uint gl_BaseInstance = rumi_mesh_draw.first_instance;")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_v = tezhip_vs::vertex_call(")
+    kir_msl_vertex_arguments(&m)
+    kir_msl_put(&m, ");")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_v.gl_Position.y = -(rumi_v.gl_Position.y);")
+    kir_msl_depth_half(&m, true)
+    m.indent -= 1
+    kir_msl_line(&m); kir_msl_put(&m, "}")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_mesh.set_vertex(rumi_base + rumi_k, rumi_v);")
+    // Corner k at slot k, its first-mode provoking vertex first (rumi_vertex_id's order); with the last provoking
+    // (KirMsl.provoking_last), at slot k - P, P that vertex's corner: 1 for lines and fans (i + 2), 2 for triangles
+    // with adjacency and plain ones, but 1 for a triangle strip's odd one (its i + 2), which keeps the winding.
+    if m.provoking_last && adjacency == 5 {
+        kir_msl_line(&m); kir_msl_put(&m, "uint rumi_shift = rumi_mesh_draw.topology == 4u && (rumi_local & 1u) != 0u ? 2u : 1u;")
+        kir_msl_line(&m); kir_msl_put(&m, "rumi_mesh.set_index(rumi_base + (rumi_k + rumi_shift) % 3u, rumi_drawn ? rumi_base + rumi_k : rumi_base);")
+    } else if m.provoking_last {
+        let shift = corners - (if corners == 2 || adjacency == 3 { 1 } else { 2 })
+        kir_msl_line(&m); kir_msl_name(&m, "rumi_mesh.set_index(rumi_base + (rumi_k + ", shift); kir_msl_name(&m, "u) % ", corners)
+        kir_msl_put(&m, "u, rumi_drawn ? rumi_base + rumi_k : rumi_base);")
+    } else {
+        kir_msl_line(&m); kir_msl_put(&m, "rumi_mesh.set_index(rumi_base + rumi_k, rumi_drawn ? rumi_base + rumi_k : rumi_base);")
+    }
+    m.indent -= 1
+    kir_msl_line(&m); kir_msl_put(&m, "}")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_primitive rumi_p = {};")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_p.gl_PrimitiveID = rumi_primitive_id;")
+    if corners == 3 { kir_msl_line(&m); kir_msl_put(&m, "rumi_p.rumi_culled = !rumi_drawn;") }
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_mesh.set_primitive(rumi_lane, rumi_p);")
+    m.indent = 0
+    kir_msl_put(&m, "\n}\n")
+}
+
+// A pipeline's vertex stage `vs` drawing adjacency (`adjacency` 1 lines, 2 triangles) without a
+// geometry stage, for Metal, as one mesh function (kir_msl_adjacency_mesh). Returns the module.
+package func kir_to_msl_adjacency(_ vs: borrowing kir.KirShader, _ adjacency: Int, _ direct_sets: u32, _ dynamic_bindings: u64,
+    _ dynamic_starts: u32, _ robust: Bool, _ fetch: [KirMslFetch; 16], _ allocator: borrowing Allocator, robust_images: Bool = false,
+    nulls: Bool = false, texel_alpha: Bool = false, texel_triples: Bool = false, heap: Bool = false, depth_half: Bool = false, provoking_last: Bool = false,
+    grow_word: Int = -1, grow_flat: u32 = 0) -> Result<core.Array<u8>, kir.ShaderError> {
+    if vs.entry.stage != .vertex || adjacency < 1 || adjacency > 5 { return .err(kir.spv_error(.malformed, .entry_point)) }
+    if grow_word >= 0 && (adjacency != 5 || grow_word > 60) { return .err(kir.spv_error(.malformed, .entry_point)) }
+    // A mesh vertex takes no layer or viewport (they are a primitive's).
+    for v in 0..<vs.variables.count() {
+        let variable = vs.variables.span()[v]
+        if variable.function < 0 && variable.storage == 3 && (variable.builtin == 9 || variable.builtin == 10) {
+            return .err(kir.spv_error(.unsupported, .interface, 0, v))
+        }
+    }
+    let sets = if robust { u32(0) } else { direct_sets }
+    var v = kir_msl_state(vs, kir_msl_vertex_call, 0xffff_ffff, dual: false, sample_rate: false, point_facing: false, fixed_slots: true,
+        direct_sets: sets, dynamic_bindings: dynamic_bindings, dynamic_starts: dynamic_starts, robust: robust, pulling: true,
+        fetch: fetch, input_widths: 0, robust_images: robust_images, output_variant: 0, nulls: nulls, texel_alpha: texel_alpha, texel_triples: texel_triples)?
+    v.heap = heap
+    v.mesh_vertex = true
+    kir_msl_header(&v)
+    kir_msl_put(&v, "namespace tezhip_vs\n{\n\n")
+    kir_msl_write(&v, vs)?
+    kir_msl_put(&v, "\n} // namespace tezhip_vs\n\n")
+    v.callee = core.replace(&v.params, core.buffer<KirMslParam>(capacity: 0))
+    v.callee_slots = core.replace(&v.slots, core.buffer<KirMslSlot>(capacity: 0))
+    // The fragment stage's primitive id counts a restarting strip's primitives.
+    v.depth_half = depth_half
+    v.provoking_last = provoking_last
+    v.grow_word = grow_word
+    v.grow_flat = grow_flat
+    kir_msl_adjacency_mesh(&v, adjacency, true, vs)
+    if v.out.count() > kir_msl_max_bytes { return .err(kir.spv_error(.budget, .instruction)) }
+    return kir.spv_freeze(core.replace(&v.out, core.buffer<u8>(capacity: 0)))
+}
+
+// A geometry pipeline's mesh function (Vulkan's layout): the vertex stage `vs` as a function in
+// namespace tezhip_vs, called by the geometry stage `gs`'s mesh function. Their bindings are the
+// pipeline layout's, so a resource both use is one parameter. The vertex stage pulls the
+// attributes `fetch` names (rumi_vertex_bytes bounds them, as robust vertex stages do).
+// Returns the module and the invocations a mesh threadgroup runs.
+package func kir_to_msl_mesh(_ vs: borrowing kir.KirShader, _ gs: borrowing kir.KirShader, _ direct_sets: u32, _ dynamic_bindings: u64,
+    _ dynamic_starts: u32, _ robust: Bool, _ fetch: [KirMslFetch; 16], _ allocator: borrowing Allocator, robust_images: Bool = false,
+    nulls: Bool = false, texel_alpha: Bool = false, texel_triples: Bool = false, heap: Bool = false, depth_half: Bool = false, provoking_last: Bool = false,
+    raster_stream: Int = 0, gl_order: Bool = false) -> Result<(core.Array<u8>, Int), kir.ShaderError> {
+    if vs.entry.stage != .vertex || gs.entry.stage != .geometry { return .err(kir.spv_error(.malformed, .entry_point)) }
+    let sets = if robust { u32(0) } else { direct_sets }
+    var v = kir_msl_state(vs, kir_msl_vertex_call, 0xffff_ffff, dual: false, sample_rate: false, point_facing: false, fixed_slots: true,
+        direct_sets: sets, dynamic_bindings: dynamic_bindings, dynamic_starts: dynamic_starts, robust: robust, pulling: true,
+        fetch: fetch, input_widths: 0, robust_images: robust_images, output_variant: 0, nulls: nulls, texel_alpha: texel_alpha, texel_triples: texel_triples)?
+    v.heap = heap
+    v.capture_call = true
+    kir_msl_header(&v)
+    kir_msl_put(&v, "namespace tezhip_vs\n{\n\n")
+    kir_msl_write(&v, vs)?
+    kir_msl_put(&v, "\n} // namespace tezhip_vs\n\n")
+    var g = kir_msl_state(gs, kir_msl_geometry, 0xffff_ffff, dual: false, sample_rate: false, point_facing: false, fixed_slots: true,
+        direct_sets: sets, dynamic_bindings: dynamic_bindings, dynamic_starts: dynamic_starts, robust: robust, pulling: false,
+        fetch: [KirMslFetch(binding: 0, offset: 0, format: 0, stride: 0, step: 0); 16], input_widths: 0, robust_images: robust_images,
+        output_variant: 0, nulls: nulls, texel_alpha: texel_alpha, texel_triples: texel_triples)?
+    g.heap = heap
+    g.out = core.replace(&v.out, core.buffer<u8>(capacity: 0))
+    g.callee = core.replace(&v.params, core.buffer<KirMslParam>(capacity: 0))
+    g.callee_slots = core.replace(&v.slots, core.buffer<KirMslSlot>(capacity: 0))
+    for k in 0..<vs.variables.count() {
+        let index = v.buffers.span()[k]
+        if index >= 0 && index < 32 && v.writable.span()[k] && kir_msl_argument_set(vs, k) < 0 { g.callee_writable |= u32(1) << u32(index) }
+    }
+    g.callee_widths = v.output_widths
+    g.callee_clip = kir_msl_distances(vs, 3); g.callee_cull = kir_msl_distances(vs, 4)
+    g.depth_half = depth_half
+    g.provoking_last = provoking_last
+    g.raster_stream = raster_stream
+    // A pipeline whose last vertices provoke draws for OpenGL, whose geometry shaders see strips and fans in its order.
+    // That turns each triangle's corners and keeps its winding.
+    g.gl_order = gl_order || provoking_last
+    kir_msl_write(&g, gs)?
+    if g.out.count() > kir_msl_max_bytes { return .err(kir.spv_error(.budget, .instruction)) }
+    let group = g.mesh_group
+    return .ok((kir.spv_freeze(core.replace(&g.out, core.buffer<u8>(capacity: 0)))?, group))
+}
+
+// The first of the four locations the grown triangles' original edges and box reach the fragment stage at, per
+// primitive (KirMsl.grow_word): 28 to 31, past the varyings Direct3D's stages use in practice.
+public let kir_msl_grow_location: Int = 28
+
+// A plain triangle draw's mesh function growing each triangle (tests/d3d12/conservative_probe.m): the
+// vertex stage run for its three corners; in pixels (the viewport at the push block's KirMsl.grow_word), each edge moved
+// out by the pixel's semi-diagonal along its normal, so every pixel square the triangle touches has its centre inside;
+// each grown corner the affine combination of the corners by its perspective-correct barycentrics, positions and
+// varyings alike (flat ones and integers kept the corner's own: KirMsl.grow_flat), so interpolation over the grown
+// triangle is the original's. The original's edges and box go per primitive to the fragment stage, which keeps what its
+// mode asks (kir_msl_grow_test). A triangle with a corner at w <= 0, or degenerate, is drawn as it is, its edges passing
+// every pixel.
+func kir_msl_grow_mesh(_ m: inout KirMsl, _ counted: Bool, _ vs: borrowing kir.KirShader) {
+    let group = kir_msl_passthrough_group(vs, 3)
+    let at = kir_msl_grow_location
+    kir_msl_put(&m, "struct rumi_primitive {\n    uint gl_PrimitiveID [[primitive_id]];\n    bool rumi_culled [[primitive_culled]];")
+    kir_msl_name(&m, "\n    float4 rumi_e0 [[user(locn", at); kir_msl_put(&m, ")]];")
+    kir_msl_name(&m, "\n    float4 rumi_e1 [[user(locn", at + 1); kir_msl_put(&m, ")]];")
+    kir_msl_name(&m, "\n    float4 rumi_e2 [[user(locn", at + 2); kir_msl_put(&m, ")]];")
+    kir_msl_name(&m, "\n    float4 rumi_box [[user(locn", at + 3); kir_msl_put(&m, ")]];\n};\n")
+    kir_msl_name(&m, "using rumi_mesh_t = metal::mesh<tezhip_vs::main0_out, rumi_primitive, ", group * 3)
+    kir_msl_name(&m, ", ", group); kir_msl_put(&m, ", topology::triangle>;\n")
+    kir_msl_put(&m, "struct RumiMeshDraw { uint first; uint count; int base_vertex; uint first_instance; uint instance_count; uint primitives; uint topology; uint index_width; uint index_bytes; uint restart; };\n")
+    kir_msl_index_helpers(&m, counted)
+    kir_msl_put(&m, "static inline float2 rumi_grow_screen(float4 c, float4 vp) { float iw = 1.0 / c.w; return float2((c.x * iw * 0.5 + 0.5) * vp.z + vp.x, (0.5 - c.y * iw * 0.5) * vp.w + vp.y); }\n")
+    kir_msl_put(&m, "static inline float3 rumi_grow_edge(float2 a, float2 b, float2 inside) { float3 e = float3(a.y - b.y, b.x - a.x, a.x * b.y - a.y * b.x); return dot(e, float3(inside, 1.0)) < 0.0 ? -e : e; }\n")
+    kir_msl_put(&m, "[[mesh]] void main0(rumi_mesh_t rumi_mesh")
+    kir_msl_mesh_parameters(&m)
+    // The push block, where the vertex stage does not take it.
+    var pushed = false
+    for k in 0..<m.callee.count() { let c = m.callee.span()[k]; if c.kind == 1 && c.index == 0 { pushed = true } }
+    if !pushed { kir_msl_put(&m, ", constant uint* push [[buffer(0)]]") }
+    kir_msl_put(&m, ")\n{")
+    m.indent = 1
+    kir_msl_line(&m); kir_msl_name(&m, "if (rumi_lane == 0u) { rumi_mesh.set_primitive_count(", group); kir_msl_put(&m, "u); }")
+    kir_msl_line(&m); kir_msl_name(&m, "uint rumi_item = rumi_group * ", group); kir_msl_put(&m, "u + rumi_lane;")
+    kir_msl_line(&m); kir_msl_put(&m, "uint rumi_per_instance = rumi_mesh_draw.primitives;")
+    kir_msl_line(&m); kir_msl_put(&m, "bool rumi_drawn = rumi_item < rumi_per_instance * rumi_mesh_draw.instance_count;")
+    kir_msl_line(&m); kir_msl_put(&m, "uint rumi_instance = rumi_drawn ? rumi_item / rumi_per_instance : 0u;")
+    kir_msl_line(&m); kir_msl_put(&m, "uint rumi_primitive_in = rumi_drawn ? rumi_item - rumi_instance * rumi_per_instance : 0u;")
+    kir_msl_line(&m); kir_msl_put(&m, "uint rumi_local = rumi_primitive_in;")
+    kir_msl_line(&m); kir_msl_put(&m, "uint rumi_primitive_id = rumi_primitive_in;")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_drawn = rumi_drawn && rumi_strip_window(rumi_mesh_draw, rumi_indices, rumi_primitive_in, rumi_local, rumi_primitive_id);")
+    kir_msl_line(&m); kir_msl_put(&m, "uint rumi_base = rumi_lane * 3u;")
+    kir_msl_line(&m); kir_msl_put(&m, "tezhip_vs::main0_out rumi_vs[3] = {};")
+    kir_msl_line(&m); kir_msl_put(&m, "for (uint rumi_k = 0u; rumi_k < 3u && rumi_drawn; ++rumi_k)")
+    kir_msl_line(&m); kir_msl_put(&m, "{")
+    m.indent += 1
+    kir_msl_line(&m); kir_msl_put(&m, "uint gl_VertexIndex = rumi_vertex_id(rumi_mesh_draw, rumi_indices, rumi_primitive_in, rumi_local, rumi_k);")
+    kir_msl_line(&m); kir_msl_put(&m, "uint gl_InstanceIndex = rumi_mesh_draw.first_instance + rumi_instance;")
+    kir_msl_line(&m); kir_msl_put(&m, "uint gl_BaseVertex = as_type<uint>(rumi_mesh_draw.base_vertex);")
+    kir_msl_line(&m); kir_msl_put(&m, "uint gl_BaseInstance = rumi_mesh_draw.first_instance;")
+    kir_msl_line(&m); kir_msl_put(&m, "tezhip_vs::main0_out rumi_v = tezhip_vs::vertex_call(")
+    kir_msl_vertex_arguments(&m)
+    kir_msl_put(&m, ");")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_v.gl_Position.y = -(rumi_v.gl_Position.y);")
+    kir_msl_depth_half(&m, true)
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_vs[rumi_k] = rumi_v;")
+    m.indent -= 1
+    kir_msl_line(&m); kir_msl_put(&m, "}")
+    // The original triangle in pixels, its edges (e[i] opposite corner i, positive inside) and box.
+    let word = m.grow_word
+    kir_msl_line(&m); kir_msl_name(&m, "float4 rumi_vp = float4(as_type<float>(push[", word); kir_msl_name(&m, "]), as_type<float>(push[", word + 1)
+    kir_msl_name(&m, "]), as_type<float>(push[", word + 2); kir_msl_name(&m, "]), as_type<float>(push[", word + 3); kir_msl_put(&m, "]));")
+    kir_msl_line(&m); kir_msl_put(&m, "float4 rumi_P[3] = { rumi_vs[0].gl_Position, rumi_vs[1].gl_Position, rumi_vs[2].gl_Position };")
+    kir_msl_line(&m); kir_msl_put(&m, "bool rumi_grows = rumi_drawn && rumi_P[0].w > 0.0 && rumi_P[1].w > 0.0 && rumi_P[2].w > 0.0;")
+    kir_msl_line(&m); kir_msl_put(&m, "float2 rumi_s[3] = { rumi_grow_screen(rumi_P[0], rumi_vp), rumi_grow_screen(rumi_P[1], rumi_vp), rumi_grow_screen(rumi_P[2], rumi_vp) };")
+    kir_msl_line(&m); kir_msl_put(&m, "float2 rumi_c = (rumi_s[0] + rumi_s[1] + rumi_s[2]) / 3.0;")
+    kir_msl_line(&m); kir_msl_put(&m, "float3 rumi_e[3] = { rumi_grow_edge(rumi_s[1], rumi_s[2], rumi_c), rumi_grow_edge(rumi_s[2], rumi_s[0], rumi_c), rumi_grow_edge(rumi_s[0], rumi_s[1], rumi_c) };")
+    kir_msl_line(&m); kir_msl_put(&m, "float rumi_area = dot(rumi_e[0], float3(rumi_s[0], 1.0));")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_grows = rumi_grows && rumi_area > 1e-12 && isfinite(rumi_area);")
+    kir_msl_line(&m); kir_msl_put(&m, "tezhip_vs::main0_out rumi_g[3] = { rumi_vs[0], rumi_vs[1], rumi_vs[2] };")
+    kir_msl_line(&m); kir_msl_put(&m, "if (rumi_grows)")
+    kir_msl_line(&m); kir_msl_put(&m, "{")
+    m.indent += 1
+    kir_msl_line(&m); kir_msl_put(&m, "float3 rumi_out[3];")
+    kir_msl_line(&m); kir_msl_put(&m, "for (uint i = 0u; i < 3u; ++i) { rumi_out[i] = float3(rumi_e[i].xy, rumi_e[i].z + 0.5 * (abs(rumi_e[i].x) + abs(rumi_e[i].y))); }")
+    kir_msl_line(&m); kir_msl_put(&m, "for (uint rumi_k = 0u; rumi_k < 3u; ++rumi_k)")
+    kir_msl_line(&m); kir_msl_put(&m, "{")
+    m.indent += 1
+    kir_msl_line(&m); kir_msl_put(&m, "float3 p1 = rumi_out[(rumi_k + 1u) % 3u], p2 = rumi_out[(rumi_k + 2u) % 3u];")
+    kir_msl_line(&m); kir_msl_put(&m, "float rumi_det = p1.x * p2.y - p1.y * p2.x;")
+    kir_msl_line(&m); kir_msl_put(&m, "float2 rumi_q = float2(-(p1.z * p2.y - p2.z * p1.y), -(p1.x * p2.z - p2.x * p1.z)) / rumi_det;")
+    kir_msl_line(&m); kir_msl_put(&m, "float3 rumi_l = float3(dot(rumi_e[0], float3(rumi_q, 1.0)), dot(rumi_e[1], float3(rumi_q, 1.0)), dot(rumi_e[2], float3(rumi_q, 1.0))) / rumi_area;")
+    kir_msl_line(&m); kir_msl_put(&m, "float3 rumi_mu = rumi_l / float3(rumi_P[0].w, rumi_P[1].w, rumi_P[2].w);")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_mu /= (rumi_mu.x + rumi_mu.y + rumi_mu.z);")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_g[rumi_k].gl_Position = rumi_mu.x * rumi_P[0] + rumi_mu.y * rumi_P[1] + rumi_mu.z * rumi_P[2];")
+    kir_msl_grow_combine(&m, vs)
+    m.indent -= 1
+    kir_msl_line(&m); kir_msl_put(&m, "}")
+    m.indent -= 1
+    kir_msl_line(&m); kir_msl_put(&m, "}")
+    kir_msl_line(&m); kir_msl_put(&m, "for (uint rumi_k = 0u; rumi_k < 3u; ++rumi_k)")
+    kir_msl_line(&m); kir_msl_put(&m, "{")
+    m.indent += 1
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_mesh.set_vertex(rumi_base + rumi_k, rumi_g[rumi_k]);")
+    if m.provoking_last {
+        kir_msl_line(&m); kir_msl_put(&m, "uint rumi_shift = rumi_mesh_draw.topology == 4u && (rumi_local & 1u) != 0u ? 2u : 1u;")
+        kir_msl_line(&m); kir_msl_put(&m, "rumi_mesh.set_index(rumi_base + (rumi_k + rumi_shift) % 3u, rumi_drawn ? rumi_base + rumi_k : rumi_base);")
+    } else {
+        kir_msl_line(&m); kir_msl_put(&m, "rumi_mesh.set_index(rumi_base + rumi_k, rumi_drawn ? rumi_base + rumi_k : rumi_base);")
+    }
+    m.indent -= 1
+    kir_msl_line(&m); kir_msl_put(&m, "}")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_primitive rumi_p = {};")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_p.gl_PrimitiveID = rumi_primitive_id;")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_p.rumi_culled = !rumi_drawn;")
+    // A triangle drawn as it is: edges every pixel passes.
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_p.rumi_e0 = rumi_grows ? float4(rumi_e[0], 0.0) : float4(0.0, 0.0, 1.0, 0.0);")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_p.rumi_e1 = rumi_grows ? float4(rumi_e[1], 0.0) : float4(0.0, 0.0, 1.0, 0.0);")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_p.rumi_e2 = rumi_grows ? float4(rumi_e[2], 0.0) : float4(0.0, 0.0, 1.0, 0.0);")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_p.rumi_box = rumi_grows ? float4(min(rumi_s[0], min(rumi_s[1], rumi_s[2])), max(rumi_s[0], max(rumi_s[1], rumi_s[2]))) : float4(-1e30, -1e30, 1e30, 1e30);")
+    kir_msl_line(&m); kir_msl_put(&m, "rumi_mesh.set_primitive(rumi_lane, rumi_p);")
+    m.indent = 0
+    kir_msl_put(&m, "\n}\n")
+}
+
+// A grown corner's varyings (kir_msl_grow_mesh, inside its loop over rumi_k): each float member of the vertex stage's
+// outputs the corners' combination by rumi_mu, but locations the fragment stage reads flat (KirMsl.grow_flat), integers
+// and 64-bit words, which keep the corner's own; the clip and cull distances and their kept flags combined too.
+func kir_msl_grow_combine(_ m: inout KirMsl, _ vs: borrowing kir.KirShader) {
+    for v in 0..<vs.variables.count() {
+        let variable = vs.variables.span()[v]
+        if variable.function >= 0 || variable.storage != 3 || variable.location < 0 || variable.builtin >= 0 { continue }
+        let pointee = vs.types.span()[variable.type_].element
+        for slot in 0..<kir_msl_slot_count(vs, pointee) {
+            let slot_type = kir_msl_slot_type_at(vs, pointee, slot)
+            let location = kir_msl_slot_location(vs, pointee, variable.location, slot)
+            let flat = m.grow_flat
+            if location < 0 || location >= 32 || flat & (u32(1) << u32(location)) != 0 { continue }
+            if kir_msl_packed(vs, v, slot) && !kir_msl_packed_first(vs, v, slot) { continue }
+            if kir_msl_wide_slot(vs, slot_type) { continue }
+            let lane = vs.types.span()[kir.kir_scalar_of(vs, slot_type)]
+            if lane.kind != .float_ { continue }
+            kir_msl_line(&m); kir_msl_name(&m, "rumi_g[rumi_k].o", location); kir_msl_name(&m, " = rumi_mu.x * rumi_vs[0].o", location)
+            kir_msl_name(&m, " + rumi_mu.y * rumi_vs[1].o", location); kir_msl_name(&m, " + rumi_mu.z * rumi_vs[2].o", location); kir_msl_put(&m, ";")
+        }
+    }
+    for builtin in 3...4 {
+        let (count, _, _) = kir_msl_output_distances(vs, builtin)
+        for k in 0..<count {
+            let name: StaticString = if builtin == 3 { "rumi_clip" } else { "rumi_cull" }
+            kir_msl_line(&m); kir_msl_put(&m, "rumi_g[rumi_k]."); kir_msl_put(&m, name); kir_msl_int(&m, k)
+            kir_msl_put(&m, " = rumi_mu.x * rumi_vs[0]."); kir_msl_put(&m, name); kir_msl_int(&m, k)
+            kir_msl_put(&m, " + rumi_mu.y * rumi_vs[1]."); kir_msl_put(&m, name); kir_msl_int(&m, k)
+            kir_msl_put(&m, " + rumi_mu.z * rumi_vs[2]."); kir_msl_put(&m, name); kir_msl_int(&m, k); kir_msl_put(&m, ";")
+            if builtin == 3 {
+                kir_msl_line(&m); kir_msl_name(&m, "rumi_g[rumi_k].gl_ClipDistance[", k); kir_msl_name(&m, "] = rumi_mu.x * rumi_vs[0].gl_ClipDistance[", k)
+                kir_msl_name(&m, "] + rumi_mu.y * rumi_vs[1].gl_ClipDistance[", k); kir_msl_name(&m, "] + rumi_mu.z * rumi_vs[2].gl_ClipDistance[", k); kir_msl_put(&m, "];")
+            } else {
+                kir_msl_line(&m); kir_msl_name(&m, "rumi_g[rumi_k].rumi_kept", k); kir_msl_name(&m, " = rumi_mu.x * rumi_vs[0].rumi_kept", k)
+                kir_msl_name(&m, " + rumi_mu.y * rumi_vs[1].rumi_kept", k); kir_msl_name(&m, " + rumi_mu.z * rumi_vs[2].rumi_kept", k); kir_msl_put(&m, ";")
+            }
+        }
+    }
+}
+

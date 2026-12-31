@@ -1,0 +1,50 @@
+#version 300 es
+// Every GLSL ES 3.00 sampler type in a fragment stage, with bias, projective, offset, gradient and fetch forms.
+precision mediump float;
+precision mediump sampler3D;
+precision mediump sampler2DShadow;
+precision mediump samplerCubeShadow;
+precision mediump sampler2DArray;
+precision mediump sampler2DArrayShadow;
+precision mediump isampler2D;
+precision mediump isampler3D;
+precision mediump isamplerCube;
+precision mediump isampler2DArray;
+precision mediump usampler2D;
+precision mediump usampler3D;
+precision mediump usamplerCube;
+precision mediump usampler2DArray;
+uniform sampler2D plain;
+uniform samplerCube cube;
+uniform sampler3D volume;
+uniform samplerCubeShadow cube_shadow;
+uniform sampler2DShadow shadow;
+uniform sampler2DArray layers;
+uniform sampler2DArrayShadow layer_shadow;
+uniform isampler2D i2;
+uniform isampler3D i3;
+uniform isamplerCube icube;
+uniform isampler2DArray iarray;
+uniform usampler2D u2;
+uniform usampler3D u3;
+uniform usamplerCube ucube;
+uniform usampler2DArray uarray;
+in vec4 v_value;
+out vec4 color;
+void main() {
+    vec4 p = v_value;
+    vec4 c = texture(plain, p.xy, 0.5) + texture(cube, p.xyz) + texture(volume, p.xyz, -1.0) + textureProj(volume, p) + textureProj(volume, p, 1.0);
+    c += textureProjOffset(volume, p, ivec3(1, 1, 1)) + textureProjLodOffset(volume, p, 1.0, ivec3(0, 1, 0)) + textureProjGrad(volume, p, vec3(0.1), vec3(0.0));
+    c += textureGradOffset(volume, p.xyz, vec3(0.0), vec3(0.1), ivec3(-1)) + texelFetchOffset(volume, ivec3(1), 0, ivec3(1, 0, 0));
+    float s = texture(cube_shadow, p) + texture(cube_shadow, p, 0.5) + textureGrad(cube_shadow, p, vec3(0.1), vec3(0.0));
+    s += texture(shadow, p.xyz, 0.25) + textureProj(shadow, p, 0.5) + textureOffset(shadow, p.xyz, ivec2(1, 0)) + textureOffset(shadow, p.xyz, ivec2(0, 1), 0.5);
+    s += textureProjOffset(shadow, p, ivec2(-1, 0)) + textureLodOffset(shadow, p.xyz, 1.0, ivec2(1)) + textureProjLod(shadow, p, 0.0) + textureProjLodOffset(shadow, p, 0.0, ivec2(2));
+    s += textureGrad(shadow, p.xyz, vec2(0.1), vec2(0.0)) + textureGradOffset(shadow, p.xyz, vec2(0.0), vec2(0.1), ivec2(1)) + textureProjGrad(shadow, p, vec2(0.0), vec2(0.0));
+    s += textureProjGradOffset(shadow, p, vec2(0.0), vec2(0.0), ivec2(-2)) + texture(layer_shadow, p) + textureGrad(layer_shadow, p, vec2(0.1), vec2(0.0));
+    s += textureGradOffset(layer_shadow, p, vec2(0.0), vec2(0.0), ivec2(1, -1));
+    c += texture(layers, p.xyz, 1.0) + textureOffset(layers, p.xyz, ivec2(1)) + textureOffset(layers, p.xyz, ivec2(1), 0.5) + textureGrad(layers, p.xyz, p.xy, p.yx);
+    ivec4 i = texture(i2, p.xy) + textureProj(i2, p.xyz) + texture(i3, p.xyz, 0.5) + texture(icube, p.xyz) + texelFetch(iarray, ivec3(p.xyz), 0);
+    uvec4 u = texture(u2, p.xy) + textureLod(u3, p.xyz, 0.0) + texture(ucube, p.xyz, 1.0) + textureGradOffset(uarray, p.xyz, vec2(0.0), vec2(0.0), ivec2(1));
+    ivec3 sizes = textureSize(layer_shadow, 0) + textureSize(uarray, 0) + textureSize(i3, 1) + ivec3(textureSize(cube_shadow, 0), 0);
+    color = c + vec4(s) + vec4(i) + vec4(u) + vec4(sizes, 0.0);
+}

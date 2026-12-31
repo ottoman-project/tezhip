@@ -1,0 +1,252 @@
+import core
+
+// DXBC containers: the header and its checksum, the chunk
+// table, the signatures, the shader feature flags and where the program is. Every read is
+// checked before it happens, so malformed input returns a typed failure naming the byte offset
+// it concerns and never traps. Field layouts are those of
+// Microsoft's DirectX-Headers (d3dcommon.h, D3D12TokenizedProgramFormat.hpp), as vkd3d reads
+// them.
+public enum DxbcFault: core.Equatable, core.Format {
+    case container     // the header, its size or its chunk table
+    case checksum      // the stored checksum is not the container's own
+    case chunk         // a chunk outside the container, misaligned, overlapping or repeated
+    case signature     // a malformed signature chunk
+    case program       // a malformed program chunk
+    case unsupported   // well-formed, but not SM4.0 to 5.0: class linkage, DXIL, SM5.1, other stages
+    case budget        // beyond Tezhip's bounds below
+}
+
+public struct DxbcFailure: core.Equatable, core.Format { public let fault: DxbcFault; public let offset: Int }
+
+func dxbc_failure(_ fault: DxbcFault, _ offset: Int) -> DxbcFailure { return DxbcFailure(fault: fault, offset: offset) }
+
+// Tezhip's bounds, far above what fxc and vkd3d write for shader models 4 and 5.
+public let dxbc_max_bytes: Int = 1048576    // one container
+
+public let dxbc_max_chunks: Int = 64
+
+public let dxbc_max_elements: Int = 128     // one signature: 32 registers of four components
+
+public let dxbc_max_name: Int = 256         // one semantic name, before its terminator
+
+// Chunk tags: four ASCII bytes read as a little-endian word.
+public let dxbc_tag_dxbc: u32 = 0x43425844
+
+public let dxbc_tag_isgn: u32 = 0x4e475349
+
+public let dxbc_tag_isg1: u32 = 0x31475349
+
+public let dxbc_tag_osgn: u32 = 0x4e47534f
+
+public let dxbc_tag_osg5: u32 = 0x3547534f
+
+public let dxbc_tag_osg1: u32 = 0x3147534f
+
+public let dxbc_tag_pcsg: u32 = 0x47534350
+
+public let dxbc_tag_psg1: u32 = 0x31475350
+
+public let dxbc_tag_shdr: u32 = 0x52444853
+
+public let dxbc_tag_shex: u32 = 0x58454853
+
+public let dxbc_tag_sfi0: u32 = 0x30494653
+
+public let dxbc_tag_ifce: u32 = 0x45434649   // class linkage (interfaces)
+
+public let dxbc_tag_dxil: u32 = 0x4c495844   // shader model 6
+
+// A chunk's tag, and its data's offset and size in bytes (after the 8-byte chunk header).
+public struct DxbcChunk { public let tag: u32; public let offset: Int; public let bytes: Int }
+
+// One signature element. Its semantic name is `name_bytes` bytes at `name_start` in its
+// signature's `names`. `system_value` is D3D_NAME, `component_type`
+// D3D_REGISTER_COMPONENT_TYPE (0 unknown, 1 uint, 2 int, 3 float) and `min_precision`
+// D3D_MIN_PRECISION. `register` is u32.max_value for a value with no register (SV_Depth).
+// `mask` is the components declared, `used_mask` those the program uses: read, for inputs,
+// and written, for outputs. DXBC stores the outputs' (and a hull program's patch constants')
+// as the components never written; dxbc_parse inverts them within the mask, as vkd3d does.
+public struct DxbcElement {
+    public let stream: u32; public let name_start: Int; public let name_bytes: Int; public let semantic_index: u32
+    public let system_value: u32; public let component_type: u32; public let register: u32
+    public let mask: u32; public let used_mask: u32; public let min_precision: u32
+}
+
+public struct DxbcSignature {
+    public var tag: u32   // 0 when the container has none
+    public var elements: core.Buffer<DxbcElement>
+    public var names: core.Buffer<u8>
+}
+
+package func dxbc_empty_signature() -> DxbcSignature {
+    return DxbcSignature(tag: 0, elements: core.buffer<DxbcElement>(capacity: 0), names: core.buffer<u8>(capacity: 0))
+}
+
+public struct DxbcContainer {
+    public var checksum: [u32; 4]
+    public var bytes: Int
+    public var chunks: core.Buffer<DxbcChunk>
+    public var inputs: DxbcSignature
+    public var outputs: DxbcSignature
+    public var patch_constants: DxbcSignature
+    public var features: u64          // SFI0's flags, 0 without one
+    public var program: DxbcChunk     // SHDR or SHEX
+    // The program's version token: its type (0 pixel, 1 vertex, 2 geometry, 3 hull,
+    // 4 domain, 5 compute) and shader model.
+    public var program_type: u32; public var major: u32; public var minor: u32
+}
+
+func dxbc_le32(_ bytes: ReadSpan<u8>, _ at: Int) -> Result<u32, DxbcFailure> {
+    if at < 0 || at > bytes.count - 4 { return .err(dxbc_failure(.container, at)) }
+    return .ok(u32(bytes[at]) | (u32(bytes[at + 1]) << 8) | (u32(bytes[at + 2]) << 16) | (u32(bytes[at + 3]) << 24))
+}
+
+// A word inside a chunk's data [start, end), failing as `fault` at `at` outside it.
+func dxbc_word_in(_ bytes: ReadSpan<u8>, _ at: Int, _ end: Int, _ fault: DxbcFault) -> Result<u32, DxbcFailure> {
+    if at < 0 || at > end - 4 { return .err(dxbc_failure(fault, at)) }
+    return dxbc_le32(bytes, at)
+}
+
+// Signature chunks: a count and the elements' offset (a header of at least two words), then
+// 24-byte elements (ISGN, OSGN, PCSG), 28-byte ones with a leading stream (OSG5) or 32-byte
+// ones with a stream and a trailing minimum precision (ISG1, OSG1, PSG1). Names are offsets
+// in the chunk to terminated ASCII without spaces.
+// With `narrow` (a DXIL container's signature, read by the D3D12 layout), the 16-bit component
+// types DXC writes for native 16-bit types (UINT16 4, SINT16 5, FLOAT16 6) are taken as their 32-bit
+// counterparts, as the DXIL front end runs them on 32-bit lanes; DXBC's callers leave it false.
+package func dxbc_signature(_ bytes: ReadSpan<u8>, _ chunk: DxbcChunk, narrow: Bool = false) -> Result<DxbcSignature, DxbcFailure> {
+    let start = chunk.offset; let end = chunk.offset + chunk.bytes
+    let count = Int(dxbc_word_in(bytes, start, end, .signature)?)
+    let header = Int(dxbc_word_in(bytes, start + 4, end, .signature)?)
+    if count > dxbc_max_elements { return .err(dxbc_failure(.budget, start)) }
+    let streams = chunk.tag == dxbc_tag_osg5 || chunk.tag == dxbc_tag_isg1 || chunk.tag == dxbc_tag_osg1 || chunk.tag == dxbc_tag_psg1
+    let precisions = chunk.tag == dxbc_tag_isg1 || chunk.tag == dxbc_tag_osg1 || chunk.tag == dxbc_tag_psg1
+    let stride = 24 + (if streams { 4 } else { 0 }) + (if precisions { 4 } else { 0 })
+    if header < 8 || header % 4 != 0 || header > chunk.bytes || count * stride > chunk.bytes - header {
+        return .err(dxbc_failure(.signature, start + 4))
+    }
+    var signature = DxbcSignature(tag: chunk.tag, elements: core.buffer<DxbcElement>(capacity: count), names: core.buffer<u8>(capacity: 16 * count))
+    for k in 0..<count {
+        var at = start + header + k * stride
+        let element = at
+        var stream: u32 = 0
+        if streams { stream = dxbc_le32(bytes, at)?; at += 4 }
+        let name = Int(dxbc_le32(bytes, at)?)
+        let semantic_index = dxbc_le32(bytes, at + 4)?
+        let system_value = dxbc_le32(bytes, at + 8)?
+        var component_type = dxbc_le32(bytes, at + 12)?
+        if narrow && component_type >= 4 && component_type <= 6 { component_type -= 3 }
+        let register = dxbc_le32(bytes, at + 16)?
+        let masks = dxbc_le32(bytes, at + 20)?
+        let min_precision = if precisions { dxbc_le32(bytes, at + 24)? } else { u32(0) }
+        // D3D_NAME: 0 to 16 and 64 to 69 are shader models 4 and 5's; 70 (inner coverage) is
+        // D3D11.3's conservative rasterization, which Tezhip does not take. DXIL's signatures add barycentrics, the shading rate and
+        // culled primitives (23 to 25).
+        let later = precisions && system_value >= 23 && system_value <= 25
+        if system_value == 70 { return .err(dxbc_failure(.unsupported, element)) }
+        if (system_value > 16 && system_value < 64 && !later) || system_value > 69 || component_type > 3 || (masks & 0xf0f0) != 0 || (masks >> 16) != 0 ||
+            stream > 3 || (min_precision != 0 && min_precision != 1 && min_precision != 2 && min_precision != 4 && min_precision != 5) {
+            return .err(dxbc_failure(.signature, element))
+        }
+        if name < header || name >= chunk.bytes { return .err(dxbc_failure(.signature, element)) }
+        let name_start = signature.names.count()
+        var length = 0
+        while true {
+            if name + length >= chunk.bytes || length > dxbc_max_name { return .err(dxbc_failure(.signature, start + name)) }
+            let b = bytes[start + name + length]
+            if b == 0 { break }
+            if b <= 32 || b >= 127 { return .err(dxbc_failure(.signature, start + name + length)) }
+            signature.names.append(b)
+            length += 1
+        }
+        if length == 0 { return .err(dxbc_failure(.signature, start + name)) }
+        signature.elements.append(DxbcElement(stream: stream, name_start: name_start, name_bytes: length, semantic_index: semantic_index,
+            system_value: system_value, component_type: component_type, register: register, mask: masks & 15,
+            used_mask: (masks >> 8) & 15, min_precision: min_precision))
+    }
+    return .ok(consume signature)
+}
+
+// A written signature's used masks from the components never written, within each mask.
+func dxbc_written_masks(_ s: inout DxbcSignature) {
+    for k in 0..<s.elements.count() {
+        let e = s.elements.span()[k]
+        s.elements.mutable_span()[k] = DxbcElement(stream: e.stream, name_start: e.name_start, name_bytes: e.name_bytes,
+            semantic_index: e.semantic_index, system_value: e.system_value, component_type: e.component_type, register: e.register,
+            mask: e.mask, used_mask: e.mask & ~e.used_mask, min_precision: e.min_precision)
+    }
+}
+
+// The container: "DXBC", the checksum of every byte from 20 on, version 1, its own size, the
+// chunk count and table. Chunks lie after the table in ascending order without overlapping,
+// each word-aligned with its data inside the container. At most one signature of each kind
+// and one program; unknown chunks (reflection, statistics, debug data) are kept in `chunks`
+// and not read.
+public func dxbc_parse(_ bytes: ReadSpan<u8>) -> Result<DxbcContainer, DxbcFailure> {
+    if bytes.count > dxbc_max_bytes { return .err(dxbc_failure(.budget, 0)) }
+    if bytes.count < 32 || dxbc_le32(bytes, 0)? != dxbc_tag_dxbc { return .err(dxbc_failure(.container, 0)) }
+    if dxbc_le32(bytes, 20)? != 1 { return .err(dxbc_failure(.container, 20)) }
+    if Int(dxbc_le32(bytes, 24)?) != bytes.count { return .err(dxbc_failure(.container, 24)) }
+    let count = Int(dxbc_le32(bytes, 28)?)
+    if count > dxbc_max_chunks { return .err(dxbc_failure(.budget, 28)) }
+    let table_end = 32 + 4 * count
+    if table_end > bytes.count { return .err(dxbc_failure(.container, 28)) }
+    var stored: [u32; 4] = [0; 4]
+    for k in 0..<4 { stored[k] = dxbc_le32(bytes, 4 + 4 * k)? }
+    let computed = dxbc_checksum(bytes)
+    for k in 0..<4 { if computed[k] != stored[k] { return .err(dxbc_failure(.checksum, 4)) } }
+    var container = DxbcContainer(checksum: stored, bytes: bytes.count, chunks: core.buffer<DxbcChunk>(capacity: count),
+        inputs: dxbc_empty_signature(), outputs: dxbc_empty_signature(), patch_constants: dxbc_empty_signature(), features: 0,
+        program: DxbcChunk(tag: 0, offset: 0, bytes: 0), program_type: 0, major: 0, minor: 0)
+    var previous_end = table_end
+    var features = false
+    for k in 0..<count {
+        let entry = 32 + 4 * k
+        let at = Int(dxbc_le32(bytes, entry)?)
+        if at % 4 != 0 || at < previous_end || at > bytes.count - 8 { return .err(dxbc_failure(.chunk, entry)) }
+        let size = Int(dxbc_le32(bytes, at + 4)?)
+        if size > bytes.count - at - 8 { return .err(dxbc_failure(.chunk, at + 4)) }
+        let chunk = DxbcChunk(tag: dxbc_le32(bytes, at)?, offset: at + 8, bytes: size)
+        previous_end = at + 8 + size
+        container.chunks.append(chunk)
+        let tag = chunk.tag
+        if tag == dxbc_tag_isgn || tag == dxbc_tag_isg1 {
+            if container.inputs.tag != 0 { return .err(dxbc_failure(.chunk, at)) }
+            container.inputs = dxbc_signature(bytes, chunk)?
+        } else if tag == dxbc_tag_osgn || tag == dxbc_tag_osg5 || tag == dxbc_tag_osg1 {
+            if container.outputs.tag != 0 { return .err(dxbc_failure(.chunk, at)) }
+            container.outputs = dxbc_signature(bytes, chunk)?
+        } else if tag == dxbc_tag_pcsg || tag == dxbc_tag_psg1 {
+            if container.patch_constants.tag != 0 { return .err(dxbc_failure(.chunk, at)) }
+            container.patch_constants = dxbc_signature(bytes, chunk)?
+        } else if tag == dxbc_tag_shdr || tag == dxbc_tag_shex {
+            if container.program.tag != 0 { return .err(dxbc_failure(.chunk, at)) }
+            if size < 8 || size % 4 != 0 { return .err(dxbc_failure(.program, at + 4)) }
+            container.program = chunk
+        } else if tag == dxbc_tag_sfi0 {
+            if features || size != 8 { return .err(dxbc_failure(.chunk, at)) }
+            features = true
+            container.features = u64(dxbc_le32(bytes, at + 8)?) | (u64(dxbc_le32(bytes, at + 12)?) << 32)
+        } else if tag == dxbc_tag_ifce || tag == dxbc_tag_dxil {
+            return .err(dxbc_failure(.unsupported, at))
+        }
+    }
+    if container.program.tag == 0 { return .err(dxbc_failure(.container, 28)) }
+    // The version token (D3D10_SB_TOKENIZED_PROGRAM_VERSION_TOKEN): type in [31:16], major in
+    // [7:4], minor in [3:0]; then the program's length in words, which must be the chunk's.
+    let version = dxbc_le32(bytes, container.program.offset)?
+    let length = Int(dxbc_le32(bytes, container.program.offset + 4)?)
+    if (version & 0xff00) != 0 || length != container.program.bytes / 4 { return .err(dxbc_failure(.program, container.program.offset)) }
+    container.program_type = version >> 16; container.major = (version >> 4) & 15; container.minor = version & 15
+    let model = container.major * 10 + container.minor
+    // 5.1 is D3D12's: resources declared as ranges of registers in spaces.
+    if container.program_type > 5 || (model != 40 && model != 41 && model != 50 && model != 51) { return .err(dxbc_failure(.unsupported, container.program.offset)) }
+    // Hull and domain programs exist from shader model 5.0; compute has 4.0 and 4.1 forms too
+    // (D3D11's downlevel compute), whose tokens are the same.
+    if (container.program_type == 3 || container.program_type == 4) && model < 50 {
+        return .err(dxbc_failure(.program, container.program.offset))
+    }
+    dxbc_written_masks(&container.outputs)
+    if container.program_type == 3 { dxbc_written_masks(&container.patch_constants) }
+    return .ok(consume container)
+}

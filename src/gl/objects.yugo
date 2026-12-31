@@ -1,0 +1,346 @@
+import conversion.neutral
+import conversion.target
+import core
+import raw
+import sync
+
+// GL's shared objects: share groups, the target allocations objects own, buffers and
+// renderbuffers.
+//
+// Contexts made sharing one another share one group: its names and objects. One lock covers a group's
+// tables and its objects' references and contents; a GL call takes it once. It is taken whether or not
+// the group has a second context, so a context joining never races a call in flight.
+// Objects count their references under it: the group's name, each binding of a context, each
+// framebuffer attachment. An object deleted while bound elsewhere lives, nameless, until let go.
+//
+// An object's GPU memory is a Allocation: one target allocation with its Usage (usage.yugo), referenced by
+// the object and by the recordings that use it. Respecifying the memory, or writing memory the GPU may
+// still read, gives the object a new Allocation; work recorded or in flight keeps the old.
+
+public struct ShareGroup {
+    var lock: sync.Atomic<u32>
+    var contexts: u32                    // under the EGL lock
+    var buffers: Names<GlBuffer>
+    var renderbuffers: Names<GlRenderbuffer>
+    var textures: Names<GlTexture>
+    var code: Names<GlCode>              // shaders and programs, which share one name space
+    var samplers: Names<GlSampler>       // ES 3.0's sampler objects (sampling.yugo)
+    var lists: Names<DisplayList>        // the compatibility profile's display lists (lists.yugo)
+    var assembly: Names<AssemblyProgram> // ... and its assembly programs (old_programs.yugo)
+    var list_memory: ListMemory          // ... and where their vertices are
+    var syncs: core.HashMap<u64, *mut GlSync>    // ES 3.0's fence syncs by their handles (syncs.yugo)
+}
+
+unsafe func create_share_group() -> *mut ShareGroup {
+    guard let buffers = make_names<GlBuffer>(), let renderbuffers = make_names<GlRenderbuffer>(), let textures = make_names<GlTexture>(),
+        let code = make_names<GlCode>(), let samplers = make_names<GlSampler>(), let lists = make_names<DisplayList>(), let assembly = make_names<AssemblyProgram>(),
+        let syncs = core.try_hash_map<u64, *mut GlSync>(capacity: 4, allocator: core.system_allocator()) else { return nil }
+    return target.box(ShareGroup(lock: sync.atomic(u32(0)), contexts: 1, buffers: consume buffers, renderbuffers: consume renderbuffers,
+        textures: consume textures, code: consume code, samplers: consume samplers, lists: consume lists, assembly: consume assembly,
+        list_memory: no_list_memory(), syncs: consume syncs))
+}
+
+@inline(.always)
+func lock_share(_ g: *mut ShareGroup) {
+    unsafe {
+        while true {
+            if case .ok(_) = g.pointee.lock.compare_exchange(expected: 0, desired: 1, ordering: .acquiring, failure_ordering: .relaxed) { return }
+            // Waits by reading, which leaves the line with the thread that will write it.
+            while g.pointee.lock.load(ordering: .relaxed) != 0 { sync.spin_loop_hint() }
+        }
+    }
+}
+
+@inline(.always)
+func unlock_share(_ g: *mut ShareGroup) { unsafe { g.pointee.lock.store(0, ordering: .releasing) } }
+
+// A group's last context is gone: its objects go with their names. EGL lock held.
+unsafe func free_share_group(_ g: *mut ShareGroup) {
+    lock_share(g)
+    var buffers = core.buffer<*mut GlBuffer>(capacity: 4)
+    g.pointee.buffers.each(&buffers)
+    for b in buffers.span() { b.pointee.named.store(0, ordering: .relaxed); release_buffer(b) }
+    var renderbuffers = core.buffer<*mut GlRenderbuffer>(capacity: 4)
+    g.pointee.renderbuffers.each(&renderbuffers)
+    for r in renderbuffers.span() { r.pointee.named = false; release_renderbuffer(r) }
+    var textures = core.buffer<*mut GlTexture>(capacity: 4)
+    g.pointee.textures.each(&textures)
+    for t in textures.span() { t.pointee.named.store(0, ordering: .relaxed); release_texture(t) }
+    var code = core.buffer<*mut GlCode>(capacity: 4)
+    g.pointee.code.each(&code)
+    // Every name first: a program let go lets its shaders go, one of them deleted but still named with its name's reference
+    // too (release_code), which this loop would then let go again.
+    for x in code.span() { x.pointee.named = false }
+    for x in code.span() { release_code(g, x) }
+    var samplers = core.buffer<*mut GlSampler>(capacity: 4)
+    g.pointee.samplers.each(&samplers)
+    for s in samplers.span() { s.pointee.named = false; release_sampler(s) }
+    var lists = core.buffer<*mut DisplayList>(capacity: 4)
+    g.pointee.lists.each(&lists)
+    for l in lists.span() { release_list(l) }
+    storage_release(g.pointee.list_memory.block)
+    var assembly = core.buffer<*mut AssemblyProgram>(capacity: 4)
+    g.pointee.assembly.each(&assembly)
+    for p in assembly.span() { release_assembly(g, p) }
+    var cursor = g.pointee.syncs.make_cursor()
+    while let pair = g.pointee.syncs.next(&cursor) { release_sync(pair.pointee.1) }
+    g.pointee.syncs.clear()
+    unlock_share(g)
+    target.drop_box(g)
+}
+
+// A target allocation and its GPU use. A texture's image keeps the views it is sampled through (sampling.yugo's
+// sampled_view), which go with it: a recording keeping the allocation keeps them.
+public struct Allocation {
+    var usage: Usage
+    var handle: *mut target.ResourceHandle
+    var mapping: *mut u8         // a buffer's host memory; nil for an image
+    var bytes: u64
+    var view: *mut target.ResourceHandle   // a texture image's view; nil otherwise
+    var view_id: u64                       // the view's id, never reused (0 without one); a buffer's own id (blocks.yugo's sets' keys)
+    // A buffer's uniform views (blocks.yugo): of each size a lone uniform block binds it with, made on first use.
+    var uniform_views: [*mut target.ResourceHandle; 4]
+    var uniform_sizes: [u32; 4]
+    var uniform_kept: [u64; 4]             // the recording that last held each for its submission (blocks.yugo's keep_view)
+    var views: *mut ImageView              // a texture image's views, by key
+    var linear_views: Bool = false         // an sRGB image taking its linear twin's views (framebuffers.yugo's takes_linear_views)
+    var format: u32 = 0                    // a texture's image's own storage format, which a texture view's may differ from; 0 for others
+}
+
+// One of an image's views: its key (sampling.yugo's sampled_view: swizzle, first mip, mips), never-reused id, the next,
+// (a buffer's) its texels, and (a texture view's) what the key lacks: its kind, layers and format.
+struct ImageView {
+    var key: u64
+    var view: *mut target.ResourceHandle
+    var id: u64
+    var next: *mut ImageView
+    var texels: u32 = 0
+    var part: u64 = 0
+}
+
+unsafe func release_storage(_ owner: *mut Void) {
+    let s = raw.cast<Void, Allocation>(owner)
+    target.drop_box(s.pointee.view)
+    for k in 0..<4 { target.drop_box(s.pointee.uniform_views[k]) }
+    var v = s.pointee.views
+    while v != nil {
+        let next = v.pointee.next
+        target.drop_box(v.pointee.view)
+        target.drop_box(v)
+        v = next
+    }
+    target.drop_box(s.pointee.handle)
+    target.drop_box(s)
+}
+
+// Adopts `handle` as a Allocation (one reference, the caller's); nil, the handle dropped, when memory
+// runs out.
+unsafe func make_storage(_ handle: *mut target.ResourceHandle, _ mapping: *mut u8, _ bytes: u64) -> *mut Allocation {
+    let s = target.box(Allocation(usage: usage(release_storage), handle: handle, mapping: mapping, bytes: bytes, view: nil, view_id: 0,
+        uniform_views: [nil; 4], uniform_sizes: [0; 4], uniform_kept: [0; 4], views: nil))
+    if s == nil { target.drop_box(handle); return nil }
+    s.pointee.usage.owner = raw.erase(s)
+    return s
+}
+
+unsafe func storage_release(_ s: *mut Allocation) { if s != nil { usage_release(&s.pointee.usage) } }
+
+// A host-visible target buffer of `bytes` as a Allocation.
+unsafe func buffer_memory(_ device: *mut target.Device, _ bytes: u64, below: Bool = false, video: Bool = false) -> *mut Allocation {
+    if bytes > u64(u32.max_value) { return nil }
+    // Of every use: a GL buffer binds anywhere, storage, texels and indirect arguments among them.
+    let handle = if below { device.pointee.reachable_buffer(u32(bytes)) } else if video { device.pointee.filled_buffer(u32(bytes)) } else { device.pointee.general_buffer(u32(bytes)) }
+    if handle == nil { return nil }
+    let s = make_storage(handle, raw.from_void<u8>(handle.pointee.mapping()), bytes)
+    if s != nil { s.pointee.view_id = view_ids.fetch_add(1, ordering: .relaxed) }
+    return s
+}
+
+// Whether the GPU may still use `s`: recorded or in flight on `q`.
+@inline(.always)
+unsafe func storage_busy(_ s: *mut Allocation, _ q: *mut GlQueue) -> Bool { return in_use(&s.pointee.usage, q) }
+
+// Buffers (GL ES 2.0, 2.9). The GPU never writes a buffer in ES 2.0, so its host memory always holds its
+// contents: a write to memory the GPU may still read goes to new memory (a retired spare, or a new
+// allocation), the rest of the contents copied there first, and later work binds that.
+let spare_storages: Int = 2
+
+public struct GlBuffer {
+    var refs: u32
+    var named: sync.Atomic<u32>  // 1 while the group's name names it: written under the share lock, read by a rebind without it
+    var name: GLuint
+    var size: u64
+    var usage_hint: GLenum
+    var storage: *mut Allocation    // nil while its size is 0
+    var spares: [*mut Allocation; 2]
+    var restart: u8              // whether all ones are among its 16-bit words (bit 1) and 32-bit words (bit 3), once looked at (bits 0 and 2)
+    var version: u64             // counts writes of its contents: conversions of it follow
+    // The bytes of its storage given contents since glBufferData defined the storage: their hull, empty when
+    // valid_lo >= valid_hi. No work recorded or in flight reads past it (a draw reads what was written before it),
+    // so glBufferSubData writes outside it in place, without a copy (as Mesa's valid_buffer_range).
+    var valid_lo: u64
+    var valid_hi: u64
+    var conversions: [Conversion; 4]   // conversions.yugo's, of its arrays the targets do not fetch as they are
+    var next_conversion: Int
+    // A mapping (glMapBufferRange): its range and access bits. Draws and glBufferSubData refuse a mapped buffer.
+    var mapped: Bool = false
+    var map_offset: u64 = 0
+    var map_length: u64 = 0
+    var map_access: u32 = 0
+    // Transform feedback wrote it (feedback.yugo's open_capture): host reads and writes settle its queued work first.
+    var captured: Bool = false
+    // Its triangle indices turned to start at their last vertex (draw.yugo's turned_copy), of its contents at
+    // `turned_version`, for draws of `turned_key`'s width and phase; the indices those drew before it was made.
+    var turned: *mut Allocation
+    var turned_version: u64 = 0
+    var turned_key: u32 = 0
+    var turned_drawn: u64 = 0
+    var read_as: u8 = 0          // how draws have read it (draw.yugo's read_as_vertices and read_as_block)
+    // GL 4.4's glBufferStorage: what its storage allows (GL_BUFFER_STORAGE_FLAGS), and whether that call made it
+    // (it is then never made again). A persistent mapping (`pinned`, which leaves `mapped` false) stays valid while GL uses
+    // the buffer: its memory stays where it is, and what would have moved it waits for the GPU (buffers.yugo). One for
+    // writing (`live`) changes the contents without a call: nothing made from them is kept.
+    var storage_flags: u32 = 0
+    var immutable: Bool = false
+    var pinned: Bool = false
+    var live: Bool = false
+    // Its contents of `resident_version` in video memory (drawn_storage): the copy once `resident_uses` submissions, the last
+    // `resident_seen`, drew them unchanged, `resident_wait` of them for this buffer.
+    var resident: *mut Allocation
+    var resident_version: u64 = 0
+    var resident_seen: u64 = 0
+    var resident_uses: u32 = 0
+    var resident_wait: u32 = 3
+    var below: Bool = false      // a 32-bit program maps it: its memory lies where that reaches (buffers.yugo's reach_mapping)
+}
+
+unsafe func release_buffer(_ b: *mut GlBuffer) {
+    b.pointee.refs -= 1
+    if b.pointee.refs != 0 { return }
+    buffer_changed(b)
+    storage_release(b.pointee.storage)
+    for k in 0..<spare_storages { storage_release(b.pointee.spares[k]) }
+    for k in 0..<4 { storage_release(b.pointee.conversions[k].allocation) }
+    storage_release(b.pointee.turned)
+    storage_release(b.pointee.resident)
+    target.drop_box(b)
+}
+
+// What draws read `b`'s vertices or indices from. A buffer's memory is the system's, which a discrete GPU reads over the bus and
+// the CPU reads wherever GL asks for contents. Contents drawn unchanged by a third submission are copied into video memory for the
+// later draws. A copy that a write made useless doubles the wait for the buffer's next, up to 192 submissions, so that one written
+// now and then does not copy itself whole each time. Contents the GPU writes or a persistent mapping may change are not copied.
+@inline(.always)
+unsafe func drawn_storage(_ c: *mut Context, _ b: *mut GlBuffer) -> *mut Allocation {
+    if !c.pointee.display.pointee.video { return b.pointee.storage }
+    if b.pointee.resident != nil && b.pointee.resident_version == b.pointee.version && !b.pointee.captured && !b.pointee.live { return b.pointee.resident }
+    return watch_storage(c, b)
+}
+
+@inline(.never)
+unsafe func watch_storage(_ c: *mut Context, _ b: *mut GlBuffer) -> *mut Allocation {
+    let storage = b.pointee.storage
+    if storage == nil || b.pointee.captured || b.pointee.live { return storage }
+    let submission = c.pointee.recorder.submitted
+    if b.pointee.resident_version != b.pointee.version {
+        if b.pointee.resident != nil {
+            storage_release(b.pointee.resident)
+            b.pointee.resident = nil
+            b.pointee.resident_wait = core.min(2 * b.pointee.resident_wait, 192)
+        }
+        b.pointee.resident_version = b.pointee.version
+        b.pointee.resident_seen = submission
+        b.pointee.resident_uses = 1
+        return storage
+    }
+    if b.pointee.resident_seen == submission { return storage }
+    b.pointee.resident_seen = submission
+    b.pointee.resident_uses += 1
+    if b.pointee.resident_uses < b.pointee.resident_wait { return storage }
+    // (Tried again after as many more submissions where memory runs out.)
+    b.pointee.resident_uses = 0
+    let made = buffer_memory(device_of(c), b.pointee.size, video: true)
+    if made == nil { return storage }
+    if made.pointee.mapping != nil {
+        raw.copy_bytes(made.pointee.mapping, from: raw.as_const(storage.pointee.mapping), count: Int(b.pointee.size))
+    } else {
+        // Memory the CPU does not see: copied by the GPU, ahead of the pass the draw then opens.
+        end_pass(c)
+        let r = &c.pointee.recorder
+        if !r.pointee.keep_allocation(storage) || !r.pointee.keep_allocation(made) ||
+            r.pointee.stream.pointee.copy_buffer(made.pointee.handle.pointee.packet(), storage.pointee.handle.pointee.packet(), 0, 0, b.pointee.size) != 0 {
+            storage_release(made)
+            return storage
+        }
+    }
+    b.pointee.resident = made
+    return made
+}
+
+// Memory for `b`'s `size` bytes that the GPU does not use: a retired spare of that size, or new. Its
+// current storage becomes a spare when it has that size and a slot is free, and is let go otherwise.
+// False when memory runs out (the buffer unchanged).
+unsafe func rename_buffer(_ b: *mut GlBuffer, _ size: u64, _ device: *mut target.Device, _ q: *mut GlQueue) -> Bool {
+    var next: *mut Allocation = nil
+    for k in 0..<spare_storages {
+        let spare = b.pointee.spares[k]
+        if spare != nil && spare.pointee.bytes == size && !storage_busy(spare, q) {
+            next = spare
+            b.pointee.spares[k] = nil
+            break
+        }
+    }
+    if next == nil {
+        next = buffer_memory(device, size, below: b.pointee.below)
+        if next == nil { return false }
+    }
+    let old = b.pointee.storage
+    b.pointee.storage = next
+    if old == nil { return true }
+    if old.pointee.bytes == size {
+        for k in 0..<spare_storages {
+            if b.pointee.spares[k] == nil { b.pointee.spares[k] = old; return true }
+        }
+    }
+    storage_release(old)
+    return true
+}
+
+// Renderbuffers (GL ES 2.0, 4.4.3): an image of a renderable format, never sampled.
+public struct GlRenderbuffer {
+    var refs: u32
+    var named: Bool
+    var name: GLuint
+    var width: u32
+    var height: u32
+    var internal_format: GLenum         // as glRenderbufferStorage gave it; GL_RGBA4 before
+    var storage: *mut Allocation    // nil while its size is 0
+    var version: u32             // counts its respecifications, which framebuffers using it follow
+    var samples: u32 = 0         // glRenderbufferStorageMultisample's samples: 0 single-sampled, else 2 or 4
+}
+
+unsafe func release_renderbuffer(_ r: *mut GlRenderbuffer) {
+    r.pointee.refs -= 1
+    if r.pointee.refs != 0 { return }
+    images_changed()
+    storage_release(r.pointee.storage)
+    target.drop_box(r)
+}
+
+// A renderable format's target format and bits (red, green, blue, alpha, depth, stencil): a renderbuffer's or an
+// attached texture level's, its texture storage (formats.yugo); format 0 for none. Formats without alpha read
+// alpha 1: RGB8 is stored as RGBA8 with its alpha kept at 1. DEPTH_COMPONENT24 and DEPTH24_STENCIL8 are stored as 32-bit
+// float depths (Apple GPUs have no 24-bit depth), so their depth has more precision than asked.
+struct RenderFormat { var format: u32; var bits: [i32; 6] }
+
+func render_format(_ internal_format: GLenum) -> RenderFormat {
+    switch internal_format {
+        case GL_STENCIL_INDEX8, GL_STENCIL_INDEX1, GL_STENCIL_INDEX4, GL_STENCIL_INDEX16, GL_STENCIL_INDEX:
+            return RenderFormat(format: neutral.format_s8, bits: [0, 0, 0, 0, 0, 8])
+        default: {}
+    }
+    guard let x = tex_format(internal_format, api_core) else { return RenderFormat(format: 0, bits: [0; 6]) }
+    return RenderFormat(format: x.storage, bits: internal_bits(internal_format))
+}
+
+let max_renderbuffer_size: i32 = 16384

@@ -1,0 +1,330 @@
+import core
+import d3d10_api as d10
+import raw
+
+// Effects: numeric variables' values, in their constant buffer's CPU copy.
+// - Layout: a value of a numeric type lies at element × stride + register × 16 + component × 4 from the variable's
+//   offset; a scalar or vector is one register, a matrix one a row (row-major) or a column (column-major).
+// - Conversions (Wine's d3d10 tests, test_effect_scalar_variable): a scalar or vector value written as or read as another
+//   base type is converted, a true boolean being -1, except a boolean written to or read from a boolean variable, which
+//   keeps its value. Matrices are floats in the interface and copy their bits whatever the base type (as Windows does:
+//   test_effect_matrix_variable).
+// - Arrays: scalar arrays' offset goes unused (they start at element 0, as Windows does); vector and matrix arrays'
+//   counts elements. Calls past an array's end are cut to it.
+// - Default values come packed, each element's values in row order (a matrix's too, whatever its majorness), and are
+//   spread into the layout when the effect is made; raw values read and write the layout as it is.
+// Annotations keep their values packed in the binary, read-only.
+
+let svt_bool: u32 = 1
+let svt_int: u32 = 2
+let svt_float: u32 = 3
+
+// A value's 32 bits as `from` holds it, as `to` holds it.
+func convert(_ bits: u32, _ from: u32, _ to: u32) -> u32 {
+    if from == to || (from != svt_bool && from != svt_float && to != svt_bool && to != svt_float) { return bits }
+    if to == svt_bool {
+        let set = if from == svt_float { core.f32_from_bits(bits) != 0 } else { bits != 0 }
+        return if set { 0xffff_ffff } else { 0 }
+    }
+    if to == svt_float {
+        if from == svt_bool { return if bits != 0 { core.bit_pattern32(f32(-1)) } else { 0 } }
+        return core.bit_pattern32(f32(i32(truncating: bits)))
+    }
+    // To an integer.
+    if from == svt_bool { return if bits != 0 { 0xffff_ffff } else { 0 } }
+    let f = core.f32_from_bits(bits)
+    if f != f || f >= 2147483648.0 || f < -2147483648.0 { return 0x8000_0000 }
+    return u32(truncating: i32(f))
+}
+
+// Where a numeric record's values lie: its buffer's CPU copy at its offset (nil for an annotation, a placeholder or an
+// empty buffer), and the bytes from there to the copy's end.
+struct Place { var at: *mut u8; var room: Int }
+unsafe func place_of(_ r: *mut EffectRecord, _ write: Bool) -> Place {
+    if !r.pointee.valid || r.pointee.buffer == nil { return Place(at: nil, room: 0) }
+    let buffer = raw.offset(r.pointee.effect.pointee.buffers, by: r.pointee.buffer.pointee.buffer_index)
+    if buffer.pointee.shadow == nil || Int(r.pointee.buffer_offset) >= buffer.pointee.size { return Place(at: nil, room: 0) }
+    if write { buffer.pointee.dirty = true }
+    return Place(at: raw.offset(buffer.pointee.shadow, by: Int(r.pointee.buffer_offset)), room: buffer.pointee.size - Int(r.pointee.buffer_offset))
+}
+unsafe func load_word(_ p: Place, _ at: Int) -> u32 {
+    if p.at == nil || at < 0 || at > p.room - 4 { return 0 }
+    return raw.cast<u8, u32>(raw.offset(p.at, by: at)).pointee
+}
+unsafe func store_word(_ p: Place, _ at: Int, _ value: u32) {
+    if p.at == nil || at < 0 || at > p.room - 4 { return }
+    raw.cast<u8, u32>(raw.offset(p.at, by: at)).pointee = value
+}
+// An annotation's packed values (read-only): the binary's, `index` words in.
+unsafe func annotation_word(_ r: *mut EffectRecord, _ index: Int) -> u32 {
+    let e = r.pointee.effect
+    let annotation = e.pointee.model.annotations.span()[r.pointee.annotation]
+    let packed = Int(r.pointee.type_.pointee.desc.PackedSize)
+    if index < 0 || 4 * index >= packed { return 0 }
+    return fx_data_word(e.pointee.model.reader, fx_add(annotation.value, u32(4 * index))) ?? 0
+}
+
+// A numeric record's shape: elements (at least one), stride, rows and columns (a scalar's 1 and 1, a vector's 1 and its
+// components), majorness, base type, and where its values lie (found once a call; for a write, its buffer is marked
+// changed then).
+struct Shape { var elements: Int; var stride: Int; var rows: Int; var columns: Int; var column_major: Bool; var base: u32; var place: Place }
+unsafe func shape_for(_ r: *mut EffectRecord, _ write: Bool) -> Shape {
+    let d = r.pointee.type_.pointee.desc
+    return Shape(elements: if d.Elements == 0 { 1 } else { Int(d.Elements) }, stride: Int(d.Stride),
+        rows: if d.Rows == 0 { 1 } else { Int(d.Rows) }, columns: if d.Columns == 0 { 1 } else { Int(d.Columns) }, column_major: d.Class == 3,
+        base: d.Type, place: if r.pointee.annotation >= 0 { Place(at: nil, room: 0) } else { place_of(r, write) })
+}
+unsafe func shape_of(_ r: *mut EffectRecord) -> Shape { return shape_for(r, false) }
+// Where (row, column) of element `e` lies from the variable's offset.
+func component_at(_ s: Shape, _ e: Int, _ row: Int, _ column: Int) -> Int {
+    return e * s.stride + (if s.column_major { column * 16 + row * 4 } else { row * 16 + column * 4 })
+}
+
+// Reads or writes (row, column) of element `e`; an annotation's from its packed values.
+unsafe func get_component(_ r: *mut EffectRecord, _ s: Shape, _ e: Int, _ row: Int, _ column: Int, _ as_type: u32) -> u32 {
+    if r.pointee.annotation >= 0 {
+        return convert(annotation_word(r, (e * s.rows + row) * s.columns + column), s.base, as_type)
+    }
+    return convert(load_word(s.place, component_at(s, e, row, column)), s.base, as_type)
+}
+unsafe func set_component(_ r: *mut EffectRecord, _ s: Shape, _ e: Int, _ row: Int, _ column: Int, _ value: u32, _ from: u32) {
+    if r.pointee.annotation >= 0 { return }
+    store_word(s.place, component_at(s, e, row, column), convert(value, from, s.base))
+}
+
+// Scalars: the first component of elements from 0 (the offset goes unused), at most the array's.
+unsafe func scalar_set<T>(_ object: *mut d10.ID3D10EffectScalarVariable, _ values: *T, _ count: u32, _ from: u32) -> i32 {
+    let r = record_of(object)
+    if !r.pointee.valid { return e_fail }
+    if values == nil { return d10.E_INVALIDARG }
+    let s = shape_for(r, true)
+    let n = if Int(count) < s.elements { Int(count) } else { s.elements }
+    for e in 0..<n { set_component(r, s, e, 0, 0, raw.offset_const(raw.cast_const<T, u32>(values), by: e).pointee, from) }
+    return 0
+}
+unsafe func scalar_get<T>(_ object: *mut d10.ID3D10EffectScalarVariable, _ values: *mut T, _ count: u32, _ as_type: u32) -> i32 {
+    let r = record_of(object)
+    if !r.pointee.valid { return e_fail }
+    if values == nil { return d10.E_INVALIDARG }
+    let s = shape_of(r)
+    let n = if Int(count) < s.elements { Int(count) } else { s.elements }
+    for e in 0..<n { raw.offset(raw.cast<T, u32>(values), by: e).pointee = get_component(r, s, e, 0, 0, as_type) }
+    return 0
+}
+unsafe func scalar_set_float(_ object: *mut d10.ID3D10EffectScalarVariable, _ value: f32) -> i32 {
+    var v = core.bit_pattern32(value)
+    return scalar_set(object, raw.as_const(&v), 1, svt_float)
+}
+unsafe func scalar_get_float(_ object: *mut d10.ID3D10EffectScalarVariable, _ value: *mut f32) -> i32 { return scalar_get(object, value, 1, svt_float) }
+unsafe func scalar_set_float_array(_ object: *mut d10.ID3D10EffectScalarVariable, _ values: *mut f32, _ offset: u32, _ count: u32) -> i32 {
+    return scalar_set(object, raw.as_const(values), count, svt_float)
+}
+unsafe func scalar_get_float_array(_ object: *mut d10.ID3D10EffectScalarVariable, _ values: *mut f32, _ offset: u32, _ count: u32) -> i32 {
+    return scalar_get(object, values, count, svt_float)
+}
+unsafe func scalar_set_int(_ object: *mut d10.ID3D10EffectScalarVariable, _ value: i32) -> i32 {
+    var v = u32(truncating: value)
+    return scalar_set(object, raw.as_const(&v), 1, svt_int)
+}
+unsafe func scalar_get_int(_ object: *mut d10.ID3D10EffectScalarVariable, _ value: *mut i32) -> i32 { return scalar_get(object, value, 1, svt_int) }
+unsafe func scalar_set_int_array(_ object: *mut d10.ID3D10EffectScalarVariable, _ values: *mut i32, _ offset: u32, _ count: u32) -> i32 {
+    return scalar_set(object, raw.as_const(values), count, svt_int)
+}
+unsafe func scalar_get_int_array(_ object: *mut d10.ID3D10EffectScalarVariable, _ values: *mut i32, _ offset: u32, _ count: u32) -> i32 {
+    return scalar_get(object, values, count, svt_int)
+}
+unsafe func scalar_set_bool(_ object: *mut d10.ID3D10EffectScalarVariable, _ value: i32) -> i32 {
+    var v = u32(truncating: value)
+    return scalar_set(object, raw.as_const(&v), 1, svt_bool)
+}
+unsafe func scalar_get_bool(_ object: *mut d10.ID3D10EffectScalarVariable, _ value: *mut i32) -> i32 { return scalar_get(object, value, 1, svt_bool) }
+unsafe func scalar_set_bool_array(_ object: *mut d10.ID3D10EffectScalarVariable, _ values: *mut i32, _ offset: u32, _ count: u32) -> i32 {
+    return scalar_set(object, raw.as_const(values), count, svt_bool)
+}
+unsafe func scalar_get_bool_array(_ object: *mut d10.ID3D10EffectScalarVariable, _ values: *mut i32, _ offset: u32, _ count: u32) -> i32 {
+    return scalar_get(object, values, count, svt_bool)
+}
+
+// Vectors: a single vector reads or writes its components from a four-component value; arrays from `offset` on,
+// `count` elements, packed at the vector's component count.
+unsafe func vector_set<T>(_ object: *mut d10.ID3D10EffectVectorVariable, _ values: *T, _ offset: u32, _ count: u32, _ from: u32, _ array: Bool) -> i32 {
+    let r = record_of(object)
+    if !r.pointee.valid { return e_fail }
+    if values == nil { return d10.E_INVALIDARG }
+    let s = shape_for(r, true)
+    let first = if array { Int(offset) } else { 0 }
+    if first >= s.elements { return 0 }
+    let n = if Int(count) < s.elements - first { Int(count) } else { s.elements - first }
+    let source = raw.cast_const<T, u32>(values)
+    for e in 0..<n {
+        for k in 0..<s.columns { set_component(r, s, first + e, 0, k, raw.offset_const(source, by: e * s.columns + k).pointee, from) }
+    }
+    return 0
+}
+unsafe func vector_get<T>(_ object: *mut d10.ID3D10EffectVectorVariable, _ values: *mut T, _ offset: u32, _ count: u32, _ as_type: u32, _ array: Bool) -> i32 {
+    let r = record_of(object)
+    if !r.pointee.valid { return e_fail }
+    if values == nil { return d10.E_INVALIDARG }
+    let s = shape_of(r)
+    let first = if array { Int(offset) } else { 0 }
+    if first >= s.elements { return 0 }
+    let n = if Int(count) < s.elements - first { Int(count) } else { s.elements - first }
+    let target = raw.cast<T, u32>(values)
+    for e in 0..<n {
+        for k in 0..<s.columns { raw.offset(target, by: e * s.columns + k).pointee = get_component(r, s, first + e, 0, k, as_type) }
+    }
+    return 0
+}
+unsafe func vector_set_bool_vector(_ object: *mut d10.ID3D10EffectVectorVariable, _ values: *mut i32) -> i32 {
+    return vector_set(object, raw.as_const(values), 0, 1, svt_bool, false)
+}
+unsafe func vector_set_int_vector(_ object: *mut d10.ID3D10EffectVectorVariable, _ values: *mut i32) -> i32 {
+    return vector_set(object, raw.as_const(values), 0, 1, svt_int, false)
+}
+unsafe func vector_set_float_vector(_ object: *mut d10.ID3D10EffectVectorVariable, _ values: *mut f32) -> i32 {
+    return vector_set(object, raw.as_const(values), 0, 1, svt_float, false)
+}
+unsafe func vector_get_bool_vector(_ object: *mut d10.ID3D10EffectVectorVariable, _ values: *mut i32) -> i32 {
+    return vector_get(object, values, 0, 1, svt_bool, false)
+}
+unsafe func vector_get_int_vector(_ object: *mut d10.ID3D10EffectVectorVariable, _ values: *mut i32) -> i32 {
+    return vector_get(object, values, 0, 1, svt_int, false)
+}
+unsafe func vector_get_float_vector(_ object: *mut d10.ID3D10EffectVectorVariable, _ values: *mut f32) -> i32 {
+    return vector_get(object, values, 0, 1, svt_float, false)
+}
+unsafe func vector_set_bool_vector_array(_ object: *mut d10.ID3D10EffectVectorVariable, _ values: *mut i32, _ offset: u32, _ count: u32) -> i32 {
+    return vector_set(object, raw.as_const(values), offset, count, svt_bool, true)
+}
+unsafe func vector_set_int_vector_array(_ object: *mut d10.ID3D10EffectVectorVariable, _ values: *mut i32, _ offset: u32, _ count: u32) -> i32 {
+    return vector_set(object, raw.as_const(values), offset, count, svt_int, true)
+}
+unsafe func vector_set_float_vector_array(_ object: *mut d10.ID3D10EffectVectorVariable, _ values: *mut f32, _ offset: u32, _ count: u32) -> i32 {
+    return vector_set(object, raw.as_const(values), offset, count, svt_float, true)
+}
+unsafe func vector_get_bool_vector_array(_ object: *mut d10.ID3D10EffectVectorVariable, _ values: *mut i32, _ offset: u32, _ count: u32) -> i32 {
+    return vector_get(object, values, offset, count, svt_bool, true)
+}
+unsafe func vector_get_int_vector_array(_ object: *mut d10.ID3D10EffectVectorVariable, _ values: *mut i32, _ offset: u32, _ count: u32) -> i32 {
+    return vector_get(object, values, offset, count, svt_int, true)
+}
+unsafe func vector_get_float_vector_array(_ object: *mut d10.ID3D10EffectVectorVariable, _ values: *mut f32, _ offset: u32, _ count: u32) -> i32 {
+    return vector_get(object, values, offset, count, svt_float, true)
+}
+
+// Matrices: a 4x4 row-major float matrix a element, its rows and columns the variable's (transposed for the
+// *Transpose forms); arrays from `offset` on.
+unsafe func matrix_access(_ object: *mut d10.ID3D10EffectMatrixVariable, _ values: *mut f32, _ offset: u32, _ count: u32, _ transpose: Bool,
+    _ write: Bool, _ array: Bool) -> i32 {
+    let r = record_of(object)
+    if !r.pointee.valid { return e_fail }
+    if values == nil { return d10.E_INVALIDARG }
+    let s = shape_for(r, write)
+    let first = if array { Int(offset) } else { 0 }
+    if first >= s.elements { return 0 }
+    let n = if Int(count) < s.elements - first { Int(count) } else { s.elements - first }
+    let matrix = raw.cast<f32, u32>(values)
+    for e in 0..<n {
+        for row in 0..<s.rows {
+            for column in 0..<s.columns {
+                let source = if transpose { column * 4 + row } else { row * 4 + column }
+                let slot = raw.offset(matrix, by: e * 16 + source)
+                if write { set_component(r, s, first + e, row, column, slot.pointee, s.base) }
+                else { slot.pointee = get_component(r, s, first + e, row, column, s.base) }
+            }
+        }
+    }
+    return 0
+}
+unsafe func matrix_set_matrix(_ object: *mut d10.ID3D10EffectMatrixVariable, _ values: *mut f32) -> i32 {
+    return matrix_access(object, values, 0, 1, false, true, false)
+}
+unsafe func matrix_get_matrix(_ object: *mut d10.ID3D10EffectMatrixVariable, _ values: *mut f32) -> i32 {
+    return matrix_access(object, values, 0, 1, false, false, false)
+}
+unsafe func matrix_set_matrix_array(_ object: *mut d10.ID3D10EffectMatrixVariable, _ values: *mut f32, _ offset: u32, _ count: u32) -> i32 {
+    return matrix_access(object, values, offset, count, false, true, true)
+}
+unsafe func matrix_get_matrix_array(_ object: *mut d10.ID3D10EffectMatrixVariable, _ values: *mut f32, _ offset: u32, _ count: u32) -> i32 {
+    return matrix_access(object, values, offset, count, false, false, true)
+}
+unsafe func matrix_set_matrix_transpose(_ object: *mut d10.ID3D10EffectMatrixVariable, _ values: *mut f32) -> i32 {
+    return matrix_access(object, values, 0, 1, true, true, false)
+}
+unsafe func matrix_get_matrix_transpose(_ object: *mut d10.ID3D10EffectMatrixVariable, _ values: *mut f32) -> i32 {
+    return matrix_access(object, values, 0, 1, true, false, false)
+}
+unsafe func matrix_set_matrix_transpose_array(_ object: *mut d10.ID3D10EffectMatrixVariable, _ values: *mut f32, _ offset: u32, _ count: u32) -> i32 {
+    return matrix_access(object, values, offset, count, true, true, true)
+}
+unsafe func matrix_get_matrix_transpose_array(_ object: *mut d10.ID3D10EffectMatrixVariable, _ values: *mut f32, _ offset: u32, _ count: u32) -> i32 {
+    return matrix_access(object, values, offset, count, true, false, true)
+}
+
+// Raw values: `count` bytes at `offset` in the variable's layout (its constant buffer's, for a buffer itself).
+unsafe func raw_place(_ r: *mut EffectRecord, _ write: Bool) -> Place {
+    if !r.pointee.valid { return Place(at: nil, room: 0) }
+    if r.pointee.buffer_index >= 0 {
+        let buffer = raw.offset(r.pointee.effect.pointee.buffers, by: r.pointee.buffer_index)
+        if write { buffer.pointee.dirty = true }
+        return Place(at: buffer.pointee.shadow, room: buffer.pointee.size)
+    }
+    return place_of(r, write)
+}
+unsafe func var_set_raw_value<I>(_ object: *mut I, _ data: *mut Void, _ offset: u32, _ count: u32) -> i32 {
+    let r = record_of(object)
+    if !r.pointee.valid { return e_fail }
+    let p = raw_place(r, true)
+    if p.at == nil { return e_fail }
+    if data == nil || Int(offset) > p.room || Int(count) > p.room - Int(offset) { return d10.E_INVALIDARG }
+    raw.copy_bytes(raw.offset(p.at, by: Int(offset)), from: raw.cast_const<Void, u8>(raw.as_const(data)), count: Int(count))
+    return 0
+}
+unsafe func var_get_raw_value<I>(_ object: *mut I, _ data: *mut Void, _ offset: u32, _ count: u32) -> i32 {
+    let r = record_of(object)
+    if !r.pointee.valid { return e_fail }
+    let p = raw_place(r, false)
+    if p.at == nil { return e_fail }
+    if data == nil || Int(offset) > p.room || Int(count) > p.room - Int(offset) { return d10.E_INVALIDARG }
+    raw.copy_bytes(raw.cast<Void, u8>(data), from: raw.as_const(raw.offset(p.at, by: Int(offset))), count: Int(count))
+    return 0
+}
+
+// Default values: each numeric variable's packed default spread into its buffer's copy (its members' too).
+unsafe func spread(_ e: *mut EffectObject, _ shadow: *mut u8, _ size: Int, _ type_: Int, _ base: Int, _ source: u32, _ used: *mut u32) {
+    let m = raw.as_const(&e.pointee.model)
+    let t = m.pointee.types.types.span()[type_]
+    let elements = if t.elements == 0 { 1 } else { Int(t.elements) }
+    for el in 0..<elements {
+        let at = base + el * Int(t.stride)
+        if t.kind == fx_class_struct {
+            for k in 0..<Int(t.member_count) {
+                let member = m.pointee.types.members.span()[t.first_member + k]
+                spread(e, shadow, size, member.type_, at + Int(member.offset), source, used)
+            }
+            continue
+        }
+        let shape = Shape(elements: 1, stride: 0, rows: if t.rows == 0 { 1 } else { Int(t.rows) },
+            columns: if t.columns == 0 { 1 } else { Int(t.columns) }, column_major: t.svc == 3, base: t.svt, place: Place(at: nil, room: 0))
+        for row in 0..<shape.rows {
+            for column in 0..<shape.columns {
+                let word = fx_data_word(m.pointee.reader, fx_add(source, fx_mul(used.pointee, 4))) ?? 0
+                used.pointee += 1
+                let place = at + component_at(shape, 0, row, column)
+                if place >= 0 && place <= size - 4 { raw.cast<u8, u32>(raw.offset(shadow, by: place)).pointee = word }
+            }
+        }
+    }
+}
+unsafe func fill_defaults(_ e: *mut EffectObject, _ buffer: Int) {
+    let m = raw.as_const(&e.pointee.model)
+    let b = m.pointee.buffers.span()[buffer]
+    let shadow = raw.offset(e.pointee.buffers, by: buffer).pointee.shadow
+    let size = Int(b.size)
+    for v in 0..<b.variables.count {
+        let variable = m.pointee.variables.span()[b.variables.first + v]
+        if variable.value == 0 { continue }
+        var used: u32 = 0
+        spread(e, shadow, size, variable.type_, Int(variable.offset), variable.value, &used)
+    }
+}

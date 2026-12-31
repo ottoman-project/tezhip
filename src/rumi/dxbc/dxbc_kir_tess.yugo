@@ -1,0 +1,558 @@
+import core
+import rumi.kir
+
+// A hull program's phase: its kind (1 control points, 2 fork, 3 join), its function, its
+// instances (0 when it declares none: one), and its temporaries, `temps` of the hull's from
+// `first_temp`.
+struct DxbcKirPhase { let kind: Int; var function: Int; var instances: Int; var temps: Int; var first_temp: Int }
+
+// A tessellation factor: the patch constant register and lane holding it, and its slot (0 to 3
+// TessLevelOuter's, 4 and 5 TessLevelInner's).
+struct DxbcKirFactor { let register: Int; let lane: Int; let slot: Int }
+
+struct DxbcKirHull {
+    var phase: Int                       // the kind of the phase being declared or translated (0 before the first)
+    var current: Int                     // its index in `phases`, -1 before the first
+    var phases: core.Buffer<DxbcKirPhase>
+    var input_points: Int; var output_points: Int
+    var partitioning: u32; var output: u32   // as declared (D3D11_SB_TESSELLATOR_*), 0 when not
+    var patch: [DxbcKirRegister; 32]     // the patch constants by register
+    var factors: core.Buffer<DxbcKirFactor>
+    var instance: kir.KirRef                 // vForkInstanceID and vJoinInstanceID
+    var domain_point: kir.KirRef             // vDomain
+    var outer: kir.KirRef; var inner: kir.KirRef // TessLevelOuter and TessLevelInner
+    var ranges: core.Buffer<Int>         // triples: a phase, an output index range's first register and its count
+    var temps: core.Buffer<kir.KirRef>       // every phase's temporaries
+    var indexables: core.Buffer<Int>     // quads: a phase, an x# register, its variable and its elements
+    var passed: Bool                     // the output control points copied through
+    var counted: Bool                    // a domain program's input control points declared (none among them)
+}
+
+func dxbc_kir_no_hull() -> DxbcKirHull {
+    return DxbcKirHull(phase: 0, current: -1, phases: core.buffer<DxbcKirPhase>(capacity: 4), input_points: 0, output_points: 0, partitioning: 0,
+        output: 0, patch: [dxbc_kir_no_register(); 32], factors: core.buffer<DxbcKirFactor>(capacity: 6), instance: kir.kir_none(), domain_point: kir.kir_none(),
+        outer: kir.kir_none(), inner: kir.kir_none(), ranges: core.buffer<Int>(capacity: 3), temps: core.buffer<kir.KirRef>(capacity: 8),
+        indexables: core.buffer<Int>(capacity: 4), passed: false, counted: false)
+}
+
+// D3D11's bound on a phase's instances is the patch constants' 32 registers; Tezhip's too.
+let dxbc_kir_max_instances: u32 = 32
+
+// The slot of a factor's system value (D3D11_SB_NAME_FINAL_*) in `domain` (its execution mode),
+// or -1 when it is not one of the domain's.
+func dxbc_kir_factor_slot(_ name: u32, _ domain: u32) -> Int {
+    if domain == 24 && name >= 11 && name <= 16 { return Int(name - 11) }   // a quad's edges U=0, V=0, U=1, V=1, insides U, V
+    if domain == 22 && name >= 17 && name <= 19 { return Int(name - 17) }   // a triangle's edges U=0, V=0, W=0
+    if domain == 22 && name == 20 { return 4 }                              // and its inside
+    if domain == 25 && name == 22 { return 0 }                              // an isoline's density
+    if domain == 25 && name == 21 { return 1 }                              // and its detail
+    return -1
+}
+
+// InvocationId, a hull program's output control point (vOutputControlPointID), made at its first
+// use: one unsigned lane.
+func dxbc_kir_invocation(_ k: inout DxbcKir) -> Result<kir.KirRef, kir.ShaderError> {
+    if k.gs_instance.kind == .none { k.gs_instance = dxbc_kir_interface(&k, kir.kir_input, kir.rumi_kind_unsigned, 1, -1, 8, kir.rumi_smooth)? }
+    return .ok(k.gs_instance)
+}
+
+// The instance of the fork or join phase running, a Private word.
+func dxbc_kir_instance(_ k: inout DxbcKir) -> Result<kir.KirRef, kir.ShaderError> {
+    if k.hull.instance.kind == .none {
+        let uint_type = k.scalars[kir.rumi_kind_unsigned]
+        let pointer = kir.kir_pointer_type(&k.s, 6, uint_type)?
+        let zero = kir.kir_scalar_constant(&k.s, uint_type, 0)?
+        let index = kir.kir_add_variable(&k.s, kir.KirVar(type_: pointer, storage: 6, initializer: zero, function: -1, set: -1, binding: -1, location: -1,
+            builtin: -1, interpolation: kir.rumi_smooth))?
+        k.hull.instance = kir.KirRef(kind: .variable, index: index)
+    }
+    return .ok(k.hull.instance)
+}
+
+// An array of `length` control points' values of `kind` and `lanes` in `storage`, at `location`
+// (-1 with `builtin` 0, the position).
+func dxbc_kir_point_array(_ k: inout DxbcKir, _ storage: Int, _ kind: Int, _ lanes: Int, _ location: Int, _ builtin: Int, _ length: Int)
+    -> Result<kir.KirRef, kir.ShaderError> {
+    let count = kir.kir_scalar_constant(&k.s, k.scalars[kir.rumi_kind_unsigned], u32(length))?
+    var array = kir.kir_empty_type(.array); array.element = k.vectors[kind * 5 + lanes]; array.count = length; array.length = count
+    let array_type = kir.kir_add_type(&k.s, array)?
+    let pointer = kir.kir_pointer_type(&k.s, storage, array_type)?
+    let index = kir.kir_add_variable(&k.s, kir.KirVar(type_: pointer, storage: storage, initializer: -1, function: -1, set: -1, binding: -1,
+        location: location, builtin: builtin, interpolation: kir.rumi_smooth))?
+    return .ok(kir.KirRef(kind: .variable, index: index))
+}
+
+// TessLevelOuter (builtin 11, 4 floats) or TessLevelInner (12, 2), a hull program's Patch outputs.
+func dxbc_kir_levels(_ k: inout DxbcKir, _ builtin: Int, _ length: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    let count = kir.kir_scalar_constant(&k.s, k.scalars[kir.rumi_kind_unsigned], u32(length))?
+    var array = kir.kir_empty_type(.array); array.element = k.scalars[kir.rumi_kind_float]; array.count = length; array.length = count
+    let array_type = kir.kir_add_type(&k.s, array)?
+    let pointer = kir.kir_pointer_type(&k.s, kir.kir_output, array_type)?
+    let variable = kir.kir_make_variable(&k.s, pointer, builtin: builtin)?
+    k.s.decorations.append(kir.KirDecoration(target: .variable, index: variable.index, member: -1, decoration: 15, value: 0))   // Patch
+    return .ok(variable)
+}
+
+// Patch constant register `operand` names (vpc# or o#): its Patch variable (an output in a hull
+// program, an input in a domain one), made at its first declaration, at its number as its
+// location, of its lanes in the patch constant signature (a factor and a patch constant of another type may share it:
+// unsigned lanes then, dxbc_kir_signature_register's `mixed`). Returns the register. Tezhip's
+// interfaces have 16 locations.
+func dxbc_kir_patch_register(_ k: inout DxbcKir, _ c: borrowing DxbcContainer, _ operand: DxbcOperand, _ word: Int) -> Result<Int, kir.ShaderError> {
+    if operand.dimension != 1 || operand.indices[0].relative >= 0 { return .err(dxbc_kir_unsupported(word)) }
+    if operand.indices[0].immediate >= u64(dxbc_kir_registers) { return .err(dxbc_kir_malformed(word)) }
+    let register = Int(operand.indices[0].immediate)
+    if k.hull.patch[register].lanes != 0 { return .ok(register) }
+    if register >= 16 { return .err(dxbc_kir_unsupported(word)) }
+    let (kind, lanes) = dxbc_kir_signature_register(c.patch_constants, u32(register), word, mixed: true)?
+    let storage = if k.s.entry.stage == .tessellation_control { kir.kir_output } else { kir.kir_input }
+    let variable = dxbc_kir_interface(&k, storage, kind, lanes, register, -1, kir.rumi_smooth)?
+    k.s.decorations.append(kir.KirDecoration(target: .variable, index: variable.index, member: -1, decoration: 15, value: 0))   // Patch
+    k.hull.patch[register] = DxbcKirRegister(variable: variable, kind: kind, lanes: lanes, builtin: -1)
+    return .ok(register)
+}
+
+// A hull program's output control point register (o# in its control-point phase, or copied
+// through): an Output array of the output control points at the register's number, of its lanes
+// in the output signature, or SV_Position's, which one register alone may be.
+func dxbc_kir_point_output(_ k: inout DxbcKir, _ c: borrowing DxbcContainer, _ register: Int, _ position: Bool, _ word: Int) -> Result<(), kir.ShaderError> {
+    if k.outputs[register].lanes != 0 {
+        if (k.outputs[register].builtin == 0) != position { return .err(dxbc_kir_malformed(word)) }
+        return .ok(())
+    }
+    if position {
+        for r in k.outputs { if r.lanes != 0 && r.builtin == 0 { return .err(dxbc_kir_malformed(word)) } }
+        let variable = dxbc_kir_point_array(&k, kir.kir_output, kir.rumi_kind_float, 4, -1, 0, k.hull.output_points)?
+        k.outputs[register] = DxbcKirRegister(variable: variable, kind: kir.rumi_kind_float, lanes: 4, builtin: 0)
+        return .ok(())
+    }
+    if register >= 16 { return .err(dxbc_kir_unsupported(word)) }
+    let (kind, lanes) = dxbc_kir_signature_register(c.outputs, u32(register), word)?
+    let variable = dxbc_kir_point_array(&k, kir.kir_output, kind, lanes, register, -1, k.hull.output_points)?
+    k.outputs[register] = DxbcKirRegister(variable: variable, kind: kind, lanes: lanes, builtin: -1)
+    return .ok(())
+}
+
+// Whether a signature's register carries SV_Position: D3D_NAME_POSITION, or an element of
+// no system value named SV_Position, as fxc gives a hull program's output control points and a
+// domain program's input ones (Wine's quad_tessellation), where vkd3d gives the system value: the
+// stages on either side read and write the register as the Position built-in either way.
+func dxbc_kir_signature_position(_ signature: borrowing DxbcSignature, _ register: u32) -> Bool {
+    let position: [u8; 11] = [83, 86, 95, 80, 79, 83, 73, 84, 73, 79, 78]   // SV_POSITION
+    for e in signature.elements.span() {
+        if e.register != register { continue }
+        if e.system_value == 1 { return true }
+        if e.system_value != 0 || e.name_bytes != 11 || e.semantic_index != 0 || e.name_start + 11 > signature.names.count() { continue }
+        var same = true
+        for b in 0..<11 {
+            var c = signature.names.span()[e.name_start + b]
+            if c >= 97 && c <= 122 { c -= 32 }
+            if c != position[b] { same = false }
+        }
+        if same { return true }
+    }
+    return false
+}
+
+// A hull program without a control-point phase: each register of its output signature an output
+// control point register copied through from the input control point's, which must match it.
+// Made as its first fork or join phase begins, which may read them (vocp).
+func dxbc_kir_pass_through(_ k: inout DxbcKir, _ c: borrowing DxbcContainer, _ word: Int) -> Result<(), kir.ShaderError> {
+    if k.hull.output_points != k.hull.input_points { return .err(dxbc_kir_malformed(word)) }
+    for e in c.outputs.elements.span() {
+        if e.register >= u32(dxbc_kir_registers) { return .err(dxbc_kir_malformed(word)) }
+        let register = Int(e.register)
+        let position = dxbc_kir_signature_position(c.outputs, e.register)
+        if !position && e.system_value != 0 { return .err(dxbc_kir_unsupported(word)) }
+        dxbc_kir_point_output(&k, c, register, position, word)?
+        if k.inputs[register].lanes == 0 {
+            if position {
+                if k.position_input.kind == .none { k.position_input = dxbc_kir_point_array(&k, kir.kir_input, kir.rumi_kind_float, 4, -1, 0, k.hull.input_points)? }
+                k.inputs[register] = DxbcKirRegister(variable: k.position_input, kind: kir.rumi_kind_float, lanes: 4, builtin: 0)
+            } else {
+                let (kind, lanes) = dxbc_kir_signature_register(c.inputs, u32(register), word)?
+                let variable = dxbc_kir_point_array(&k, kir.kir_input, kind, lanes, register, -1, k.hull.input_points)?
+                k.inputs[register] = DxbcKirRegister(variable: variable, kind: kind, lanes: lanes, builtin: -1)
+            }
+        }
+        let from = k.inputs[register]; let to = k.outputs[register]
+        if from.kind != to.kind || from.lanes != to.lanes || from.builtin != to.builtin { return .err(dxbc_kir_malformed(word)) }
+    }
+    k.hull.passed = true
+    return .ok(())
+}
+
+// A phase's start in the declarations (hs_control_point_phase, hs_fork_phase, hs_join_phase,
+// `kind` 1 to 3): the control-point phase at most once and first, then fork phases, then join
+// phases, as D3D11 orders them, after hs_decls has declared the control points, the domain, the
+// partitioning and the output primitive.
+func dxbc_kir_begin_phase(_ k: inout DxbcKir, _ c: borrowing DxbcContainer, _ kind: Int, _ word: Int) -> Result<(), kir.ShaderError> {
+    if k.hull.input_points == 0 || k.hull.output_points == 0 || k.s.entry.tess_domain == 0 || k.hull.partitioning == 0 || k.hull.output == 0 {
+        return .err(dxbc_kir_malformed(word))
+    }
+    if kind < k.hull.phase || (kind == 1 && k.hull.phase == 1) { return .err(dxbc_kir_malformed(word)) }
+    // Without a control-point phase (the first phase is a fork or join phase), the control points
+    // pass through; a control-point phase, then several fork phases, pass nothing.
+    if kind != 1 && k.hull.phase == 0 && !k.hull.passed { dxbc_kir_pass_through(&k, c, word)? }
+    k.hull.phases.append(DxbcKirPhase(kind: kind, function: -1, instances: 0, temps: 0, first_temp: 0))
+    k.hull.current = k.hull.phases.count() - 1
+    k.hull.phase = kind
+    return .ok(())
+}
+
+// The body's next phase: its function current, with its own temporaries and indexable ones. The
+// phase before it has returned.
+func dxbc_kir_enter_phase(_ k: inout DxbcKir, _ word: Int) -> Result<(), kir.ShaderError> {
+    if k.hull.current >= 0 && (k.frames.count() != 0 || !k.dead) { return .err(dxbc_kir_malformed(word)) }
+    k.hull.current += 1
+    if k.hull.current >= k.hull.phases.count() { return .err(dxbc_kir_malformed(word)) }
+    let phase = k.hull.phases.span()[k.hull.current]
+    k.hull.phase = phase.kind
+    k.function = phase.function
+    let root = k.s.functions.span()[phase.function].root
+    k.block = k.s.nodes.span()[root].first[0]; k.parent = root; k.list = 0; k.dead = false
+    var temps = core.buffer<kir.KirRef>(capacity: phase.temps)
+    for t in 0..<phase.temps { temps.append(k.hull.temps.span()[phase.first_temp + t]) }
+    k.temps = consume temps
+    var indexables = core.buffer<Int>(capacity: 3)
+    for q in 0..<(k.hull.indexables.count() / 4) {
+        if k.hull.indexables.span()[4 * q] != k.hull.current { continue }
+        for f in 1..<4 { indexables.append(k.hull.indexables.span()[4 * q + f]) }
+    }
+    k.indexables = consume indexables
+    return .ok(())
+}
+
+// Each phase's function, temporaries (zero, made at each call) and indexable temporaries, once
+// main exists.
+func dxbc_kir_make_phases(_ k: inout DxbcKir, _ word: Int) -> Result<(), kir.ShaderError> {
+    let none: [Int; 0] = []
+    let uvec4 = k.vectors[kir.rumi_kind_unsigned * 5 + 4]
+    let pointer = kir.kir_pointer_type(&k.s, 7, uvec4)?
+    let zero = kir.kir_simple_constant(&k.s, .null, uvec4)?
+    var total = 0
+    for at in 0..<k.hull.phases.count() { total += k.hull.phases.span()[at].temps }
+    if total > 4096 { return .err(kir.spv_error(.budget, .definition, 2)) }
+    for at in 0..<k.hull.phases.count() {
+        let (function, _) = kir.kir_new_function(&k.s, k.void_type, core.read_span(none), word)?
+        var phase = k.hull.phases.span()[at]
+        phase.function = function; phase.first_temp = k.hull.temps.count()
+        k.hull.phases.mutable_span()[at] = phase
+        for _ in 0..<phase.temps {
+            let index = kir.kir_add_variable(&k.s, kir.KirVar(type_: pointer, storage: 7, initializer: zero, function: function, set: -1, binding: -1,
+                location: -1, builtin: -1, interpolation: kir.rumi_smooth))?
+            k.hull.temps.append(kir.KirRef(kind: .variable, index: index))
+        }
+    }
+    for q in 0..<(k.hull.indexables.count() / 4) {
+        let function = k.hull.phases.span()[k.hull.indexables.span()[4 * q]].function
+        let elements = k.hull.indexables.span()[4 * q + 3]
+        let length = kir.kir_scalar_constant(&k.s, k.scalars[kir.rumi_kind_unsigned], u32(elements))?
+        var array = kir.kir_empty_type(.array); array.element = uvec4; array.count = elements; array.length = length
+        let array_type = kir.kir_add_type(&k.s, array)?
+        let array_pointer = kir.kir_pointer_type(&k.s, 7, array_type)?
+        let null_array = kir.kir_simple_constant(&k.s, .null, array_type)?
+        let index = kir.kir_add_variable(&k.s, kir.KirVar(type_: array_pointer, storage: 7, initializer: null_array, function: function, set: -1, binding: -1,
+            location: -1, builtin: -1, interpolation: kir.rumi_smooth))?
+        k.hull.indexables.mutable_span()[4 * q + 2] = index
+    }
+    if k.hull.factors.count() > 0 {
+        k.hull.outer = dxbc_kir_levels(&k, 11, 4)?
+        k.hull.inner = dxbc_kir_levels(&k, 12, 2)?
+    }
+    return .ok(())
+}
+
+// A hull or domain program's declarations (k.hull.phase the hull's phase being declared). Returns
+// whether `i` was one of them; the rest go to dxbc_kir_declare's own.
+func dxbc_kir_declare_tessellation(_ k: inout DxbcKir, _ c: borrowing DxbcContainer, _ p: borrowing DxbcProgram, _ i: DxbcInstruction, _ word: Int)
+    -> Result<Bool, kir.ShaderError> {
+    let o = i.opcode
+    let hull = k.s.entry.stage == .tessellation_control
+    let in_decls = hull && k.hull.current < 0
+    // The control points, the domain: a hull program's hs_decls, and a domain program's own.
+    if o == dxbc_op_dcl_input_control_points {
+        // A domain program reading no control points declares none.
+        if (hull && !in_decls) || k.hull.counted { return .err(dxbc_kir_malformed(word)) }
+        let n = Int(i.controls & 0x3f)
+        if n == 0 && hull { return .err(dxbc_kir_unsupported(word)) }   // a patch without control points
+        if n > 32 { return .err(dxbc_kir_malformed(word)) }
+        k.geometry_vertices = n; k.hull.counted = true
+        if hull { k.hull.input_points = n }
+        return .ok(true)
+    }
+    if o == dxbc_op_dcl_tess_domain {
+        if (hull && !in_decls) || k.s.entry.tess_domain != 0 { return .err(dxbc_kir_malformed(word)) }
+        let domain = i.controls & 3
+        if domain == 0 { return .err(dxbc_kir_malformed(word)) }
+        k.s.entry.tess_domain = if domain == 1 { u32(25) } else if domain == 2 { u32(22) } else { u32(24) }   // Isolines, Triangles, Quads
+        return .ok(true)
+    }
+    let hull_only = o == dxbc_op_dcl_output_control_points || o == dxbc_op_dcl_tess_partitioning || o == dxbc_op_dcl_tess_output_primitive ||
+        o == dxbc_op_dcl_hs_max_tessfactor || o == dxbc_op_dcl_hs_fork_instances || o == dxbc_op_dcl_hs_join_instances
+    if hull_only && !hull { return .err(dxbc_kir_malformed(word)) }
+    if o == dxbc_op_dcl_output_control_points {
+        if !in_decls || k.hull.output_points != 0 { return .err(dxbc_kir_malformed(word)) }
+        let n = Int(i.controls & 0x3f)
+        if n == 0 { return .err(dxbc_kir_unsupported(word)) }   // a hull program without output control points
+        if n > 32 { return .err(dxbc_kir_malformed(word)) }
+        k.hull.output_points = n; k.s.entry.output_vertices = n
+        return .ok(true)
+    }
+    if o == dxbc_op_dcl_tess_partitioning {
+        // Integer as SpacingEqual, fractional odd and even as theirs, pow2 as none.
+        let value = i.controls & 7
+        if !in_decls || k.hull.partitioning != 0 || value < 1 || value > 4 { return .err(dxbc_kir_malformed(word)) }
+        k.hull.partitioning = value
+        k.s.entry.tess_spacing = if value == 1 { u32(1) } else if value == 3 { u32(3) } else if value == 4 { u32(2) } else { u32(0) }
+        return .ok(true)
+    }
+    if o == dxbc_op_dcl_tess_output_primitive {
+        // Points as PointMode, lines (an isoline's) as none, triangles as their winding.
+        let value = i.controls & 7
+        if !in_decls || k.hull.output != 0 || value < 1 || value > 4 { return .err(dxbc_kir_malformed(word)) }
+        k.hull.output = value
+        if value == 1 { k.s.entry.point_mode = true }
+        if value == 3 { k.s.entry.tess_order = 4 }   // VertexOrderCw
+        if value == 4 { k.s.entry.tess_order = 5 }   // VertexOrderCcw
+        return .ok(true)
+    }
+    if o == dxbc_op_dcl_hs_max_tessfactor {
+        // 1 to 64 (D3D11's range); dxbc_hull_facts reads it.
+        let factor = core.f32_from_bits(i.trailing[0])
+        if !in_decls || !(factor >= 1.0 && factor <= 64.0) { return .err(dxbc_kir_malformed(word)) }
+        return .ok(true)
+    }
+    if o == dxbc_op_dcl_hs_fork_instances || o == dxbc_op_dcl_hs_join_instances {
+        let kind = if o == dxbc_op_dcl_hs_fork_instances { 2 } else { 3 }
+        if k.hull.phase != kind { return .err(dxbc_kir_malformed(word)) }
+        let n = i.trailing[0]
+        var phase = k.hull.phases.span()[k.hull.current]
+        if phase.instances != 0 || n == 0 { return .err(dxbc_kir_malformed(word)) }
+        if n > dxbc_kir_max_instances { return .err(dxbc_kir_unsupported(word)) }
+        phase.instances = Int(n)
+        k.hull.phases.mutable_span()[k.hull.current] = phase
+        return .ok(true)
+    }
+    if hull && o == dxbc_op_dcl_temps {
+        if in_decls { return .err(dxbc_kir_malformed(word)) }
+        var phase = k.hull.phases.span()[k.hull.current]
+        if phase.temps != 0 || i.trailing[0] > 4096 { return .err(dxbc_kir_malformed(word)) }
+        phase.temps = Int(i.trailing[0])
+        k.hull.phases.mutable_span()[k.hull.current] = phase
+        return .ok(true)
+    }
+    if hull && o == dxbc_op_dcl_indexable_temp {
+        if in_decls || i.trailing[1] < 1 || i.trailing[1] > 4096 { return .err(dxbc_kir_malformed(word)) }
+        for q in 0..<(k.hull.indexables.count() / 4) {
+            if k.hull.indexables.span()[4 * q] == k.hull.current && u32(k.hull.indexables.span()[4 * q + 1]) == i.trailing[0] { return .err(dxbc_kir_malformed(word)) }
+        }
+        k.hull.indexables.append(k.hull.current); k.hull.indexables.append(Int(i.trailing[0])); k.hull.indexables.append(-1)
+        k.hull.indexables.append(Int(i.trailing[1]))
+        return .ok(true)
+    }
+    if o == dxbc_op_dcl_index_range {
+        // A fork or join phase's patch constant outputs, indexed by register; other ranges are
+        // unsupported (dxbc_kir_declare's).
+        if !hull || k.hull.phase < 2 || i.operand_count != 1 { return .ok(false) }
+        let operand = p.operands.span()[i.first_operand]
+        if operand.register_type != dxbc_operand_output { return .ok(false) }
+        if operand.dimension != 1 || operand.indices[0].relative >= 0 { return .err(dxbc_kir_malformed(word)) }
+        let first = operand.indices[0].immediate; let n = u64(i.trailing[0])
+        if n < 1 || first + n > u64(dxbc_kir_registers) { return .err(dxbc_kir_malformed(word)) }
+        k.hull.ranges.append(k.hull.current); k.hull.ranges.append(Int(first)); k.hull.ranges.append(Int(n))
+        return .ok(true)
+    }
+    let input = o == dxbc_op_dcl_input || o == dxbc_op_dcl_input_siv || o == dxbc_op_dcl_input_sgv
+    let output = o == dxbc_op_dcl_output || o == dxbc_op_dcl_output_siv || o == dxbc_op_dcl_output_sgv
+    if !input && !output { return .ok(false) }
+    if i.operand_count < 1 { return .err(dxbc_kir_malformed(word)) }
+    let operand = p.operands.span()[i.first_operand]
+    let t = operand.register_type
+    let name: u32 = if o == dxbc_op_dcl_input || o == dxbc_op_dcl_output { 0 } else { i.trailing[0] }
+    if in_decls { return .err(dxbc_kir_malformed(word)) }   // a hull program's interface is its phases'
+    if output && !hull { return .ok(false) }   // a domain program's outputs are a vertex program's
+    if output {
+        if t != dxbc_operand_output || operand.dimension != 1 || operand.indices[0].relative >= 0 { return .err(dxbc_kir_unsupported(word)) }
+        if operand.indices[0].immediate >= u64(dxbc_kir_registers) { return .err(dxbc_kir_malformed(word)) }
+        if o == dxbc_op_dcl_output_sgv { return .err(dxbc_kir_unsupported(word)) }
+        if k.hull.phase == 1 {
+            // A control point's register, or its position (declared so, or so in the output
+            // signature: vkd3d declares SV_Position's register with dcl_output).
+            if name != 0 && name != dxbc_sb_name_position { return .err(dxbc_kir_unsupported(word)) }
+            let register = Int(operand.indices[0].immediate)
+            let position = name == dxbc_sb_name_position || dxbc_kir_signature_position(c.outputs, u32(register))
+            dxbc_kir_point_output(&k, c, register, position, word)?
+            return .ok(true)
+        }
+        // A patch constant, or a factor.
+        let register = dxbc_kir_patch_register(&k, c, operand, word)?
+        if name == 0 { return .ok(true) }
+        if name < dxbc_sb_name_first_factor || name > dxbc_sb_name_last_factor { return .err(dxbc_kir_unsupported(word)) }
+        let slot = dxbc_kir_factor_slot(name, k.s.entry.tess_domain)
+        let lanes = dxbc_kir_destination_lanes(operand, word)?
+        let r = k.hull.patch[register]
+        if slot < 0 || lanes.count != 1 || lanes.at[0] >= r.lanes || r.kind == kir.rumi_kind_signed { return .err(dxbc_kir_malformed(word)) }
+        for at in 0..<k.hull.factors.count() {
+            let f = k.hull.factors.span()[at]
+            if f.slot != slot { continue }
+            if f.register == register && f.lane == lanes.at[0] { return .ok(true) }   // declared again by a later phase
+            return .err(dxbc_kir_malformed(word))
+        }
+        k.hull.factors.append(DxbcKirFactor(register: register, lane: lanes.at[0], slot: slot))
+        return .ok(true)
+    }
+    if t == dxbc_operand_output_control_point_id {
+        if !hull || k.hull.phase != 1 || o != dxbc_op_dcl_input { return .err(dxbc_kir_malformed(word)) }
+        _ = dxbc_kir_invocation(&k)?
+        return .ok(true)
+    }
+    if t == dxbc_operand_fork_instance_id || t == dxbc_operand_join_instance_id {
+        if !hull || k.hull.phase != (if t == dxbc_operand_fork_instance_id { 2 } else { 3 }) || o != dxbc_op_dcl_input { return .err(dxbc_kir_malformed(word)) }
+        _ = dxbc_kir_instance(&k)?
+        return .ok(true)
+    }
+    if t == dxbc_operand_input_primitive_id {
+        if o != dxbc_op_dcl_input { return .err(dxbc_kir_malformed(word)) }
+        if k.primitive_id.kind == .none { k.primitive_id = dxbc_kir_interface(&k, kir.kir_input, kir.rumi_kind_unsigned, 1, -1, 7, kir.rumi_smooth)? }
+        return .ok(true)
+    }
+    if t == dxbc_operand_domain_point {
+        if hull || o != dxbc_op_dcl_input || k.hull.domain_point.kind != .none { return .err(dxbc_kir_malformed(word)) }
+        k.hull.domain_point = dxbc_kir_interface(&k, kir.kir_input, kir.rumi_kind_float, 3, -1, 13, kir.rumi_smooth)?   // TessCoord
+        return .ok(true)
+    }
+    if t == dxbc_operand_input_control_point || (hull && t == dxbc_operand_input && k.hull.phase == 1) {
+        if k.geometry_vertices == 0 { return .err(dxbc_kir_malformed(word)) }   // the control points come first
+        return dxbc_kir_declare_geometry_input(&k, c, i, operand, word)
+    }
+    if t == dxbc_operand_output_control_point {
+        if !hull || k.hull.phase < 2 || o != dxbc_op_dcl_input { return .err(dxbc_kir_malformed(word)) }
+        if operand.dimension != 2 || operand.indices[0].relative >= 0 || operand.indices[1].relative >= 0 { return .err(dxbc_kir_unsupported(word)) }
+        if operand.indices[0].immediate != u64(k.hull.output_points) || operand.indices[1].immediate >= u64(dxbc_kir_registers) {
+            return .err(dxbc_kir_malformed(word))
+        }
+        if k.outputs[Int(operand.indices[1].immediate)].lanes == 0 { return .err(dxbc_kir_malformed(word)) }   // no such control point register
+        return .ok(true)
+    }
+    if t == dxbc_operand_input_patch_constant {
+        if hull && k.hull.phase != 3 { return .err(dxbc_kir_malformed(word)) }   // fork phases read no patch constants
+        if o == dxbc_op_dcl_input_sgv { return .err(dxbc_kir_unsupported(word)) }
+        if name != 0 {
+            if name < dxbc_sb_name_first_factor || name > dxbc_sb_name_last_factor { return .err(dxbc_kir_unsupported(word)) }
+            if dxbc_kir_factor_slot(name, k.s.entry.tess_domain) < 0 { return .err(dxbc_kir_malformed(word)) }
+        }
+        _ = dxbc_kir_patch_register(&k, c, operand, word)?
+        return .ok(true)
+    }
+    return .err(dxbc_kir_unsupported(word))   // other registers and system values
+}
+
+// A patch constant written at a relative register (o[r0.x + n] in a fork or join phase):
+// the register the index names in the phase's declared index range holding register n, each of
+// the range's registers tested in turn; an index outside the range writes none, nor does one naming
+// a register whose signature lacks a lane written.
+func dxbc_kir_relative_patch(_ k: inout DxbcKir, _ o: DxbcOperand, _ value: kir.KirRef, _ kind: Int, _ lanes: DxbcKirLanes, _ word: Int)
+    -> Result<(), kir.ShaderError> {
+    if o.indices[0].immediate >= u64(dxbc_kir_registers) { return .err(dxbc_kir_malformed(word)) }
+    let base = Int(o.indices[0].immediate)
+    var first = -1; var count = 0
+    for r in 0..<(k.hull.ranges.count() / 3) {
+        if k.hull.ranges.span()[3 * r] != k.hull.current { continue }
+        let start = k.hull.ranges.span()[3 * r + 1]; let n = k.hull.ranges.span()[3 * r + 2]
+        if base >= start && base < start + n { first = start; count = n }
+    }
+    if first < 0 { return .err(dxbc_kir_malformed(word)) }   // no declared range holds it
+    let index = dxbc_kir_index(&k, o.indices[0], word)?
+    for register in first..<(first + count) {
+        let r = k.hull.patch[register]
+        if r.lanes == 0 { return .err(dxbc_kir_malformed(word)) }
+        // A register of the range whose signature lacks a lane written is written nothing, as
+        // D3D11 drops writes of components a signature lacks (fxc's range o0.z to o2.z over o1's
+        // two lanes, in vkd3d's tessellation test's native hull program).
+        var beyond = false
+        for l in 0..<lanes.count { if lanes.at[l] >= r.lanes { beyond = true } }
+        if beyond { continue }
+        let parent = k.parent; let list = k.list
+        let wanted = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, u32(register))?
+        let hit = dxbc_kir_make(&k, .alu(.ieq), k.bools[1], core.read_span([index, wanted]))?
+        let node = dxbc_kir_open_if(&k, hit, word)?
+        dxbc_kir_store_lanes(&k, r.variable, r.kind, r.lanes, value, kind, lanes, false, word)?
+        _ = kir.kir_list_block(&k.s, node, 1, word)?
+        dxbc_kir_after(&k, parent, list, word)?
+    }
+    return .ok(())
+}
+
+// A hull program's main, after its phases: the control points (the control-point phase,
+// or the copy through), a barrier, then on the first invocation alone each fork and join phase
+// once an instance, in order, and the factors copied into TessLevelOuter and TessLevelInner.
+func dxbc_kir_hull_main(_ k: inout DxbcKir, _ main: kir.KirMain) -> Result<(), kir.ShaderError> {
+    k.function = main.function; k.block = main.block; k.parent = main.root; k.list = 0; k.dead = false
+    let uint_type = k.scalars[kir.rumi_kind_unsigned]
+    let invocation = dxbc_kir_invocation(&k)?
+    if k.hull.phases.count() > 0 && k.hull.phases.span()[0].kind == 1 {
+        _ = kir.kir_make(&k.s, k.block, .call, k.void_type, core.read_span([kir.KirRef(kind: .function, index: k.hull.phases.span()[0].function)]))?
+    } else {
+        let point = kir.kir_make_load(&k.s, k.block, uint_type, invocation)?
+        for r in 0..<dxbc_kir_registers {
+            let to = k.outputs[r]
+            if to.lanes == 0 { continue }
+            let source = kir.kir_make_chain(&k.s, k.block, k.inputs[r].variable, core.read_span([point]))?
+            let value = kir.kir_make_load(&k.s, k.block, k.vectors[to.kind * 5 + to.lanes], source)?
+            let target = kir.kir_make_chain(&k.s, k.block, to.variable, core.read_span([point]))?
+            kir.kir_make_store(&k.s, k.block, target, value)?
+        }
+    }
+    // A control barrier ordering the control points before the phases read them (vocp), as
+    // glslang writes a control stage's barrier(); the lowering gives it Workgroup memory's
+    // semantics.
+    let workgroup = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 2)?
+    let invocation_scope = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 4)?
+    let none = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 0)?
+    _ = kir.kir_append(&k.s, k.block, .intrinsic(.barrier), -1, core.read_span([workgroup, invocation_scope, none]), 0, 0)?
+    let point = kir.kir_make_load(&k.s, k.block, uint_type, invocation)?
+    let zero = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 0)?
+    let is_first = kir.kir_make(&k.s, k.block, .alu(.ieq), k.bools[1], core.read_span([point, zero]))?
+    let only = kir.kir_make_if(&k.s, k.block, is_first)?
+    var b = only.then_block
+    for at in 0..<k.hull.phases.count() {
+        let phase = k.hull.phases.span()[at]
+        if phase.kind == 1 { continue }
+        let call = kir.KirRef(kind: .function, index: phase.function)
+        let instance = dxbc_kir_instance(&k)?
+        kir.kir_make_store(&k.s, b, instance, zero)?
+        if phase.instances <= 1 {
+            _ = kir.kir_make(&k.s, b, .call, k.void_type, core.read_span([call]))?
+            continue
+        }
+        let count = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, u32(phase.instances))?
+        let made = kir.kir_make_loop(&k.s, b)?
+        let now = kir.kir_make_load(&k.s, made.body, uint_type, instance)?
+        let done = kir.kir_make(&k.s, made.body, .alu(.uge), k.bools[1], core.read_span([now, count]))?
+        let body = kir.kir_make_break_if(&k.s, made.body, made.node, done)?
+        _ = kir.kir_make(&k.s, body, .call, k.void_type, core.read_span([call]))?
+        let again = kir.kir_make_load(&k.s, made.continue_block, uint_type, instance)?
+        let one = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 1)?
+        let next = kir.kir_make(&k.s, made.continue_block, .alu(.iadd), uint_type, core.read_span([again, one]))?
+        kir.kir_make_store(&k.s, made.continue_block, instance, next)?
+        b = made.after
+    }
+    for at in 0..<k.hull.factors.count() {
+        let f = k.hull.factors.span()[at]
+        let r = k.hull.patch[f.register]
+        let whole = kir.kir_make_load(&k.s, b, k.vectors[r.kind * 5 + r.lanes], r.variable)?
+        var value = whole
+        if r.lanes > 1 { value = kir.kir_make_extract(&k.s, b, k.scalars[r.kind], whole, f.lane)? }
+        if r.kind != kir.rumi_kind_float {   // a register of mixed types: the factor's bits
+            value = kir.kir_make(&k.s, b, .alu(.bitcast), k.scalars[kir.rumi_kind_float], core.read_span([value]))?
+        }
+        let levels = if f.slot < 4 { k.hull.outer } else { k.hull.inner }
+        let slot = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, u32(if f.slot < 4 { f.slot } else { f.slot - 4 }))?
+        let target = kir.kir_make_chain(&k.s, b, levels, core.read_span([slot]))?
+        kir.kir_make_store(&k.s, b, target, value)?
+    }
+    kir.kir_make_return(&k.s, only.after)?
+    k.dead = true
+    return .ok(())
+}

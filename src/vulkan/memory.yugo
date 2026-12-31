@@ -1,0 +1,746 @@
+import conversion.neutral
+import conversion.target
+import core
+import raw
+import vk_icd as vk
+
+// Memory type 0 (host-visible) holds buffers and type 1 (device-local) holds images; type 2
+// (device-local, where host copies are offered) holds images the host copies. On a discrete GPU
+// (DeviceState.local_buffers) all three hold buffers: system memory, video memory, and video memory the host maps.
+let buffer_memory_types: u32 = 1
+let image_memory_types: u32 = 2
+let local_buffer_types: u32 = 7
+let host_image_memory_types: u32 = 4
+
+@repr("C") struct Memory {
+    var header: Header
+    let native: *mut target.ResourceHandle
+    let size: u64
+    // Where the host sees the memory; nil for device-local memory.
+    let mapping: *mut u8
+    // Memory of type 2, for images the host copies.
+    let host_images: Bool
+    // A display allocation from the embedding ABI (embedding.yugo) binds only to the
+    // image that requested it, at `generation`, so a reused image cell is refused;
+    // nil for every other allocation.
+    let dedicated: *mut Header
+    var generation: u32 = 0
+}
+
+// A buffer gets its native object when it is bound to memory. `packet` is what
+// recorded packets name.
+@repr("C") struct Buffer {
+    var header: Header
+    let size: u64
+    let usage: u32
+    // The bytes and alignment it needs in memory, which may exceed its size.
+    let required: u64
+    let alignment: u64
+    var native: *mut target.ResourceHandle
+    var packet: *mut Void
+}
+
+@repr("C") struct Image {
+    var header: Header
+    let width: u32
+    let height: u32
+    // One of the color formats (conversion.neutral.color_slot), as a VkFormat.
+    let format: u32
+    let usage: u32
+    let size: u64
+    let alignment: u64
+    var native: *mut target.ResourceHandle
+    var packet: *mut Void
+    // A linear image lives in host-visible memory, its rows row_pitch bytes apart from
+    // offset 0; an optimal one has a row pitch of 0.
+    let row_pitch: u64
+    // 1 for a swapchain's image, which the swapchain creates and destroys, and the
+    // application may not destroy or bind.
+    var swapchain: u32 = 0
+    // Levels and layers; a cube-compatible image's views may be cubes.
+    var shape: neutral.ImageShape = neutral.ImageShape(mips: 1, layers: 1, cube: 0, dims: 2, depth: 1, samples: 1, storage: 0,
+        formats: 0)
+    // 1 for a 3D image made with VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, whose 2D and 2D-array
+    // views are depth slices (view_range).
+    var slices: u32 = 0
+}
+
+@repr("C") struct ImageView {
+    var header: Header
+    let image: *mut Image
+    // The target's view, for views other than the whole image's one level and layer as
+    // a 2D view; nil for that view, which is the image's own.
+    let native: *mut target.ResourceHandle
+    // The view's first level, its level count, its first layer, which a framebuffer renders
+    // into, and its layer count, which a multiview subpass renders a view into each of.
+    let level: u32
+    let levels: u32
+    let layer: u32
+    let layers: u32
+    // Its components (neutral.identity_swizzle unless swizzled); framebuffers take only
+    // views without a swizzle, as Vulkan requires.
+    let swizzle: u32
+    // Its format: the image's own, or for an image made with VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT
+    // another of its class (neutral.view_compatible), which descriptors read and
+    // framebuffers render in.
+    let format: u32
+    // 1 for a 2D or 2D-array view of a 3D image's depth slices (`layer` the first, `layers` their
+    // count): framebuffers render into them, and descriptors take none (Vulkan's views of
+    // VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT images, without VK_EXT_image_2d_view_of_3d).
+    let slices: u32
+}
+
+@repr("C") struct Sampler {
+    var header: Header
+    let native: *mut target.ResourceHandle
+}
+
+unsafe func allocate_memory(_ handle: vk.VkDevice, _ input: *vk.VkMemoryAllocateInfo, _ callbacks: *vk.VkAllocationCallbacks,
+    _ output: *mut vk.VkDeviceMemory) -> i32 {
+    output.pointee = nil
+    let device = device_state(handle)
+    if device == nil { return vk.VK_ERROR_INITIALIZATION_FAILED }
+    let info = input.pointee
+    // A dedicated allocation (VK_KHR_dedicated_allocation) is a hint Tezhip ignores; a device
+    // mask names the one device of a group; with VK_KHR_buffer_device_address, memory shaders
+    // reach by its buffers' addresses (addresses.yugo).
+    var addressable = false
+    var chained = raw.cast_const<Void, vk.VkBaseInStructure>(info.pNext)
+    while chained != nil {
+        let dedicated = chained.pointee.sType == vk.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO
+        if chained.pointee.sType == vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO {
+            let flags = raw.cast_const<vk.VkBaseInStructure, vk.VkMemoryAllocateFlagsInfo>(chained).pointee
+            let address = vk.VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT
+            if (flags.flags & address != 0 && !device.pointee.buffer_address) || flags.flags & ~(address | vk.VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT) != 0 ||
+                (flags.flags & vk.VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT != 0 && flags.deviceMask != 1) { return unsupported }
+            addressable = flags.flags & address != 0
+        } else if (dedicated && !device.pointee.dedicated && !device.pointee.core11) ||
+            (!dedicated && group_structure(chained) != 1 && external_structure(chained) != 1) {
+            return unsupported
+        }
+        chained = chained.pointee.pNext
+    }
+    let types: u32 = if device.pointee.host_copy_types || device.pointee.local_buffers { 3 } else { 2 }
+    if info.allocationSize == 0 || info.memoryTypeIndex >= types || u64(info.allocationSize) > memory_allocation_limit {
+        return vk.VK_ERROR_OUT_OF_DEVICE_MEMORY
+    }
+    let video = info.memoryTypeIndex == 2 && device.pointee.local_buffers
+    let visible = info.memoryTypeIndex == 0 || video
+    let host_images = info.memoryTypeIndex == 2 && !video
+    let native = device.pointee.target.pointee.memory(u64(info.allocationSize), visible, host_images: host_images, video: video)
+    if native == nil { return vk.VK_ERROR_OUT_OF_DEVICE_MEMORY }
+    // Only memory that holds buffers has addresses to give.
+    if addressable && (visible || device.pointee.local_buffers) && !device.pointee.target.pointee.make_addressable(native.pointee) {
+        target.drop_box(native)
+        return vk.VK_ERROR_OUT_OF_DEVICE_MEMORY
+    }
+    let mapping = raw.cast<Void, u8>(native.pointee.mapping())
+    let memory = place(device, Memory(header: Header(kind: kind_memory, generation: 0), native: native,
+        size: u64(info.allocationSize), mapping: mapping, host_images: host_images, dedicated: nil))
+    if memory == nil {
+        target.drop_box(native)
+        return out_of_host_memory
+    }
+    output.pointee = raw.cast<Memory, vk.VkDeviceMemory_T>(memory)
+    return vk.VK_SUCCESS
+}
+
+// Buffers and images placed in the memory keep its storage alive.
+unsafe func drop_memory(_ device: *mut DeviceState, _ memory: *mut Memory) {
+    let native = memory.pointee.native
+    remove(device, memory)
+    retire(device, native)
+}
+
+public unsafe func free_memory(_ handle: vk.VkDevice, _ value: vk.VkDeviceMemory, _ callbacks: *vk.VkAllocationCallbacks) {
+    let device = device_state(handle)
+    let memory = live<Memory, vk.VkDeviceMemory_T>(value, kind_memory)
+    if device != nil && memory != nil { drop_memory(device, memory) }
+}
+
+func mapping_valid(_ size: u64, _ offset: u64, _ range: u64, _ flags: u32) -> Bool {
+    return flags == 0 && offset < size && (range == u64(vk.VK_WHOLE_SIZE) || (range != 0 && range <= size - offset))
+}
+
+unsafe func map_memory(_ handle: vk.VkDevice, _ value: vk.VkDeviceMemory, _ offset: vk.VkDeviceSize,
+    _ range: vk.VkDeviceSize, _ flags: u32, _ output: *mut *mut Void) -> i32 {
+    output.pointee = nil
+    let memory = live<Memory, vk.VkDeviceMemory_T>(value, kind_memory)
+    if memory == nil || memory.pointee.mapping == nil ||
+        !mapping_valid(memory.pointee.size, u64(offset), u64(range), flags) { return vk.VK_ERROR_MEMORY_MAP_FAILED }
+    output.pointee = raw.erase(raw.offset(memory.pointee.mapping, by: Int(offset)))
+    return vk.VK_SUCCESS
+}
+
+// Host-visible memory is coherent, so these need no work.
+unsafe func unmap_memory(_ handle: vk.VkDevice, _ value: vk.VkDeviceMemory) {}
+
+// VK_KHR_map_memory2's map and unmap, from their extensible structures: as vkMapMemory and
+// vkUnmapMemory, with no flags (placed maps are VK_EXT_map_memory_placed's, not offered) and no
+// chained structure.
+unsafe func map_memory2(_ handle: vk.VkDevice, _ info: *vk.VkMemoryMapInfo, _ output: *mut *mut Void) -> i32 {
+    output.pointee = nil
+    if info == nil || info.pointee.pNext != nil || info.pointee.flags != 0 { return vk.VK_ERROR_MEMORY_MAP_FAILED }
+    return map_memory(handle, info.pointee.memory, info.pointee.offset, info.pointee.size, 0, output)
+}
+unsafe func unmap_memory2(_ handle: vk.VkDevice, _ info: *vk.VkMemoryUnmapInfo) -> i32 {
+    if info == nil || info.pointee.pNext != nil || info.pointee.flags != 0 { return vk.VK_ERROR_MEMORY_MAP_FAILED }
+    unmap_memory(handle, info.pointee.memory)
+    return vk.VK_SUCCESS
+}
+unsafe func flush_ranges(_ handle: vk.VkDevice, _ count: u32, _ ranges: *vk.VkMappedMemoryRange) -> i32 { return vk.VK_SUCCESS }
+unsafe func invalidate_ranges(_ handle: vk.VkDevice, _ count: u32, _ ranges: *vk.VkMappedMemoryRange) -> i32 { return vk.VK_SUCCESS }
+
+// Uniform buffers must start where Metal accepts a constant buffer offset, and storage
+// buffers at the storage offset alignment Tezhip reports.
+// A buffer's usage: VkBufferUsageFlags2CreateInfoKHR's (maintenance5) when chained, in place of the
+// 32-bit flags, none past bit 31 being Tezhip's; nil for such a flag or a chained structure that is
+// neither that nor external memory's.
+unsafe func buffer_usage(_ next: *Void, _ usage: u32) -> u32? {
+    var result = usage
+    var node = raw.cast_const<Void, vk.VkBaseInStructure>(next)
+    while node != nil {
+        if node.pointee.sType == vk.VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO {
+            let wide = raw.cast_const<vk.VkBaseInStructure, vk.VkBufferUsageFlags2CreateInfo>(node).pointee.usage
+            if wide >> 32 != 0 { return .none }
+            result = u32(truncating: wide)
+        } else if external_structure(node) != 1 { return .none }
+        node = node.pointee.pNext
+    }
+    return .some(result)
+}
+
+unsafe func buffer_plan(_ input: *vk.VkBufferCreateInfo, _ alignment: *mut u64) -> i32 {
+    let info = input.pointee
+    guard let usage = buffer_usage(info.pNext, info.usage) else { return unsupported }
+    let allowed = vk.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | vk.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+        vk.VK_BUFFER_USAGE_INDEX_BUFFER_BIT | vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT | vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+        vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | texel_usages |
+        vk.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | vk.VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+        vk.VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | vk.VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR |
+        vk.VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT | vk.VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT |
+        vk.VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT
+    if info.flags != 0 || info.sharingMode != vk.VK_SHARING_MODE_EXCLUSIVE || usage & ~allowed != 0 {
+        return unsupported
+    }
+    if info.size == 0 || u64(info.size) > u64(1) << 32 { return vk.VK_ERROR_OUT_OF_DEVICE_MEMORY }
+    // Texel buffers' views start at multiples of texel_alignment from the buffer's start.
+    // Acceleration structures start at 256-byte offsets, and so at 256-byte addresses here.
+    alignment.pointee = if usage & (vk.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | vk.VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR) != 0 { 256 }
+        else if usage & vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT != 0 { storage_alignment }
+        else if usage & texel_usages != 0 { texel_alignment } else { 4 }
+    return vk.VK_SUCCESS
+}
+
+unsafe func create_buffer(_ handle: vk.VkDevice, _ input: *vk.VkBufferCreateInfo, _ callbacks: *vk.VkAllocationCallbacks,
+    _ output: *mut vk.VkBuffer) -> i32 {
+    output.pointee = nil
+    let device = device_state(handle)
+    if device == nil { return vk.VK_ERROR_INITIALIZATION_FAILED }
+    var alignment: u64 = 0
+    let status = buffer_plan(input, &alignment)
+    if status != vk.VK_SUCCESS { return status }
+    let size = u64(input.pointee.size)
+    var required: u64 = 0
+    var host_alignment: u64 = 0
+    if !device.pointee.target.pointee.buffer_requirements(size, &required, &host_alignment) {
+        return vk.VK_ERROR_OUT_OF_DEVICE_MEMORY
+    }
+    let buffer = place(device, Buffer(header: Header(kind: kind_buffer, generation: 0), size: size,
+        usage: buffer_usage(input.pointee.pNext, input.pointee.usage) ?? 0, required: core.max(required, size),
+        alignment: core.max(alignment, host_alignment),
+        native: nil, packet: nil))
+    if buffer == nil { return out_of_host_memory }
+    output.pointee = raw.cast<Buffer, vk.VkBuffer_T>(buffer)
+    return vk.VK_SUCCESS
+}
+
+unsafe func drop_buffer(_ device: *mut DeviceState, _ buffer: *mut Buffer) {
+    let native = buffer.pointee.native
+    remove(device, buffer)
+    retire(device, native)
+}
+
+unsafe func destroy_buffer(_ handle: vk.VkDevice, _ value: vk.VkBuffer, _ callbacks: *vk.VkAllocationCallbacks) {
+    let device = device_state(handle)
+    let buffer = live<Buffer, vk.VkBuffer_T>(value, kind_buffer)
+    if device != nil && buffer != nil { drop_buffer(device, buffer) }
+}
+
+unsafe func holds_local_buffers(_ handle: vk.VkDevice) -> Bool {
+    let device = device_state(handle)
+    return device != nil && device.pointee.local_buffers
+}
+
+unsafe func buffer_requirements(_ handle: vk.VkDevice, _ value: vk.VkBuffer, _ output: *mut vk.VkMemoryRequirements) {
+    let buffer = live<Buffer, vk.VkBuffer_T>(value, kind_buffer)
+    if buffer == nil {
+        output.pointee = vk.VkMemoryRequirements(size: 0, alignment: 1, memoryTypeBits: 0)
+        return
+    }
+    output.pointee = vk.VkMemoryRequirements(size: UInt(buffer.pointee.required), alignment: UInt(buffer.pointee.alignment),
+        memoryTypeBits: if holds_local_buffers(handle) { local_buffer_types } else { buffer_memory_types })
+}
+
+func binding_valid(_ size: u64, _ offset: u64, _ bytes: u64, _ alignment: u64) -> Bool {
+    return alignment != 0 && offset % alignment == 0 && offset <= size && bytes <= size - offset
+}
+
+unsafe func bind_buffer_memory(_ handle: vk.VkDevice, _ value: vk.VkBuffer, _ storage: vk.VkDeviceMemory,
+    _ offset: vk.VkDeviceSize) -> i32 {
+    let device = device_state(handle)
+    let buffer = live<Buffer, vk.VkBuffer_T>(value, kind_buffer)
+    let memory = live<Memory, vk.VkDeviceMemory_T>(storage, kind_memory)
+    if device == nil || buffer == nil || memory == nil || buffer.pointee.native != nil || (memory.pointee.mapping == nil && !device.pointee.local_buffers) ||
+        !binding_valid(memory.pointee.size, u64(offset), buffer.pointee.required, buffer.pointee.alignment) {
+        return vk.VK_ERROR_OUT_OF_DEVICE_MEMORY
+    }
+    let native = device.pointee.target.pointee.placed_buffer(memory.pointee.native.pointee, u64(offset), buffer.pointee.size)
+    if native == nil { return vk.VK_ERROR_OUT_OF_DEVICE_MEMORY }
+    buffer.pointee.native = native
+    buffer.pointee.packet = native.pointee.packet()
+    return vk.VK_SUCCESS
+}
+
+// The levels of a full mip chain for an image of this size.
+func full_chain(_ width: u32, _ height: u32) -> u32 {
+    var levels: u32 = 1
+    var side = core.max(width, height)
+    while side > 1 {
+        side >>= 1
+        levels += 1
+    }
+    return levels
+}
+
+// Images take levels up to their full chain and up to `images.layers` layers (Metal's 2,048, or
+// host Vulkan's device's where less). A cube-compatible image is square, with a multiple of 6
+// layers. A 1D image has height 1; a 3D image one layer and up to `images.volume` on each side,
+// its chain counting its depth.
+// Linear images have one level and one layer; framebuffers take only images of one level
+// and layer.
+unsafe func image_valid(_ input: *vk.VkImageCreateInfo, images: ImageBounds, wide: Bool = false, host: Bool = false, stencil8: Bool = false,
+    etc2: Bool = false, unrendered: u32 = 0, extended: Bool = false) -> Bool {
+    let info = input.pointee
+    let e = info.extent
+    let cube = info.flags & vk.VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT != 0
+    let single = info.mipLevels == 1 && info.arrayLayers == 1
+    let three = info.imageType == vk.VK_IMAGE_TYPE_3D
+    let side = if three { images.volume } else { images.side }
+    let shaped = if info.imageType == vk.VK_IMAGE_TYPE_1D { e.height == 1 && e.depth == 1 }
+        else if three { e.depth != 0 && e.depth <= images.volume && info.arrayLayers == 1 }
+        else { e.depth == 1 }
+    // Images the host copies are single-sampled.
+    let usage = image_usage(input)
+    if usage & host_transfer_usage != 0 && info.samples != vk.VK_SAMPLE_COUNT_1_BIT { return false }
+    return external_chain(info.pNext) && image_format_supported(info.format, info.imageType, info.tiling, usage, info.flags, wide: wide,
+        host: host, stencil8: stencil8, etc2: etc2, unrendered: unrendered, block_volumes: images.block_volumes, extended: extended) &&
+        e.width != 0 && e.height != 0 && e.width <= side && e.height <= side && shaped &&
+        info.arrayLayers >= 1 && info.arrayLayers <= images.layers && info.mipLevels >= 1 &&
+        info.mipLevels <= full_chain(e.width, core.max(e.height, if three { e.depth } else { 1 })) &&
+        // A multisampled image is 2D, of one level and any layers (on Metal a multisample array
+        // of several), of a format image_samples allows.
+        (info.samples == vk.VK_SAMPLE_COUNT_1_BIT || ((info.samples == 2 || info.samples == 4) &&
+            image_samples(info.format, unrendered: unrendered) & info.samples != 0 && info.imageType == vk.VK_IMAGE_TYPE_2D && info.mipLevels == 1 && !cube &&
+            info.tiling == vk.VK_IMAGE_TILING_OPTIMAL)) &&
+        info.sharingMode == vk.VK_SHARING_MODE_EXCLUSIVE && (!cube || (e.width == e.height && info.arrayLayers >= 6)) &&
+        (single || info.tiling == vk.VK_IMAGE_TILING_OPTIMAL)
+}
+
+func color_usage(_ usage: u32) -> Bool { return usage & vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT != 0 }
+// A color or depth attachment, which the target creates as an attachment of its format.
+func attachment_usage(_ usage: u32) -> Bool {
+    return usage & (vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0
+}
+func sampled_usage(_ usage: u32) -> Bool { return usage & vk.VK_IMAGE_USAGE_SAMPLED_BIT != 0 }
+// Images the target's shaders read: sampled images, input attachments, color images a blit
+// or resolve may read, which Metal's blits and partial resolves read in a pass, and
+// multisampled color attachments, whose resolves Metal draws for integer formats (its resolving
+// store actions take none) and within render areas smaller than the framebuffer (its store
+// actions resolve whole attachments; commands.area_resolve). Shader reads leave Apple GPUs'
+// lossless compression on (shader writes and other-format views turn it off).
+func read_usage(_ usage: u32, _ format: u32, _ samples: u32) -> Bool {
+    let resolved = samples > 1 && color_usage(usage) && neutral.is_color(format)
+    return usage & (vk.VK_IMAGE_USAGE_SAMPLED_BIT | vk.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) != 0 ||
+        (usage & vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT != 0 && neutral.is_sampled_color(format)) || resolved
+}
+
+unsafe func image_shape(_ input: *vk.VkImageCreateInfo) -> neutral.ImageShape {
+    let info = input.pointee
+    let dims: u32 = if info.imageType == vk.VK_IMAGE_TYPE_1D { 1 } else if info.imageType == vk.VK_IMAGE_TYPE_3D { 3 } else { 2 }
+    return neutral.ImageShape(mips: info.mipLevels, layers: info.arrayLayers,
+        cube: flag(info.flags & vk.VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT != 0), dims: dims,
+        depth: if dims == 3 { info.extent.depth } else { 1 }, samples: info.samples,
+        storage: flag(image_usage(input) & vk.VK_IMAGE_USAGE_STORAGE_BIT != 0),
+        formats: flag(info.flags & vk.VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT != 0), host: flag(image_usage(input) & host_transfer_usage != 0))
+}
+
+// An image's usage, its stencil aspect's too where VkImageStencilUsageCreateInfo gives that one its
+// own (Vulkan 1.2, VK_EXT_separate_stencil_usage): Tezhip makes the image for both aspects' usages.
+unsafe func image_usage(_ input: *vk.VkImageCreateInfo) -> u32 {
+    return input.pointee.usage | stencil_usage(input.pointee.pNext)
+}
+unsafe func stencil_usage(_ next: *Void) -> u32 {
+    var node = raw.cast_const<Void, vk.VkBaseInStructure>(next)
+    while node != nil {
+        if node.pointee.sType == vk.VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO {
+            return raw.cast_const<vk.VkBaseInStructure, vk.VkImageStencilUsageCreateInfo>(node).pointee.stencilUsage
+        }
+        node = node.pointee.pNext
+    }
+    return 0
+}
+
+unsafe func create_image(_ handle: vk.VkDevice, _ input: *vk.VkImageCreateInfo, _ callbacks: *vk.VkAllocationCallbacks,
+    _ output: *mut vk.VkImage) -> i32 {
+    output.pointee = nil
+    let device = device_state(handle)
+    if device == nil { return vk.VK_ERROR_INITIALIZATION_FAILED }
+    if !image_valid(input, images: device.pointee.images, wide: device.pointee.wide_storage, host: device.pointee.host_copy,
+        stencil8: device.pointee.stencil8, etc2: device.pointee.etc2, unrendered: device.pointee.unrendered, extended: device.pointee.extended_storage) {
+        return vk.VK_ERROR_FORMAT_NOT_SUPPORTED
+    }
+    let info = input.pointee
+    let usage = image_usage(input)
+    var size: u64 = 0
+    var alignment: u64 = 0
+    var row_pitch: u64 = 0
+    if info.tiling == vk.VK_IMAGE_TILING_LINEAR {
+        if !device.pointee.target.pointee.linear_layout(info.extent.width, info.extent.height, info.format,
+            usage & vk.VK_IMAGE_USAGE_STORAGE_BIT != 0, &size, &alignment, &row_pitch) { return vk.VK_ERROR_FORMAT_NOT_SUPPORTED }
+    } else if !device.pointee.target.pointee.image_requirements(info.extent.width, info.extent.height, info.format,
+        attachment_usage(usage), read_usage(usage, info.format, info.samples), image_shape(input), &size, &alignment) {
+        return vk.VK_ERROR_FORMAT_NOT_SUPPORTED
+    }
+    let image = place(device, Image(header: Header(kind: kind_image, generation: 0), width: info.extent.width,
+        height: info.extent.height, format: info.format, usage: usage, size: size, alignment: alignment, native: nil, packet: nil,
+        row_pitch: row_pitch, swapchain: 0, shape: image_shape(input),
+        slices: if info.imageType == vk.VK_IMAGE_TYPE_3D && info.flags & vk.VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT != 0 { 1 } else { 0 }))
+    if image == nil { return out_of_host_memory }
+    output.pointee = raw.cast<Image, vk.VkImage_T>(image)
+    return vk.VK_SUCCESS
+}
+
+unsafe func drop_image(_ device: *mut DeviceState, _ image: *mut Image) {
+    let native = image.pointee.native
+    remove(device, image)
+    retire(device, native)
+}
+
+unsafe func destroy_image(_ handle: vk.VkDevice, _ value: vk.VkImage, _ callbacks: *vk.VkAllocationCallbacks) {
+    let device = device_state(handle)
+    let image = live<Image, vk.VkImage_T>(value, kind_image)
+    if device != nil && image != nil && image.pointee.swapchain == 0 { drop_image(device, image) }
+}
+
+unsafe func image_requirements(_ handle: vk.VkDevice, _ value: vk.VkImage, _ output: *mut vk.VkMemoryRequirements) {
+    let image = live<Image, vk.VkImage_T>(value, kind_image)
+    if image == nil {
+        output.pointee = vk.VkMemoryRequirements(size: 0, alignment: 1, memoryTypeBits: 0)
+        return
+    }
+    // A linear image lives in host-visible memory, with buffers; an image the host copies in memory
+    // of type 2.
+    output.pointee = vk.VkMemoryRequirements(size: UInt(image.pointee.size), alignment: UInt(image.pointee.alignment),
+        memoryTypeBits: if image.pointee.row_pitch != 0 { buffer_memory_types } else if image.pointee.shape.host != 0 { host_image_memory_types }
+            else { image_memory_types })
+}
+
+// A linear image's one subresource: its rows from offset 0. Vulkan defines no layout for
+// an optimal image, which reports zeros.
+unsafe func subresource_layout(_ handle: vk.VkDevice, _ value: vk.VkImage, _ subresource: *vk.VkImageSubresource,
+    _ output: *mut vk.VkSubresourceLayout) {
+    if output == nil { return }
+    output.pointee = raw.assume_init(raw.zeroed<vk.VkSubresourceLayout>())
+    let image = live<Image, vk.VkImage_T>(value, kind_image)
+    if image == nil || image.pointee.row_pitch == 0 || subresource == nil { return }
+    let sub = subresource.pointee
+    if sub.aspectMask != vk.VK_IMAGE_ASPECT_COLOR_BIT || sub.mipLevel != 0 || sub.arrayLayer != 0 { return }
+    let bytes = image.pointee.row_pitch * u64(image.pointee.height)
+    output.pointee = vk.VkSubresourceLayout(offset: 0, size: UInt(bytes), rowPitch: UInt(image.pointee.row_pitch),
+        arrayPitch: UInt(bytes), depthPitch: UInt(bytes))
+}
+
+unsafe func bind_image_memory(_ handle: vk.VkDevice, _ value: vk.VkImage, _ storage: vk.VkDeviceMemory,
+    _ offset: vk.VkDeviceSize) -> i32 {
+    let device = device_state(handle)
+    let image = live<Image, vk.VkImage_T>(value, kind_image)
+    let memory = live<Memory, vk.VkDeviceMemory_T>(storage, kind_memory)
+    // An optimal image binds device-local memory, a linear one host-visible memory.
+    let linear = image != nil && image.pointee.row_pitch != 0
+    if device == nil || image == nil || memory == nil || image.pointee.native != nil || image.pointee.swapchain != 0 || (memory.pointee.mapping != nil) != linear ||
+        memory.pointee.host_images != (image.pointee.shape.host != 0) ||
+        !binding_valid(memory.pointee.size, u64(offset), image.pointee.size, image.pointee.alignment) {
+        return vk.VK_ERROR_OUT_OF_DEVICE_MEMORY
+    }
+    if memory.pointee.dedicated != nil && (memory.pointee.dedicated != header(image) ||
+        memory.pointee.generation != load_generation(header(image)) || offset != 0) {
+        return vk.VK_ERROR_OUT_OF_DEVICE_MEMORY
+    }
+    let usage = image.pointee.usage
+    let native = if linear {
+        device.pointee.target.pointee.placed_linear_image(memory.pointee.native.pointee, u64(offset), image.pointee.width,
+            image.pointee.height, image.pointee.format, usage & vk.VK_IMAGE_USAGE_STORAGE_BIT != 0)
+    } else {
+        device.pointee.target.pointee.placed_image(memory.pointee.native.pointee, u64(offset), image.pointee.width,
+            image.pointee.height, image.pointee.format, attachment_usage(usage), read_usage(usage, image.pointee.format, image.pointee.shape.samples),
+            image.pointee.shape)
+    }
+    if native == nil { return vk.VK_ERROR_OUT_OF_DEVICE_MEMORY }
+    image.pointee.native = native
+    image.pointee.packet = native.pointee.packet()
+    return vk.VK_SUCCESS
+}
+
+// The aspect a view of an image of `format` takes: the color aspect of a color image; of a
+// depth image the depth aspect, or with stencil both aspects or the stencil alone, as
+// `requested` asks; of a stencil image (S8) its stencil.
+func view_aspect(_ format: u32, _ requested: u32) -> u32 {
+    if neutral.depth_slot(format) == .none { return vk.VK_IMAGE_ASPECT_COLOR_BIT }
+    if !neutral.has_depth(format) { return vk.VK_IMAGE_ASPECT_STENCIL_BIT }
+    let both = vk.VK_IMAGE_ASPECT_DEPTH_BIT | vk.VK_IMAGE_ASPECT_STENCIL_BIT
+    if neutral.has_stencil(format) && (requested == both || requested == vk.VK_IMAGE_ASPECT_STENCIL_BIT) { return requested }
+    return vk.VK_IMAGE_ASPECT_DEPTH_BIT
+}
+
+// A view's levels and layers, its type as a neutral.view_* number, and whether it is of a
+// depth-stencil image's stencil alone.
+struct ViewRange {
+    let type_: u32
+    let base_mip: u32
+    let mips: u32
+    let base_layer: u32
+    let layers: u32
+    let stencil: Bool
+    let swizzle: u32
+    let format: u32
+    // Depth slices of a 3D image (ImageView.slices).
+    let slices: Bool
+}
+
+// Whether a view in `format` serves `usage` (its image's, or the view's own usage subset):
+// storage only in a storage format, attachments only in a color format (as Vulkan asks of a
+// view in another format without VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, which Tezhip does not
+// take).
+func view_serves(_ format: u32, _ usage: u32, wide: Bool = false, extended: Bool = false) -> Bool {
+    if usage & vk.VK_IMAGE_USAGE_STORAGE_BIT != 0 && !neutral.storage_image_format(format, wide: wide, extended: extended) { return false }
+    if usage & (vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) != 0 &&
+        !neutral.renders(format) && neutral.depth_slot(format) == .none { return false }
+    return true
+}
+
+// A view of the image's own format, with any component swizzle (packed by
+// neutral.swizzle_of), over levels and layers within the image: 2D (one layer), 2D array,
+// cube (six layers of a cube-compatible image) or cube array (whole cubes). A color image's
+// view takes the color aspect; a depth image's the depth aspect, and one with stencil
+// also both aspects or the stencil alone, which is sampled.
+unsafe func view_range(_ input: *vk.VkImageViewCreateInfo, _ image: *mut Image, wide: Bool = false, swaps: Bool = false,
+    extended: Bool = false) -> ViewRange? {
+    let info = input.pointee
+    let s = info.subresourceRange
+    let swizzle = neutral.swizzle_of(info.components.r, info.components.g, info.components.b, info.components.a)
+    guard let components = swizzle else { return .none }
+    let shape = image.pointee.shape
+    // The CTS chains a minimum LOD to every view; at 0 it changes nothing. A view's usage
+    // (VK_KHR_maintenance2) is some of its image's, which Tezhip's views need no less of.
+    var chained = raw.cast_const<Void, vk.VkBaseInStructure>(info.pNext)
+    var view_usage = image.pointee.usage
+    while chained != nil {
+        if chained.pointee.sType == vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO {
+            let usage = raw.cast_const<vk.VkBaseInStructure, vk.VkImageViewUsageCreateInfo>(chained).pointee.usage
+            if usage == 0 || usage & ~image.pointee.usage != 0 { return .none }
+            view_usage = usage
+        } else if chained.pointee.sType != vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT ||
+            raw.cast_const<vk.VkBaseInStructure, vk.VkImageViewMinLodCreateInfoEXT>(chained).pointee.minLod != 0 { return .none }
+        chained = chained.pointee.pNext
+    }
+    // Another format of the image's class, for an image made with
+    // VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, serving the view's usage.
+    let reformatted = info.format != image.pointee.format
+    if reformatted && (shape.formats == 0 || !neutral.view_compatible(image.pointee.format, info.format) ||
+        !view_serves(info.format, view_usage, wide: wide, extended: extended)) { return .none }
+    // A 2D-array-compatible 3D image's 2D and 2D-array views are one level's depth slices, their
+    // layers. Metal has no 2D view of a 3D texture, so the view is the image's own: passes attach
+    // its depth planes (target.Device.attachments), and descriptors take no such view, as Vulkan
+    // requires without VK_EXT_image_2d_view_of_3d.
+    let sliced = shape.dims == 3 && image.pointee.slices != 0 &&
+        (info.viewType == vk.VK_IMAGE_VIEW_TYPE_2D || info.viewType == vk.VK_IMAGE_VIEW_TYPE_2D_ARRAY)
+    if info.flags != 0 ||
+        s.aspectMask != view_aspect(image.pointee.format, s.aspectMask) || s.baseMipLevel >= shape.mips { return .none }
+    let available = if sliced { core.max(shape.depth >> s.baseMipLevel, 1) } else { shape.layers }
+    if s.baseArrayLayer >= available { return .none }
+    let mips = if s.levelCount == vk.VK_REMAINING_MIP_LEVELS { shape.mips - s.baseMipLevel } else { s.levelCount }
+    let layers = if s.layerCount == vk.VK_REMAINING_ARRAY_LAYERS { available - s.baseArrayLayer } else { s.layerCount }
+    if mips == 0 || mips > shape.mips - s.baseMipLevel || layers == 0 || layers > available - s.baseArrayLayer { return .none }
+    if sliced && (mips != 1 || (info.viewType == vk.VK_IMAGE_VIEW_TYPE_2D && layers != 1)) { return .none }
+    // Views take their image's dimensions: 1D and 1D-array views of 1D images, 3D views of
+    // 3D images, and the rest of 2D images.
+    var type_: u32 = 0
+    if shape.dims == 1 {
+        if info.viewType == vk.VK_IMAGE_VIEW_TYPE_1D && layers == 1 { type_ = neutral.view_1d }
+        else if info.viewType == vk.VK_IMAGE_VIEW_TYPE_1D_ARRAY { type_ = neutral.view_1d_array }
+        else { return .none }
+    } else if shape.dims == 3 {
+        if sliced { type_ = if info.viewType == vk.VK_IMAGE_VIEW_TYPE_2D { neutral.view_2d } else { neutral.view_2d_array } }
+        else if info.viewType != vk.VK_IMAGE_VIEW_TYPE_3D { return .none }
+        else { type_ = neutral.view_3d }
+    }
+    else if info.viewType == vk.VK_IMAGE_VIEW_TYPE_2D && layers == 1 { type_ = neutral.view_2d }
+    else if info.viewType == vk.VK_IMAGE_VIEW_TYPE_2D_ARRAY { type_ = neutral.view_2d_array }
+    else if info.viewType == vk.VK_IMAGE_VIEW_TYPE_CUBE && shape.cube != 0 && layers == 6 { type_ = neutral.view_cube }
+    else if info.viewType == vk.VK_IMAGE_VIEW_TYPE_CUBE_ARRAY && shape.cube != 0 && layers % 6 == 0 { type_ = neutral.view_cube_array }
+    else { return .none }
+    // BC1's RGB forms read alpha as 1, so their views take that swizzle (always a native view).
+    return .some(ViewRange(type_: type_, base_mip: s.baseMipLevel, mips: mips, base_layer: s.baseArrayLayer, layers: layers,
+        stencil: s.aspectMask == vk.VK_IMAGE_ASPECT_STENCIL_BIT,
+        swizzle: if neutral.opaque_block(info.format) { neutral.opaque_swizzle(components) }
+            else if swaps && neutral.swapped_format(info.format) { neutral.swap_swizzle(components) } else { components }, format: info.format,
+        slices: sliced))
+}
+
+unsafe func create_view(_ handle: vk.VkDevice, _ input: *vk.VkImageViewCreateInfo, _ callbacks: *vk.VkAllocationCallbacks,
+    _ output: *mut vk.VkImageView) -> i32 {
+    output.pointee = nil
+    let device = device_state(handle)
+    if device == nil { return vk.VK_ERROR_INITIALIZATION_FAILED }
+    let image = live<Image, vk.VkImage_T>(input.pointee.image, kind_image)
+    if image == nil { return unsupported }
+    guard let range = view_range(input, image, wide: device.pointee.wide_storage, swaps: device.pointee.swaps_b4g4r4a4,
+        extended: device.pointee.extended_storage) else { return unsupported }
+    // A linear image's one view is the whole of a storage image (its native image's own).
+    if image.pointee.row_pitch != 0 && (image.pointee.usage & vk.VK_IMAGE_USAGE_STORAGE_BIT == 0 ||
+        range.type_ != neutral.view_2d || range.swizzle != neutral.identity_swizzle) { return unsupported }
+    // The whole image as a 2D (or for its dimensions 1D or 3D) view without a swizzle is the
+    // image's own; any other view, and any of the stencil alone, is the target's.
+    let shape = image.pointee.shape
+    let whole_type = if shape.dims == 1 { neutral.view_1d } else if shape.dims == 3 { neutral.view_3d } else { neutral.view_2d }
+    var native: *mut target.ResourceHandle = nil
+    if !range.slices && (range.type_ != whole_type || range.base_mip != 0 || range.mips != shape.mips || shape.layers != 1 || range.stencil ||
+        range.swizzle != neutral.identity_swizzle || range.format != image.pointee.format) {
+        if image.pointee.native == nil { return refused }
+        native = device.pointee.target.pointee.view(image.pointee.native.pointee, range.type_, range.base_mip, range.mips,
+            range.base_layer, range.layers, range.stencil, range.swizzle,
+            if range.format == image.pointee.format { 0 } else { range.format })
+        if native == nil { return vk.VK_ERROR_OUT_OF_DEVICE_MEMORY }
+    }
+    let view = place(device, ImageView(header: Header(kind: kind_view, generation: 0), image: image, native: native,
+        level: range.base_mip, levels: range.mips, layer: range.base_layer, layers: range.layers, swizzle: range.swizzle,
+        format: range.format, slices: if range.slices { 1 } else { 0 }))
+    if view == nil {
+        target.drop_box(native)
+        return out_of_host_memory
+    }
+    output.pointee = raw.cast<ImageView, vk.VkImageView_T>(view)
+    return vk.VK_SUCCESS
+}
+
+unsafe func destroy_view(_ handle: vk.VkDevice, _ value: vk.VkImageView, _ callbacks: *vk.VkAllocationCallbacks) {
+    let device = device_state(handle)
+    let view = live<ImageView, vk.VkImageView_T>(value, kind_view)
+    if device != nil && view != nil { drop_view(device, view) }
+}
+
+unsafe func drop_view(_ device: *mut DeviceState, _ view: *mut ImageView) {
+    // Dynamic rendering's passes over the view go first.
+    forget_renderings(device, view)
+    let native = view.pointee.native
+    remove(device, view)
+    retire(device, native)
+}
+
+// The image a live view names, once the image has memory; else nil.
+unsafe func view_image(_ value: vk.VkImageView) -> *mut Image {
+    let view = live<ImageView, vk.VkImageView_T>(value, kind_view)
+    if view == nil { return nil }
+    let image = view.pointee.image
+    if load_kind(header(image)) != kind_image || image.pointee.native == nil { return nil }
+    return image
+}
+
+// What a descriptor of a live view names: its own view's native, or its image's; nil for a view of
+// depth slices (ImageView.slices), which descriptors take none of.
+unsafe func view_native(_ value: vk.VkImageView) -> *target.ResourceHandle {
+    let image = view_image(value)
+    if image == nil { return nil }
+    let view = raw.cast<vk.VkImageView_T, ImageView>(value)
+    if view.pointee.slices != 0 { return nil }
+    let native = if view.pointee.native != nil { view.pointee.native } else { image.pointee.native }
+    return raw.as_const(native)
+}
+
+func address_mode(_ mode: u32) -> u32 {
+    if mode == vk.VK_SAMPLER_ADDRESS_MODE_REPEAT { return 0 }
+    if mode == vk.VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT { return 1 }
+    if mode == vk.VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE { return neutral.address_mirror_clamp }
+    return if mode == vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER { neutral.address_border } else { 2 }
+}
+
+// A sampler's chain: none, or a reduction mode (VkSamplerReductionModeCreateInfo, Vulkan 1.2's) of
+// weighted averages, the filtering every sampler does (Metal has no minimum or maximum reduction, so
+// samplerFilterMinmax is off).
+unsafe func sampler_chain(_ next: *Void) -> Bool {
+    var node = raw.cast_const<Void, vk.VkBaseInStructure>(next)
+    while node != nil {
+        if node.pointee.sType != vk.VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO ||
+            raw.cast_const<vk.VkBaseInStructure, vk.VkSamplerReductionModeCreateInfo>(node).pointee.reductionMode !=
+                vk.VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE { return false }
+        node = node.pointee.pNext
+    }
+    return true
+}
+
+unsafe func create_sampler(_ handle: vk.VkDevice, _ input: *vk.VkSamplerCreateInfo, _ callbacks: *vk.VkAllocationCallbacks,
+    _ output: *mut vk.VkSampler) -> i32 {
+    output.pointee = nil
+    let device = device_state(handle)
+    if device == nil { return vk.VK_ERROR_INITIALIZATION_FAILED }
+    let i = input.pointee
+    // Repeat, mirrored repeat, clamp to edge, clamp to one of the six standard border colors
+    // (custom colors are an extension), and mirror once then clamp when the device enabled
+    // VK_KHR_sampler_mirror_clamp_to_edge.
+    let last_mode = if device.pointee.mirror_clamp { vk.VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE } else { vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER }
+    // Anisotropic filtering takes up to 16 samples, as Metal's does. Depth comparison takes
+    // any of the eight operations.
+    // Unnormalized coordinates take Vulkan's restrictions: one filter for both, nearest mips,
+    // LOD 0 alone, clamped addressing on u and v, and neither anisotropy nor comparison.
+    let clamped = vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+    if i.unnormalizedCoordinates != 0 && (i.minFilter != i.magFilter || i.mipmapMode != vk.VK_SAMPLER_MIPMAP_MODE_NEAREST ||
+        i.minLod != 0 || i.maxLod != 0 || (i.addressModeU != clamped && i.addressModeU != vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) ||
+        (i.addressModeV != clamped && i.addressModeV != vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) ||
+        i.anisotropyEnable != 0 || i.compareEnable != 0) { return unsupported }
+    if !sampler_chain(i.pNext) || i.flags != 0 || (i.compareEnable != 0 && i.compareOp > vk.VK_COMPARE_OP_ALWAYS) ||
+        (i.anisotropyEnable != 0 && !(i.maxAnisotropy >= 1 && i.maxAnisotropy <= 16)) ||
+        i.mipLodBias != 0 || i.addressModeU > last_mode || i.addressModeV > last_mode || i.addressModeW > last_mode ||
+        i.borderColor > vk.VK_BORDER_COLOR_INT_OPAQUE_WHITE ||
+        i.minFilter > vk.VK_FILTER_LINEAR || i.magFilter > vk.VK_FILTER_LINEAR || i.mipmapMode > vk.VK_SAMPLER_MIPMAP_MODE_LINEAR ||
+        !(i.minLod <= i.maxLod) { return unsupported }
+    // LOD is clamped to [minLod, maxLod] before choosing magnification (at 0 or below), so
+    // a negative minimum samples as 0 does, which Metal requires.
+    let min_lod = core.max(i.minLod, 0.0)
+    let desc = neutral.SamplerDesc(min_filter: i.minFilter, mag_filter: i.magFilter, mip_filter: i.mipmapMode,
+        address: [address_mode(i.addressModeU), address_mode(i.addressModeV), address_mode(i.addressModeW)],
+        min_lod: min_lod, max_lod: core.max(i.maxLod, min_lod), border: i.borderColor,
+        anisotropy: if i.anisotropyEnable != 0 { u32(i.maxAnisotropy) } else { 1 },
+        compare: if i.compareEnable != 0 { i.compareOp + 1 } else { 0 }, unnormalized: flag(i.unnormalizedCoordinates != 0))
+    let native = device.pointee.target.pointee.sampler_state(&desc)
+    if native == nil { return vk.VK_ERROR_OUT_OF_DEVICE_MEMORY }
+    let sampler = place(device, Sampler(header: Header(kind: kind_sampler, generation: 0), native: native))
+    if sampler == nil {
+        target.drop_box(native)
+        return out_of_host_memory
+    }
+    output.pointee = raw.cast<Sampler, vk.VkSampler_T>(sampler)
+    return vk.VK_SUCCESS
+}
+
+unsafe func drop_sampler(_ device: *mut DeviceState, _ sampler: *mut Sampler) {
+    let native = sampler.pointee.native
+    remove(device, sampler)
+    retire(device, native)
+}
+
+unsafe func destroy_sampler(_ handle: vk.VkDevice, _ value: vk.VkSampler, _ callbacks: *vk.VkAllocationCallbacks) {
+    let device = device_state(handle)
+    let sampler = live<Sampler, vk.VkSampler_T>(value, kind_sampler)
+    if device != nil && sampler != nil { drop_sampler(device, sampler) }
+}

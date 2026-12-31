@@ -1,0 +1,205 @@
+import conversion.neutral
+import conversion.target
+import core
+import raw
+import recording
+
+// glCopyImageSubData (ES 3.2, 16.2.2, offered to ES 3.1 as GL_EXT_copy_image): a box of one image's texels
+// into another's as they are stored, between formats of one texel or block size. The targets copy between such formats
+// themselves, a slice (a layer, a cube face, a 3D level's slice) a packet. Two kinds go through a buffer instead
+// (staged_copy): blocks partial at the edge of one image alone, for which Vulkan has no extent (nor does MoltenVK copy
+// them between blocks and texels), and texels into an RGB8 image from formats whose stored alpha is not its 1.
+
+// A side of a copy: a texture level's image or a renderbuffer's.
+struct CopySide {
+    var allocation: *mut Allocation
+    var format: GLenum
+    var width: u32
+    var height: u32
+    var slices: u32          // a level's layers, faces or 3D slices
+    var mip: u32
+    var samples: u32
+    var layer: u32 = 0       // where its first slice is in the image (a texture view's)
+}
+
+func no_copy_side() -> CopySide { return CopySide(allocation: nil, format: 0, width: 0, height: 0, slices: 0, mip: 0, samples: 1) }
+
+// The view class of a sized format (ES 3.2, table 16.3): its texel's bits, three-component formats' apart from the padded
+// texels that store them; 0 for a format that copies to itself alone (packed 16-bit and depth formats, unsized ones).
+func copy_class(_ format: GLenum) -> u32 {
+    switch format {
+        case GL_RGB8, GL_SRGB8, GL_RGB8_SNORM, GL_RGB8UI, GL_RGB8I: return 24
+        case GL_RGB16F, GL_RGB16UI, GL_RGB16I, GL_RGB16, GL_RGB16_SNORM: return 48
+        case GL_RGB32F, GL_RGB32UI, GL_RGB32I: return 96
+        case GL_RGB565, GL_RGB5_A1, GL_RGBA4, GL_R3_G3_B2, GL_RGB4, GL_RGB5, GL_RGB10, GL_RGB12, GL_RGBA2, GL_RGBA12, GL_SRGB, GL_SRGB_ALPHA, GL_RED, GL_RG, GL_RGB, GL_RGBA, GL_ALPHA, GL_LUMINANCE, GL_LUMINANCE_ALPHA: return 0
+        default: {
+            let x = level_format(format)
+            return if x.sample == class_depth { 0 } else { 8 * neutral.copy_texel_bytes(x.storage, neutral.copy_color) }
+        }
+    }
+}
+
+// The class two compressed formats must share: a format's and its sRGB or signed form's; EAC's one-channel blocks and ETC2's
+// RGB ones, of one size, do not mix.
+func block_class(_ format: GLenum) -> u32 {
+    let storage = level_format(format).storage
+    return (storage - 131) / 2
+}
+
+// Whether a copy goes from `a` to `b` (ES 3.2, 16.2.2).
+func copies_between(_ a: GLenum, _ b: GLenum) -> Bool {
+    if a == b { return true }
+    if is_compressed(a) && is_compressed(b) { return block_class(a) == block_class(b) }
+    let bits = copy_class(a)
+    if bits == 0 || bits != copy_class(b) { return false }
+    // Blocks of 8 and 16 bytes copy to and from texels of 64 and 128 bits.
+    return !(is_compressed(a) || is_compressed(b)) || bits >= 64
+}
+
+// The side `name`, `target_` and `level` name, `slices` of it from `z` on: 0, or the GL error. Share lock held; outside a pass
+// (a texture's image may be made for it).
+unsafe func copy_side(_ c: *mut Context, _ name: GLuint, _ target_: GLenum, _ level: GLint, _ z: GLint, _ slices: GLsizei, _ out: *mut CopySide) -> GLenum {
+    let g = c.pointee.share
+    if target_ == GL_RENDERBUFFER {
+        let r = g.pointee.renderbuffers.object(name)
+        if r == nil || level != 0 { return GL_INVALID_VALUE }
+        out.pointee = CopySide(allocation: r.pointee.storage, format: r.pointee.internal_format, width: r.pointee.width, height: r.pointee.height, slices: 1,
+            mip: 0, samples: core.max(r.pointee.samples, 1))
+        return 0
+    }
+    var kind = multisample_target(c, target_)
+    if kind == 0 { kind = kind_named(c, target_) }
+    if kind == 0 || kind == texture_kind_buffer { return GL_INVALID_ENUM }
+    let t = g.pointee.textures.object(name)
+    if t == nil { return GL_INVALID_VALUE }
+    if t.pointee.kind != kind { return GL_INVALID_ENUM }
+    if level < 0 || Int(level) >= max_levels { return GL_INVALID_VALUE }
+    let error = ensure_image(c, t)
+    if error != 0 { return error }
+    if !texture_whole(t) { return GL_INVALID_OPERATION }
+    let cube = kind == texture_kind_cube
+    let l = t.pointee.levels[Int(level)]
+    if l.format == 0 { return GL_INVALID_VALUE }
+    let count: u32 = if cube { 6 } else { l.depth }
+    if z >= 0 && slices >= 0 && i64(z) + i64(slices) <= i64(count) {
+        for k in 0..<(if cube { Int(slices) } else { 1 }) {
+            let face = if cube { Int(z) + k } else { 0 }
+            let placed = place_level(c, t, face, Int(level))
+            if placed != 0 { return placed }
+        }
+    }
+    out.pointee = CopySide(allocation: t.pointee.image, format: l.format, width: l.width, height: l.height, slices: count, mip: image_mip(t, Int(level)),
+        samples: core.max(t.pointee.samples, 1), layer: t.pointee.first_layer)
+    return 0
+}
+
+// Whether a texture is complete as a copy needs it (ES 3.2, 8.17): its base level of every face, and with a mipmapped filter
+// every level above, whatever its format filters.
+unsafe func texture_whole(_ t: *mut GlTexture) -> Bool {
+    if t.pointee.image == nil { return false }
+    if t.pointee.immutable_levels != 0 || multisample_kind(t.pointee.kind) { return true }
+    let b = t.pointee.base_level
+    if b >= u32(max_levels) || b > t.pointee.max_level || !faces_in_image(t, Int(b)) { return false }
+    if !is_mipmapped(t.pointee.params.min_filter) { return true }
+    let base = t.pointee.levels[Int(b)]
+    let last = core.min(b + chain_of(t.pointee.kind, base.width, base.height, base.depth) - 1, t.pointee.max_level)
+    for level in Int(b)...Int(last) { if !faces_in_image(t, level) { return false } }
+    return true
+}
+
+// Whether `size` texels from `at` lie in a level `level` texels wide of blocks `side` wide: whole blocks, but for the last.
+func copy_range_valid(_ at: GLint, _ size: i64, _ side: i64, _ level: u32) -> Bool {
+    let end = i64(at) + size
+    if at < 0 || size < 0 || i64(at) % side != 0 { return false }
+    return end <= (i64(level) + side - 1) / side * side && (size % side == 0 || end == i64(level))
+}
+
+public unsafe func copy_image_sub_data(_ c: *mut Context, _ from_name: GLuint, _ from_target: GLenum, _ from_level: GLint, _ from_x: GLint, _ from_y: GLint,
+    _ from_z: GLint, _ to_name: GLuint, _ to_target: GLenum, _ to_level: GLint, _ to_x: GLint, _ to_y: GLint, _ to_z: GLint, _ width: GLsizei,
+    _ height: GLsizei, _ depth: GLsizei) {
+    if !es31_api(c, 43) { return }
+    defer { images_changed() }
+    end_pass(c)
+    let g = c.pointee.share
+    lock_share(g)
+    let error = copy_image(c, [from_name, to_name], [from_target, to_target], [from_level, to_level], [from_x, from_y, from_z], [to_x, to_y, to_z],
+        [width, height, depth])
+    unlock_share(g)
+    if error != 0 { record_error(c, error) }
+}
+
+unsafe func copy_image(_ c: *mut Context, _ names: [GLuint; 2], _ targets: [GLenum; 2], _ levels: [GLint; 2], _ at: [GLint; 3], _ to: [GLint; 3],
+    _ size: [GLsizei; 3]) -> GLenum {
+    var source = no_copy_side()
+    var goal = no_copy_side()
+    var error = copy_side(c, names[0], targets[0], levels[0], at[2], size[2], &source)
+    if error == 0 { error = copy_side(c, names[1], targets[1], levels[1], to[2], size[2], &goal) }
+    if error != 0 { return error }
+    if source.samples != goal.samples || !copies_between(source.format, goal.format) { return GL_INVALID_OPERATION }
+    let from_block = neutral.copy_block_size(level_format(source.format).storage)
+    let to_block = neutral.copy_block_size(level_format(goal.format).storage)
+    let from_wide = i64(from_block.width)
+    let from_high = i64(from_block.height)
+    let to_wide = i64(to_block.width)
+    let to_high = i64(to_block.height)
+    // The destination's box: a block or texel for each of the source's.
+    let across = (i64(size[0]) + from_wide - 1) / from_wide * to_wide
+    let down = (i64(size[1]) + from_high - 1) / from_high * to_high
+    if !copy_range_valid(at[0], i64(size[0]), from_wide, source.width) || !copy_range_valid(at[1], i64(size[1]), from_high, source.height) ||
+        !copy_range_valid(to[0], across, to_wide, goal.width) || !copy_range_valid(to[1], down, to_high, goal.height) || size[2] < 0 || at[2] < 0 || to[2] < 0 ||
+        i64(at[2]) + i64(size[2]) > i64(source.slices) || i64(to[2]) + i64(size[2]) > i64(goal.slices) { return GL_INVALID_VALUE }
+    if size[0] == 0 || size[1] == 0 || size[2] == 0 { return 0 }
+    // One texture's two levels that no one image holds.
+    if source.allocation == nil || goal.allocation == nil { return GL_INVALID_OPERATION }
+    let rec = &c.pointee.recorder
+    if !rec.pointee.keep_allocation(source.allocation) || !rec.pointee.keep_allocation(goal.allocation) { return GL_OUT_OF_MEMORY }
+    // (A last block reaching past the level's edge ends there.)
+    let w = u32(core.min(i64(size[0]), i64(source.width) - i64(at[0])))
+    let h = u32(core.min(i64(size[1]), i64(source.height) - i64(at[1])))
+    let goal_w = u32(core.min(across, i64(goal.width) - i64(to[0])))
+    let goal_h = u32(core.min(down, i64(goal.height) - i64(to[1])))
+    let partial = if from_wide == to_wide && from_high == to_high { from_wide != 1 && (w != goal_w || h != goal_h) }
+        else { w % from_block.width != 0 || h % from_block.height != 0 || goal_w % to_block.width != 0 || goal_h % to_block.height != 0 }
+    let alpha = goal.format == GL_RGB8 && (source.format == GL_RGB8UI || source.format == GL_RGB8I || source.format == GL_RGB8_SNORM)
+    if partial || alpha { return staged_copy(c, source, goal, at, to, [w, h], [goal_w, goal_h], u32(size[2]), alpha) }
+    for k in 0..<u32(size[2]) {
+        rec.pointee.stream.pointee.push(recording.Packet(op: recording.Opcode.copy_image.raw_value(), repeats: 1,
+            first: source.allocation.pointee.handle.pointee.packet(), second: goal.allocation.pointee.handle.pointee.packet(), offset: 0,
+            length: u64(neutral.copy_all), values: [u32(at[0]), u32(at[1]), w, h, u32(to[0]), u32(to[1]), source.mip | ((source.layer + u32(at[2]) + k) << 16),
+                goal.mip | ((goal.layer + u32(to[2]) + k) << 16)]))
+    }
+    return 0
+}
+
+// `slices` slices of `source` (`from` texels of it at `at`) through a buffer into `goal` (`extent` texels at `to`): color
+// texels or blocks. `alpha`: four-byte texels whose alpha the host sets to 1 between, waiting for the GPU (GL_RGB8's, which
+// a blit to a format with alpha reads; no other RGB format is a framebuffer's in ES). 0, or the GL error.
+unsafe func staged_copy(_ c: *mut Context, _ source: CopySide, _ goal: CopySide, _ at: [GLint; 3], _ to: [GLint; 3], _ from: [u32; 2], _ extent: [u32; 2],
+    _ slices: u32, _ alpha: Bool) -> GLenum {
+    let layout = level_layout(source.format, from[0], from[1])
+    let staging = buffer_memory(device_of(c), core.max(layout.bytes * u64(slices), 4))
+    if staging == nil { return GL_OUT_OF_MEMORY }
+    defer { storage_release(staging) }
+    let rec = &c.pointee.recorder
+    if !rec.pointee.keep_allocation(staging) { return GL_OUT_OF_MEMORY }
+    for k in 0..<slices {
+        rec.pointee.stream.pointee.push(recording.Packet(op: recording.Opcode.image_to_buffer.raw_value(), repeats: 1,
+            first: staging.pointee.handle.pointee.packet(), second: source.allocation.pointee.handle.pointee.packet(), offset: u64(k) * layout.bytes,
+            length: u64(layout.pitch), values: [u32(at[0]), u32(at[1]), from[0], from[1], neutral.copy_color, source.mip, source.layer + u32(at[2]) + k, 0]))
+    }
+    if alpha {
+        if finish_context(c) != 0 { return GL_OUT_OF_MEMORY }
+        for y in 0..<Int(from[1] * slices) {
+            let row = raw.offset(staging.pointee.mapping, by: y * Int(layout.pitch))
+            for x in 0..<Int(from[0]) { raw.offset(row, by: 4 * x + 3).pointee = 255 }
+        }
+        // The flush let go of what the recording kept.
+        if !rec.pointee.keep_allocation(staging) || !rec.pointee.keep_allocation(goal.allocation) { return GL_OUT_OF_MEMORY }
+    }
+    for k in 0..<slices {
+        rec.pointee.stream.pointee.push(recording.Packet(op: recording.Opcode.buffer_to_image.raw_value(), repeats: 1,
+            first: staging.pointee.handle.pointee.packet(), second: goal.allocation.pointee.handle.pointee.packet(), offset: u64(k) * layout.bytes,
+            length: u64(layout.pitch), values: [u32(to[0]), u32(to[1]), extent[0], extent[1], neutral.copy_color, goal.mip, goal.layer + u32(to[2]) + k, 0]))
+    }
+    return 0
+}

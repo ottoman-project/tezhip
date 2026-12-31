@@ -1,0 +1,712 @@
+import core
+import dxil
+import rumi.d3d
+import rumi.kir
+
+// UAVs, raw and structured buffers, atomics and barriers, as the DXBC front end translates them:
+// - a raw or structured buffer is `{ uint words[]; }`, a shader resource's NonWritable; its words
+//   read as zero past its length, and writes there are dropped; 16-bit values are halves of words;
+// - a typed UAV is a storage image without a format (R32i or R32ui when atomics take it),
+//   NonReadable when nothing reads it;
+// - a structured UAV's counter is a one-word buffer at its binding plus 64 (dxbc_kir_counter_offset);
+// - atomics are relaxed, at Device scope on UAVs and Workgroup scope on groupshared memory.
+
+// Range uses are grouped by their ID or binding. Heap handles have unique
+// annotateHandle values, so their uses and texel status reads can share a
+// byte indexed by local value number. A flag never crosses function boundaries.
+let dx_use_compared: u8 = 1
+let dx_use_loaded: u8 = 2
+let dx_use_atomic: u8 = 4
+let dx_use_status: u8 = 8
+let dx_use_wide_atomic: u8 = 16
+
+struct DxUse { let origin: DxOrigin; var flags: u8 }
+
+func dx_note_local(_ d: inout Dx, _ local: Int, _ count: Int, _ flags: u8) {
+    if local < 0 || local >= count { return }
+    while d.local_uses.count() <= local { d.local_uses.append(0) }
+    d.local_uses.mutable_span()[local] |= flags
+}
+
+func dx_local_use(_ d: borrowing Dx, _ local: Int) -> u8 {
+    if local < 0 || local >= d.local_uses.count() { return 0 }
+    return d.local_uses.span()[local]
+}
+
+// Where a handle comes from: createHandle's class and range ID (57); through annotateHandle (216),
+// createHandleFromBinding's class, space and first register (217), or for createHandleFromHeap
+// (218) the annotateHandle's value itself, whose properties give the resource.
+struct DxOrigin { let class_: u32; let range: u64; let space: u64; let lower: u64; let heap: Int }
+
+let dx_no_origin_field: u64 = 0xffff_ffff_ffff_ffff
+
+func dx_origin(_ d: borrowing Dx, _ m: borrowing dxil.IrModule, _ id: Int) -> DxOrigin? {
+    if id < 0 || id >= m.value_count(d.function) { return .none }
+    let h = m.value(d.function, id)
+    if h.kind != .instruction { return .none }
+    let creator = m.instructions.span()[h.index]
+    let ca = m.operand_span(creator)
+    if creator.op != .call || ca.count < 2 { return .none }
+    guard let op = m.constant_integer(d.function, ca[1]) else { return .none }
+    if op == 57 && ca.count == 6 {
+        guard let class_ = m.constant_integer(d.function, ca[2]) else { return .none }
+        guard let range = m.constant_integer(d.function, ca[3]) else { return .none }
+        return .some(DxOrigin(class_: u32(truncating: class_), range: range, space: dx_no_origin_field, lower: dx_no_origin_field, heap: -1))
+    }
+    // A library's: its global's range (dxil_ray.yugo), through annotateHandle or not.
+    if d.library && (op == 160 || op == 216) {
+        let global = dx_resource_global(d, m, id)
+        if global >= 0 && global < d.library_globals.count() {
+            let g = d.library_globals.span()[global]
+            if g.bound { return .some(DxOrigin(class_: g.class_, range: g.range, space: dx_no_origin_field, lower: dx_no_origin_field, heap: -1)) }
+        }
+    }
+    if op != 216 || ca.count != 4 || ca[2] < 0 || ca[2] >= m.value_count(d.function) { return .none }
+    let inner_value = m.value(d.function, ca[2])
+    if inner_value.kind != .instruction { return .none }
+    let inner = m.instructions.span()[inner_value.index]
+    let ia = m.operand_span(inner)
+    if inner.op != .call || ia.count < 2 { return .none }
+    guard let inner_op = m.constant_integer(d.function, ia[1]) else { return .none }
+    if inner_op == 217 && ia.count == 5 {
+        guard let bind = dx_const_words(d, m, ia[2], 4) else { return .none }
+        return .some(DxOrigin(class_: u32(truncating: bind[3]), range: dx_no_origin_field, space: bind[2], lower: bind[0], heap: -1))
+    }
+    if inner_op == 218 { return .some(DxOrigin(class_: 0xff, range: dx_no_origin_field, space: dx_no_origin_field, lower: dx_no_origin_field, heap: id)) }
+    return .none
+}
+
+// Declarations, directly indexed heaps and texel status all consult the same
+// immutable IR. Collect their uses once, even for a function with no ranges.
+func dx_index_uses(_ d: inout Dx, _ m: borrowing dxil.IrModule) {
+    if d.uses_function == d.function { return }
+    d.uses_function = d.function
+    d.resource_uses.clear()
+    d.local_uses.clear()
+    let f = m.functions.span()[d.function]
+    for k in f.instructions..<f.instructions + f.instruction_count {
+        let i = m.instructions.span()[k]
+        // ResRet's element 4 is status. Most functions never extract it.
+        if i.op == .extract_value {
+            let fields = m.operand_span(i)
+            if fields.count == 2 && fields[1] == 4 && fields[0] >= m.values.count() {
+                dx_note_local(&d, fields[0] - m.values.count(), f.local_count, dx_use_status)
+            }
+            continue
+        }
+        if i.op != .call { continue }
+        let a = m.operand_span(i)
+        if a.count < 3 { continue }
+        guard let op = m.constant_integer(d.function, a[1]) else { continue }
+        let flags: u8
+        switch op {
+            case 64, 65, 74: flags = dx_use_compared
+            case 66, 68, 139: flags = dx_use_loaded
+            case 78, 79:
+                // Some DXC versions annotate an RG32 UAV with a 32-bit component even for an i64 operation.
+                flags = if a.count == 8 && a[7] >= 0 && a[7] < m.value_count(d.function) && dx_is_wide(m, m.value(d.function, a[7]).type_) {
+                    dx_use_atomic | dx_use_wide_atomic
+                } else { dx_use_atomic }
+            default: continue
+        }
+        guard let o = dx_origin(d, m, a[2]) else { continue }
+        if o.heap >= 0 {
+            dx_note_local(&d, o.heap - m.values.count(), f.local_count, flags)
+            continue
+        }
+        var found = false
+        for u in 0..<d.resource_uses.count() {
+            let e = d.resource_uses.span()[u].origin
+            if e.class_ == o.class_ && e.range == o.range && e.space == o.space && e.lower == o.lower {
+                d.resource_uses.mutable_span()[u].flags |= flags
+                found = true
+                break
+            }
+        }
+        if !found { d.resource_uses.append(DxUse(origin: o, flags: flags)) }
+    }
+}
+
+// A range may be used through both its ID and its binding.
+func dx_use(_ uses: borrowing core.Buffer<DxUse>, _ class_: u32, _ range: u64, _ space: u64, _ lower: u64) -> u8 {
+    var flags: u8 = 0
+    for u in uses.span() {
+        let o = u.origin
+        if o.class_ == class_ && (o.range == range || (o.space == space && o.lower == lower)) { flags |= u.flags }
+    }
+    return flags
+}
+
+// All raw and structured buffers use the same four-byte word layout.
+// Their stride belongs to DxResource and access decorations to each variable.
+// The eight-byte atomic view has its own layout in dx_wide_view.
+func dx_words_block(_ d: inout Dx) -> Result<Int, kir.ShaderError> {
+    if d.words_block >= 0 { return .ok(d.words_block) }
+    var runtime = kir.kir_empty_type(.runtime_array); runtime.element = d.uint_; runtime.stride = 4
+    let array_type = kir.kir_add_type(&d.s, runtime)?
+    d.words_block = kir.kir_make_struct(&d.s, core.read_span([array_type]), core.read_span([0]), block: false, buffer_block: true)?
+    return .ok(d.words_block)
+}
+
+// A buffer's length in words.
+func dx_buffer_words(_ d: inout Dx, _ h: DxHandle) -> Result<kir.KirRef, kir.ShaderError> {
+    return dx_make(&d, .intrinsic(.array_length), d.uint_, core.read_span([h.pointer, kir.kir_literal(0)]))
+}
+
+// Its length as the bound of its accesses; none where the GPU bounds them itself (Dx.bounded).
+func dx_bound(_ d: inout Dx, _ h: DxHandle) -> Result<kir.KirRef, kir.ShaderError> { return if d.bounded { .ok(kir.kir_none()) } else { dx_buffer_words(&d, h) } }
+
+// Whether word `at` lies in its buffer, and its structure in it; none where the GPU checks.
+func dx_inside(_ d: inout Dx, _ at: kir.KirRef, _ length: kir.KirRef, _ address: DxAddress) -> Result<kir.KirRef, kir.ShaderError> {
+    if length.kind == .none { return .ok(kir.kir_none()) }
+    let inside = dx_make(&d, .alu(.ult), d.bool_, core.read_span([at, length]))?
+    if address.inside.kind == .none { return .ok(inside) }
+    return dx_make(&d, .alu(.land), d.bool_, core.read_span([inside, address.inside]))
+}
+
+// Word `at` of a buffer, zero past its end.
+func dx_word(_ d: inout Dx, _ h: DxHandle, _ at: kir.KirRef, _ length: kir.KirRef, _ address: DxAddress) -> Result<kir.KirRef, kir.ShaderError> {
+    let pointer = dx_buffer_pointer(&d, h, at)?
+    let value = kir.kir_make_load(&d.s, d.block, d.uint_, pointer)?
+    let inside = dx_inside(&d, at, length, address)?
+    if inside.kind == .none { return .ok(value) }
+    let zero = dx_uint(&d, 0)?
+    return dx_make(&d, .alu(.select), d.uint_, core.read_span([inside, value, zero]))
+}
+
+// The pointer to word `at` of a buffer.
+func dx_buffer_pointer(_ d: inout Dx, _ h: DxHandle, _ at: kir.KirRef) -> Result<kir.KirRef, kir.ShaderError> {
+    let member = dx_signed(&d, 0)?
+    return kir.kir_make_chain(&d.s, d.block, h.pointer, core.read_span([member, at]))
+}
+
+// A raw buffer's byte offset (`index`), or a structured buffer's (`index` structures and
+// `offset` bytes in); `inside` whether a structured index lies in the buffer (none for raw, and where the GPU checks).
+struct DxAddress { let bytes: kir.KirRef; let inside: kir.KirRef }
+
+func dx_address(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ r: DxResource, _ h: DxHandle, _ index_id: Int, _ offset_id: Int) -> Result<DxAddress, kir.ShaderError> {
+    let index = dx_ref(&d, m, index_id)?
+    if r.kind == 11 { return .ok(DxAddress(bytes: index, inside: kir.kir_none())) }
+    let offset = dx_ref(&d, m, offset_id)?
+    if d.bounded {
+        // Structures too far for their bytes to be counted in 32 bits are past any buffer's end, where they stay.
+        let last = dx_uint(&d, 0xffff_ffff / core.max(r.stride, 1) - 1)?
+        let held = dx_make(&d, .glsl(.umin), d.uint_, core.read_span([index, last]))?
+        let size = dx_uint(&d, r.stride)?
+        let first = dx_make(&d, .alu(.imul), d.uint_, core.read_span([held, size]))?
+        return .ok(DxAddress(bytes: dx_make(&d, .alu(.iadd), d.uint_, core.read_span([first, offset]))?, inside: kir.kir_none()))
+    }
+    let length = dx_buffer_words(&d, h)?
+    var count = kir.kir_none()
+    if r.stride % 4 == 0 {
+        let per = dx_uint(&d, r.stride / 4)?
+        count = dx_make(&d, .alu(.udiv), d.uint_, core.read_span([length, per]))?
+    } else {   // a structure of 16-bit members, its stride a multiple of 2: counted in bytes
+        let four = dx_uint(&d, 4)?
+        let length_bytes = dx_make(&d, .alu(.imul), d.uint_, core.read_span([length, four]))?
+        let stride_bytes = dx_uint(&d, r.stride)?
+        count = dx_make(&d, .alu(.udiv), d.uint_, core.read_span([length_bytes, stride_bytes]))?
+    }
+    let inside = dx_make(&d, .alu(.ult), d.bool_, core.read_span([index, count]))?
+    let stride = dx_uint(&d, r.stride)?
+    let start = dx_make(&d, .alu(.imul), d.uint_, core.read_span([index, stride]))?
+    let bytes = dx_make(&d, .alu(.iadd), d.uint_, core.read_span([start, offset]))?
+    return .ok(DxAddress(bytes: bytes, inside: inside))
+}
+
+// As dxbc's dxbc_kir_window_whole: whether words up to `last` from a structure's constant byte offset are its own.
+func dx_window_whole(_ d: borrowing Dx, _ m: borrowing dxil.IrModule, _ r: DxResource, _ offset_id: Int, _ last: Int) -> Bool {
+    if r.kind == 11 || r.stride % 4 != 0 { return false }
+    guard let offset = dx_const_u32(d, m, offset_id) else { return false }
+    return offset < 65536 && Int(offset) / 4 + last < Int(r.stride) / 4
+}
+
+// bufferLoad (68) and rawBufferLoad (139) of a raw or structured buffer. Only read requested
+// components: a physical root descriptor has no length to guard a speculative extra load.
+func dx_words_load(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ h: DxHandle, _ r: DxResource, _ index_id: Int, _ offset_id: Int,
+    mask: u32 = 15) -> Result<(), kir.ShaderError> {
+    let t = m.types.span()[i.type_]
+    if t.kind != .struct_ || t.count != 5 { return .err(dx_unsupported(d)) }
+    let member = m.types.span()[m.type_lists.span()[t.first]]
+    if member.kind == .half || (member.kind == .integer && member.width == 16) {
+        return dx_halves_load(&d, m, i, h, r, index_id, offset_id, member.kind == .half, mask)
+    }
+    if member.kind == .integer && member.width == 64 { return dx_pairs_load(&d, m, i, h, r, index_id, offset_id, mask, false) }
+    if member.kind == .double_ { return dx_pairs_load(&d, m, i, h, r, index_id, offset_id, mask, true) }
+    let float_ = member.kind == .float_
+    if !float_ && !(member.kind == .integer && member.width == 32) { return .err(dx_unsupported(d)) }
+    let address = dx_address(&d, m, r, h, index_id, offset_id)?
+    let length = dx_bound(&d, h)?
+    let two = dx_uint(&d, 2)?
+    let first = dx_make(&d, .alu(.shr), d.uint_, core.read_span([address.bytes, two]))?
+    var parts: [kir.KirRef; 5] = [kir.kir_none(); 5]
+    let zero = dx_uint(&d, 0)?
+    if d.windows && (mask == 1 || mask == 3 || mask == 7 || mask == 15) {
+        // Contiguous low lanes can be read as one window.
+        let words = if mask & 8 != 0 { 4 } else if mask & 4 != 0 { 3 } else if mask & 2 != 0 { 2 } else { 1 }
+        let pointer = dx_buffer_pointer(&d, h, first)?
+        let window_type = if words == 1 { d.uint_ } else { d.vectors[kir.rumi_kind_unsigned * 5 + words] }
+        let whole = dx_window_whole(d, m, r, offset_id, words - 1)
+        let window = kir.kir_make_window_load(&d.s, d.block, window_type, pointer, address.inside, whole: whole)?
+        for c in 0..<4 {
+            let word = if c >= words { zero } else if words == 1 { window } else { kir.kir_make_extract(&d.s, d.block, d.uint_, window, c)? }
+            parts[c] = if float_ { dx_make(&d, .alu(.bitcast), d.float_, core.read_span([word]))? } else { word }
+        }
+        parts[4] = zero
+        dx_set_parts(&d, m, i.value, core.read_span(parts))
+        return .ok(())
+    }
+    for c in 0..<4 {
+        if mask & (u32(1) << u32(c)) == 0 {
+            parts[c] = if float_ { dx_float(&d, 0)? } else { zero }
+            continue
+        }
+        let at = d3d.d3d_buffer_step(&d.s, d.block, d.uint_, first, u32(c), d.bounded && r.kind == 11)?
+        let word = dx_word(&d, h, at, length, address)?
+        parts[c] = if float_ { dx_make(&d, .alu(.bitcast), d.float_, core.read_span([word]))? } else { word }
+    }
+    parts[4] = zero
+    dx_set_parts(&d, m, i.value, core.read_span(parts))
+    return .ok(())
+}
+
+// 16-bit values (ResRet.i16, .f16) loaded from a raw or structured buffer: four halves of words
+// from the address, 2 bytes apart, each the low or high half of its word as its byte address has
+// bit 1 clear or set; zero past the buffer (or past its structures).
+func dx_halves_load(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ h: DxHandle, _ r: DxResource, _ index_id: Int, _ offset_id: Int,
+    _ half: Bool, _ mask: u32) -> Result<(), kir.ShaderError> {
+    let address = dx_address(&d, m, r, h, index_id, offset_id)?
+    let length = dx_bound(&d, h)?
+    let two = dx_uint(&d, 2)?
+    let three = dx_uint(&d, 3)?
+    let zero = dx_uint(&d, 0)?
+    var parts: [kir.KirRef; 5] = [kir.kir_none(); 5]
+    for c in 0..<4 {
+        if mask & (u32(1) << u32(c)) == 0 {
+            parts[c] = if half { dx_float(&d, 0)? } else { zero }
+            continue
+        }
+        let byte = d3d.d3d_buffer_step(&d.s, d.block, d.uint_, address.bytes, u32(2 * c), r.kind == 11, bytes: true)?
+        let at = dx_make(&d, .alu(.shr), d.uint_, core.read_span([byte, two]))?
+        let word = dx_word(&d, h, at, length, address)?
+        let high = dx_make(&d, .alu(.iand), d.uint_, core.read_span([byte, two]))?
+        let shift = dx_make(&d, .alu(.shl), d.uint_, core.read_span([high, three]))?
+        let shifted = dx_make(&d, .alu(.shr), d.uint_, core.read_span([word, shift]))?
+        parts[c] = dx_mask16(&d, shifted)?
+        if half { parts[c] = d3d.d3d_f16tof32(&d.s, dx_lanes(d), parts[c])? }
+    }
+    parts[4] = zero
+    dx_set_parts(&d, m, i.value, core.read_span(parts))
+    return .ok(())
+}
+
+// 64-bit values (ResRet.i64, ResRet.f64) loaded from a raw or structured buffer: four values from
+// the address, each a pair of words, low first; zero past the buffer (or its structures).
+func dx_pairs_load(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ h: DxHandle, _ r: DxResource, _ index_id: Int, _ offset_id: Int,
+    _ mask: u32, _ double_: Bool) -> Result<(), kir.ShaderError> {
+    if double_ { if d.double_ < 0 { return .err(dx_unsupported(d)) } }
+    else if d.uint64_ < 0 { return .err(dx_unsupported(d)) }
+    let address = dx_address(&d, m, r, h, index_id, offset_id)?
+    let length = dx_bound(&d, h)?
+    let two = dx_uint(&d, 2)?
+    let first = dx_make(&d, .alu(.shr), d.uint_, core.read_span([address.bytes, two]))?
+    let zero = dx_uint(&d, 0)?
+    var parts: [kir.KirRef; 5] = [kir.kir_none(); 5]
+    for c in 0..<4 {
+        if mask & (u32(1) << u32(c)) == 0 {
+            parts[c] = if double_ { dx_double(&d, 0)? } else { dx_wide(&d, 0)? }
+            continue
+        }
+        var halves: [kir.KirRef; 2] = [kir.kir_none(); 2]
+        for w in 0..<2 {
+            let at = d3d.d3d_buffer_step(&d.s, d.block, d.uint_, first, u32(2 * c + w), d.bounded && r.kind == 11)?
+            halves[w] = dx_word(&d, h, at, length, address)?
+        }
+        parts[c] = if double_ { dx_pack_double(&d, halves[0], halves[1])? } else { dx_join_words(&d, halves[0], halves[1])? }
+    }
+    parts[4] = zero
+    dx_set_parts(&d, m, i.value, core.read_span(parts))
+    return .ok(())
+}
+
+// bufferStore (69) and rawBufferStore (140) of a raw or structured buffer: the masked words, each
+// written where it lies in the buffer (and its structure). 16-bit values are written into halves
+// of words, 2 bytes apart (dx_half_store).
+func dx_words_store(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ h: DxHandle, _ r: DxResource, _ index_id: Int, _ offset_id: Int,
+    _ values: ReadSpan<Int>, _ mask: u32) -> Result<(), kir.ShaderError> {
+    let address = dx_address(&d, m, r, h, index_id, offset_id)?
+    let length = dx_bound(&d, h)?
+    let two = dx_uint(&d, 2)?
+    let first = dx_make(&d, .alu(.shr), d.uint_, core.read_span([address.bytes, two]))?
+    // The first one to four 32-bit words, as a window.
+    let words = if mask == 1 { 1 } else if mask == 3 { 2 } else if mask == 7 { 3 } else if mask == 15 { 4 } else { 0 }
+    var plain = d.windows && words > 0
+    for c in 0..<words {
+        let value_type = m.value(d.function, values[c]).type_
+        if dx_is_narrow(m, value_type) || dx_is_wide(m, value_type) || dx_is_double(m, value_type) { plain = false }
+    }
+    if plain {
+        var parts: [kir.KirRef; 4] = [kir.kir_none(); 4]
+        for c in 0..<words {
+            parts[c] = dx_ref(&d, m, values[c])?
+            if dx_scalar_type(d, m, m.value(d.function, values[c]).type_)? == d.float_ {
+                parts[c] = dx_make(&d, .alu(.bitcast), d.uint_, core.read_span([parts[c]]))?
+            }
+        }
+        let all = core.read_span(parts)
+        let value = if words == 1 { parts[0] } else { dx_make(&d, .alu(.construct), d.vectors[kir.rumi_kind_unsigned * 5 + words], all[0..<words])? }
+        let pointer = dx_buffer_pointer(&d, h, first)?
+        let whole = dx_window_whole(d, m, r, offset_id, words - 1)
+        return kir.kir_make_window_store(&d.s, d.block, pointer, value, address.inside, whole: whole)
+    }
+    for c in 0..<4 {
+        if (mask & (u32(1) << u32(c))) == 0 { continue }
+        let value_type = m.value(d.function, values[c]).type_
+        if dx_is_narrow(m, value_type) {
+            dx_half_store(&d, m, h, address, length, values[c], value_type, c)?
+            continue
+        }
+        // A 64-bit integer or double: its two words, low first, at component c's pair.
+        if dx_is_wide(m, value_type) || dx_is_double(m, value_type) {
+            let wide_value = dx_ref(&d, m, values[c])?
+            var words: [kir.KirRef; 2] = [kir.kir_none(); 2]
+            if dx_is_double(m, value_type) {
+                let (low, high) = dx_unpack_double(&d, wide_value)?
+                words = [low, high]
+            } else {
+                let thirty_two = dx_wide(&d, 32)?
+                let high64 = dx_make(&d, .alu(.shr), d.uint64_, core.read_span([wide_value, thirty_two]))?
+                words = [dx_make(&d, .alu(.uconvert), d.uint_, core.read_span([wide_value]))?,
+                    dx_make(&d, .alu(.uconvert), d.uint_, core.read_span([high64]))?]
+            }
+            for w in 0..<2 {
+                let at = d3d.d3d_buffer_step(&d.s, d.block, d.uint_, first, u32(2 * c + w), d.bounded && r.kind == 11)?
+                let inside = dx_inside(&d, at, length, address)?
+                let parent = d.parent
+                let list = d.list
+                let node = if inside.kind == .none { -1 } else { dx_open_if(&d, inside)? }
+                let pointer = dx_buffer_pointer(&d, h, at)?
+                kir.kir_make_store(&d.s, d.block, pointer, words[w])?
+                if node >= 0 {
+                    _ = kir.kir_list_block(&d.s, node, 1, 0)?
+                    dx_after(&d, parent, list)?
+                }
+            }
+            continue
+        }
+        let type_ = dx_scalar_type(d, m, value_type)?
+        var value = dx_ref(&d, m, values[c])?
+        if type_ == d.float_ { value = dx_make(&d, .alu(.bitcast), d.uint_, core.read_span([value]))? }
+        let at = d3d.d3d_buffer_step(&d.s, d.block, d.uint_, first, u32(c), d.bounded && r.kind == 11)?
+        let inside = dx_inside(&d, at, length, address)?
+        // if (inside) { word = value }
+        let parent = d.parent
+        let list = d.list
+        let node = if inside.kind == .none { -1 } else { dx_open_if(&d, inside)? }
+        let pointer = dx_buffer_pointer(&d, h, at)?
+        kir.kir_make_store(&d.s, d.block, pointer, value)?
+        if node >= 0 {
+            _ = kir.kir_list_block(&d.s, node, 1, 0)?
+            dx_after(&d, parent, list)?
+        }
+    }
+    return .ok(())
+}
+
+// A 16-bit value (component `c` of a store) written into its half of a word: the half cleared, then
+// set, by two atomics, so that the word's other half, which another thread may be writing, is kept,
+// as D3D keeps it. Dropped past the buffer (or past its structures).
+func dx_half_store(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ h: DxHandle, _ address: DxAddress, _ length: kir.KirRef, _ value_id: Int,
+    _ value_type: Int, _ c: Int) -> Result<(), kir.ShaderError> {
+    var bits = dx_ref(&d, m, value_id)?
+    if dx_is_half(m, value_type) { bits = d3d.d3d_f32tof16(&d.s, dx_lanes(d), bits)? }
+    let two = dx_uint(&d, 2)?
+    let three = dx_uint(&d, 3)?
+    let byte = d3d.d3d_buffer_step(&d.s, d.block, d.uint_, address.bytes, u32(2 * c), d.resources.span()[h.resource].kind == 11, bytes: true)?
+    let at = dx_make(&d, .alu(.shr), d.uint_, core.read_span([byte, two]))?
+    let high = dx_make(&d, .alu(.iand), d.uint_, core.read_span([byte, two]))?
+    let shift = dx_make(&d, .alu(.shl), d.uint_, core.read_span([high, three]))?
+    let ones = dx_uint(&d, 0xffff)?
+    let mask = dx_make(&d, .alu(.shl), d.uint_, core.read_span([ones, shift]))?
+    let keep = dx_make(&d, .alu(.inot), d.uint_, core.read_span([mask]))?
+    let placed = dx_make(&d, .alu(.shl), d.uint_, core.read_span([bits, shift]))?
+    let inside = dx_inside(&d, at, length, address)?
+    // if (inside) { atomic_and(word, keep); atomic_or(word, placed) }
+    let parent = d.parent
+    let list = d.list
+    let node = if inside.kind == .none { -1 } else { dx_open_if(&d, inside)? }
+    let pointer = dx_buffer_pointer(&d, h, at)?
+    _ = dx_atomic_at(&d, pointer, 1, d.uint_, 1, keep, kir.kir_none())?
+    _ = dx_atomic_at(&d, pointer, 1, d.uint_, 2, placed, kir.kir_none())?
+    if node >= 0 {
+        _ = kir.kir_list_block(&d.s, node, 1, 0)?
+        dx_after(&d, parent, list)?
+    }
+    return .ok(())
+}
+
+// A typed UAV's coordinate from the first of `ids`: an int scalar or vector of its dimensions.
+func dx_uav_coordinate(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ image: Int, _ ids: ReadSpan<Int>) -> Result<kir.KirRef, kir.ShaderError> {
+    let t = d.s.types.span()[image]
+    let n = if t.dim == 5 { 1 } else { kir.rumi_dim_components(t.dim) + t.arrayed }
+    return dx_vector(&d, m, ids, n, kir.rumi_kind_signed)
+}
+
+// A typed UAV's image value.
+func dx_storage_image(_ d: inout Dx, _ h: DxHandle) -> Result<kir.KirRef, kir.ShaderError> {
+    let r = d.resources.span()[h.resource]
+    if d.s.types.span()[r.image].format == 40 { return .err(dx_unsupported(d)) }
+    return kir.kir_make_load(&d.s, d.block, r.image, h.pointer)
+}
+
+// A typed UAV's texel at the coordinate: textureLoad (66, [uav, unused, c0..c2, ...]) and
+// bufferLoad (68, [uav, index, unused]).
+func dx_uav_read(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ h: DxHandle, _ coordinates: ReadSpan<Int>) -> Result<(), kir.ShaderError> {
+    let r = d.resources.span()[h.resource]
+    let image = dx_storage_image(&d, h)?
+    let coordinate = dx_uav_coordinate(&d, m, r.image, coordinates)?
+    let texel = kir.kir_make_texture(&d.s, d.block, .read, d.vectors[r.element * 5 + 4], core.read_span([image, coordinate]))?
+    return dx_texel_parts(&d, m, i, texel, r.element, false)
+}
+
+// A typed UAV's texel written: the whole texel (D3D's typed stores write every component).
+func dx_uav_write(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ h: DxHandle, _ coordinates: ReadSpan<Int>, _ values: ReadSpan<Int>) -> Result<(), kir.ShaderError> {
+    let r = d.resources.span()[h.resource]
+    let image = dx_storage_image(&d, h)?
+    let coordinate = dx_uav_coordinate(&d, m, r.image, coordinates)?
+    var parts: [kir.KirRef; 4] = [kir.kir_none(); 4]
+    for c in 0..<4 {
+        let value_type = m.value(d.function, values[c]).type_
+        let type_ = dx_scalar_type(d, m, value_type)?
+        var value = dx_ref(&d, m, values[c])?
+        // An i16 to a signed format: sign-extended, as its 32-bit form reads (dxil_narrow.yugo).
+        if r.element == kir.rumi_kind_signed { value = dx_widened_signed(&d, m, value_type, value)? }
+        parts[c] = dx_to_kind(&d, value, type_, r.element)?
+    }
+    let texel = dx_make(&d, .alu(.construct), d.vectors[r.element * 5 + 4], core.read_span(parts))?
+    _ = kir.kir_make_texture(&d.s, d.block, .write, -1, core.read_span([image, coordinate, texel]))?
+    return .ok(())
+}
+
+// An atomic's operation by DXIL's AtomicBinOpCode: 0 add, 1 and, 2 or, 3 xor, 4 imin, 5 imax,
+// 6 umin, 7 umax, 8 exchange; KIR's atomic_or apart (true for or).
+func dx_atomic_op(_ code: u32) -> (kir.KirAtomic, Bool) {
+    switch code {
+        case 0: return (.add, false)
+        case 1: return (.and_, false)
+        case 2: return (.add, true)
+        case 3: return (.xor, false)
+        case 4: return (.smin, false)
+        case 5: return (.smax, false)
+        case 6: return (.umin, false)
+        case 7: return (.umax, false)
+        default: return (.exchange, false)
+    }
+}
+
+// An atomic on `pointer` at `scope`: an operation (`compare` none) or a compare-exchange.
+func dx_atomic_at(_ d: inout Dx, _ pointer: kir.KirRef, _ scope_word: u32, _ type_: Int, _ code: u32, _ value: kir.KirRef, _ compare: kir.KirRef) -> Result<kir.KirRef, kir.ShaderError> {
+    let scope = dx_uint(&d, scope_word)?
+    let relaxed = dx_uint(&d, 0)?
+    if compare.kind != .none {
+        return dx_make(&d, .intrinsic(.atomic(.compare_exchange)), type_, core.read_span([pointer, scope, relaxed, relaxed, value, compare]))
+    }
+    let (a, is_or) = dx_atomic_op(code)
+    if is_or { return dx_make(&d, .intrinsic(.atomic_or), type_, core.read_span([pointer, scope, relaxed, value])) }
+    return dx_make(&d, .intrinsic(.atomic(a)), type_, core.read_span([pointer, scope, relaxed, value]))
+}
+
+// AtomicBinOp (78): [handle, operation, o0, o1, o2, value]; AtomicCompareExchange (79):
+// [handle, o0, o1, o2, compared, value]. A typed UAV's texel, or a buffer's word.
+func dx_resource_atomic(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>, _ op: u32) -> Result<(), kir.ShaderError> {
+    if (op == 78 && a.count != 8) || (op == 79 && a.count != 8) { return .err(dx_malformed(d)) }
+    let h = dx_handle(&d, m, a[2])?
+    let r = d.resources.span()[h.resource]
+    if r.class_ != 1 { return .err(dx_malformed(d)) }
+    let first = if op == 78 { 4 } else { 3 }
+    var code: u32 = 0
+    if op == 78 {
+        guard let c = dx_const_u32(d, m, a[3]) else { return .err(dx_malformed(d)) }
+        if c > 8 { return .err(dx_malformed(d)) }
+        code = c
+    }
+    // 64-bit (Shader Model 6.6): all of them on a raw or structured UAV where the host has them (Dx.wide_atomics); else Metal's unsigned min and max (codes 6, 7) on a raw or structured UAV,
+    // their value unused (Metal's give none); the rest refused.
+    let wide = dx_is_wide(m, m.value(d.function, a[7]).type_)
+    if wide && r.image < 0 {
+        if !d.wide_atomics && (op != 78 || code < 6 || code > 7 || dx_value_used(d, m, i.value)) { return .err(dx_unsupported(d)) }
+        let old = dx_wide_atomic(&d, m, a, h.resource, code, first, op == 79)?
+        if d.wide_atomics && i.value >= 0 { dx_set(&d, m, i.value, .ref(old)) }
+        return .ok(())
+    }
+    let value = dx_ref(&d, m, a[7])?
+    let compare = if op == 79 { dx_ref(&d, m, a[6])? } else { kir.kir_none() }
+    var result = kir.kir_none()
+    if r.image >= 0 {
+        if r.element == kir.rumi_kind_float { return .err(dx_malformed(d)) }
+        let coordinate = dx_uav_coordinate(&d, m, r.image, a[first..<first + 3])?
+        if wide != (d.s.types.span()[r.image].format == 40) { return .err(dx_unsupported(d)) }
+        let scalar = if wide { d.uint64_ } else if r.element == kir.rumi_kind_signed { d.int_ } else { d.uint_ }
+        let pointer_type = kir.kir_pointer_type(&d.s, 11, scalar)?   // Image
+        let sample = dx_uint(&d, 0)?
+        let pointer = dx_make(&d, .intrinsic(.texel_pointer), pointer_type, core.read_span([h.pointer, coordinate, sample]))?
+        let v = if scalar == d.int_ { dx_make(&d, .alu(.bitcast), d.int_, core.read_span([value]))? } else { value }
+        let cmp = if compare.kind != .none && scalar == d.int_ { dx_make(&d, .alu(.bitcast), d.int_, core.read_span([compare]))? } else { compare }
+        let old = dx_atomic_at(&d, pointer, 1, scalar, code, v, cmp)?
+        result = if scalar == d.int_ { dx_make(&d, .alu(.bitcast), d.uint_, core.read_span([old]))? } else { old }
+    } else {
+        let address = dx_address(&d, m, r, h, a[first], a[first + 1])?
+        let two = dx_uint(&d, 2)?
+        var at = dx_make(&d, .alu(.shr), d.uint_, core.read_span([address.bytes, two]))?
+        if address.inside.kind != .none {
+            let past = dx_uint(&d, 0xffff_ffff)?
+            at = dx_make(&d, .alu(.select), d.uint_, core.read_span([address.inside, at, past]))?
+        }
+        let pointer = dx_buffer_pointer(&d, h, at)?
+        result = dx_atomic_at(&d, pointer, 1, d.uint_, code, value, compare)?
+    }
+    if i.value >= 0 { dx_set(&d, m, i.value, .ref(result)) }
+    return .ok(())
+}
+
+// A 64-bit atomic, `code`'s or a compare-exchange, on a raw or structured UAV's word pair at the address,
+// through its 64-bit view; past the buffer (or its structures), on none.
+func dx_wide_atomic(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ a: ReadSpan<Int>, _ resource: Int, _ code: u32, _ first: Int,
+    _ exchanges: Bool) -> Result<kir.KirRef, kir.ShaderError> {
+    let view = dx_wide_view(&d, resource)?
+    let r = d.resources.span()[resource]
+    var base = view
+    if case .handle(_, let element) = dx_value(&d, m, a[2])? {
+        if element.kind != .none { base = kir.kir_make_chain(&d.s, d.block, view, core.read_span([element]))? }
+    }
+    let h = DxHandle(resource: resource, pointer: base)
+    let address = dx_address(&d, m, r, h, a[first], a[first + 1])?
+    let three = dx_uint(&d, 3)?
+    var at = dx_make(&d, .alu(.shr), d.uint_, core.read_span([address.bytes, three]))?
+    if address.inside.kind != .none {
+        let past = dx_uint(&d, 0xffff_ffff)?
+        at = dx_make(&d, .alu(.select), d.uint_, core.read_span([address.inside, at, past]))?
+    }
+    let member = dx_signed(&d, 0)?
+    let pointer = kir.kir_make_chain(&d.s, d.block, base, core.read_span([member, at]))?
+    let value = dx_ref(&d, m, a[7])?
+    dx_capability(&d, 12)   // Int64Atomics
+    let wide_type = d.uint64_
+    let compare = if exchanges { dx_ref(&d, m, a[6])? } else { kir.kir_none() }
+    return dx_atomic_at(&d, pointer, 1, wide_type, code, value, compare)
+}
+
+// A raw or structured UAV's 64-bit view: `{ ulong words[]; }` over the same range (its own
+// d3d_ranges entry), made at its first use.
+func dx_wide_view(_ d: inout Dx, _ resource: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    if resource >= 32 || d.uint64_ < 0 { return .err(dx_unsupported(d)) }
+    if d.wide_views[resource] >= 0 { return .ok(kir.KirRef(kind: .variable, index: d.wide_views[resource])) }
+    let r = d.resources.span()[resource]
+    let original = d.s.variables.span()[r.variable]
+    var runtime = kir.kir_empty_type(.runtime_array); runtime.element = d.uint64_; runtime.stride = 8
+    let array_type = kir.kir_add_type(&d.s, runtime)?
+    let block = kir.kir_make_struct(&d.s, core.read_span([array_type]), core.read_span([0]), block: false, buffer_block: true)?
+    let pointer = dx_range_pointer(&d, kir.kir_uniform, block, r.count)?
+    let variable = kir.kir_make_variable(&d.s, pointer, set: original.set, binding: original.binding)?
+    var copies = core.buffer<kir.KirD3DRange>(capacity: 1)
+    for range in d.s.d3d_ranges.span() {
+        if range.variable == r.variable { copies.append(kir.KirD3DRange(variable: variable.index, class_: range.class_, space: range.space, lower: range.lower, upper: range.upper)) }
+    }
+    for c in copies.span() { d.s.d3d_ranges.append(c) }
+    d.wide_views[resource] = variable.index
+    return .ok(variable)
+}
+
+// Whether a value of the current function is an operand of any of its instructions.
+func dx_value_used(_ d: borrowing Dx, _ m: borrowing dxil.IrModule, _ value: Int) -> Bool {
+    if value < 0 { return false }
+    let f = m.functions.span()[d.function]
+    for k in f.instructions..<f.instructions + f.instruction_count {
+        for o in m.operand_span(m.instructions.span()[k]) { if o == value { return true } }
+    }
+    return false
+}
+
+// LLVM's atomicrmw and cmpxchg on groupshared memory, at Workgroup scope.
+func dx_memory_atomic(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst) -> Result<(), kir.ShaderError> {
+    let o = m.operand_span(i)
+    guard case .pointer(let pointer) = dx_value(&d, m, o[0])? else { return .err(dx_unsupported(d)) }
+    let wide = dx_is_wide(m, m.value(d.function, o[1]).type_)
+    if wide {   // 64-bit atomics
+        if !d.wide_atomics || d.uint64_ < 0 { return .err(dx_unsupported(d)) }
+        dx_capability(&d, 12)
+    }
+    let word = if wide { d.uint64_ } else { d.uint_ }
+    if i.op == .cmpxchg {
+        let compare = dx_ref(&d, m, o[1])?
+        let value = dx_ref(&d, m, o[2])?
+        let old = dx_atomic_at(&d, pointer, 2, word, 0, value, compare)?
+        let swapped = dx_make(&d, .alu(.ieq), d.bool_, core.read_span([old, compare]))?
+        dx_set_parts(&d, m, i.value, core.read_span([old, swapped]))
+        return .ok(())
+    }
+    // LLVM's operations: 0 xchg, 1 add, 2 sub, 3 and, 5 or, 6 xor, 7 max, 8 min, 9 umax, 10 umin.
+    let code: u32 = switch i.code { case 0: 8; case 1: 0; case 3: 1; case 5: 2; case 6: 3; case 7: 5; case 8: 4; case 9: 7; case 10: 6; default: 99 }
+    var value = dx_ref(&d, m, o[1])?
+    var actual = code
+    if i.code == 2 {   // sub: an add of the negation
+        let zero = if wide { kir.kir_constant_ref(kir.kir_simple_constant(&d.s, .null, word)?) } else { dx_uint(&d, 0)? }
+        value = dx_make(&d, .alu(.isub), word, core.read_span([zero, value]))?
+        actual = 0
+    } else if code == 99 { return .err(dx_unsupported(d)) }
+    let old = dx_atomic_at(&d, pointer, 2, word, actual, value, kir.kir_none())?
+    dx_set(&d, m, i.value, .ref(old))
+    return .ok(())
+}
+
+// BufferUpdateCounter (70): [uav, +1 or -1]: the structured UAV's counter incremented, its value
+// before; or decremented, its value after (D3D's IncrementCounter and DecrementCounter).
+func dx_update_counter(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>) -> Result<(), kir.ShaderError> {
+    if a.count != 4 { return .err(dx_malformed(d)) }
+    let h = dx_handle(&d, m, a[2])?
+    let r = d.resources.span()[h.resource]
+    if r.counter < 0 { return .err(dx_malformed(d)) }
+    guard let direction = m.constant_integer(d.function, a[3]) else { return .err(dx_malformed(d)) }
+    let up = (direction & 0xff) == 1
+    let zero_member = dx_signed(&d, 0)?
+    let zero = dx_uint(&d, 0)?
+    let counter = kir.kir_make_chain(&d.s, d.block, kir.KirRef(kind: .variable, index: r.counter), core.read_span([zero_member, zero]))?
+    let scope = dx_uint(&d, 1)?
+    let relaxed = dx_uint(&d, 0)?
+    let op: kir.KirAtomic = if up { .increment } else { .decrement }
+    let old = dx_make(&d, .intrinsic(.atomic(op)), d.uint_, core.read_span([counter, scope, relaxed]))?
+    if up { dx_set(&d, m, i.value, .ref(old)); return .ok(()) }
+    let one = dx_uint(&d, 1)?
+    let after = dx_make(&d, .alu(.isub), d.uint_, core.read_span([old, one]))?
+    dx_set(&d, m, i.value, .ref(after))
+    return .ok(())
+}
+
+// Barrier (80): [mode]: SyncThreadGroup (1) a thread-group barrier with the fences named,
+// UAVFenceGlobal (2) at Device scope, UAVFenceThreadGroup (4), TGSMFence (8); without the barrier,
+// a fence alone. As the DXBC front end's sync.
+func dx_barrier(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ a: ReadSpan<Int>) -> Result<(), kir.ShaderError> {
+    if a.count != 3 { return .err(dx_malformed(d)) }
+    guard let mode = dx_const_u32(d, m, a[2]) else { return .err(dx_malformed(d)) }
+    if mode == 0 || (mode & ~u32(15)) != 0 { return .err(dx_malformed(d)) }
+    let threads = (mode & 1) != 0
+    let shared = (mode & 8) != 0
+    let uavs = (mode & 6) != 0
+    let global = (mode & 2) != 0
+    // Thread groups and their shared memory: compute, mesh and amplification programs'.
+    let grouped = d.s.entry.stage == .compute || d.s.entry.stage == .mesh || d.s.entry.stage == .task
+    if !grouped && (threads || shared || !global || (mode & 4) != 0) { return .err(dx_malformed(d)) }
+    var memory: u32 = 0
+    if shared { memory |= 0x100 }
+    if uavs { memory |= 0x40 | 0x800 }
+    let semantics = if memory == 0 { u32(0) } else { memory | 0x8 }
+    let memory_scope = dx_uint(&d, if global { 1 } else { 2 })?
+    let order = dx_uint(&d, semantics)?
+    if !threads {
+        _ = kir.kir_append(&d.s, d.block, .intrinsic(.memory_barrier), -1, core.read_span([memory_scope, order]), d.word, 0)?
+        return .ok(())
+    }
+    let execution = dx_uint(&d, 2)?
+    _ = kir.kir_append(&d.s, d.block, .intrinsic(.barrier), -1, core.read_span([execution, memory_scope, order]), d.word, 0)?
+    return .ok(())
+}

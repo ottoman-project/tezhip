@@ -1,0 +1,194 @@
+import core
+import rumi.dxil as dxil_front
+import rumi.kir
+import rumi.msl
+import rumi.spirv
+
+// Direct3D 12 ray tracing stages: entry points of DXIL libraries laid out for
+// their global root signature, as any stage's (d3d12_layout.yugo), and their local one, whose
+// arguments are in the shader record past its 32-byte identifier (d3d12_local_root).
+
+// A DXIL library's entry points.
+public typealias D3D12Library = dxil_front.DxilLibrary
+
+// The entry points of a DXIL library (rumi.dxil's dxil_library).
+public func d3d12_library(_ bytes: ReadSpan<u8>) -> Result<dxil_front.DxilLibrary, kir.ShaderError> { return dxil_front.dxil_library(bytes) }
+
+public struct D3D12RayStage {
+    // The stage's SPIR-V.
+    public var code: core.Array<u8>
+    // Its DXIL shader kind (7 ray generation to 12 callable).
+    public let kind: u32
+    // The root block's words it reads, bit n for word n.
+    public let root_words: u64
+    // The descriptor sets it reads (heap_layouts'), bit n for set n, and the root block's bytes.
+    public let sets: u32
+    public let push_bytes: u32
+}
+
+// Entry point `index` of the library `bytes` as KIR, laid out for the root signatures `root` and
+// `local` (RTS0 parts or containers of them; `local` empty for none). `statics`: the indices of
+// `root`'s static samplers in the device's static heap, then of `local`'s.
+func d3d12_ray_ir(_ bytes: ReadSpan<u8>, _ index: u32, _ metal: Bool, _ root: ReadSpan<u8>, _ local: ReadSpan<u8>, _ statics: ReadSpan<u32>,
+    _ wide_atomics: Bool, _ doubles: Bool, _ allocator: borrowing Allocator, raw_r32_uavs: Bool = false) -> Result<(kir.KirShader, u64), kir.ShaderError> {
+    let global_part = d3d12_root_part(root)?
+    let global_root = d3d12_root(global_part, allocator)?
+    var local_root = d3d12_no_root()
+    if local.count != 0 {
+        let local_part = d3d12_root_part(local)?
+        let read = d3d12_root(local_part, allocator)?
+        if read.flags & d3d12_root_local == 0 { return .err(d3d12_layout_error(.malformed)) }
+        local_root = d3d12_local_root(read)
+    }
+    if statics.count != global_root.samplers.count() + local_root.samplers.count() { return .err(d3d12_layout_error(.malformed)) }
+    var ir = dxil_front.import_dxil(bytes, allocator, flip_y: false, windows: metal, wide_atomics: wide_atomics, library: Int(index), fused: !metal, doubles: doubles)?
+    let words = d3d12_bind_with(&ir, global_root, local_root, statics, d3d12_visibility_all, metal, true, true, raw_r32_uavs)?
+    ir.entry.constant_rows = metal
+    kir.kir_validate(ir, allocator: allocator)?
+    return .ok((consume ir, words))
+}
+
+func d3d12_ray_kind(_ stage: kir.KirStage) -> u32 {
+    return switch stage {
+        case .ray_generation: 7; case .intersection: 8; case .any_hit: 9; case .closest_hit: 10; case .miss: 11; case .callable: 12
+        default: 0
+    }
+}
+
+// Entry point `index` of the library `bytes` for host Vulkan, as d3d12_ray_ir lays it out.
+// `robust` is D3D12LayoutPolicy's: bits 11 (every subgroup operation), 12 (64-bit atomics),
+// 13 (one binding) and 15 (inline ray queries, independent of ray tracing pipelines).
+public func d3d12_ray_stage(_ bytes: ReadSpan<u8>, _ index: u32, _ root: ReadSpan<u8>, _ local: ReadSpan<u8>, _ statics: ReadSpan<u32>,
+    _ robust: u32, _ allocator: borrowing Allocator) -> Result<D3D12RayStage, kir.ShaderError> {
+    let (made, words) = d3d12_ray_ir(bytes, index, false, root, local, statics, robust & 4096 != 0, robust & d3d12_float64 != 0, allocator,
+        raw_r32_uavs: robust & d3d12_raw_r32_uavs != 0)?
+    var ir = consume made
+    ir.groups = robust & 2048 != 0
+    if robust & 8192 != 0 { d3d12_join_bindings(&ir) }
+    if robust & d3d12_ray_queries == 0 && d3d12_queries(ir) {
+        return .err(kir.ShaderError(kind: .unsupported, detail: .instruction, word: 0, id: 0))
+    }
+    if robust & 4096 == 0 {
+        for c in ir.capabilities.span() { if c == 12 { return .err(kir.ShaderError(kind: .unsupported, detail: .instruction, word: 0, id: 0)) } }   // Int64Atomics
+    }
+    var resources = core.buffer<SpirvResource>(capacity: 8)
+    var inputs = core.buffer<SpirvInput>(capacity: 0)
+    let push = d3d12_collect(ir, 3, words, &resources, &inputs)?
+    var sets: u32 = 0
+    for r in resources.span() { sets |= u32(1) << r.set }
+    let code = spirv.kir_to_spirv(ir, allocator: allocator)?
+    return .ok(D3D12RayStage(code: consume code, kind: d3d12_ray_kind(ir.entry.stage), root_words: words, sets: sets, push_bytes: u32(push)))
+}
+
+// A ray tracing pipeline (a D3D12 state object's) for Metal, as d3d12_ray_kernel takes it.
+public struct D3D12RayProgram {
+    // Its DXIL libraries one after another, `lengths` bytes each.
+    public var code: core.Buffer<u8>
+    public var lengths: core.Buffer<u32>
+    // Its stages, three words each: a library, an entry point of it, and the local root signature's index (d3d12_ray_unused none).
+    public var stages: core.Buffer<u32>
+    // Its groups, six words each: 0 general, 1 a triangle hit group or 2 a procedural one; its general, closest hit, any-hit and
+    // intersection stages (d3d12_ray_unused none); and its key (msl.kir_msl_group_words).
+    public var groups: core.Buffer<u32>
+    // The global root signature, the local ones one after another (`local_lengths` bytes each), and each static sampler's index:
+    // the global one's (`static_counts`' first), then each local one's.
+    public var root: core.Buffer<u8>
+    public var locals: core.Buffer<u8>
+    public var local_lengths: core.Buffer<u32>
+    public var statics: core.Buffer<u32>
+    public var static_counts: core.Buffer<u32>
+    public var recursion: u32
+    // Pipeline-level D3D12 ray flags (0x100 SKIP_TRIANGLES, 0x200 SKIP_PROCEDURAL_PRIMITIVES) and
+    // shader interface sizes for Vulkan pipeline libraries.
+    public var flags: u32
+    public var payload_bytes: u32
+    public var attribute_bytes: u32
+}
+
+public let d3d12_ray_unused: u32 = 0xffff_ffff
+
+public func d3d12_ray_program() -> D3D12RayProgram {
+    return D3D12RayProgram(code: core.buffer<u8>(capacity: 0), lengths: core.buffer<u32>(capacity: 0), stages: core.buffer<u32>(capacity: 0),
+        groups: core.buffer<u32>(capacity: 0), root: core.buffer<u8>(capacity: 0), locals: core.buffer<u8>(capacity: 0),
+        local_lengths: core.buffer<u32>(capacity: 0), statics: core.buffer<u32>(capacity: 0), static_counts: core.buffer<u32>(capacity: 0),
+        recursion: 1, flags: 0, payload_bytes: 0, attribute_bytes: 0)
+}
+
+// Where part `index` of parts of `lengths` starts.
+func d3d12_part_start(_ lengths: ReadSpan<u32>, _ index: Int) -> Int {
+    var at = 0
+    for k in 0..<index { at += Int(lengths[k]) }
+    return at
+}
+
+// What stage `index` of the program is made from: its library's bytes, entry point, local root signature (empty for none) and static
+// samplers' indices, the global root signature's and then the local one's.
+public struct D3D12RayParts {
+    public let code: Int
+    public let bytes: Int
+    public let entry: u32
+    public let local: Int
+    public let local_bytes: Int
+    public var statics: core.Buffer<u32>
+}
+public func d3d12_ray_parts(_ p: borrowing D3D12RayProgram, _ index: Int) -> D3D12RayParts? {
+    let words = p.stages.span()
+    if 3 * index + 2 >= words.count { return .none }
+    let library = Int(words[3 * index])
+    let local = words[3 * index + 2]
+    if library >= p.lengths.count() || (local != d3d12_ray_unused && Int(local) >= p.local_lengths.count()) || p.static_counts.count() != p.local_lengths.count() + 1 {
+        return .none
+    }
+    var statics = core.buffer<u32>(capacity: 4)
+    for k in 0..<Int(p.static_counts.span()[0]) { let s = p.statics.span()[k]; statics.append(s) }
+    if local != d3d12_ray_unused {
+        let start = d3d12_part_start(p.static_counts.span(), Int(local) + 1)
+        for k in 0..<Int(p.static_counts.span()[Int(local) + 1]) { let s = p.statics.span()[start + k]; statics.append(s) }
+    }
+    return .some(D3D12RayParts(code: d3d12_part_start(p.lengths.span(), library), bytes: Int(p.lengths.span()[library]), entry: words[3 * index + 1],
+        local: if local == d3d12_ray_unused { 0 } else { d3d12_part_start(p.local_lengths.span(), Int(local)) },
+        local_bytes: if local == d3d12_ray_unused { 0 } else { Int(p.local_lengths.span()[Int(local)]) }, statics: consume statics))
+}
+
+// The program as one compute kernel (spirv_ray_pipeline's), its stages reading descriptor heaps as d3d12_layout_stage's do. Its
+// `dynamic_bindings` are the root block's words its stages read.
+public func d3d12_ray_kernel(_ p: borrowing D3D12RayProgram, _ allocator: borrowing Allocator) -> Result<SpirvStage, kir.ShaderError> {
+    let count = p.stages.count() / 3
+    if count == 0 || count > 8192 { return .err(kir.spv_error(.malformed, .entry_point)) }
+    var made = core.buffer<kir.KirShader>(capacity: count)
+    var root_words: u64 = 0
+    var traces: u32 = 0
+    var calls: u32 = 0
+    for k in 0..<count {
+        guard let parts = d3d12_ray_parts(p, k), let code = core.slice_read(p.code.span(), start: parts.code, count: parts.bytes),
+            let local = core.slice_read(p.locals.span(), start: parts.local, count: parts.local_bytes) else { return .err(kir.spv_error(.malformed, .entry_point)) }
+        let (ir, words) = d3d12_ray_ir(code, parts.entry, true, p.root.span(), local, parts.statics.span(), false, false, allocator)?
+        root_words |= words
+        let kind: u32 = switch ir.entry.stage { case .ray_generation: 1; case .callable: 2; default: 4 }
+        for i in ir.instructions.span() {
+            if case .ray(.trace) = i.op { traces |= kind }
+            if case .ray(.call) = i.op { calls |= kind }
+        }
+        made.append(consume ir)
+    }
+    let reach = ray_levels(traces, calls, p.recursion)
+    var text = msl.kir_msl_ray_begin(reach.count, reach.hits, reach.callables)
+    var resources = core.buffer<SpirvResource>(capacity: 8)
+    var inputs = core.buffer<SpirvInput>(capacity: 0)
+    var push = 0
+    for k in 0..<count {
+        let ir = made.at(k)
+        push = core.max(push, d3d12_collect(ir.pointee, 3, root_words, &resources, &inputs)?)
+        let levels: u64 = switch ir.pointee.entry.stage { case .ray_generation: 1; case .callable: reach.callables; default: reach.hits }
+        for level in 0..<(reach.count + 1) {
+            if levels & (u64(1) << u64(level)) == 0 { continue }
+            msl.kir_msl_ray_add(&text, ir.pointee, k, level, 0, 0, 0, true, robust_images: true, nulls: true, heap: true)?
+        }
+    }
+    let code = msl.kir_msl_ray_end(&text, p.groups.span())?
+    var entry = core.buffer<u8>(capacity: 8)
+    for b in core.string_bytes("main") { entry.append(b) }
+    return .ok(SpirvStage(code: consume code, resources: consume resources, inputs: core.buffer<SpirvInput>(capacity: 0), entry: consume entry,
+        stage: spirv_ray_pipeline_stage, push_bytes: u32(push), direct_sets: 0, dynamic_bindings: root_words, dynamic_starts: 0, local_size: [8, 8, 1],
+        varyings: 0, outputs: 0))
+}

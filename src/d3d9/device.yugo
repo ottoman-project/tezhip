@@ -1,0 +1,355 @@
+import conversion.d3d
+import conversion.target
+import core
+import d3d9_api as dx
+import raw
+import recording
+import sync
+
+// Devices (IDirect3DDevice9 and 9Ex). Every device answers through IDirect3DDevice9Ex's
+// vtable, whose first slots are IDirect3DDevice9's; a device made by CreateDevice answers IDirect3DDevice9
+// alone. Its mutable state (state.yugo) is reached without a lock unless the device was made
+// D3DCREATE_MULTITHREADED: Direct3D 9 leaves synchronization to the program otherwise, and an uncontended
+// lock costs 2.9 ns a call. The two kinds of device take two vtables (device_vtables.yugo),
+// whose methods are the same functions instantiated with and without taking the lock.
+
+const device_iid = dx.GUID(Data1: 0xd0223b96, Data2: 0xbf7a, Data3: 0x43fd, Data4: [0x92, 0xbd, 0xa4, 0x3b, 0x0d, 0x82, 0xb9, 0xeb])
+const device_ex_iid = dx.GUID(Data1: 0xb18b10ce, Data2: 0x2649, Data3: 0x405a, Data4: [0x87, 0x0f, 0x95, 0xf7, 0x77, 0xd4, 0x31, 0x3a])
+
+@repr(ordered) struct DeviceObject {
+    let interface: dx.IDirect3DDevice9Ex
+    let refs: sync.Atomic<u32>
+    let lock: sync.Atomic<u32>
+    // Its IDirect3D9 object, which it holds, and the adapter it describes.
+    let direct3d: *mut Direct3DObject
+    let memory: u64
+    let extended: Bool
+    let multithreaded: Bool
+    let trace_sync: Bool
+    let creation: dx.D3DDEVICE_CREATION_PARAMETERS
+    var platform: *mut target.Device
+    var state: *mut DeviceState
+    // The objects the program holds that Reset wants released (resource.yugo's blocks_reset).
+    let blockers: sync.Atomic<u32>
+    // The bytes GPU textures' images take, which GetAvailableTextureMem subtracts (device.c's test_vidmem_accounting).
+    let texture_bytes: sync.Atomic<u64>
+    // A Direct3D 8 device's handles (d3d8_objects.yugo): nil for a Direct3D 9 device. Its objects answer through
+    // Direct3D 8's vtables (d3d8_vtables.yugo).
+    var d3d8: *mut D3d8Objects
+    // Its fullscreen window and cursor (windowing.yugo).
+    var windowing: Windowing
+
+    deinit {
+        unsafe {
+            // The state first (its releases may defer objects to Direct3D 8's tables), then Direct3D 8's handles and the
+            // objects released since the last Present (d3d8_objects.yugo).
+            target.drop_box(self.state)
+            target.drop_box(self.d3d8)
+            target.drop_box(self.platform)
+            let _ = direct3d_release(self.direct3d)
+        }
+    }
+
+    unsafe func acquire() {
+        while true {
+            switch self.lock.compare_exchange_weak(expected: 0, desired: 1, ordering: .acquiring, failure_ordering: .relaxed) {
+                case .ok(_): return
+                case .err(let held):
+                    if held != 0 && self.trace_sync {
+                        self.acquire_contended()
+                        return
+                    }
+                    sync.spin_loop_hint()
+            }
+        }
+    }
+    // Only the slow path reads the clock. A spurious weak CAS failure alone
+    // is not contention. The counters themselves stay under the device lock.
+    @inline(.never)
+    unsafe func acquire_contended() {
+        let start = thread_stamp()
+        while true {
+            if case .ok(_) = self.lock.compare_exchange_weak(expected: 0, desired: 1, ordering: .acquiring, failure_ordering: .relaxed) { break }
+            sync.spin_loop_hint()
+        }
+        let trace = self.state.pointee.queue.pointee.trace
+        if trace != nil { trace.pointee.acquired(start) }
+    }
+    func release_lock() { self.lock.store(0, ordering: .releasing) }
+}
+
+unsafe func device_of<I>(_ interface: *mut I) -> *mut DeviceObject { return raw.cast<I, DeviceObject>(interface) }
+unsafe func device_add_ref(_ device: *mut DeviceObject) -> u32 { return device.pointee.refs.fetch_add(1, ordering: .relaxed) + 1 }
+unsafe func device_release(_ device: *mut DeviceObject) -> u32 {
+    let count = device.pointee.refs.fetch_subtract(1, ordering: .acquiring_and_releasing) - 1
+    if count == 0 { target.drop_object(device) }
+    return count
+}
+
+// Enters and leaves a device's state: the lock taken for a multithreaded device alone (dynamically, for the
+// rarer calls resources make through their own vtables).
+unsafe func enter_device(_ device: *mut DeviceObject) -> *mut DeviceState {
+    if device.pointee.multithreaded { device.pointee.acquire() }
+    return device.pointee.state
+}
+unsafe func leave_device(_ device: *mut DeviceObject) { if device.pointee.multithreaded { device.pointee.release_lock() } }
+
+// The behavior flags CreateDevice takes: one of the vertex processing kinds, and the rest, which tune only
+// the runtime (FPU_PRESERVE, PUREDEVICE, the driver management and window flags, ...).
+let processing_flags: u32 = dx.D3DCREATE_SOFTWARE_VERTEXPROCESSING | dx.D3DCREATE_HARDWARE_VERTEXPROCESSING | dx.D3DCREATE_MIXED_VERTEXPROCESSING
+
+func count_bits(_ value: u32) -> u32 {
+    var v = value
+    var n: u32 = 0
+    while v != 0 { v &= v - 1; n += 1 }
+    return n
+}
+
+// The back buffer formats a windowed swap chain takes.
+func back_buffer_format(_ format: u32) -> Bool {
+    return format == dx.D3DFMT_A8R8G8B8 || format == dx.D3DFMT_X8R8G8B8 || format == dx.D3DFMT_A1R5G5B5 || format == dx.D3DFMT_X1R5G5B5 ||
+        format == dx.D3DFMT_R5G6B5 || format == dx.D3DFMT_A2R10G10B10
+}
+
+// Checks and completes present parameters as CreateDevice and Reset take them, writing the completed values
+// back (Windows fills in the back buffer's size, format and count). Fullscreen is checked once the swap effect and
+// back buffer count have passed (windowing.yugo; refused on macOS).
+unsafe func complete_parameters(_ parameters: *mut dx.D3DPRESENT_PARAMETERS, _ focus: *mut dx.HWND__, _ extended: Bool,
+    _ layer: *mut *mut Void, _ output: *mut dx.D3DPRESENT_PARAMETERS) -> i32 {
+    var p = parameters.pointee
+    // No window (NULL device and focus windows), or one without a layer (the desktop window): a windowless device,
+    // which draws and reads back but presents nothing, as Windows makes them (visual.c's test_desktop_window).
+    let window = if p.hDeviceWindow != nil { p.hDeviceWindow } else { focus }
+    // 9Ex takes 30 back buffers with any swap effect, Direct3D 9 three.
+    let most: u32 = if extended { 30 } else { 3 }
+    if p.BackBufferCount > most {
+        parameters.pointee.BackBufferCount = most
+        return invalid_call
+    }
+    if p.BackBufferCount == 0 { p.BackBufferCount = 1 }
+    let highest: u32 = if extended { dx.D3DSWAPEFFECT_FLIPEX } else { dx.D3DSWAPEFFECT_COPY }
+    if p.SwapEffect < dx.D3DSWAPEFFECT_DISCARD || p.SwapEffect > highest || p.SwapEffect == dx.D3DSWAPEFFECT_OVERLAY { return invalid_call }
+    if p.SwapEffect == dx.D3DSWAPEFFECT_COPY && p.BackBufferCount > 1 { return invalid_call }
+    // Multisampled back buffers (sample_count's counts) want DISCARD and are not lockable, as Windows has them.
+    let samples = sample_count(p.MultiSampleType, p.MultiSampleQuality)
+    if samples == 0 { return invalid_call }
+    if samples > 1 && (p.SwapEffect != dx.D3DSWAPEFFECT_DISCARD || p.Flags & dx.D3DPRESENTFLAG_LOCKABLE_BACKBUFFER != 0) { return invalid_call }
+    // Fullscreen after the checks Windows makes first (the swap effect and back buffer count).
+    if p.Windowed == 0 {
+        let taken = check_fullscreen(&p, window)
+        if taken != ok { return taken }
+    }
+    if p.BackBufferFormat == dx.D3DFMT_UNKNOWN { p.BackBufferFormat = dx.D3DFMT_X8R8G8B8 }
+    if !back_buffer_format(p.BackBufferFormat) { return invalid_call }
+    if p.EnableAutoDepthStencil != 0 {
+        guard let depth = d3d.d3d9_format(p.AutoDepthStencilFormat) else { return invalid_call }
+        if depth.kind != d3d.d3d9_depth { return invalid_call }
+    }
+    let interval = p.PresentationInterval
+    if interval != dx.D3DPRESENT_INTERVAL_DEFAULT && interval != dx.D3DPRESENT_INTERVAL_ONE && interval != dx.D3DPRESENT_INTERVAL_IMMEDIATE {
+        return invalid_call
+    }
+    var used: *mut Void = nil
+    if window != nil { used = dxgi_window_use(window) }
+    if p.BackBufferWidth == 0 || p.BackBufferHeight == 0 {
+        var width: u32 = 0
+        var height: u32 = 0
+        if used != nil { let _ = dxgi_window_size(window, used, &width, &height) }
+        if p.BackBufferWidth == 0 { p.BackBufferWidth = core.max(width, u32(1)) }
+        if p.BackBufferHeight == 0 { p.BackBufferHeight = core.max(height, u32(1)) }
+    }
+    // The caller's copy keeps its window as given (NULL for the focus window), as Windows leaves it; the swap
+    // chain's names the window (`output`).
+    let given = parameters.pointee.hDeviceWindow
+    p.hDeviceWindow = window
+    output.pointee = p
+    p.hDeviceWindow = given
+    parameters.pointee = p
+    layer.pointee = used
+    return ok
+}
+
+// CreateDevice and CreateDeviceEx: a HAL device on adapter 0 (other device types are not offered). Direct3D 8's
+// CreateDevice makes one too (`version8`), answering through Direct3D 8's vtables.
+unsafe func create_device_object(_ direct3d: *mut Direct3DObject, _ adapter: u32, _ kind: u32, _ focus: *mut dx.HWND__, _ flags: u32,
+    _ parameters: *mut dx.D3DPRESENT_PARAMETERS, _ extended: Bool, _ output: *mut *mut Void, _ version8: Bool = false) -> i32 {
+    if output == nil { return invalid_call }
+    output.pointee = nil
+    if adapter != 0 || parameters == nil { return invalid_call }
+    if kind != dx.D3DDEVTYPE_HAL { return not_available }
+    if count_bits(flags & processing_flags) != 1 { return invalid_call }
+    var layer: *mut Void = nil
+    var p = raw.assume_init(raw.zeroed<dx.D3DPRESENT_PARAMETERS>())
+    let completed = complete_parameters(parameters, focus, extended, &layer, &p)
+    if completed != ok { return completed }
+    // TEZHIP_D3D9_TARGET (TEZHIP_D3D8_TARGET for a Direct3D 8 device) names the target: metal (the default) or vulkan.
+    let platform = if version8 { target.open_robust(raw.c_string("TEZHIP_D3D8_TARGET")) } else { target.open_robust(raw.c_string("TEZHIP_D3D9_TARGET")) }
+    if platform == nil {
+        window_unuse(p.hDeviceWindow, layer)
+        return not_available
+    }
+    let _ = describe_adapter(&direct3d.pointee.adapter)
+    let vtable = device_vtable(flags & dx.D3DCREATE_MULTITHREADED != 0, version8)
+    let device = target.box_object(DeviceObject(interface: dx.IDirect3DDevice9Ex(lpVtbl: vtable), refs: sync.atomic(u32(1)), lock: sync.atomic(u32(0)),
+        direct3d: direct3d, memory: direct3d.pointee.adapter.memory, extended: extended, multithreaded: flags & dx.D3DCREATE_MULTITHREADED != 0,
+        trace_sync: !version8 && recording.tracing(recording.trace_d3d9_sync),
+        creation: dx.D3DDEVICE_CREATION_PARAMETERS(AdapterOrdinal: adapter, DeviceType: kind, hFocusWindow: focus, BehaviorFlags: flags),
+        platform: platform, state: nil, blockers: sync.atomic(u32(0)), texture_bytes: sync.atomic(u64(0)), d3d8: nil,
+        windowing: Windowing(fullscreen: nil, window: nil, cursor: nil, cursor_shown: false)))
+    if device == nil {
+        target.drop_box(platform)
+        window_unuse(p.hDeviceWindow, layer)
+        return out_of_memory
+    }
+    let _ = direct3d_add_ref(direct3d)
+    if version8 {
+        device.pointee.d3d8 = new_d3d8_objects()
+        if device.pointee.d3d8 == nil {
+            window_unuse(p.hDeviceWindow, layer)
+            target.drop_object(device)
+            return out_of_memory
+        }
+    }
+    let queue = create_queue()
+    let stream = recording.allocate_stream()
+    let cache = create_targets_cache()
+    let pipelines = create_pipeline_cache()
+    let tables = create_d9_table_cache(raw.as_const(platform))
+    platform.pointee.encode_on_sender()
+    guard let ring = target.open_transient_ring(), let samplers = core.try_hash_map<u32, *mut target.ResourceHandle>(capacity: 0,
+        allocator: core.system_allocator()), let fixed_programs = core.try_hash_map<FixedKey, *mut ShaderObject>(capacity: 0,
+        allocator: core.system_allocator()), let fill_images = core.try_hash_map<u32, *mut target.ResourceHandle>(capacity: 0,
+        allocator: core.system_allocator()), queue != nil, stream != nil, cache != nil, pipelines != nil, tables != nil else {
+        target.drop_box(queue)
+        if stream != nil { recording.destroy_stream(stream) }
+        target.drop_box(cache)
+        target.drop_box(pipelines)
+        target.drop_box(tables)
+        window_unuse(p.hDeviceWindow, layer)
+        target.drop_object(device)
+        return out_of_memory
+    }
+    let _ = stream.pointee.begin()
+    let state = target.box(DeviceState(device: device, platform: platform, queue: queue, stream: stream, cache: cache, swapchain: nil,
+        auto_depth: nil, targets: [nil; 4], depth: nil, binding: nil, pass: nil,
+        viewport: dx.D3DVIEWPORT9(X: 0, Y: 0, Width: p.BackBufferWidth, Height: p.BackBufferHeight, MinZ: 0, MaxZ: 1),
+        scissor: dx.RECT(left: 0, top: 0, right: i32(p.BackBufferWidth), bottom: i32(p.BackBufferHeight)),
+        render_states: default_render_states(p.EnableAutoDepthStencil != 0), in_scene: false, ramp: identity_ramp(), latency: 3, priority: 0,
+        stream_buffers: [nil; 16], indices: nil, declaration: nil, fvf_declarations: [nil; 16], pipelines: pipelines, ring: consume ring,
+        pipeline: nil, vertex_shader: nil, pixel_shader: nil, textures: [nil; 20], sampler_states: [default_sampler_states(); 20],
+        sampler_keys: [sampler_key(default_sampler_states()); 20], sampler_handles: [nil; 20], tables: tables,
+        samplers: consume samplers, unbound_image: nil, unbound_view: nil, zero_buffer: nil, up_vertices: nil, up_indices: nil, fan_pattern: nil, process_pool: nil, blit_shader: nil, yuv_shader: nil, up_run: nil, up_run_mapping: nil, bound_index: nil,
+        transforms: [identity_matrix(); 266], stage_states: [default_stage_states(0), default_stage_states(1), default_stage_states(2),
+            default_stage_states(3), default_stage_states(4), default_stage_states(5), default_stage_states(6), default_stage_states(7)],
+        fixed_programs: consume fixed_programs, fixed_vertex: nil, fixed_pixel: nil, pixel_handle: nil, vertex_handle: nil, fill_images: consume fill_images,
+        material: raw.assume_init(raw.zeroed<dx._D3DMATERIAL9>()), lights: core.buffer<StoredLight>(capacity: 0), recording: nil,
+        occlusion: Occlusion(pool: nil, tracked: core.buffer<*mut QueryObject>(capacity: 0)),
+        timestamps: Timestamps(ring: target.timestamp_ring(raw.as_const(platform)), tracked: core.buffer<*mut QueryObject>(capacity: 0)), palettes: core.buffer<StoredPalette>(capacity: 0), vertex_memory: nil))
+    if state == nil {
+        window_unuse(p.hDeviceWindow, layer)
+        target.drop_object(device)
+        return out_of_memory
+    }
+    device.pointee.state = state
+    if device.pointee.trace_sync {
+        queue.pointee.trace = target.box(SyncTrace(id: trace_ids.fetch_add(1, ordering: .relaxed)))
+    }
+    // Vertex float constants: c0-c8191 on a software or mixed vertex processing device (in software mode from the start
+    // on a SOFTWARE one), c0-c255 otherwise.
+    let capable = flags & (dx.D3DCREATE_SOFTWARE_VERTEXPROCESSING | dx.D3DCREATE_MIXED_VERTEXPROCESSING) != 0
+    state.pointee.vertex_rows_limit = if capable { 8192 } else { 256 }
+    state.pointee.software_mode = flags & dx.D3DCREATE_SOFTWARE_VERTEXPROCESSING != 0
+    if let memory = raw.allocate_bytes(size: Int(state.pointee.vertex_rows_limit * 16), alignment: 16, allocator: raw.system_allocator()) {
+        raw.fill_bytes(memory, with: 0, count: Int(state.pointee.vertex_rows_limit * 16))
+        state.pointee.vertex_memory = raw.cast<u8, f32>(memory)
+    } else {
+        state.pointee.vertex_rows_limit = 0
+        window_unuse(p.hDeviceWindow, layer)
+        target.drop_object(device)
+        return out_of_memory
+    }
+    if !state.pointee.make_unbound() {
+        window_unuse(p.hDeviceWindow, layer)
+        target.drop_object(device)
+        return out_of_memory
+    }
+    let chain = new_swapchain(device, p, p.hDeviceWindow, layer)
+    if chain == nil {
+        target.drop_object(device)
+        return out_of_memory
+    }
+    state.pointee.swapchain = chain
+    let _ = state.pointee.set_render_target(0, chain.pointee.buffers[0])
+    if p.EnableAutoDepthStencil != 0 {
+        guard let format = d3d.d3d9_format(p.AutoDepthStencilFormat) else { target.drop_object(device); return invalid_call }
+        let desc = dx.D3DSURFACE_DESC(Format: p.AutoDepthStencilFormat, Type: dx.D3DRTYPE_SURFACE, Usage: dx.D3DUSAGE_DEPTHSTENCIL,
+            Pool: dx.D3DPOOL_DEFAULT, MultiSampleType: p.MultiSampleType, MultiSampleQuality: p.MultiSampleQuality, Width: p.BackBufferWidth,
+            Height: p.BackBufferHeight)
+        let depth = new_surface(device, desc, format, true, nil, true)
+        if depth == nil { target.drop_object(device); return out_of_memory }
+        depth.pointee.implicit = true
+        depth.pointee.lockable = format.flags & d3d.d3d9_lockable != 0
+        state.pointee.auto_depth = depth
+        let _ = state.pointee.set_depth(depth)
+    }
+    let shown = apply_windowing(device, p)
+    if shown != ok { target.drop_object(device); return shown }
+    output.pointee = raw.erase(device)
+    return ok
+}
+
+// A lock of a GPU surface: its contents copied into its buffer (made on first need) and waited for, unless
+// the lock discards them.
+unsafe func lock_gpu_surface(_ device: *mut DeviceObject, _ surface: *mut SurfaceObject, _ flags: u32) -> i32 {
+    let state = enter_device(device)
+    var status = ok
+    if surface.pointee.buffer == nil {
+        let bytes = lock_bytes(surface.pointee.desc.Format, surface.pointee.format, surface.pointee.desc.Width, surface.pointee.desc.Height)
+        surface.pointee.buffer = if bytes == 0 || bytes > u64(u32.max_value) { nil } else { device.pointee.platform.pointee.reachable_buffer(u32(bytes)) }
+        if surface.pointee.buffer == nil { status = out_of_memory }
+    }
+    if status == ok && flags & dx.D3DLOCK_DISCARD == 0 { status = state.pointee.read_surface(surface, surface.pointee.buffer, surface.pointee.buffer_offset) }
+    leave_device(device)
+    return status
+}
+
+unsafe func unlock_gpu_surface(_ device: *mut DeviceObject, _ surface: *mut SurfaceObject) -> i32 {
+    let state = enter_device(device)
+    let status = state.pointee.write_surface(surface)
+    leave_device(device)
+    return status
+}
+
+// A shadowed surface's rectangle just unlocked, copied into staging and uploaded to its image after the work
+// recorded before it (state.yugo, upload_rect).
+unsafe func upload_surface(_ device: *mut DeviceObject, _ surface: *mut SurfaceObject) -> i32 {
+    let state = enter_device(device)
+    let status = state.pointee.upload_rect(surface, surface.pointee.locked_rect)
+    leave_device(device)
+    return status
+}
+
+// Present and PresentEx (device.yugo's swap chain's, or a swap chain's own): shown in the window's layer
+// (state.yugo, present), or in `window`'s when it overrides the chain's (a windowless chain's too), through that
+// window's own presentation (swapchain.yugo's override_output). The dirty region, a hint for COPY swap effects, is
+// not read: the whole rectangle shows.
+unsafe func device_present(_ device: *mut DeviceObject, _ chain: *mut SwapChainObject, _ source: *dx.RECT, _ destination: *dx.RECT,
+    _ window: *mut dx.HWND__, _ dirty: *dx.RGNDATA, _ flags: u32) -> i32 {
+    let state = enter_device(device)
+    let trace = state.pointee.queue.pointee.trace
+    let start = if trace != nil { thread_stamp() } else { ThreadStamp() }
+    var status = ok
+    if window != nil && window != chain.pointee.window {
+        let k = override_output(chain, window)
+        if k < 0 { status = invalid_call } else {
+            exchange_output(chain, k)
+            status = state.pointee.present(chain, flags, source, destination)
+            exchange_output(chain, k)
+        }
+    } else {
+        status = state.pointee.present(chain, flags, source, destination)
+    }
+    if trace != nil { trace.pointee.report("present", start, status) }
+    leave_device(device)
+    return status
+}

@@ -1,0 +1,211 @@
+import core
+
+// LLVM bitstream block and abbreviation IDs follow llvm/Bitstream/BitCodes.h.
+// Record operands live in one arena. Block indices preserve repeated function
+// blocks and their parentage. Offsets in diagnostics are bits in the container.
+public struct Block { public let id: Int; public let parent: Int }
+public struct Record { public let block: Int; public let code: u64; public let first: Int; public let count: Int }
+public struct Module {
+    public let program: Program
+    public var blocks: core.Buffer<Block>
+    public var records: core.Buffer<Record>
+    public var operands: core.Buffer<u64>
+}
+struct Cursor { let origin: Int; var bit: Int; var end: Int }
+func bits(_ c: inout Cursor, _ data: ReadSpan<u8>, _ width: Int) -> Result<u64, Failure> {
+    if width < 1 || width > 64 || width > c.end - c.bit { return .err(failure(c.bit)) }
+    var result = u64(0)
+    var done = 0
+    while done < width {
+        let shift = c.bit % 8
+        let n = core.min(width - done, 8 - shift)
+        let part = (u64(data[c.bit / 8]) >> u64(shift)) & ((u64(1) << u64(n)) - 1)
+        result |= part << u64(done)
+        c.bit += n; done += n
+    }
+    return .ok(result)
+}
+func vbr(_ c: inout Cursor, _ data: ReadSpan<u8>, _ width: Int) -> Result<u64, Failure> {
+    if width < 2 || width > 32 { return .err(failure(c.bit)) }
+    let flag = u64(1) << u64(width - 1)
+    var result = u64(0)
+    var shift = 0
+    while shift < 64 {
+        let group = bits(&c, data, width)?
+        let value = group & (flag - 1)
+        if value > (u64.max_value >> u64(shift)) { return .err(failure(c.bit)) }
+        result |= value << u64(shift)
+        if (group & flag) == 0 { return .ok(result) }
+        shift += width - 1
+    }
+    return .err(failure(c.bit))
+}
+func align_word(_ c: inout Cursor) -> Result<(), Failure> {
+    // LLVM words are aligned from the bitcode magic, which can follow a packed part.
+    let next = c.origin + ((c.bit - c.origin + 31) & ~31)
+    if next > c.end { return .err(failure(c.bit)) }
+    c.bit = next
+    return .ok(())
+}
+struct Field { let encoding: Int; let value: u64 }
+struct Pattern { let first: Int; let count: Int }
+struct Inherited { let id: Int; let pattern: Int }
+struct Tables {
+    var fields: core.Buffer<Field>
+    var patterns: core.Buffer<Pattern>
+    var inherited: core.Buffer<Inherited>
+}
+func define_pattern(_ c: inout Cursor, _ data: ReadSpan<u8>, _ t: inout Tables) -> Result<Int, Failure> {
+    let count = vbr(&c, data, 5)?
+    if count == 0 { return .err(failure(c.bit)) }
+    if count > 128 || t.patterns.count() >= 4096 { return .err(failure(c.bit, .budget)) }
+    let first = t.fields.count()
+    for i in 0..<Int(count) {
+        if bits(&c, data, 1)? != 0 {
+            let literal = vbr(&c, data, 8)?
+            t.fields.append(Field(encoding: 0, value: literal)); continue
+        }
+        let encoding = Int(bits(&c, data, 3)?)
+        if encoding < 1 || encoding > 5 { return .err(failure(c.bit)) }
+        var width = u64(0)
+        if encoding == 1 || encoding == 2 {
+            width = vbr(&c, data, 5)?
+            // Fixed(0) and VBR(0) read no bits: a literal zero, as LLVM reads them. LLVM's writer
+            // emits Fixed(0) where a field's largest value is 0 (a module whose globals are all of
+            // type 0, such as one scalar groupshared i32). As an array's element it stays refused.
+            if width == 0 {
+                t.fields.append(Field(encoding: 0, value: 0)); continue
+            }
+            if width > 32 || (encoding == 2 && width < 2) { return .err(failure(c.bit)) }
+        }
+        if encoding == 3 && (i == 0 || i + 2 != Int(count)) { return .err(failure(c.bit)) }
+        if encoding == 5 && (i == 0 || i + 1 != Int(count)) { return .err(failure(c.bit)) }
+        t.fields.append(Field(encoding: encoding, value: width))
+    }
+    let id = t.patterns.count()
+    t.patterns.append(Pattern(first: first, count: Int(count)))
+    return .ok(id)
+}
+func scalar(_ c: inout Cursor, _ data: ReadSpan<u8>, _ f: Field) -> Result<u64, Failure> {
+    switch f.encoding {
+        case 0: return .ok(f.value)
+        case 1: return bits(&c, data, Int(f.value))
+        case 2: return vbr(&c, data, Int(f.value))
+        case 4:
+            let n = bits(&c, data, 6)?
+            if n < 26 { return .ok(n + 97) }
+            if n < 52 { return .ok(n - 26 + 65) }
+            if n < 62 { return .ok(n - 52 + 48) }
+            return .ok(if n == 62 { 46 } else { 95 })
+        default: return .err(failure(c.bit))
+    }
+}
+
+// A generated compute program with 125,593 records uses 528,619 operands.
+// Bound the record table and operand arena independently of the container.
+let record_limit: Int = 131072
+let operand_limit: Int = 1048576
+
+func append_record(_ c: inout Cursor, _ data: ReadSpan<u8>, _ tables: borrowing Tables, _ pattern: Int,
+    _ module: inout Module, _ block: Int) -> Result<Record, Failure> {
+    let start = module.operands.count()
+    var code = u64(0)
+    if pattern < 0 {
+        code = vbr(&c, data, 6)?
+        let count = vbr(&c, data, 6)?
+        if count > u64(operand_limit - start) { return .err(failure(c.bit, .budget)) }
+        for _ in 0..<Int(count) { module.operands.append(vbr(&c, data, 6)?) }
+    } else {
+        let p = tables.patterns.span()[pattern]
+        code = scalar(&c, data, tables.fields.span()[p.first])?
+        var i = 1
+        while i < p.count {
+            let f = tables.fields.span()[p.first + i]
+            if f.encoding == 3 || f.encoding == 5 {
+                let count = vbr(&c, data, 6)?
+                if count > u64(operand_limit - module.operands.count()) { return .err(failure(c.bit, .budget)) }
+                if f.encoding == 5 {
+                    align_word(&c)?
+                    for _ in 0..<Int(count) { module.operands.append(bits(&c, data, 8)?) }
+                    align_word(&c)?
+                } else {
+                    i += 1
+                    let element = tables.fields.span()[p.first + i]
+                    if element.encoding != 1 && element.encoding != 2 && element.encoding != 4 { return .err(failure(c.bit)) }
+                    for _ in 0..<Int(count) { module.operands.append(scalar(&c, data, element)?) }
+                }
+            } else {
+                if module.operands.count() == operand_limit { return .err(failure(c.bit, .budget)) }
+                module.operands.append(scalar(&c, data, f)?)
+            }
+            i += 1
+        }
+    }
+    let record = Record(block: block, code: code, first: start, count: module.operands.count() - start)
+    if module.records.count() >= record_limit { return .err(failure(c.bit, .budget)) }
+    module.records.append(record)
+    return .ok(record)
+}
+func decode_block(_ c: inout Cursor, _ data: ReadSpan<u8>, _ tables: inout Tables, _ module: inout Module,
+    _ block: Int, _ width: Int, _ depth: Int) -> Result<(), Failure> {
+    let id = if block < 0 { -1 } else { module.blocks.span()[block].id }
+    var abbreviations = core.buffer<Int>(capacity: 4)
+    for entry in tables.inherited.span() { if entry.id == id { abbreviations.append(entry.pattern) } }
+    var selected = -1
+    while c.bit < c.end {
+        let op = Int(bits(&c, data, width)?)
+        if op == 0 {
+            if block < 0 { return .err(failure(c.bit)) }
+            align_word(&c)?
+            if c.bit != c.end { return .err(failure(c.bit)) }
+            return .ok(())
+        }
+        if op == 1 {
+            let child_id = vbr(&c, data, 8)?
+            let child_width = vbr(&c, data, 4)?
+            if child_id > 65535 || depth >= 32 || module.blocks.count() >= 4096 { return .err(failure(c.bit, .budget)) }
+            if child_width < 2 || child_width > 32 { return .err(failure(c.bit)) }
+            align_word(&c)?
+            let words = bits(&c, data, 32)?
+            if words > u64((c.end - c.bit) / 32) { return .err(failure(c.bit)) }
+            let parent_end = c.end
+            c.end = c.bit + Int(words) * 32
+            let child = module.blocks.count()
+            module.blocks.append(Block(id: Int(child_id), parent: block))
+            decode_block(&c, data, &tables, &module, child, Int(child_width), depth + 1)?
+            c.end = parent_end
+            continue
+        }
+        if block < 0 { return .err(failure(c.bit)) }
+        if op == 2 {
+            let n = define_pattern(&c, data, &tables)?
+            if id == 0 {
+                if selected < 0 { return .err(failure(c.bit)) }
+                tables.inherited.append(Inherited(id: selected, pattern: n))
+            } else { abbreviations.append(n) }
+            continue
+        }
+        if op > 3 && op - 4 >= abbreviations.count() { return .err(failure(c.bit)) }
+        let pattern = if op == 3 { -1 } else { abbreviations.span()[op - 4] }
+        let record = append_record(&c, data, tables, pattern, &module, block)?
+        if id == 0 && record.code == 1 {
+            if record.count != 1 || module.operands.span()[record.first] > 65535 { return .err(failure(c.bit)) }
+            selected = Int(module.operands.span()[record.first])
+        }
+    }
+    if block >= 0 { return .err(failure(c.bit)) }
+    return .ok(())
+}
+public func read_module(_ data: ReadSpan<u8>) -> Result<Module, Failure> {
+    let p = program(data)?
+    var c = Cursor(origin: p.offset * 8, bit: (p.offset + 4) * 8, end: (p.offset + p.length) * 8)
+    var t = Tables(fields: core.buffer<Field>(capacity: 128), patterns: core.buffer<Pattern>(capacity: 32),
+        inherited: core.buffer<Inherited>(capacity: 16))
+    var m = Module(program: p, blocks: core.buffer<Block>(capacity: 16), records: core.buffer<Record>(capacity: 128),
+        operands: core.buffer<u64>(capacity: 512))
+    decode_block(&c, data, &t, &m, -1, 2, 0)?
+    var roots = 0
+    for b in m.blocks.span() { if b.parent == -1 && b.id == 8 { roots += 1 } }
+    if roots != 1 { return .err(failure(c.bit)) }
+    return .ok(consume m)
+}

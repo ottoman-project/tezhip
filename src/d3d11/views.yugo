@@ -1,0 +1,359 @@
+import conversion.d3d
+import conversion.neutral
+import core
+import d3d11_api as dx
+import raw
+
+// What a D3D11 view of a 2D texture covers, as target.Device.view takes it: a view type, levels
+// and layers, the view's format (0 for the image's own), which aspect of a depth-stencil image it
+// reads, and its swizzle.
+public struct ViewPlan {
+    public let type_: u32
+    public let base_mip: u32
+    public let mips: u32
+    public let base_layer: u32
+    public let layers: u32
+    public let format: u32
+    public let stencil: Bool
+    public let swizzle: u32
+    // A multisample view (TEXTURE2DMS or its array) of a texture of one sample, which D3D11 makes
+    // but host Vulkan's tables bind as no resource (Metal's shaders read it: resource_objects.yugo): the reflection does not tell a shader's multisample textures
+    // from others, whose views the targets would mismatch.
+    public var single_sampled: Bool = false
+}
+
+// A view's subresources, packed: its first level and count (8 bits each), its first layer and
+// count (16 bits each), and the aspects it reads or writes (1 depth or color, 2 stencil; 3 both).
+// D3D11 unbinds a shader resource view from what a target view of the same subresources writes,
+// and keeps one of other levels, layers or aspects bound (a read-only depth-stencil view's
+// read-only aspects among them).
+public func view_span(_ plan: ViewPlan, _ aspects: u32) -> u64 {
+    return u64(plan.base_mip & 0xff) | (u64(plan.mips & 0xff) << 8) | (u64(plan.base_layer & 0xffff) << 16) |
+        (u64(plan.layers & 0xffff) << 32) | (u64(aspects & 0xff) << 48)
+}
+
+// A shader resource view's: the stencil aspect, or the depth or color aspect it reads.
+public func sample_span(_ plan: ViewPlan) -> u64 { return view_span(plan, if plan.stencil { 2 } else { 1 }) }
+
+public func spans_overlap(_ a: u64, _ b: u64) -> Bool {
+    let a_mip = a & 0xff; let a_mips = (a >> 8) & 0xff; let a_layer = (a >> 16) & 0xffff; let a_layers = (a >> 32) & 0xffff
+    let b_mip = b & 0xff; let b_mips = (b >> 8) & 0xff; let b_layer = (b >> 16) & 0xffff; let b_layers = (b >> 32) & 0xffff
+    return a_mip < b_mip + b_mips && b_mip < a_mip + a_mips && a_layer < b_layer + b_layers && b_layer < a_layer + a_layers &&
+        ((a >> 48) & (b >> 48)) != 0
+}
+
+// The aspects a depth-stencil view writes: depth unless READ_ONLY_DEPTH (1), stencil unless
+// READ_ONLY_STENCIL (2) or the format has none.
+public func written_aspects(_ flags: u32, _ stencil: Bool) -> u32 {
+    return (if flags & 1 == 0 { u32(1) } else { 0 }) | (if flags & 2 == 0 && stencil { u32(2) } else { 0 })
+}
+
+// The view format of `requested` (UNKNOWN for the texture's own, which then must not be typeless)
+// over `texture`, or .none when D3D11 refuses it.
+func view_format(_ texture: borrowing TextureData, _ requested: u32) -> d3d.DxgiFormat? {
+    let format = if requested == dx.DXGI_FORMAT_UNKNOWN { texture.desc.Format } else { requested }
+    if !texture_view_of(texture.desc.Format, format) { return .none }
+    // (The XR format's image is the target's: textures.yugo's hosted_xr.)
+    if texture.desc.Format == 89 { return .some(texture.format) }
+    guard let view = texture_format(format) else { return .none }
+    return if view.view == 0 { .none } else { .some(view) }
+}
+
+// A view's format and aspect over the image: depth images keep their own format, reading their
+// depth (or stencil); color images take the view's format where it is not the image's.
+func view_target(_ texture: borrowing TextureData, _ view: d3d.DxgiFormat) -> [u32; 2]? {
+    let depth = neutral.depth_slot(texture.native) != .none
+    if depth {
+        // Depth reads: an aspect view, or the family's R32_FLOAT / R16_UNORM of D32 or D16.
+        if view.aspect == d3d.aspect_stencil { return if neutral.has_stencil(texture.native) { .some([0, 1]) } else { .none } }
+        return .some([0, 0])
+    }
+    if view.aspect != d3d.aspect_whole || neutral.depth_slot(view.view) != .none { return .none }
+    return .some([if view.view == texture.native { 0 } else { view.view }, 0])
+}
+
+// Levels [base, base + count) of `mips` levels, count -1 meaning every level from base.
+func level_range(_ base: u32, _ count: u32, _ mips: u32) -> [u32; 2]? {
+    if base >= mips { return .none }
+    let levels = if count == u32.max_value { mips - base } else { count }
+    if levels == 0 || levels > mips - base { return .none }
+    return .some([base, levels])
+}
+
+func layer_range(_ first: u32, _ count: u32, _ layers: u32) -> [u32; 2]? {
+    if first >= layers { return .none }
+    let used = if count == u32.max_value { layers - first } else { count }
+    if used == 0 || used > layers - first { return .none }
+    return .some([first, used])
+}
+
+// A shader resource view of `texture`: `requested`, or with nil the whole texture as its format and
+// shape. `output` receives the description D3D11 reports (ViewDimension and counts resolved).
+public unsafe func sample_plan(_ texture: borrowing TextureData, _ requested: *dx.D3D11_SHADER_RESOURCE_VIEW_DESC,
+    _ output: *mut dx.D3D11_SHADER_RESOURCE_VIEW_DESC) -> ViewPlan? {
+    if texture.desc.BindFlags & dx.D3D11_BIND_SHADER_RESOURCE == 0 { return .none }
+    let shape = texture.shape
+    let cube = shape.cube != 0
+    var desc = if requested != nil { requested.pointee } else { raw.assume_init(raw.zeroed<dx.D3D11_SHADER_RESOURCE_VIEW_DESC>()) }
+    if requested == nil {
+        desc.Format = texture.desc.Format
+        if shape.dims == 1 {
+            desc.ViewDimension = if shape.layers > 1 { dx.D3D11_SRV_DIMENSION_TEXTURE1DARRAY } else { dx.D3D11_SRV_DIMENSION_TEXTURE1D }
+            desc.anonymous_2.Texture1DArray = dx.D3D11_TEX1D_ARRAY_SRV(MostDetailedMip: 0, MipLevels: shape.mips, FirstArraySlice: 0,
+                ArraySize: shape.layers)
+        } else if shape.dims == 3 {
+            desc.ViewDimension = dx.D3D11_SRV_DIMENSION_TEXTURE3D
+            desc.anonymous_2.Texture3D = dx.D3D11_TEX3D_SRV(MostDetailedMip: 0, MipLevels: shape.mips)
+        } else if shape.samples > 1 {
+            desc.ViewDimension = if shape.layers > 1 { dx.D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY } else { dx.D3D11_SRV_DIMENSION_TEXTURE2DMS }
+            desc.anonymous_2.Texture2DMSArray = dx.D3D11_TEX2DMS_ARRAY_SRV(FirstArraySlice: 0, ArraySize: shape.layers)
+        } else if cube {
+            // A cube texture's slices past whole cubes are left out.
+            desc.ViewDimension = if shape.layers / 6 > 1 { dx.D3D11_SRV_DIMENSION_TEXTURECUBEARRAY } else { dx.D3D11_SRV_DIMENSION_TEXTURECUBE }
+            desc.anonymous_2.TextureCubeArray = dx.D3D11_TEXCUBE_ARRAY_SRV(MostDetailedMip: 0, MipLevels: shape.mips, First2DArrayFace: 0,
+                NumCubes: shape.layers / 6)
+        } else if shape.layers > 1 {
+            desc.ViewDimension = dx.D3D11_SRV_DIMENSION_TEXTURE2DARRAY
+            desc.anonymous_2.Texture2DArray = dx.D3D11_TEX2D_ARRAY_SRV(MostDetailedMip: 0, MipLevels: shape.mips, FirstArraySlice: 0,
+                ArraySize: shape.layers)
+        } else {
+            desc.ViewDimension = dx.D3D11_SRV_DIMENSION_TEXTURE2D
+            desc.anonymous_2.Texture2D = dx.D3D11_TEX2D_SRV(MostDetailedMip: 0, MipLevels: shape.mips)
+        }
+    }
+    guard let format = view_format(texture, desc.Format) else { return .none }
+    guard let target = view_target(texture, format) else { return .none }
+    if desc.Format == dx.DXGI_FORMAT_UNKNOWN { desc.Format = texture.desc.Format }
+    var type_ = neutral.view_2d
+    var mips: [u32; 2] = [0, 1]
+    var layers: [u32; 2] = [0, 1]
+    var single = false
+    // Each dimension views textures of its own.
+    let one = desc.ViewDimension == dx.D3D11_SRV_DIMENSION_TEXTURE1D || desc.ViewDimension == dx.D3D11_SRV_DIMENSION_TEXTURE1DARRAY
+    let three = desc.ViewDimension == dx.D3D11_SRV_DIMENSION_TEXTURE3D
+    if (shape.dims == 1) != one || (shape.dims == 3) != three { return .none }
+    if desc.ViewDimension == dx.D3D11_SRV_DIMENSION_TEXTURE1D {
+        let v = desc.anonymous_2.Texture1D
+        guard let m = level_range(v.MostDetailedMip, v.MipLevels, shape.mips) else { return .none }
+        mips = m
+        type_ = neutral.view_1d
+        desc.anonymous_2.Texture1D = dx.D3D11_TEX1D_SRV(MostDetailedMip: m[0], MipLevels: m[1])
+    } else if desc.ViewDimension == dx.D3D11_SRV_DIMENSION_TEXTURE1DARRAY {
+        let v = desc.anonymous_2.Texture1DArray
+        guard let m = level_range(v.MostDetailedMip, v.MipLevels, shape.mips), let l = layer_range(v.FirstArraySlice, v.ArraySize, shape.layers)
+            else { return .none }
+        mips = m
+        layers = l
+        type_ = neutral.view_1d_array
+        desc.anonymous_2.Texture1DArray = dx.D3D11_TEX1D_ARRAY_SRV(MostDetailedMip: m[0], MipLevels: m[1], FirstArraySlice: l[0], ArraySize: l[1])
+    } else if desc.ViewDimension == dx.D3D11_SRV_DIMENSION_TEXTURE3D {
+        let v = desc.anonymous_2.Texture3D
+        guard let m = level_range(v.MostDetailedMip, v.MipLevels, shape.mips) else { return .none }
+        mips = m
+        type_ = neutral.view_3d
+        desc.anonymous_2.Texture3D = dx.D3D11_TEX3D_SRV(MostDetailedMip: m[0], MipLevels: m[1])
+    } else if desc.ViewDimension == dx.D3D11_SRV_DIMENSION_TEXTURE2D {
+        if shape.samples > 1 { return .none }
+        let v = desc.anonymous_2.Texture2D
+        guard let m = level_range(v.MostDetailedMip, v.MipLevels, shape.mips) else { return .none }
+        mips = m
+        desc.anonymous_2.Texture2D = dx.D3D11_TEX2D_SRV(MostDetailedMip: m[0], MipLevels: m[1])
+    } else if desc.ViewDimension == dx.D3D11_SRV_DIMENSION_TEXTURE2DARRAY {
+        if shape.samples > 1 { return .none }
+        let v = desc.anonymous_2.Texture2DArray
+        guard let m = level_range(v.MostDetailedMip, v.MipLevels, shape.mips), let l = layer_range(v.FirstArraySlice, v.ArraySize, shape.layers)
+            else { return .none }
+        mips = m
+        layers = l
+        type_ = neutral.view_2d_array
+        desc.anonymous_2.Texture2DArray = dx.D3D11_TEX2D_ARRAY_SRV(MostDetailedMip: m[0], MipLevels: m[1], FirstArraySlice: l[0], ArraySize: l[1])
+    } else if desc.ViewDimension == dx.D3D11_SRV_DIMENSION_TEXTURECUBE {
+        if !cube { return .none }
+        let v = desc.anonymous_2.TextureCube
+        guard let m = level_range(v.MostDetailedMip, v.MipLevels, shape.mips) else { return .none }
+        mips = m
+        layers = [0, 6]
+        type_ = neutral.view_cube
+        desc.anonymous_2.TextureCube = dx.D3D11_TEXCUBE_SRV(MostDetailedMip: m[0], MipLevels: m[1])
+    } else if desc.ViewDimension == dx.D3D11_SRV_DIMENSION_TEXTURECUBEARRAY {
+        if !cube { return .none }
+        let v = desc.anonymous_2.TextureCubeArray
+        let cubes = if v.NumCubes == u32.max_value { (shape.layers - core.min(v.First2DArrayFace, shape.layers)) / 6 } else { v.NumCubes }
+        guard let m = level_range(v.MostDetailedMip, v.MipLevels, shape.mips), let l = layer_range(v.First2DArrayFace, cubes * 6, shape.layers)
+            else { return .none }
+        mips = m
+        layers = l
+        type_ = neutral.view_cube_array
+        desc.anonymous_2.TextureCubeArray = dx.D3D11_TEXCUBE_ARRAY_SRV(MostDetailedMip: m[0], MipLevels: m[1], First2DArrayFace: l[0], NumCubes: cubes)
+    } else if desc.ViewDimension == dx.D3D11_SRV_DIMENSION_TEXTURE2DMS {
+        if shape.samples == 1 { single = true }
+    } else if desc.ViewDimension == dx.D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY {
+        if shape.samples == 1 { single = true }
+        let v = desc.anonymous_2.Texture2DMSArray
+        guard let l = layer_range(v.FirstArraySlice, v.ArraySize, shape.layers) else { return .none }
+        layers = l
+        type_ = neutral.view_2d_array
+        desc.anonymous_2.Texture2DMSArray = dx.D3D11_TEX2DMS_ARRAY_SRV(FirstArraySlice: l[0], ArraySize: l[1])
+    } else {
+        return .none
+    }
+
+    output.pointee = desc
+    var plan = ViewPlan(type_: type_, base_mip: mips[0], mips: mips[1], base_layer: layers[0], layers: layers[1], format: target[0],
+        stencil: target[1] != 0, swizzle: format.swizzle)
+    plan.single_sampled = single
+    return .some(plan)
+}
+
+// A render target view of `texture`: one level and layer (the first of an array view's), in the
+// view's format.
+public unsafe func color_plan(_ texture: borrowing TextureData, _ requested: *dx.D3D11_RENDER_TARGET_VIEW_DESC,
+    _ output: *mut dx.D3D11_RENDER_TARGET_VIEW_DESC) -> ViewPlan? {
+    if texture.desc.BindFlags & dx.D3D11_BIND_RENDER_TARGET == 0 { return .none }
+    let shape = texture.shape
+    var desc = if requested != nil { requested.pointee } else { raw.assume_init(raw.zeroed<dx.D3D11_RENDER_TARGET_VIEW_DESC>()) }
+    if requested == nil {
+        desc.Format = texture.desc.Format
+        if shape.dims == 1 {
+            desc.ViewDimension = if shape.layers > 1 { dx.D3D11_RTV_DIMENSION_TEXTURE1DARRAY } else { dx.D3D11_RTV_DIMENSION_TEXTURE1D }
+            desc.anonymous_2.Texture1DArray = dx.D3D11_TEX1D_ARRAY_RTV(MipSlice: 0, FirstArraySlice: 0, ArraySize: shape.layers)
+        } else if shape.dims == 3 {
+            desc.ViewDimension = dx.D3D11_RTV_DIMENSION_TEXTURE3D
+            desc.anonymous_2.Texture3D = dx.D3D11_TEX3D_RTV(MipSlice: 0, FirstWSlice: 0, WSize: shape.depth)
+        } else if shape.samples > 1 {
+            desc.ViewDimension = if shape.layers > 1 { dx.D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY } else { dx.D3D11_RTV_DIMENSION_TEXTURE2DMS }
+            desc.anonymous_2.Texture2DMSArray = dx.D3D11_TEX2DMS_ARRAY_RTV(FirstArraySlice: 0, ArraySize: shape.layers)
+        } else if shape.layers > 1 {
+            desc.ViewDimension = dx.D3D11_RTV_DIMENSION_TEXTURE2DARRAY
+            desc.anonymous_2.Texture2DArray = dx.D3D11_TEX2D_ARRAY_RTV(MipSlice: 0, FirstArraySlice: 0, ArraySize: shape.layers)
+        } else {
+            desc.ViewDimension = dx.D3D11_RTV_DIMENSION_TEXTURE2D
+        }
+    }
+    // A back buffer renders as its format's sRGB or linear twin too (TextureData.twin).
+    let twin = texture.twin != 0 && desc.Format == texture.twin
+    let chosen: d3d.DxgiFormat? = if twin { d3d.dxgi_format(desc.Format) } else { view_format(texture, desc.Format) }
+    guard let format = chosen else { return .none }
+    // The BGRX formats render as BGRA, their alpha written but read as 1; A8_UNORM as R8, the pixel stage's alpha
+    // written to red (TargetFormats.alpha).
+    if neutral.depth_slot(texture.native) != .none ||
+        (format.swizzle != 0x0605_0403 && format.swizzle != 0x0205_0403 && format.swizzle != alpha_only_swizzle) { return .none }
+    guard let target = view_target(texture, format) else { return .none }
+    if desc.Format == dx.DXGI_FORMAT_UNKNOWN { desc.Format = texture.desc.Format }
+    var level: u32 = 0
+    var layers: [u32; 2] = [0, 1]
+    let one = desc.ViewDimension == dx.D3D11_RTV_DIMENSION_TEXTURE1D || desc.ViewDimension == dx.D3D11_RTV_DIMENSION_TEXTURE1DARRAY
+    let three = desc.ViewDimension == dx.D3D11_RTV_DIMENSION_TEXTURE3D
+    if (shape.dims == 1) != one || (shape.dims == 3) != three { return .none }
+    if desc.ViewDimension == dx.D3D11_RTV_DIMENSION_TEXTURE1D {
+        level = desc.anonymous_2.Texture1D.MipSlice
+    } else if desc.ViewDimension == dx.D3D11_RTV_DIMENSION_TEXTURE1DARRAY {
+        let v = desc.anonymous_2.Texture1DArray
+        guard let l = layer_range(v.FirstArraySlice, v.ArraySize, shape.layers) else { return .none }
+        level = v.MipSlice
+        layers = l
+        desc.anonymous_2.Texture1DArray = dx.D3D11_TEX1D_ARRAY_RTV(MipSlice: level, FirstArraySlice: l[0], ArraySize: l[1])
+    } else if desc.ViewDimension == dx.D3D11_RTV_DIMENSION_TEXTURE3D {
+        // Depth slices render as layers.
+        let v = desc.anonymous_2.Texture3D
+        level = v.MipSlice
+        if level >= shape.mips { return .none }
+        guard let l = layer_range(v.FirstWSlice, v.WSize, texture.depth_at(level)) else { return .none }
+        layers = l
+        desc.anonymous_2.Texture3D = dx.D3D11_TEX3D_RTV(MipSlice: level, FirstWSlice: l[0], WSize: l[1])
+    } else if desc.ViewDimension == dx.D3D11_RTV_DIMENSION_TEXTURE2D {
+        if shape.samples > 1 { return .none }
+        level = desc.anonymous_2.Texture2D.MipSlice
+    } else if desc.ViewDimension == dx.D3D11_RTV_DIMENSION_TEXTURE2DARRAY {
+        if shape.samples > 1 { return .none }
+        let v = desc.anonymous_2.Texture2DArray
+        guard let l = layer_range(v.FirstArraySlice, v.ArraySize, shape.layers) else { return .none }
+        level = v.MipSlice
+        layers = l
+        desc.anonymous_2.Texture2DArray = dx.D3D11_TEX2D_ARRAY_RTV(MipSlice: level, FirstArraySlice: l[0], ArraySize: l[1])
+    } else if desc.ViewDimension == dx.D3D11_RTV_DIMENSION_TEXTURE2DMS {
+        // A multisample view of a texture of one sample renders to its first level, as D3D11 does.
+    } else if desc.ViewDimension == dx.D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY {
+        let v = desc.anonymous_2.Texture2DMSArray
+        guard let l = layer_range(v.FirstArraySlice, v.ArraySize, shape.layers) else { return .none }
+        layers = l
+        desc.anonymous_2.Texture2DMSArray = dx.D3D11_TEX2DMS_ARRAY_RTV(FirstArraySlice: l[0], ArraySize: l[1])
+    } else {
+        return .none
+    }
+
+    if level >= shape.mips { return .none }
+    output.pointee = desc
+    return .some(ViewPlan(type_: neutral.view_2d, base_mip: level, mips: 1, base_layer: layers[0], layers: layers[1], format: target[0],
+        stencil: false, swizzle: format.swizzle))
+}
+
+// D3D11_DSV_FLAG_READ_ONLY_DEPTH and _STENCIL.
+public let read_only_depth: u32 = 1
+public let read_only_stencil: u32 = 2
+
+// A depth-stencil view of `texture`: `requested`, or with nil the whole texture's level 0 in its
+// format. Its format is its family's depth format and the texture is bound as a depth-stencil
+// target; read-only stencil needs a stencil aspect.
+public unsafe func depth_plan(_ texture: borrowing TextureData, _ requested: *dx.D3D11_DEPTH_STENCIL_VIEW_DESC,
+    _ output: *mut dx.D3D11_DEPTH_STENCIL_VIEW_DESC) -> ViewPlan? {
+    if texture.desc.BindFlags & dx.D3D11_BIND_DEPTH_STENCIL == 0 { return .none }
+    let shape = texture.shape
+    var desc = if requested != nil { requested.pointee } else { raw.assume_init(raw.zeroed<dx.D3D11_DEPTH_STENCIL_VIEW_DESC>()) }
+    if requested == nil {
+        desc.Format = texture.desc.Format
+        if shape.dims == 1 {
+            desc.ViewDimension = if shape.layers > 1 { dx.D3D11_DSV_DIMENSION_TEXTURE1DARRAY } else { dx.D3D11_DSV_DIMENSION_TEXTURE1D }
+            desc.anonymous_3.Texture1DArray = dx.D3D11_TEX1D_ARRAY_DSV(MipSlice: 0, FirstArraySlice: 0, ArraySize: shape.layers)
+        } else if shape.samples > 1 {
+            desc.ViewDimension = if shape.layers > 1 { dx.D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY } else { dx.D3D11_DSV_DIMENSION_TEXTURE2DMS }
+            desc.anonymous_3.Texture2DMSArray = dx.D3D11_TEX2DMS_ARRAY_DSV(FirstArraySlice: 0, ArraySize: shape.layers)
+        } else if shape.layers > 1 {
+            desc.ViewDimension = dx.D3D11_DSV_DIMENSION_TEXTURE2DARRAY
+            desc.anonymous_3.Texture2DArray = dx.D3D11_TEX2D_ARRAY_DSV(MipSlice: 0, FirstArraySlice: 0, ArraySize: shape.layers)
+        } else {
+            desc.ViewDimension = dx.D3D11_DSV_DIMENSION_TEXTURE2D
+        }
+    }
+    if desc.Flags & ~(read_only_depth | read_only_stencil) != 0 { return .none }
+    guard let format = view_format(texture, desc.Format) else { return .none }
+    if neutral.depth_slot(format.view) == .none || format.aspect != d3d.aspect_whole || neutral.depth_slot(texture.native) == .none { return .none }
+    if desc.Flags & read_only_stencil != 0 && !neutral.has_stencil(texture.native) { return .none }
+    if desc.Format == dx.DXGI_FORMAT_UNKNOWN { desc.Format = texture.desc.Format }
+    var level: u32 = 0
+    var layers: [u32; 2] = [0, 1]
+    let one = desc.ViewDimension == dx.D3D11_DSV_DIMENSION_TEXTURE1D || desc.ViewDimension == dx.D3D11_DSV_DIMENSION_TEXTURE1DARRAY
+    if (shape.dims == 1) != one || shape.dims == 3 { return .none }
+    if desc.ViewDimension == dx.D3D11_DSV_DIMENSION_TEXTURE1D {
+        level = desc.anonymous_3.Texture1D.MipSlice
+    } else if desc.ViewDimension == dx.D3D11_DSV_DIMENSION_TEXTURE1DARRAY {
+        let v = desc.anonymous_3.Texture1DArray
+        guard let l = layer_range(v.FirstArraySlice, v.ArraySize, shape.layers) else { return .none }
+        level = v.MipSlice
+        layers = l
+        desc.anonymous_3.Texture1DArray = dx.D3D11_TEX1D_ARRAY_DSV(MipSlice: level, FirstArraySlice: l[0], ArraySize: l[1])
+    } else if desc.ViewDimension == dx.D3D11_DSV_DIMENSION_TEXTURE2D {
+        if shape.samples > 1 { return .none }
+        level = desc.anonymous_3.Texture2D.MipSlice
+    } else if desc.ViewDimension == dx.D3D11_DSV_DIMENSION_TEXTURE2DARRAY {
+        if shape.samples > 1 { return .none }
+        let v = desc.anonymous_3.Texture2DArray
+        guard let l = layer_range(v.FirstArraySlice, v.ArraySize, shape.layers) else { return .none }
+        level = v.MipSlice
+        layers = l
+        desc.anonymous_3.Texture2DArray = dx.D3D11_TEX2D_ARRAY_DSV(MipSlice: level, FirstArraySlice: l[0], ArraySize: l[1])
+    } else if desc.ViewDimension == dx.D3D11_DSV_DIMENSION_TEXTURE2DMS {
+        // A multisample view of a texture of one sample renders to its first level, as D3D11 does.
+    } else if desc.ViewDimension == dx.D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY {
+        let v = desc.anonymous_3.Texture2DMSArray
+        guard let l = layer_range(v.FirstArraySlice, v.ArraySize, shape.layers) else { return .none }
+        layers = l
+        desc.anonymous_3.Texture2DMSArray = dx.D3D11_TEX2DMS_ARRAY_DSV(FirstArraySlice: l[0], ArraySize: l[1])
+    } else {
+        return .none
+    }
+    if level >= shape.mips { return .none }
+    output.pointee = desc
+    return .some(ViewPlan(type_: neutral.view_2d, base_mip: level, mips: 1, base_layer: layers[0], layers: layers[1], format: 0,
+        stencil: false, swizzle: 0x0605_0403))
+}

@@ -1,0 +1,999 @@
+import conversion.neutral
+import conversion.d3d
+import conversion.target
+import core
+import d3d12_api as dx
+import raw
+import recording
+import sync
+import rumi
+
+const pipeline_dirty: u32 = 1
+const vertex_dirty: u32 = 2
+const index_dirty: u32 = 4
+const viewport_dirty: u32 = 8
+const scissor_dirty: u32 = 16
+const heaps_dirty: u32 = 32
+const blend_dirty: u32 = 64
+const stencil_dirty: u32 = 128
+const all_dirty = pipeline_dirty | vertex_dirty | index_dirty | viewport_dirty | scissor_dirty | heaps_dirty | blend_dirty | stencil_dirty
+
+// A begin_pass packet's depth and stencil actions for passes that keep them: load and store each
+// (recording.pass_targets' bits).
+const keep_depth: u32 = 45   // 1 | 4 | (1 << 3) | (1 << 5)
+const root_parameters = 64
+public const not_implemented = i32(truncating: u32(0x80004001))
+
+struct DrawBuffer {
+    var allocation: sync.Shared<Allocation>? = .none
+    var offset: u64 = 0
+    var size: u32 = 0
+    var stride: u32 = 0
+    // `addressed_buffers` when it was found.
+    var epoch: u32 = 0
+}
+
+// The buffers a list keeps by the addresses its views gave, by a hash of the address; a power of two.
+const known_buffers = 64
+// Views of one call that DrawState.set_known_vertices takes.
+const known_views = 8
+
+struct KnownBuffer {
+    // 0: none.
+    var address: u64 = 0
+    var offset: u64 = 0
+    var allocation: sync.Shared<Allocation>? = .none
+}
+
+func known_place(_ address: u64) -> Int { return Int((address &* 0x9e37_79b9_7f4a_7c15) >> 58) % known_buffers }
+
+// Returned by the view setters when a view lies outside every allocation the list
+// already holds; the caller repeats the call with the device's registry.
+public const needs_registry: i32 = 1
+
+// Whether `size` bytes at GPU address `address` lie in the allocation, and where.
+// The list keeps the allocation alive, so no other has its addresses and a view inside it needs no registry lookup: but a
+// placed one shares them with those over the same memory, and the program may have released it and made another there since
+// `epoch`, when it was found. An address not yet visible reads as 0.
+unsafe func covers(_ allocation: borrowing sync.Shared<Allocation>, _ epoch: u32, _ address: u64, _ offset: inout u64) -> Bool {
+    if case .some(_) = allocation.pointee.placement {
+        if epoch != addressed_buffers.load(ordering: .acquiring) { return false }
+    }
+    let base = allocation.pointee.address.load(ordering: .relaxed)
+    let width = u64(allocation.pointee.desc.Width)
+    if base == 0 || address < base { return false }
+    let start = address - base
+    if start >= width { return false }
+    offset = start
+    return true
+}
+
+// A view's size from `offset` in buffer `a`, clamped to the buffer's end: Direct3D takes views that
+// run past it, which read zeros there.
+func clamped_size(_ a: borrowing Allocation, _ offset: u64, _ size: u32) -> u32 {
+    let rest = u64(a.desc.Width) - offset
+    return if u64(size) > rest { u32(truncating: rest) } else { size }
+}
+
+struct Scissor {
+    let left: i32
+    let top: i32
+    let right: i32
+    let bottom: i32
+}
+
+struct TableBinding {
+    let heap: u32
+    let first: u32
+    // The root block word it is set at.
+    let word: u32
+}
+
+public struct DrawState {
+    // The bound targets' textures (colors 0-7, depth-stencil 8), which passes use in the states
+    // `held_states` gives, and the color attachments of the targets object passes begin on.
+    var held: [sync.Shared<Allocation>?; 9]
+    var held_states: [u32; 9] = [0; 9]
+    var target_colors: u32 = 0
+    // Each one's view (TargetsKey.views' words), and the width, height and layers of the pass they share, for clears to find what
+    // the open pass draws to (clears_inside).
+    var target_views: [u64; 9] = [0; 9]
+    var target_extent: [u32; 3] = [0, 0, 0]
+    // With no targets bound (UAV-only rendering), the pass without attachments of the viewport's
+    // size the list gives the next draw (RecordedList.bare_pass); nil otherwise.
+    var bare_pass: *mut Void
+    // The occlusion query pool passes begin with (its packet), nil when no query is open; and on host Vulkan the open
+    // query, the only one.
+    var queries: *mut Void
+    var query_index: u32 = 0
+    // Metal's open queries (queries.yugo), which count within passes, each pass a segment of each; and those begun in the
+    // open pass.
+    var open_queries: core.Buffer<OpenQuery>
+    var pass_queries: PassQueries
+    // The bound target's native pass, read per draw without touching `target`'s
+    // owner count; nil when no target is bound.
+    var target_pass: *mut Void
+    // The bound depth-stencil view's format, 0 without one.
+    var target_depth: u32 = 0
+    var open_pass: *mut Void
+    var vertices: [DrawBuffer; d3d.vertex_slots]
+    // The last native pipelines chosen and retained by this recording, each at its pipeline's serial modulo their number, and
+    // how often the topology, strides or targets they were chosen by changed. Returning to one costs no lookup of its variant
+    // (GraphicsState.select hashes 32 strides under a lock) and no second reference.
+    var selected: [SelectedPipeline; selected_pipelines]
+    var inputs_epoch: u64 = 0
+    // The slots whose buffers the open pass has bound as they are now.
+    var vertices_bound: u32 = 0
+    var index: DrawBuffer
+    // Buffers found at the addresses of this recording's vertex and index views, while no other buffer was given an address
+    // (`addressed_buffers` as it was). Draws that go round several buffers then find each without the device's lock, a search
+    // and the counts of owners those take. Held until the list is recorded again, as what its draws use is.
+    var known: [KnownBuffer; known_buffers]
+    var known_epoch: u32 = 0
+    var any_known: Bool = false
+    var heaps: [sync.Shared<DescriptorHeap>?; 2]
+    // The graphics root signature's arguments.
+    var args: RootArgs
+    // Counts heap changes, which compute dispatches bind again after.
+    var heaps_epoch: u64 = 0
+    // OMSetBlendFactor's factor, which pipelines reading it take, and OMSetStencilRef's reference,
+    // which pipelines testing stencil will.
+    var blend_factor: [f32; 4] = [0, 0, 0, 0]
+    var stencil_reference: u32 = 0
+    // OMSetDepthBounds's, which pipelines testing them take (sent with the blend factor: blend_dirty).
+    var depth_bounds: [f32; 2] = [0, 1]
+    // The device's static sampler heap (set 2), which lives as long as the device, and whether the
+    // open pass has it bound (for pipelines reading static samplers).
+    var statics: *mut target.ResourceHandle
+    var statics_bound: Bool = false
+    // The device's zeros (ResourceRegistry.zeros), which slots the input layout reads but no view
+    // gives a buffer bind at stride 0.
+    var zeros: *mut target.ResourceHandle
+    var topology: u32 = 0
+    // The open pass's begin_pass packet, which a tessellated pipeline marks (Metal runs its draws'
+    // kernels before the pass).
+    var pass_packet: Int = 0
+    // Pipeline statistics while statistics queries are open (queries.yugo; how many), as
+    // D3D12_QUERY_DATA_PIPELINE_STATISTICS orders them: running totals, which each query takes its difference of.
+    var counting: u32 = 0
+    var statistics: [u64; 11] = [0; 11]
+    var viewport: recording.Viewport? = .none
+    var scissor: Scissor? = .none
+    // Viewports and scissor rectangles past the first (RSSetViewports and RSSetScissorRects up to 16), which a stage
+    // writing SV_ViewportArrayIndex chooses among; the counts set, 0 for none.
+    var more_viewports: [recording.Viewport; 15] = [recording.Viewport(x: 0, y: 0, width: 0, height: 0, min_depth: 0, max_depth: 0); 15]
+    var more_scissors: [Scissor; 15] = [Scissor(left: 0, top: 0, right: 0, bottom: 0); 15]
+    var viewport_count: u32 = 0
+    var scissor_count: u32 = 0
+    var dirty: u32 = all_dirty
+    // Whether the last draw's preparation (`prepare`) passed, and the root words set then: while
+    // nothing it read has changed (no dirty state or words, the same words set, the same pass open;
+    // a new pipeline or root signature clears this), a draw needs no preparation. Other
+    // callers of `prepare` (mesh dispatches, indirect draws) leave it as it is.
+    var ready: Bool = false
+    var ready_words: u64 = 0
+    // Stream output (stream_output.yugo): SOSetTargets' targets, the slots bound, whether the open pass has a session,
+    // and the streams whose queries are open.
+    var so_targets: [SoTarget; 4]
+    var so_bound: u32 = 0
+    var so_session: Bool = false
+    // While ExecuteIndirect readies a draw of commands generated on the GPU (indirect.yugo): its pipeline is bound as the variant
+    // for those, given here.
+    var generating: Bool = false
+    var generated_pipeline: *mut target.ResourceHandle
+    var so_queries: u32 = 0
+
+    public mutating func reset() {
+        let statics = self.statics
+        let zeros = self.zeros
+        self = empty_draw()
+        self.statics = statics
+        self.zeros = zeros
+    }
+
+    // ClearState's: everything as a list begins, but its open queries, which outlive it.
+    unsafe mutating func clear_state(_ stream: *mut recording.Stream) {
+        self.end_pass(stream)
+        var fresh = empty_draw()
+        fresh.statics = self.statics
+        fresh.zeros = self.zeros
+        fresh.queries = self.queries
+        fresh.query_index = self.query_index
+        fresh.counting = self.counting
+        fresh.statistics = self.statistics
+        fresh.so_queries = self.so_queries
+        core.swap(&fresh.open_queries, &self.open_queries)
+        core.swap(&fresh.pass_queries, &self.pass_queries)
+        self = consume fresh
+    }
+
+    public unsafe mutating func end_pass(_ stream: *mut recording.Stream) {
+        if self.open_pass == nil { return }
+        if self.so_session { self.close_so_session(stream) }
+        if self.open_queries.count() != 0 { self.close_segments(stream) }
+        stream.pointee.end_pass()
+        self.open_pass = nil
+        self.dirty = all_dirty
+        self.args.words_dirty = self.args.words_set
+        self.statics_bound = false
+        self.vertices_bound = 0
+    }
+
+    // Begins a pass on a targets object of `colors` color attachments, each loaded and stored
+    // (color 0 cleared to `clear` when given), and its depth and stencil as `depth_ops` says
+    // (recording.pass_targets' bits, the depth clear value `depth_clear`'s bits). `waits`: recording.pass_waits, for a clear.
+    public unsafe mutating func begin_pass(_ stream: *mut recording.Stream, _ pass: *mut Void, _ clear: *f32, _ colors: u32,
+        _ depth_clear: u32 = 0, _ depth_ops: u32 = keep_depth, waits: Bool = false) {
+        if colors > 1 {
+            for i in 1..<Int(colors) {
+                stream.pointee.push(recording.Packet(op: recording.Opcode.pass_color.raw_value(), repeats: 1, first: nil, second: nil,
+                    offset: 0, length: 0, values: [0, 0, 0, 0, u32(i), 1, 1, 0]))
+            }
+        }
+        var values: [u32; 8] = [0, 0, 0, 0, 1, 1, depth_clear, recording.pass_targets | depth_ops]
+        if clear != nil {
+            for i in 0..<4 { values[i] = core.bit_pattern32(raw.offset_const(clear, by: i).pointee) }
+            values[4] = recording.load_clear
+        }
+        if clear != nil || depth_ops & 3 == recording.load_clear || (depth_ops >> 3) & 3 == recording.load_clear {
+            values[7] |= recording.pass_clears | (if waits { recording.pass_waits } else { 0 })
+        }
+        // A pass while an occlusion query is active counts into it.
+        self.pass_packet = stream.pointee.position()
+        stream.pointee.push(recording.Packet(op: recording.Opcode.begin_pass.raw_value(), repeats: 1, first: pass, second: self.queries,
+            offset: 0, length: 0, values: values))
+        self.open_pass = pass
+        if self.pass_queries.count != 0 { self.pass_queries.clear() }
+        if self.open_queries.count() != 0 { self.open_segments(stream) }
+    }
+
+    // OMSetRenderTargets: passes begin on `pass` (nil for none), a targets object of `colors` color
+    // attachments, using the textures `held` in the states `states` gives.
+    unsafe mutating func set_targets(_ stream: *mut recording.Stream, _ pass: *mut Void, _ colors: u32,
+        _ held: inout [sync.Shared<Allocation>?; 9], _ states: [u32; 9], _ depth: u32, _ views: [u64; 9], _ extent: [u32; 3]) {
+        if self.open_pass != pass { self.end_pass(stream) }
+        // Passes with targets and without take pipelines of their own.
+        if (pass == nil) != (self.target_pass == nil) || depth != self.target_depth {
+            self.dirty |= pipeline_dirty
+            self.inputs_epoch += 1
+        }
+        // Swapped rather than copied: no owner updates past the lookup's (the old ones go with `held`).
+        core.swap(&self.held, &held)
+        self.held_states = states
+        self.target_views = views
+        self.target_extent = extent
+        self.target_colors = colors
+        self.target_pass = pass
+        self.target_depth = depth
+    }
+
+    // The attachment (a color slot, 8 depth) of the open pass that `bound` views whole, which a clear of it goes on inside: a pass
+    // of the clear's own would store what was drawn and load it again. None while a query counts, which may count such a clear.
+    func clears_inside(_ bound: borrowing BoundTarget) -> Int? {
+        if self.open_pass == nil || self.open_pass != self.target_pass || self.so_session || self.open_queries.count() != 0 ||
+            self.queries != nil || self.counting != 0 || bound.flags != 0 { return .none }
+        let extent = bound.allocation.pointee.extent(bound.level)
+        if extent[0] != self.target_extent[0] || extent[1] != self.target_extent[1] || bound.layers != self.target_extent[2] { return .none }
+        let view = view_word(bound.level, bound.layer, bound.layers, bound.format)
+        for i in 0..<9 {
+            if self.target_views[i] != view { continue }
+            if case .some(let a) = self.held[i] { if a.pointee.id == bound.allocation.pointee.id { return .some(i) } }
+        }
+        return .none
+    }
+
+    public mutating func pipeline_changed() {
+        self.dirty |= pipeline_dirty | vertex_dirty | blend_dirty
+        self.ready = false
+    }
+
+    // OMSetBlendFactor (nil: ones).
+    public unsafe mutating func set_blend_factor(_ factor: *f32) {
+        for k in 0..<4 { self.blend_factor[k] = if factor == nil { 1 } else { raw.offset_const(factor, by: k).pointee } }
+        self.dirty |= blend_dirty
+    }
+
+    // OMSetDepthBounds: each within 0 to 1, NaN 0.
+    public mutating func set_depth_bounds(_ least: f32, _ most: f32) {
+        self.depth_bounds = [if least > 0 { core.min(least, 1) } else { 0 }, if most > 0 { core.min(most, 1) } else { 0 }]
+        self.dirty |= blend_dirty
+    }
+
+    public mutating func set_stencil_reference(_ reference: u32) {
+        self.stencil_reference = reference
+        self.dirty |= stencil_dirty
+    }
+
+    // A change of heaps leaves the tables set before it undefined; root constants and root
+    // descriptors, which name no heap, stay set (nBodyGravity sets its root CBV first).
+    public mutating func reset_tables() { self.args.reset_tables() }
+
+    // Binds the shader-visible heap `address` lies in, for a table set while no heap of its kind is bound. Direct3D leaves that
+    // undefined, its drivers read the table by its address, and Godot 4.8 counts on them.
+    unsafe mutating func adopt_heap(_ registry: *ResourceRegistry, _ address: u64, _ work: inout RecordedWork) -> i32 {
+        var base: u64 = 0
+        guard let heap = registry.pointee.heaps.find(address, &base) else { return invalid_argument }
+        let kind = heap.pointee.desc.Type
+        if kind > dx.D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER || heap.pointee.desc.Flags & dx.D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE == 0 {
+            return invalid_argument
+        }
+        if case .some(_) = self.heaps[Int(kind)] { return invalid_argument }
+        let status = work.use_heap(heap)
+        if status != 0 { return status }
+        self.heaps[Int(kind)] = .some(heap)
+        self.heaps_epoch += 1
+        self.dirty |= heaps_dirty
+        return 0
+    }
+
+    // Binds shader-visible heaps, at most one of each kind; `work` keeps them for the list's life.
+    public unsafe mutating func set_heaps(_ handles: ReadSpan<*HeapHandle>, _ work: inout RecordedWork) -> i32 {
+        var next: [sync.Shared<DescriptorHeap>?; 2] = [.none; 2]
+        for handle in handles {
+            if handle == nil { return invalid_argument }
+            let heap = handle.pointee.heap
+            let kind = heap.pointee.desc.Type
+            if kind > dx.D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ||
+                heap.pointee.desc.Flags & dx.D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE == 0 { return invalid_argument }
+            if case .some(_) = next[Int(kind)] { return invalid_argument }
+            next[Int(kind)] = .some(heap)
+        }
+        for i in 0..<2 {
+            let old = if let heap = self.heaps[i] { heap.pointee.base } else { u64(0) }
+            let new = if let heap = next[i] { heap.pointee.base } else { u64(0) }
+            if old != new {
+                for k in 0..<2 {
+                    guard case .some(let heap) = inout next[k] else { continue }
+                    let status = work.use_heap(heap.pointee)
+                    if status != 0 { return status }
+                }
+                self.heaps = next
+                self.reset_tables()
+                self.heaps_epoch += 1
+                self.dirty |= heaps_dirty
+                break
+            }
+        }
+        return 0
+    }
+
+    unsafe mutating func set_table(_ root: *RootLayout, _ parameter: u32, _ address: u64) -> i32 {
+        return self.args.set_table(root, &self.heaps, parameter, address)
+    }
+
+    unsafe mutating func set_constants(_ root: *RootLayout, _ parameter: u32, _ offset: u32, _ count: u32, _ values: *u32) -> i32 {
+        return self.args.set_constants(root, parameter, offset, count, values)
+    }
+
+    // The buffer known at an address, or nil.
+    unsafe func known_at(_ address: u64) -> *KnownBuffer {
+        let entry = &self.known[known_place(address)]
+        return if entry.pointee.address == address && self.known_epoch == addressed_buffers.load(ordering: .acquiring) { entry } else { nil }
+    }
+
+    // Call with the device's lock held, under which `allocation` was found.
+    mutating func keep_known(_ address: u64, _ offset: u64, _ allocation: borrowing sync.Shared<Allocation>) {
+        let epoch = addressed_buffers.load(ordering: .acquiring)
+        if self.known_epoch != epoch {
+            self.forget_known()
+            self.known_epoch = epoch
+        }
+        self.any_known = true
+        self.known[known_place(address)] = KnownBuffer(address: address, offset: offset, allocation: .some(allocation))
+    }
+
+    mutating func forget_known() {
+        if !self.any_known { return }
+        self.known = [KnownBuffer(); known_buffers]
+        self.any_known = false
+    }
+
+    // set_vertices for a few views, each in the buffer its slot has or a known one: false, having done nothing, for others.
+    unsafe mutating func set_known_vertices(_ first: Int, _ count: Int, _ views: *dx.D3D12_VERTEX_BUFFER_VIEW) -> Bool {
+        if count > known_views || views == nil { return false }
+        // nil: the slot's own buffer.
+        var found: [*KnownBuffer; known_views] = [nil; known_views]
+        var offsets: [u64; known_views] = [0; known_views]
+        for i in 0..<count {
+            let view = raw.offset_const(views, by: i)
+            let address = u64(view.pointee.BufferLocation)
+            if address == 0 || view.pointee.StrideInBytes > 2048 { return false }
+            if case .some(let held) = inout self.vertices[first + i].allocation,
+                covers(held.pointee, self.vertices[first + i].epoch, address, &offsets[i]) { continue }
+            let entry = self.known_at(address)
+            if entry == nil { return false }
+            found[i] = entry
+            offsets[i] = entry.pointee.offset
+        }
+        for i in 0..<count {
+            let view = raw.offset_const(views, by: i)
+            let current = &self.vertices[first + i]
+            let stride = view.pointee.StrideInBytes
+            if found[i] != nil {
+                current.pointee.allocation = found[i].pointee.allocation
+                current.pointee.epoch = self.known_epoch
+            }
+            guard case .some(let held) = inout current.pointee.allocation else { return false }
+            let size = clamped_size(held.pointee.pointee, offsets[i], view.pointee.SizeInBytes)
+            if found[i] == nil && current.pointee.offset == offsets[i] && current.pointee.size == size && current.pointee.stride == stride { continue }
+            // A stride change can select another native pipeline variant.
+            if current.pointee.stride != stride {
+                self.dirty |= pipeline_dirty
+                self.inputs_epoch += 1
+            }
+            current.pointee.offset = offsets[i]
+            current.pointee.size = size
+            current.pointee.stride = stride
+            self.dirty |= vertex_dirty
+            self.vertices_bound &= ~(u32(1) << u32(first + i))
+        }
+        return true
+    }
+
+    // Looks up only views outside the allocations their slots already hold, and
+    // `registry` may then be nil to ask for a second call (needs_registry).
+    // Nothing changes unless every view is valid.
+    public unsafe mutating func set_vertices(_ registry: *ResourceRegistry, _ first: u32, _ count: u32,
+        _ views: *dx.D3D12_VERTEX_BUFFER_VIEW) -> i32 {
+        if first > u32(d3d.vertex_slots) || count > u32(d3d.vertex_slots) - first { return invalid_argument }
+        if self.set_known_vertices(Int(first), Int(count), views) { return 0 }
+        var fresh = [DrawBuffer(); d3d.vertex_slots]
+        var looked: u32 = 0
+        var offsets: [u64; d3d.vertex_slots] = [0; d3d.vertex_slots]
+        var sizes: [u32; d3d.vertex_slots] = [0; d3d.vertex_slots]
+        for i in 0..<Int(count) {
+            if views == nil { continue }
+            let view = raw.offset_const(views, by: i).pointee
+            if view.BufferLocation == 0 { continue }
+            // A stride of 0 reads one element for every vertex.
+            if view.StrideInBytes > 2048 { return invalid_argument }
+            let slot = Int(first) + i
+            var offset: u64 = 0
+            if case .some(let held) = inout self.vertices[slot].allocation, covers(held.pointee, self.vertices[slot].epoch, u64(view.BufferLocation), &offset) {
+                offsets[slot] = offset
+                sizes[slot] = clamped_size(held.pointee.pointee, offset, view.SizeInBytes)
+                continue
+            }
+            if registry == nil { return needs_registry }
+            guard let allocation = registry.pointee.buffer(u64(view.BufferLocation), &offset) else { return invalid_argument }
+            let size = clamped_size(allocation.pointee, offset, view.SizeInBytes)
+            self.keep_known(u64(view.BufferLocation), offset, allocation)
+            fresh[slot] = DrawBuffer(allocation: .some(allocation), offset: offset, size: size, stride: view.StrideInBytes, epoch: self.known_epoch)
+            looked |= u32(1) << u32(slot)
+        }
+        var changed: u32 = 0
+        var strides = false
+        for i in 0..<Int(count) {
+            let slot = Int(first) + i
+            let previous = self.vertices[slot].stride
+            if views == nil || raw.offset_const(views, by: i).pointee.BufferLocation == 0 {
+                if previous != 0 || self.vertices[slot].size != 0 {
+                    core.swap(&self.vertices[slot], &fresh[slot])
+                    changed |= u32(1) << u32(slot)
+                }
+            } else if looked & (u32(1) << u32(slot)) != 0 {
+                core.swap(&self.vertices[slot], &fresh[slot])
+                changed |= u32(1) << u32(slot)
+            } else {
+                // The same allocation: move the view without touching its owner count.
+                let view = raw.offset_const(views, by: i).pointee
+                let current = &self.vertices[slot]
+                if current.pointee.offset == offsets[slot] && current.pointee.size == sizes[slot] &&
+                    current.pointee.stride == view.StrideInBytes { continue }
+                current.pointee.offset = offsets[slot]
+                current.pointee.size = sizes[slot]
+                current.pointee.stride = view.StrideInBytes
+                changed |= u32(1) << u32(slot)
+            }
+            strides = strides || self.vertices[slot].stride != previous
+        }
+        // A stride change can select another native pipeline variant.
+        if changed != 0 {
+            self.dirty |= vertex_dirty
+            self.vertices_bound &= ~changed
+        }
+        if strides {
+            self.dirty |= pipeline_dirty
+            self.inputs_epoch += 1
+        }
+        return 0
+    }
+
+    public unsafe mutating func set_index(_ registry: *ResourceRegistry, _ view: *dx.D3D12_INDEX_BUFFER_VIEW) -> i32 {
+        if view == nil || view.pointee.BufferLocation == 0 {
+            self.index = DrawBuffer()
+            self.dirty |= index_dirty
+            return 0
+        }
+        let input = view.pointee
+        let stride = recording.index_stride(input.Format)
+        if stride == 0 { return invalid_argument }
+        var offset: u64 = 0
+        if case .some(let held) = inout self.index.allocation, covers(held.pointee, self.index.epoch, u64(input.BufferLocation), &offset) {
+            if offset % u64(stride) != 0 { return invalid_argument }
+            let size = clamped_size(held.pointee.pointee, offset, input.SizeInBytes)
+            if self.index.offset == offset && self.index.size == size && self.index.stride == stride { return 0 }
+            self.index.offset = offset
+            self.index.size = size
+            self.index.stride = stride
+            self.dirty |= index_dirty
+            return 0
+        }
+        let entry = self.known_at(u64(input.BufferLocation))
+        if entry != nil && entry.pointee.offset % u64(stride) == 0 {
+            guard let owner = entry.pointee.allocation else { return invalid_argument }
+            let size = clamped_size(owner.pointee, entry.pointee.offset, input.SizeInBytes)
+            self.index = DrawBuffer(allocation: .some(consume owner), offset: entry.pointee.offset, size: size, stride: stride, epoch: self.known_epoch)
+            self.dirty |= index_dirty
+            return 0
+        }
+        if registry == nil { return needs_registry }
+        guard let allocation = registry.pointee.buffer(u64(input.BufferLocation), &offset), offset % u64(stride) == 0
+            else { return invalid_argument }
+        let size = clamped_size(allocation.pointee, offset, input.SizeInBytes)
+        self.keep_known(u64(input.BufferLocation), offset, allocation)
+        self.index = DrawBuffer(allocation: .some(allocation), offset: offset, size: size, stride: stride, epoch: self.known_epoch)
+        self.dirty |= index_dirty
+        return 0
+    }
+
+    // A topology change selects another pipeline variant.
+    public mutating func set_topology(_ topology: u32) {
+        if topology == self.topology { return }
+        self.topology = topology
+        self.inputs_epoch += 1
+        self.dirty |= pipeline_dirty
+    }
+
+    unsafe mutating func set_viewport(_ count: u32, _ value: *dx.D3D12_VIEWPORT) -> i32 {
+        if count > 16 || (count != 0 && value == nil) { return invalid_argument }
+        if count == 0 {
+            self.viewport = .none
+        } else {
+            for k in 0..<Int(count) {
+                let input = raw.offset_const(value, by: k).pointee
+                let viewport = recording.Viewport(x: input.TopLeftX, y: input.TopLeftY, width: input.Width,
+                    height: input.Height, min_depth: input.MinDepth, max_depth: input.MaxDepth)
+                if !viewport.valid() { return invalid_argument }
+                if k == 0 { self.viewport = .some(viewport) } else { self.more_viewports[k - 1] = viewport }
+            }
+        }
+        self.viewport_count = count
+        self.dirty |= viewport_dirty
+        return 0
+    }
+
+    unsafe mutating func set_scissor(_ count: u32, _ value: *dx.D3D12_RECT) -> i32 {
+        if count > 16 || (count != 0 && value == nil) { return invalid_argument }
+        if count == 0 {
+            self.scissor = .none
+        } else {
+            for k in 0..<Int(count) {
+                let input = raw.offset_const(value, by: k).pointee
+                if input.left > input.right || input.top > input.bottom { return invalid_argument }
+                let rect = Scissor(left: input.left, top: input.top, right: input.right, bottom: input.bottom)
+                if k == 0 { self.scissor = .some(rect) } else { self.more_scissors[k - 1] = rect }
+            }
+        }
+        self.scissor_count = count
+        self.dirty |= scissor_dirty
+        return 0
+    }
+
+    // The viewports and scissor rectangles past the first, as D3D11's set_more_views sets them: the
+    // first viewport again naming the count, the others by index; a viewport without its own rectangle scissors all.
+    @inline(.never)
+    unsafe func set_more_views(_ stream: *mut recording.Stream, _ viewport: recording.Viewport) {
+        let count = self.viewport_count
+        var first = viewport.words()
+        first[7] = count
+        stream.pointee.set_state(.viewport, first)
+        for k in 1..<Int(count) {
+            var words = self.more_viewports[k - 1].words()
+            words[6] = u32(k)
+            stream.pointee.set_state(.viewport, words)
+            let r = if u32(k) < self.scissor_count { self.more_scissors[k - 1] } else { Scissor(left: 0, top: 0, right: 0, bottom: 0) }
+            var rect = recording.scissor_words(r.left, r.top, r.right, r.bottom)
+            rect[4] = u32(k)
+            stream.pointee.set_state(.scissor, rect)
+        }
+    }
+
+    unsafe mutating func bind_pipeline(_ stream: *mut recording.Stream, _ device: *target.Device,
+        _ graphics: borrowing GraphicsState, _ work: inout RecordedWork) -> i32 {
+        let place = Int(graphics.serial % u64(selected_pipelines))
+        if self.selected[place].serial == graphics.serial && self.selected[place].epoch == self.inputs_epoch && !self.generating {
+            stream.pointee.bind(.bind_pipeline, self.selected[place].handle.pointee.packet(), 0, 0)
+            if graphics.tessellated { stream.pointee.mark_prepares(self.pass_packet) }
+            return 0
+        }
+        let missing = d3d.VertexSource(stride: 0, size: 0, offset: 0, ready: 0)
+        var sources = [missing; d3d.vertex_slots]
+        for i in 0..<d3d.vertex_slots {
+            // A slot without a buffer reads the device's zeros at stride 0.
+            let bound = if case .some(_) = self.vertices[i].allocation { true } else { false }
+            sources[i] = if bound { d3d.VertexSource(stride: self.vertices[i].stride, size: self.vertices[i].size, offset: 0, ready: 1) }
+                else if self.zeros != nil { d3d.VertexSource(stride: 0, size: 256, offset: 0, ready: 1) } else { missing }
+        }
+        let first = raw.as_const(&sources[0])
+        let input = raw.anchored_read_span(first, anchor: first, count: d3d.vertex_slots)
+        var handle: *mut target.ResourceHandle = nil
+        // A mesh pipeline draws no input assembler topology.
+        var topology: u32 = 3
+        if !graphics.mesh {
+            guard let t = draw_topology(self.topology) else { return invalid_argument }
+            topology = t
+        }
+        let status = graphics.select(device, input, topology, self.target_pass == nil, self.target_depth, &handle, generated: self.generating)
+        if status != 0 { return status }
+        if self.generating { self.generated_pipeline = handle }
+        let retained = work.use_pipeline(handle.pointee)
+        if retained != 0 { return retained }
+        if !self.generating { self.selected[place] = SelectedPipeline(serial: graphics.serial, epoch: self.inputs_epoch, handle: handle) }
+        stream.pointee.bind(.bind_pipeline, handle.pointee.packet(), 0, 0)
+        // Metal runs a tessellated draw's kernel before its pass, which its begin_pass says.
+        if graphics.tessellated { stream.pointee.mark_prepares(self.pass_packet) }
+        return 0
+    }
+
+    // The bound heaps' sets, at sets 0 (CBVs, SRVs, UAVs) and 1 (samplers).
+    unsafe mutating func bind_heaps(_ stream: *mut recording.Stream) {
+        for k in 0..<2 {
+            guard case .some(let heap) = inout self.heaps[k] else { continue }
+            stream.pointee.bind(.bind_set, heap.pointee.pointee.native.pointee.packet(), u32(k), 0)
+        }
+    }
+
+
+    unsafe mutating func apply(_ stream: *mut recording.Stream, _ device: *target.Device, _ graphics: borrowing GraphicsState,
+        _ viewport: recording.Viewport, _ scissor: Scissor, _ work: inout RecordedWork) -> i32 {
+        if self.dirty & pipeline_dirty != 0 {
+            let status = self.bind_pipeline(stream, device, graphics, &work)
+            if status != 0 { return status }
+            // A pipeline that streams, with targets bound: the pass's session. Each pass binds its pipeline again
+            // (end_pass dirties everything), as does a change of pipeline.
+            if graphics.streams && self.so_bound != 0 && !self.so_session && graphics.streams_into(device, self.so_bound) {
+                let opened = self.open_so_session(stream, &work)
+                if opened != 0 { return opened }
+            }
+        }
+        if self.dirty & vertex_dirty != 0 {
+            // Those the pass has bound already stay across pipelines.
+            let mask = graphics.vertex_mask & ~self.vertices_bound
+            self.vertices_bound |= mask
+            for i in 0..<d3d.vertex_slots {
+                let slot = u32(i)
+                if mask & (u32(1) << slot) == 0 { continue }
+                let offset = self.vertices[i].offset
+                guard case .some(let allocation) = inout self.vertices[i].allocation else {
+                    // A null view's slot: the device's zeros, which live as long as the device.
+                    if self.zeros == nil { return invalid_argument }
+                    stream.pointee.bind(.vertex, self.zeros.pointee.packet(), slot, 0)
+                    continue
+                }
+                let status = work.use_resource(allocation.pointee, dx.D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)
+                if status != 0 { return status }
+                stream.pointee.bind(.vertex, allocation.pointee.pointee.storage.pointee.packet(), slot, offset)
+            }
+        }
+        // Non-indexed draws need no index buffer.
+        if self.dirty & index_dirty != 0 && self.index.stride != 0 {
+            let wide: u32 = if self.index.stride == 4 { 1 } else { 0 }
+            let offset = self.index.offset
+            guard case .some(let allocation) = inout self.index.allocation else { return invalid_argument }
+            let status = work.use_resource(allocation.pointee, dx.D3D12_RESOURCE_STATE_INDEX_BUFFER)
+            if status != 0 { return status }
+            stream.pointee.bind(.index, allocation.pointee.pointee.storage.pointee.packet(), wide, offset)
+        }
+        if self.dirty & viewport_dirty != 0 || (self.viewport_count > 1 && self.dirty & scissor_dirty != 0) {
+            if self.viewport_count > 1 { self.set_more_views(stream, viewport) } else { stream.pointee.set_viewport(viewport) }
+        }
+        // Grown triangles read the viewport past the root block.
+        if graphics.grow_word != 0 && self.dirty & (viewport_dirty | pipeline_dirty) != 0 {
+            stream.pointee.push_words(4 * (graphics.grow_word - 1), 4, [core.bit_pattern32(viewport.x), core.bit_pattern32(viewport.y),
+                core.bit_pattern32(viewport.width), core.bit_pattern32(viewport.height), 0, 0, 0, 0])
+        }
+        if self.dirty & scissor_dirty != 0 { stream.pointee.set_scissor(scissor.left, scissor.top, scissor.right, scissor.bottom) }
+        if self.dirty & blend_dirty != 0 && graphics.reads_factor {
+            let f = self.blend_factor
+            stream.pointee.set_state(.blend_constants, [core.bit_pattern32(f[0]), core.bit_pattern32(f[1]), core.bit_pattern32(f[2]),
+                core.bit_pattern32(f[3]), 0, 0, 0, 0])
+        }
+        if self.dirty & blend_dirty != 0 && graphics.tests_bounds {
+            stream.pointee.set_state(.depth_stencil_state, [core.bit_pattern32(self.depth_bounds[0]), core.bit_pattern32(self.depth_bounds[1]),
+                0, 0, 0, 0, neutral.packet_depth_bounds, 0])
+        }
+        if self.dirty & stencil_dirty != 0 && graphics.tests_stencil {
+            let reference = self.stencil_reference
+            stream.pointee.set_state(.stencil_reference, [reference, reference, 0, 0, 0, 0, 0, 0])
+        }
+        if self.dirty & heaps_dirty != 0 { self.bind_heaps(stream) }
+        // The device's static samplers at set 2, once a pass, for pipelines reading them.
+        if !self.statics_bound && graphics.description.used_sets & 4 != 0 && self.statics != nil {
+            stream.pointee.bind(.bind_set, self.statics.pointee.packet(), 2, 0)
+            self.statics_bound = true
+        }
+        if self.args.words_dirty != 0 { self.args.push(stream, false) }
+        self.dirty = 0
+        return 0
+    }
+
+    unsafe mutating func draw(_ stream: *mut recording.Stream, _ device: *target.Device, _ graphics: borrowing GraphicsState,
+        _ root: *RootLayout, _ command: recording.Draw, _ work: inout RecordedWork) -> i32 {
+        // An index buffer is bound exactly when its stride is nonzero. Testing the
+        // fields this way, rather than matching the shared owners, keeps owner
+        // counts untouched on every draw.
+        if self.index.stride == 0 || !recording.draw_fits(command.first_index, command.indices, self.index.stride, 0, u64(self.index.size)) {
+            return invalid_argument
+        }
+        if !self.prepared() {
+            let status = self.prepare(stream, device, graphics, root, false, &work)
+            if status != 1 {
+                self.ready = false
+                return status
+            }
+            self.ready = true
+            self.ready_words = self.args.words_set
+        }
+        stream.pointee.draw_indexed(command)
+        if self.counting != 0 { self.count_draw(command.indices, command.instances) }
+        return 0
+    }
+
+    // ExecuteIndirect's draws: `count` of them, their arguments in buffer `packet` from `offset`,
+    // `stride` bytes apart (indexed with `indexed`, which needs an index buffer bound).
+    unsafe mutating func draw_indirect(_ stream: *mut recording.Stream, _ device: *target.Device, _ graphics: borrowing GraphicsState,
+        _ root: *RootLayout, _ packet: *mut Void, _ offset: u64, _ count: u32, _ stride: u32, _ indexed: Bool,
+        _ work: inout RecordedWork) -> i32 {
+        if indexed && self.index.stride == 0 { return 0 }
+        let status = self.prepare(stream, device, graphics, root, false, &work)
+        if status != 1 { return status }
+        stream.pointee.indirect(if indexed { .draw_indexed_indirect } else { .draw_indirect }, packet, offset, count, stride)
+        return 0
+    }
+
+    // DispatchMesh: a mesh pipeline's x by y by z thread groups of its first stage (the
+    // amplification stage, or the mesh stage without one).
+    unsafe mutating func dispatch_mesh(_ stream: *mut recording.Stream, _ device: *target.Device, _ graphics: borrowing GraphicsState,
+        _ root: *RootLayout, _ x: u32, _ y: u32, _ z: u32, _ work: inout RecordedWork) -> i32 {
+        let status = self.prepare(stream, device, graphics, root, true, &work)
+        if status != 1 { return status }
+        stream.pointee.draw_mesh_tasks(x, y, z)
+        return 0
+    }
+
+    // ExecuteIndirect's (and predicated) DispatchMesh: `count` of them, their three group counts
+    // in buffer `packet` from `offset`, `stride` bytes apart.
+    unsafe mutating func dispatch_mesh_indirect(_ stream: *mut recording.Stream, _ device: *target.Device, _ graphics: borrowing GraphicsState,
+        _ root: *RootLayout, _ packet: *mut Void, _ offset: u64, _ count: u32, _ stride: u32, _ work: inout RecordedWork) -> i32 {
+        let status = self.prepare(stream, device, graphics, root, true, &work)
+        if status != 1 { return status }
+        stream.pointee.indirect(.draw_mesh_tasks_indirect, packet, offset, count, stride)
+        return 0
+    }
+
+    // DrawInstanced: `vertices` vertices of `instances` instances from the first vertex and instance.
+    unsafe mutating func draw_vertices(_ stream: *mut recording.Stream, _ device: *target.Device, _ graphics: borrowing GraphicsState,
+        _ root: *RootLayout, _ vertices: u32, _ instances: u32, _ first_vertex: u32, _ first_instance: u32, _ work: inout RecordedWork) -> i32 {
+        if !self.prepared() {
+            let status = self.prepare(stream, device, graphics, root, false, &work)
+            if status != 1 {
+                self.ready = false
+                return status
+            }
+            self.ready = true
+            self.ready_words = self.args.words_set
+        }
+        stream.pointee.draw_vertices(vertices, instances, first_vertex, first_instance)
+        if self.counting != 0 { self.count_draw(vertices, instances) }
+        return 0
+    }
+
+    // A draw's statistics: vertices and primitives assembled, vertex shader invocations (one per
+    // vertex), clipper invocations and primitives (one per primitive).
+    @inline(.never)
+    mutating func count_draw(_ count: u32, _ instances: u32) {
+        let vertices = u64(count) * u64(instances)
+        let primitives = primitive_count(self.topology, count) * u64(instances)
+        self.statistics[0] = self.statistics[0] &+ vertices
+        self.statistics[1] = self.statistics[1] &+ primitives
+        self.statistics[2] = self.statistics[2] &+ vertices
+        self.statistics[5] = self.statistics[5] &+ primitives
+        self.statistics[6] = self.statistics[6] &+ primitives
+    }
+
+    // Begins a pass on the bound targets, which the list uses in their states.
+    @inline(.never)
+    unsafe mutating func open_targets(_ stream: *mut recording.Stream, _ pass: *mut Void, _ work: inout RecordedWork) -> i32 {
+        self.end_pass(stream)
+        for k in 0..<9 {
+            guard case .some(let held) = inout self.held[k] else { continue }
+            let status = work.use_resource(held.pointee, self.held_states[k])
+            if status != 0 { return status }
+        }
+        self.begin_pass(stream, pass, nil, self.target_colors)
+        return 0
+    }
+
+    // Readies a draw: its pass begun and its state applied. 1 when the draw goes ahead, 0 when it
+    // draws nothing (no viewport or scissor), or an error.
+    // `mesh`: whether DispatchMesh draws, which draws with mesh pipelines alone (as other draws
+    // draw with others alone; Direct3D leaves the rest undefined, and Tezhip draws nothing).
+    unsafe mutating func prepare(_ stream: *mut recording.Stream, _ device: *target.Device, _ graphics: borrowing GraphicsState,
+        _ root: *RootLayout, _ mesh: Bool, _ work: inout RecordedWork) -> i32 {
+        if graphics.mesh != mesh { return 0 }
+        // Without targets, the pass without attachments the list gave (UAV-only rendering).
+        let target_pass = if self.target_pass != nil { self.target_pass } else { self.bare_pass }
+        // A draw with a root signature its pipeline does not take, without a pass (no viewport for
+        // one without targets), without the root arguments its stages read (an unset address would
+        // be read), or of another topology type than its pipeline's, draws nothing.
+        if !graphics.accepts(root) || target_pass == nil { return 0 }
+        // Every descriptor table the stages read is set (root constants may be left unset).
+        if graphics.root_words & root.pointee.required_words & ~self.args.words_set != 0 { return 0 }
+        // The topology is one of the pipeline's type.
+        if !mesh {
+            guard let topology = draw_topology(self.topology) else { return not_implemented }
+            if topology_type(topology) != graphics.topology_type { return 0 }
+        }
+        guard let viewport = self.viewport, let scissor = self.scissor, viewport.width != 0, viewport.height != 0
+            else { return 0 }
+        // Bounds no depth is within, which neither Metal nor Vulkan takes.
+        if graphics.tests_bounds && self.depth_bounds[0] > self.depth_bounds[1] { return 0 }
+        // Vulkan binds no pipeline within a stream output session: another draws in a pass of its own.
+        if self.so_session && self.dirty & pipeline_dirty != 0 && !device.pointee.uses_metal() { self.end_pass(stream) }
+        if self.open_pass != target_pass {
+            let status = self.open_targets(stream, target_pass, &work)
+            if status != 0 { return status }
+        }
+        if self.dirty != 0 || self.args.words_dirty != 0 {
+            let status = self.apply(stream, device, graphics, viewport, scissor, &work)
+            if status != 0 { return status }
+        }
+        return 1
+    }
+
+    // Whether the last draw's preparation still holds (`ready`).
+    @inline(.always)
+    func prepared() -> Bool {
+        return self.ready && self.dirty == 0 && self.args.words_dirty == 0 && self.args.words_set == self.ready_words &&
+            self.open_pass == (if self.target_pass != nil { self.target_pass } else { self.bare_pass })
+    }
+}
+
+// A root signature's arguments as a list sets them, graphics and compute each their own: its tables'
+// heap indices and its root block, the push-constant words stages read; words set
+// since the list last pushed them, and words set at all (pushed again in each pass).
+struct RootArgs {
+    // One bit per root parameter, distinct from the word offsets below. A
+    // signature switch need only revisit parameters with a live table.
+    var table_parameters: u64 = 0
+    var tables: [TableBinding; root_parameters] = [TableBinding(heap: 0, first: 0, word: 0); root_parameters]
+    var words: [u32; root_parameters] = [0; root_parameters]
+    var words_dirty: u64 = 0
+    var words_set: u64 = 0
+
+    // Unsets the tables alone, their words with them.
+    mutating func reset_tables() {
+        while self.table_parameters != 0 {
+            let table = self.tables[Int(core.trailing_zeros(self.table_parameters))]
+            self.table_parameters &= self.table_parameters - 1
+            self.words_set &= ~(u64(1) << u64(table.word))
+            self.words_dirty &= ~(u64(1) << u64(table.word))
+        }
+    }
+
+    // The root block's words set since they were last pushed: push_constants packets, or (`compute`) compute_push ones, of
+    // at most 8 words each. Words between them go too, as they are: one packet costs a target less than two short ones.
+    // Inlined into the graphics and compute paths alike: per-draw calls.
+    @inline(.always)
+    unsafe mutating func push(_ stream: *mut recording.Stream, _ compute: Bool) {
+        var pending = self.words_dirty
+        while pending != 0 {
+            let first = u32(core.trailing_zeros(pending))
+            let near = u32(truncating: (pending >> u64(first)) & 0xff)
+            let count = 32 - u32(core.leading_zeros(near))
+            var values: [u32; 8] = [0; 8]
+            for k in 0..<count { values[Int(k)] = self.words[Int(first + k)] }
+            pending &= ~(u64(near) << u64(first))
+            if compute { stream.pointee.compute_words(4 * first, count, values) } else { stream.pointee.push_words(4 * first, count, values) }
+        }
+        self.words_dirty = 0
+    }
+
+    // Inlined into the graphics and compute paths alike: per-draw calls.
+    @inline(.always)
+    // A root signature change: the tables set stay, as Direct3D keeps them, each written again at
+    // its word in `root` where that parameter is a table of the same heap; other arguments are
+    // unset.
+    unsafe mutating func rebind(_ root: *RootLayout) {
+        var pending = self.table_parameters
+        self.table_parameters = 0
+        self.words_set = 0
+        self.words_dirty = 0
+        if root == nil { return }
+        while pending != 0 {
+            let parameter = Int(core.trailing_zeros(pending))
+            pending &= pending - 1
+            let table = self.tables[parameter]
+            if table_heap(root.pointee, u32(parameter)) != table.heap { continue }
+            guard let p = root_parameter(root.pointee, u32(parameter), rumi.d3d12_parameter_table) else { continue }
+            self.table_parameters |= u64(1) << u64(parameter)
+            self.tables[parameter] = TableBinding(heap: table.heap, first: table.first, word: p.word)
+            self.words[Int(p.word)] = table.first
+            let bit = u64(1) << u64(p.word)
+            self.words_set |= bit
+            self.words_dirty |= bit
+        }
+    }
+
+    unsafe mutating func set_table(_ root: *RootLayout, _ heaps: *mut [sync.Shared<DescriptorHeap>?; 2], _ parameter: u32, _ address: u64) -> i32 {
+        if parameter >= u32(root_parameters) { return invalid_argument }
+        let slot = table_heap(root.pointee, parameter)
+        if slot == u32.max_value { return invalid_argument }
+        // Borrow rather than copy shared owners on per-draw paths: every copy is an
+        // atomic update that other recording threads contend on.
+        guard case .some(let heap) = inout heaps.pointee[Int(slot)] else { return needs_registry }
+        let first = descriptor_index(address, heap.pointee.pointee.base, u64(heap.pointee.pointee.desc.NumDescriptors))
+        if first == u64.max_value { return invalid_argument }
+        // The table's word is the heap index its descriptors start at.
+        guard let p = root_parameter(root.pointee, parameter, rumi.d3d12_parameter_table) else { return invalid_argument }
+        let word = p.word
+        self.table_parameters |= u64(1) << u64(parameter)
+        self.tables[Int(parameter)] = TableBinding(heap: slot, first: u32(first), word: word)
+        self.words[Int(word)] = u32(first)
+        let bit = u64(1) << u64(word)
+        self.words_set |= bit
+        self.words_dirty |= bit
+        return 0
+    }
+
+    // SetGraphicsRoot32BitConstant(s): `count` values from `values` at value `offset` of root
+    // constants parameter `parameter`.
+    // A root descriptor's two words: the low and high halves of the GPU address its shaders read
+    // the buffer at (Metal's addresses; the frontend does not check them, as Direct3D does not).
+    @inline(.always)
+    unsafe mutating func set_address(_ root: *RootLayout, _ parameter: u32, _ kind: u32, _ address: u64) -> i32 {
+        guard let p = root_parameter(root.pointee, parameter, kind) else { return invalid_argument }
+        let word = p.word
+        self.words[Int(word)] = u32(truncating: address)
+        self.words[Int(word) + 1] = u32(truncating: address >> 32)
+        let bits = u64(3) << u64(word)
+        self.words_set |= bits
+        self.words_dirty |= bits
+        return 0
+    }
+
+    // Inlined into the graphics and compute paths alike: per-draw calls.
+    @inline(.always)
+    unsafe mutating func set_constants(_ root: *RootLayout, _ parameter: u32, _ offset: u32, _ count: u32, _ values: *u32) -> i32 {
+        guard let p = root_parameter(root.pointee, parameter, rumi.d3d12_parameter_constants) else { return invalid_argument }
+        if offset > p.values || count > p.values - offset || (count != 0 && values == nil) { return invalid_argument }
+        for k in 0..<count {
+            let word = p.word + offset + k
+            self.words[Int(word)] = raw.offset_const(values, by: Int(k)).pointee
+            let bit = u64(1) << u64(word)
+            self.words_set |= bit
+            self.words_dirty |= bit
+        }
+        return 0
+    }
+
+}
+
+const selected_pipelines = 8
+
+struct SelectedPipeline {
+    let serial: u64                       // the pipeline's, from 1; 0 for none
+    let epoch: u64                        // DrawState.inputs_epoch when chosen
+    let handle: *mut target.ResourceHandle
+}
+
+func empty_draw() -> DrawState {
+    let buffer = DrawBuffer()
+    return DrawState(held: [.none; 9], bare_pass: nil, queries: nil, open_queries: core.buffer<OpenQuery>(capacity: 0),
+        pass_queries: PassQueries(pools: core.buffer<PoolQueries>(capacity: 0)),
+        target_pass: nil, open_pass: nil, vertices: [buffer; d3d.vertex_slots],
+        selected: [SelectedPipeline(serial: 0, epoch: 0, handle: nil); selected_pipelines], index: buffer,
+        known: [KnownBuffer(); known_buffers],
+        heaps: [.none; 2], args: RootArgs(), statics: nil, zeros: nil, so_targets: [SoTarget(); 4], generated_pipeline: nil)
+}

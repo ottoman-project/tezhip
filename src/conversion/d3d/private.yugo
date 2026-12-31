@@ -1,0 +1,224 @@
+import core
+import raw
+import sync
+
+// Private data: what
+// SetPrivateData and SetPrivateDataInterface attach to a D3D11, D3D12 or DXGI object under a GUID,
+// as bytes or as an interface the object holds a reference to (null included). An object makes
+// its store on first use. One lock serves every store, as private data is never on a hot path;
+// interfaces are released only after it is let go, since a release can destroy an object with a
+// store of its own. GUIDs and interfaces are taken as both APIs lay them out: 16 bytes, and a COM
+// object whose vtable starts with IUnknown's three methods.
+
+let e_invalidarg: i32 = i32(truncating: u32(0x80070057))
+let e_outofmemory: i32 = i32(truncating: u32(0x8007000e))
+let not_found: i32 = i32(truncating: u32(0x887a0002))
+let more_data: i32 = i32(truncating: u32(0x887a0003))
+
+// A GUID's 16 bytes as words.
+public struct Guid {
+    public let words: [u32; 4]
+
+    public func same(_ other: borrowing Guid) -> Bool {
+        return self.words[0] == other.words[0] && self.words[1] == other.words[1] && self.words[2] == other.words[2] &&
+            self.words[3] == other.words[3]
+    }
+}
+
+// IUnknown's methods at the start of a COM object's vtable.
+struct UnknownMethods {
+    let query: *Void
+    let add_ref: unsafe (*mut Void) -> u32
+    let release: unsafe (*mut Void) -> u32
+}
+
+@repr("C") struct UnknownObject {
+    let methods: *UnknownMethods
+}
+
+// A 32-bit program's own interfaces are 32-bit code: `call` calls method 1 (AddRef) or 2 (Release) of the one given
+// (abi/windows32/direct3d.windows.yugo). Their pointers are 4 bytes to the program.
+unsafe func no_foreign(_ value: *mut Void, _ method: u32) -> u32 { return 0 }
+static var foreign: unsafe (*mut Void, u32) -> u32 = no_foreign
+static var is_foreign: Bool = false
+public unsafe func foreign_interfaces(_ call: unsafe (*mut Void, u32) -> u32) { foreign = call; is_foreign = true }
+public func interface_bytes() -> u32 { unsafe { return if is_foreign { 4 } else { 8 } } }
+
+unsafe func add_ref_unknown(_ value: *mut Void) {
+    if is_foreign { if value != nil { let _ = foreign(value, 1) }; return }
+    if value != nil { let _ = raw.from_void<UnknownObject>(value).pointee.methods.pointee.add_ref(value) }
+}
+
+unsafe func release_unknown(_ value: *mut Void) {
+    if is_foreign { if value != nil { let _ = foreign(value, 2) }; return }
+    if value != nil { let _ = raw.from_void<UnknownObject>(value).pointee.methods.pointee.release(value) }
+}
+
+struct PrivateEntry {
+    let guid: Guid
+    var bytes: core.Buffer<u8>
+    // An interface entry's interface, which it holds (nil for a null one); bytes are empty then.
+    var unknown: *mut Void
+    let interface: Bool
+
+    func size() -> u32 { return if self.interface { interface_bytes() } else { u32(self.bytes.count()) } }
+}
+
+public struct PrivateData {
+    var entries: core.Buffer<*mut PrivateEntry>
+
+    unsafe func find(_ guid: borrowing Guid) -> Int {
+        for k in 0..<self.entries.count() {
+            if self.entries.span()[k].pointee.guid.same(guid) { return k }
+        }
+        return -1
+    }
+}
+
+unsafe func box_value<T>(_ value: T) -> *mut T {
+    guard let address = raw.allocate<T>(count: 1, allocator: raw.system_allocator()) else {
+        drop(value)
+        return nil
+    }
+    raw.initialize(address, to: consume value)
+    return address
+}
+
+unsafe func drop_boxed<T>(_ address: *mut T) {
+    if address != nil {
+        raw.destroy(address)
+        raw.deallocate(address, count: 1, allocator: raw.system_allocator())
+    }
+}
+
+let private_lock: sync.Atomic<u32> = sync.atomic(u32(0))
+
+func lock_private() {
+    while true {
+        switch private_lock.compare_exchange_weak(expected: 0, desired: 1, ordering: .acquiring_and_releasing, failure_ordering: .relaxed) {
+            case .ok(_): return
+            case .err(_): sync.spin_loop_hint()
+        }
+    }
+}
+
+func unlock_private() { private_lock.store(0, ordering: .releasing) }
+
+// Takes entry `index` out of `store`, returning its interface for the caller to release.
+unsafe func remove_entry(_ store: *mut PrivateData, _ index: Int) -> *mut Void {
+    let entry = store.pointee.entries.span()[index]
+    let last = store.pointee.entries.count() - 1
+    store.pointee.entries.mutable_span()[index] = store.pointee.entries.span()[last]
+    store.pointee.entries.truncate(count: last)
+    let unknown = entry.pointee.unknown
+    drop_boxed(entry)
+    return unknown
+}
+
+// `slot`'s store, made if missing; nil without memory. The caller holds the lock.
+unsafe func store_in(_ slot: *mut *mut PrivateData) -> *mut PrivateData {
+    if slot.pointee == nil {
+        slot.pointee = box_value(PrivateData(entries: core.buffer<*mut PrivateEntry>(capacity: 0)))
+    }
+    return slot.pointee
+}
+
+// Sets `guid`'s entry to an entry made by the caller (nil removes it): S_OK, or S_FALSE when
+// removing what was not there.
+unsafe func put_entry(_ slot: *mut *mut PrivateData, _ guid: Guid, _ entry: *mut PrivateEntry, _ removing: Bool) -> i32 {
+    var released: *mut Void = nil
+    var status: i32 = 0
+    lock_private()
+    let store = if removing { slot.pointee } else { store_in(slot) }
+    if store == nil {
+        status = if removing { 1 } else { e_outofmemory }
+    } else {
+        let index = store.pointee.find(guid)
+        if index >= 0 { released = remove_entry(store, index) } else if removing { status = 1 }
+        if !removing {
+            if case .err(_) = store.pointee.entries.try_append(entry) { status = e_outofmemory }
+        }
+    }
+    unlock_private()
+    release_unknown(released)
+    if status == e_outofmemory && entry != nil {
+        release_unknown(entry.pointee.unknown)
+        drop_boxed(entry)
+    }
+    return status
+}
+
+// SetPrivateData: `size` bytes from `data` under the GUID at `guid`, replacing its entry; a nil
+// `data` removes the entry (S_FALSE when there was none).
+public unsafe func set_private_data(_ slot: *mut *mut PrivateData, _ guid: *Void, _ size: u32, _ data: *Void) -> i32 {
+    if guid == nil { return e_invalidarg }
+    let key = raw.cast_const<Void, Guid>(guid).pointee
+    if data == nil { return put_entry(slot, key, nil, true) }
+    guard let bytes = core.try_buffer<u8>(capacity: Int(size), allocator: core.system_allocator()) else { return e_outofmemory }
+    var copied = consume bytes
+    if size != 0 && !core.try_append_bytes(&copied, raw.anchored_read_span(raw.cast_const<Void, u8>(data), anchor: data,
+        count: Int(size))) { return e_outofmemory }
+    let entry = box_value(PrivateEntry(guid: key, bytes: consume copied, unknown: nil, interface: false))
+    if entry == nil { return e_outofmemory }
+    return put_entry(slot, key, entry, false)
+}
+
+// SetPrivateDataInterface: the interface `value` under the GUID at `guid`, held, replacing its
+// entry; a null `value` is kept as an entry too.
+public unsafe func set_private_interface_data(_ slot: *mut *mut PrivateData, _ guid: *Void, _ value: *mut Void) -> i32 {
+    if guid == nil { return e_invalidarg }
+    let key = raw.cast_const<Void, Guid>(guid).pointee
+    add_ref_unknown(value)
+    let entry = box_value(PrivateEntry(guid: key, bytes: core.buffer<u8>(capacity: 0), unknown: value, interface: true))
+    if entry == nil {
+        release_unknown(value)
+        return e_outofmemory
+    }
+    return put_entry(slot, key, entry, false)
+}
+
+// GetPrivateData: the GUID's entry into `data` (an interface entry's interface with a reference),
+// its size in `size`; with a nil `data`, only its size; DXGI_ERROR_MORE_DATA when `size` is too
+// small, DXGI_ERROR_NOT_FOUND (size 0) without one.
+public unsafe func get_private_data(_ slot: *mut *mut PrivateData, _ guid: *Void, _ size: *mut u32, _ data: *mut Void) -> i32 {
+    if guid == nil || size == nil { return e_invalidarg }
+    let key = raw.cast_const<Void, Guid>(guid).pointee
+    var status: i32 = 0
+    lock_private()
+    let store = slot.pointee
+    let index = if store == nil { -1 } else { store.pointee.find(key) }
+    if index < 0 {
+        size.pointee = 0
+        status = not_found
+    } else {
+        let entry = store.pointee.entries.span()[index]
+        let stored = entry.pointee.size()
+        if data != nil {
+            if size.pointee < stored {
+                status = more_data
+            } else if entry.pointee.interface {
+                let unknown = entry.pointee.unknown
+                add_ref_unknown(unknown)
+                if is_foreign { raw.from_void<u32>(data).pointee = u32(truncating: raw.address(raw.cast_const<Void, u8>(raw.as_const(unknown)))) }
+                else { raw.from_void<*mut Void>(data).pointee = unknown }
+            } else {
+                let bytes = raw.cast<Void, u8>(data)
+                for k in 0..<Int(stored) { raw.offset(bytes, by: k).pointee = entry.pointee.bytes.span()[k] }
+            }
+        }
+        size.pointee = stored
+    }
+    unlock_private()
+    return status
+}
+
+// An object's store as it is destroyed: its interfaces released.
+public unsafe func drop_private(_ store: *mut PrivateData) {
+    if store == nil { return }
+    for k in 0..<store.pointee.entries.count() {
+        let entry = store.pointee.entries.span()[k]
+        release_unknown(entry.pointee.unknown)
+        drop_boxed(entry)
+    }
+    drop_boxed(store)
+}

@@ -1,0 +1,972 @@
+import conversion.d3d
+import conversion.neutral
+import conversion.target
+import core
+import d3d11_api as dx
+import raw
+import recording
+
+// Deferred contexts, as D3D11's runtime makes them for drivers
+// without command lists (D3D11_FEATURE_THREADING.DriverCommandLists FALSE): a
+// deferred context keeps its own state, which its getters answer, and logs its calls in a CallLog,
+// holding the objects they name and copying the data they pass. FinishCommandList hands the log to
+// a command list, which ExecuteCommandList replays on the immediate context, from cleared state,
+// then restoring or clearing the immediate context's own (or appends to another deferred context's
+// log). A record is an op word and its arguments; an object argument is its index in the log's
+// held objects plus one (0 for none), a data argument its index in the log's blobs.
+
+const call_set_shader: u64 = 1
+const call_set_constants: u64 = 2
+const call_set_views: u64 = 3
+const call_set_samplers: u64 = 4
+const call_set_uavs: u64 = 5
+const call_set_layout: u64 = 6
+const call_set_vertices: u64 = 7
+const call_set_index: u64 = 8
+const call_set_topology: u64 = 9
+const call_set_raster: u64 = 10
+const call_set_viewports: u64 = 11
+const call_set_scissors: u64 = 12
+const call_set_targets: u64 = 13
+const call_set_blend: u64 = 14
+const call_set_depth_state: u64 = 15
+const call_set_predication: u64 = 16
+const call_clear_state: u64 = 17
+const call_draw: u64 = 18
+const call_draw_indirect: u64 = 19
+const call_dispatch: u64 = 20
+const call_dispatch_indirect: u64 = 21
+const call_copy: u64 = 22
+const call_update: u64 = 23
+const call_copy_count: u64 = 24
+const call_clear_color: u64 = 25
+const call_clear_rects: u64 = 26
+const call_clear_uav: u64 = 27
+const call_clear_depth: u64 = 28
+const call_generate_mips: u64 = 29
+const call_resolve: u64 = 30
+const call_begin_query: u64 = 31
+const call_end_query: u64 = 32
+const call_write_map: u64 = 33
+const call_execute: u64 = 34
+// A list's packets up to an event (lists.yugo, ListRecorder.mark): count, vertices, primitives, open.
+const call_packets: u64 = 35
+// Tiled resources' calls (tiles.yugo), their arrays and data in blobs (no_blob for none).
+const call_tile_mappings: u64 = 36
+const call_copy_mappings: u64 = 37
+const call_copy_tiles: u64 = 38
+const call_update_tiles: u64 = 39
+const call_resize_pool: u64 = 40
+// A lent version a deferred map wrote (BufferData.lend): its buffer, the version.
+const call_adopt: u64 = 41
+const no_blob: u64 = 0xffff_ffff_ffff_ffff
+
+struct Held {
+    let object: *mut Void
+    let release: unsafe (*mut Void) -> Void
+}
+
+struct Blob {
+    let bytes: *mut u8
+    let size: Int
+    // Whether the log frees it alone (else it lies in one of the log's chunks).
+    let owned: Bool
+}
+
+// The chunks small blobs are carved from, and the most a blob carved from one holds.
+const blob_chunk = 65536
+const chunked_blob = 4096
+
+unsafe func release_held<I, D>(_ object: *mut Void) { release_binding(raw.from_void<ChildObject<I, D>>(object)) }
+
+const recent_holds = 64
+
+// A buffer's version the log's maps wrote, lent until the log goes.
+struct Loan {
+    let buffer: *mut BufferData
+    let version: u32
+}
+
+public struct CallLog {
+    var words: core.Buffer<u64>
+    var holds: core.Buffer<Held>
+    var blobs: core.Buffer<Blob>
+    var loans: core.Buffer<Loan>
+    // The chunks small blobs are carved from (a map's memory each, often each draw's), and what is
+    // left of the last one.
+    var chunks: core.Buffer<Blob>
+    var chunk: *mut u8
+    var chunk_left: Int = 0
+    // Whether memory ran out recording; replaying such a log does nothing.
+    var failed: Bool = false
+    // Whether calls take their holds and write no words: while the list records packets
+    // (lists.yugo), the objects its setters bind are held for the bindings that borrow them; should
+    // the list fall back to its log, the log starts with the state captured whole.
+    var muted: Bool = false
+    // The objects held lately and their indices, by address (direct-mapped): an object bound
+    // again reuses its hold rather than taking another reference, whose atomic every thread
+    // binding the same views would contend on.
+    var recent_objects: [u64; recent_holds] = [0; recent_holds]
+    var recent_indices: [u64; recent_holds] = [0; recent_holds]
+
+    deinit {
+        unsafe {
+            // Before the holds, which keep their buffers.
+            for k in 0..<self.loans.count() {
+                let loan = self.loans.span()[k]
+                loan.buffer.pointee.give_back(loan.version)
+            }
+            for k in 0..<self.holds.count() {
+                let held = self.holds.span()[k]
+                held.release(held.object)
+            }
+            for k in 0..<self.blobs.count() {
+                let blob = self.blobs.span()[k]
+                if blob.owned { target.drop_program_bytes(blob.bytes, core.max(blob.size, 1)) }
+            }
+            for k in 0..<self.chunks.count() {
+                target.drop_program_bytes(self.chunks.span()[k].bytes, blob_chunk)
+            }
+        }
+    }
+
+    mutating func word(_ value: u64) {
+        if self.muted { return }
+        if case .err(_) = self.words.try_append(value) { self.failed = true }
+    }
+
+    mutating func float(_ value: f32) { self.word(u64(core.bit_pattern32(value))) }
+
+    // Holds `object` for the log's life; its argument word.
+    unsafe mutating func hold<I, D>(_ object: *mut ChildObject<I, D>) -> u64 {
+        if object == nil { return 0 }
+        let address = u64(raw.distance(raw.as_const(raw.cast<ChildObject<I, D>, u8>(object)), from: nil))
+        let slot = Int((address >> 4) % u64(recent_holds))
+        if self.recent_objects[slot] == address { return self.recent_indices[slot] }
+        if case .err(_) = self.holds.try_append(Held(object: raw.erase(object), release: release_held<I, D>)) {
+            self.failed = true
+            return 0
+        }
+        hold_binding(object)
+        let index = u64(self.holds.count())
+        self.recent_objects[slot] = address
+        self.recent_indices[slot] = index
+        return index
+    }
+
+    // `size` bytes the log owns, copied from `data` when it is not nil; nil without memory.
+    unsafe mutating func blob(_ data: *u8, _ size: Int) -> *mut u8 {
+        let rounded = (core.max(size, 1) + 15) & ~15
+        if rounded <= chunked_blob {
+            if rounded > self.chunk_left {
+                let fresh = target.program_bytes(blob_chunk)
+                if fresh == nil {
+                    self.failed = true
+                    return nil
+                }
+                if case .err(_) = self.chunks.try_append(Blob(bytes: fresh, size: blob_chunk, owned: true)) {
+                    target.drop_program_bytes(fresh, blob_chunk)
+                    self.failed = true
+                    return nil
+                }
+                self.chunk = fresh
+                self.chunk_left = blob_chunk
+            }
+            let bytes = self.chunk
+            if case .err(_) = self.blobs.try_append(Blob(bytes: bytes, size: size, owned: false)) {
+                self.failed = true
+                return nil
+            }
+            self.chunk = raw.offset(self.chunk, by: rounded)
+            self.chunk_left -= rounded
+            if data != nil && size != 0 { raw.copy_bytes(bytes, from: data, count: size) }
+            return bytes
+        }
+        let bytes = target.program_bytes(core.max(size, 1))
+        if bytes == nil {
+            self.failed = true
+            return nil
+        }
+        if case .err(_) = self.blobs.try_append(Blob(bytes: bytes, size: size, owned: true)) {
+            target.drop_program_bytes(bytes, core.max(size, 1))
+            self.failed = true
+            return nil
+        }
+        if data != nil && size != 0 { raw.copy_bytes(bytes, from: data, count: size) }
+        return bytes
+    }
+
+    // A version of `buffer`, which the log holds, for a deferred map to write; no_version when it has none to lend.
+    unsafe mutating func take_version(_ buffer: *mut BufferData, _ device: *target.Device, _ data: *mut *mut u8) -> u32 {
+        let version = buffer.pointee.lend(device, data)
+        if version == no_version { return version }
+        if case .err(_) = self.loans.try_append(Loan(buffer: buffer, version: version)) {
+            buffer.pointee.give_back(version)
+            return no_version
+        }
+        return version
+    }
+
+    func blob_index() -> u64 { return u64(self.blobs.count() - 1) }
+}
+
+public unsafe func create_log() -> *mut CallLog {
+    return target.box(CallLog(words: core.buffer<u64>(capacity: 0), holds: core.buffer<Held>(capacity: 0),
+        blobs: core.buffer<Blob>(capacity: 0), loans: core.buffer<Loan>(capacity: 0), chunks: core.buffer<Blob>(capacity: 0), chunk: nil))
+}
+
+// The log's held object for argument `word`, as its interface.
+unsafe func held_object<I>(_ log: *CallLog, _ word: u64) -> *mut I {
+    if word == 0 || Int(word) > log.pointee.holds.count() { return nil }
+    return raw.from_void<I>(log.pointee.holds.span()[Int(word) - 1].object)
+}
+
+// A blob the log may not have made (no_blob): nil then.
+unsafe func optional_blob(_ log: *CallLog, _ word: u64) -> *mut u8 { return if word == no_blob { nil } else { held_blob(log, word) } }
+
+unsafe func held_blob(_ log: *CallLog, _ word: u64) -> *mut u8 {
+    if Int(word) >= log.pointee.blobs.count() { return nil }
+    return log.pointee.blobs.span()[Int(word)].bytes
+}
+
+// Recording: what each call adds to a log, its objects checked as the immediate context checks them
+// (another device's, or another kind, record as none).
+extension CallLog {
+    unsafe mutating func resource(_ value: *mut dx.ID3D11Resource, _ owner: *mut dx.ID3D11Device) -> u64 {
+        let buffer = raw.cast<dx.ID3D11Resource, dx.ID3D11Buffer>(value)
+        if local_buffer(buffer, owner) { return self.hold(as_buffer(buffer)) }
+        let texture = raw.cast<dx.ID3D11Resource, dx.ID3D11Texture2D>(value)
+        if local_texture(texture, owner) { return self.hold(as_texture(texture)) }
+        return 0
+    }
+
+    unsafe mutating func buffer(_ value: *mut dx.ID3D11Buffer, _ owner: *mut dx.ID3D11Device) -> u64 {
+        return if local_buffer(value, owner) { self.hold(as_buffer(value)) } else { 0 }
+    }
+
+    unsafe mutating func sample_view(_ value: *mut dx.ID3D11ShaderResourceView, _ owner: *mut dx.ID3D11Device) -> u64 {
+        return self.hold(local_child<dx.ID3D11ShaderResourceView, View<dx.D3D11_SHADER_RESOURCE_VIEW_DESC>, dx.ID3D11ShaderResourceViewVtbl>(value,
+            owner, shader_resource_view_vtable()))
+    }
+
+    unsafe mutating func color_view(_ value: *mut dx.ID3D11RenderTargetView, _ owner: *mut dx.ID3D11Device) -> u64 {
+        return self.hold(local_child<dx.ID3D11RenderTargetView, View<dx.D3D11_RENDER_TARGET_VIEW_DESC>, dx.ID3D11RenderTargetViewVtbl>(value,
+            owner, render_target_view_vtable()))
+    }
+
+    unsafe mutating func depth_view(_ value: *mut dx.ID3D11DepthStencilView, _ owner: *mut dx.ID3D11Device) -> u64 {
+        return self.hold(local_child<dx.ID3D11DepthStencilView, View<dx.D3D11_DEPTH_STENCIL_VIEW_DESC>, dx.ID3D11DepthStencilViewVtbl>(value,
+            owner, &depth_view_methods))
+    }
+
+    unsafe mutating func unordered_view(_ value: *mut dx.ID3D11UnorderedAccessView, _ owner: *mut dx.ID3D11Device) -> u64 {
+        return self.hold(local_child<dx.ID3D11UnorderedAccessView, View<dx.D3D11_UNORDERED_ACCESS_VIEW_DESC>, dx.ID3D11UnorderedAccessViewVtbl>(value,
+            owner, unordered_view_vtable()))
+    }
+
+    unsafe mutating func query_object(_ value: *mut dx.ID3D11Asynchronous, _ owner: *mut dx.ID3D11Device) -> u64 {
+        return self.hold(resolve_query(value, owner))
+    }
+
+    unsafe mutating func set_shader(_ stage: Int, _ word: u64) {
+        self.word(call_set_shader); self.word(u64(stage)); self.word(word)
+    }
+
+    // A stage's constant buffers, with windows when `firsts` and `counts` are given.
+    unsafe mutating func set_constants(_ owner: *mut dx.ID3D11Device, _ stage: Int, _ first: u32, _ count: u32, _ values: **mut dx.ID3D11Buffer,
+        _ firsts: *u32, _ counts: *u32) {
+        if first >= u32(constant_registers) || count > u32(constant_registers) - first || (count != 0 && values == nil) { return }
+        let windows = firsts != nil && counts != nil
+        self.word(call_set_constants); self.word(u64(stage)); self.word(u64(first)); self.word(u64(count))
+        self.word(if windows { 1 } else { 0 })
+        for i in 0..<Int(count) {
+            self.word(self.buffer(raw.offset_const(values, by: i).pointee, owner))
+            self.word(if windows { u64(raw.offset_const(firsts, by: i).pointee) } else { 0 })
+            self.word(if windows { u64(raw.offset_const(counts, by: i).pointee) } else { 0 })
+        }
+    }
+
+    unsafe mutating func set_views(_ owner: *mut dx.ID3D11Device, _ stage: Int, _ first: u32, _ count: u32, _ values: **mut dx.ID3D11ShaderResourceView) {
+        if first >= u32(view_registers) || count > u32(view_registers) - first || (count != 0 && values == nil) { return }
+        self.word(call_set_views); self.word(u64(stage)); self.word(u64(first)); self.word(u64(count))
+        for i in 0..<Int(count) { self.word(self.sample_view(raw.offset_const(values, by: i).pointee, owner)) }
+    }
+
+    unsafe mutating func set_samplers(_ owner: *mut dx.ID3D11Device, _ stage: Int, _ first: u32, _ count: u32, _ values: **mut dx.ID3D11SamplerState) {
+        if first >= u32(sampler_registers) || count > u32(sampler_registers) - first || (count != 0 && values == nil) { return }
+        self.word(call_set_samplers); self.word(u64(stage)); self.word(u64(first)); self.word(u64(count))
+        for i in 0..<Int(count) {
+            self.word(self.hold(local_child<dx.ID3D11SamplerState, Sampler, dx.ID3D11SamplerStateVtbl>(raw.offset_const(values, by: i).pointee,
+                owner, &sampler_methods)))
+        }
+    }
+
+    unsafe mutating func set_uavs(_ owner: *mut dx.ID3D11Device, _ stage: Int, _ first: u32, _ count: u32,
+        _ values: **mut dx.ID3D11UnorderedAccessView, _ initial: *u32) {
+        let slots = uav_slots(rules_level(owner))
+        if first >= slots || count > slots - first || (count != 0 && values == nil) { return }
+        self.word(call_set_uavs); self.word(u64(stage)); self.word(u64(first)); self.word(u64(count))
+        self.word(if initial != nil { 1 } else { 0 })
+        for i in 0..<Int(count) {
+            self.word(self.unordered_view(raw.offset_const(values, by: i).pointee, owner))
+            self.word(if initial != nil { u64(raw.offset_const(initial, by: i).pointee) } else { 0 })
+        }
+    }
+
+    unsafe mutating func set_vertices(_ owner: *mut dx.ID3D11Device, _ first: u32, _ count: u32, _ values: **mut dx.ID3D11Buffer,
+        _ strides: *u32, _ offsets: *u32) {
+        if first > u32(api_vertex_slots) || count > u32(api_vertex_slots) - first || (count != 0 && (values == nil || strides == nil || offsets == nil)) {
+            return
+        }
+        self.word(call_set_vertices); self.word(u64(first)); self.word(u64(count))
+        for i in 0..<Int(count) {
+            self.word(self.buffer(raw.offset_const(values, by: i).pointee, owner))
+            self.word(u64(raw.offset_const(strides, by: i).pointee))
+            self.word(u64(raw.offset_const(offsets, by: i).pointee))
+        }
+    }
+
+    unsafe mutating func set_viewports(_ count: u32, _ values: *dx.D3D11_VIEWPORT) {
+        if count > 16 || (count != 0 && values == nil) { return }
+        self.word(call_set_viewports); self.word(u64(count))
+        for i in 0..<Int(count) {
+            let v = raw.offset_const(values, by: i).pointee
+            self.float(v.TopLeftX); self.float(v.TopLeftY); self.float(v.Width); self.float(v.Height); self.float(v.MinDepth); self.float(v.MaxDepth)
+        }
+    }
+
+    unsafe mutating func set_scissors(_ count: u32, _ values: *dx.D3D11_RECT) {
+        if count > 16 || (count != 0 && values == nil) { return }
+        self.word(call_set_scissors); self.word(u64(count))
+        for i in 0..<Int(count) {
+            let r = raw.offset_const(values, by: i).pointee
+            self.word(u64(u32(truncating: r.left))); self.word(u64(u32(truncating: r.top)))
+            self.word(u64(u32(truncating: r.right))); self.word(u64(u32(truncating: r.bottom)))
+        }
+    }
+
+    unsafe mutating func set_targets(_ owner: *mut dx.ID3D11Device, _ count: u32, _ views: **mut dx.ID3D11RenderTargetView,
+        _ depth: *mut dx.ID3D11DepthStencilView) {
+        if count > u32(neutral.color_targets) || (count != 0 && views == nil) { return }
+        self.word(call_set_targets); self.word(u64(count))
+        for i in 0..<Int(count) { self.word(self.color_view(raw.offset_const(views, by: i).pointee, owner)) }
+        self.word(self.depth_view(depth, owner))
+    }
+
+    unsafe mutating func set_blend(_ owner: *mut dx.ID3D11Device, _ blend: *mut dx.ID3D11BlendState, _ factor: *f32, _ mask: u32) {
+        self.word(call_set_blend)
+        self.word(self.hold(local_child<dx.ID3D11BlendState, BlendState, dx.ID3D11BlendStateVtbl>(blend, owner, blend_vtable())))
+        self.word(if factor != nil { 1 } else { 0 })
+        for k in 0..<4 { self.float(if factor != nil { raw.offset_const(factor, by: k).pointee } else { 1 }) }
+        self.word(u64(mask))
+    }
+
+    unsafe mutating func set_predication(_ owner: *mut dx.ID3D11Device, _ predicate: *mut dx.ID3D11Predicate, _ value: i32) {
+        self.word(call_set_predication)
+        self.word(self.query_object(raw.cast<dx.ID3D11Predicate, dx.ID3D11Asynchronous>(predicate), owner))
+        self.word(u64(u32(truncating: value)))
+    }
+
+    unsafe mutating func draw(_ command: recording.Draw, _ indexed: Bool) {
+        self.word(call_draw); self.word(u64(command.indices)); self.word(u64(command.instances)); self.word(u64(command.first_index))
+        self.word(u64(u32(truncating: command.base_vertex))); self.word(u64(command.first_instance)); self.word(if indexed { 1 } else { 0 })
+    }
+
+    unsafe mutating func copy(_ owner: *mut dx.ID3D11Device, _ dest: *mut dx.ID3D11Resource, _ dst_sub: u32, _ x: u32, _ y: u32, _ z: u32,
+        _ src: *mut dx.ID3D11Resource, _ src_sub: u32, _ box: *dx.D3D11_BOX, _ full: Bool) {
+        self.word(call_copy); self.word(self.resource(dest, owner)); self.word(u64(dst_sub))
+        self.word(u64(x)); self.word(u64(y)); self.word(u64(z))
+        self.word(self.resource(src, owner)); self.word(u64(src_sub))
+        self.box(box)
+        self.word(if full { 1 } else { 0 })
+    }
+
+    unsafe mutating func box(_ box: *dx.D3D11_BOX) {
+        self.word(if box != nil { 1 } else { 0 })
+        let b = if box != nil { box.pointee } else { dx.D3D11_BOX(left: 0, top: 0, front: 0, right: 0, bottom: 0, back: 0) }
+        self.word(u64(b.left)); self.word(u64(b.top)); self.word(u64(b.front)); self.word(u64(b.right)); self.word(u64(b.bottom)); self.word(u64(b.back))
+    }
+
+    // UpdateSubresource(1): the data the update reads copied, `bytes` long (update_bytes).
+    unsafe mutating func update(_ owner: *mut dx.ID3D11Device, _ dest: *mut dx.ID3D11Resource, _ sub: u32, _ box: *dx.D3D11_BOX, _ data: *Void,
+        _ pitch: u32, _ slice_pitch: u32, _ flags: u32) {
+        if data == nil { return }
+        let bytes = update_bytes(dest, owner, sub, box, pitch, slice_pitch)
+        if bytes == 0 { return }
+        let copied = self.blob(raw.cast_const<Void, u8>(data), bytes)
+        if copied == nil { return }
+        let blob = self.blob_index()
+        self.word(call_update); self.word(self.resource(dest, owner)); self.word(u64(sub))
+        self.box(box)
+        self.word(blob); self.word(u64(pitch)); self.word(u64(slice_pitch)); self.word(u64(flags))
+    }
+}
+
+// Tiled resources' calls (tiles.yugo), replayed on the immediate context, which checks them then.
+extension CallLog {
+    // An array a call names, copied: its blob, or no_blob for none (or without memory, which the log notes).
+    unsafe mutating func array(_ data: *u8, _ bytes: Int) -> u64 {
+        if data == nil || bytes == 0 { return no_blob }
+        if self.blob(data, bytes) == nil { return no_blob }
+        return self.blob_index()
+    }
+
+    unsafe mutating func tile_mappings(_ owner: *mut dx.ID3D11Device, _ resource: *mut dx.ID3D11Resource, _ regions: u32,
+        _ starts: *dx.D3D11_TILED_RESOURCE_COORDINATE, _ sizes: *dx.D3D11_TILE_REGION_SIZE, _ pool: *mut dx.ID3D11Buffer, _ ranges: u32,
+        _ range_flags: *u32, _ offsets: *u32, _ counts: *u32, _ flags: u32) {
+        let held_resource = self.resource(resource, owner)
+        let held_pool = self.buffer(pool, owner)
+        let start_blob = self.array(raw.cast_const<dx.D3D11_TILED_RESOURCE_COORDINATE, u8>(starts), Int(regions) * 16)
+        let size_blob = self.array(raw.cast_const<dx.D3D11_TILE_REGION_SIZE, u8>(sizes), Int(regions) * 16)
+        let flag_blob = self.array(raw.cast_const<u32, u8>(range_flags), Int(ranges) * 4)
+        let offset_blob = self.array(raw.cast_const<u32, u8>(offsets), Int(ranges) * 4)
+        let count_blob = self.array(raw.cast_const<u32, u8>(counts), Int(ranges) * 4)
+        self.word(call_tile_mappings); self.word(held_resource); self.word(u64(regions)); self.word(start_blob); self.word(size_blob)
+        self.word(held_pool); self.word(u64(ranges)); self.word(flag_blob); self.word(offset_blob); self.word(count_blob); self.word(u64(flags))
+    }
+
+    unsafe mutating func copy_mappings(_ owner: *mut dx.ID3D11Device, _ dest: *mut dx.ID3D11Resource, _ to: *dx.D3D11_TILED_RESOURCE_COORDINATE,
+        _ source: *mut dx.ID3D11Resource, _ from: *dx.D3D11_TILED_RESOURCE_COORDINATE, _ size: *dx.D3D11_TILE_REGION_SIZE, _ flags: u32) {
+        let held_dest = self.resource(dest, owner)
+        let held_source = self.resource(source, owner)
+        let to_blob = self.array(raw.cast_const<dx.D3D11_TILED_RESOURCE_COORDINATE, u8>(to), 16)
+        let from_blob = self.array(raw.cast_const<dx.D3D11_TILED_RESOURCE_COORDINATE, u8>(from), 16)
+        let size_blob = self.array(raw.cast_const<dx.D3D11_TILE_REGION_SIZE, u8>(size), 16)
+        self.word(call_copy_mappings); self.word(held_dest); self.word(to_blob); self.word(held_source); self.word(from_blob); self.word(size_blob)
+        self.word(u64(flags))
+    }
+
+    unsafe mutating func copy_tiles(_ owner: *mut dx.ID3D11Device, _ resource: *mut dx.ID3D11Resource, _ start: *dx.D3D11_TILED_RESOURCE_COORDINATE,
+        _ size: *dx.D3D11_TILE_REGION_SIZE, _ buffer: *mut dx.ID3D11Buffer, _ offset: u64, _ flags: u32) {
+        let held_resource = self.resource(resource, owner)
+        let held_buffer = self.buffer(buffer, owner)
+        let start_blob = self.array(raw.cast_const<dx.D3D11_TILED_RESOURCE_COORDINATE, u8>(start), 16)
+        let size_blob = self.array(raw.cast_const<dx.D3D11_TILE_REGION_SIZE, u8>(size), 16)
+        self.word(call_copy_tiles); self.word(held_resource); self.word(start_blob); self.word(size_blob); self.word(held_buffer); self.word(offset)
+        self.word(u64(flags))
+    }
+
+    // UpdateTiles: the region's tiles' data copied (none for a region the resource does not have).
+    unsafe mutating func update_tiles(_ owner: *mut dx.ID3D11Device, _ resource: *mut dx.ID3D11Resource, _ start: *dx.D3D11_TILED_RESOURCE_COORDINATE,
+        _ size: *dx.D3D11_TILE_REGION_SIZE, _ data: *Void, _ flags: u32) {
+        if data == nil || start == nil || size == nil { return }
+        guard case .some(let t) = tiled_target(resource, owner) else { return }
+        var tiles = core.buffer<u32>(capacity: 0)
+        if !t.state.pointee.layout.region(coordinate(start.pointee), region_size(size), &tiles) { return }
+        let held_resource = self.resource(resource, owner)
+        let start_blob = self.array(raw.cast_const<dx.D3D11_TILED_RESOURCE_COORDINATE, u8>(start), 16)
+        let size_blob = self.array(raw.cast_const<dx.D3D11_TILE_REGION_SIZE, u8>(size), 16)
+        let data_blob = self.array(raw.cast_const<Void, u8>(data), tiles.count() * Int(d3d.tile_bytes))
+        self.word(call_update_tiles); self.word(held_resource); self.word(start_blob); self.word(size_blob); self.word(data_blob); self.word(u64(flags))
+    }
+
+    unsafe mutating func resize_pool(_ owner: *mut dx.ID3D11Device, _ pool: *mut dx.ID3D11Buffer, _ bytes: u64) {
+        let held_pool = self.buffer(pool, owner)
+        self.word(call_resize_pool); self.word(held_pool); self.word(bytes)
+    }
+}
+
+// The bytes an update of `box` (or the whole subresource) of `dest` reads from host rows `pitch`
+// apart and depth slices `slice_pitch` apart; 0 for an update that cannot be made.
+unsafe func update_bytes(_ dest: *mut dx.ID3D11Resource, _ owner: *mut dx.ID3D11Device, _ sub: u32, _ box: *dx.D3D11_BOX, _ pitch: u32,
+    _ slice_pitch: u32) -> Int {
+    let buffer = resolve_buffer(dest, owner)
+    if buffer != nil {
+        let bytes = buffer.pointee.desc.bytes
+        let first: u32 = if box == nil { 0 } else { box.pointee.left }
+        let end: u32 = if box == nil { bytes } else { box.pointee.right }
+        return if first < end && end <= bytes { Int(end - first) } else { 0 }
+    }
+    let texture = resolve_texture(dest, owner)
+    if texture == nil || sub >= u32(texture.pointee.subresources.count()) { return 0 }
+    let s = texture.pointee.subresource(sub)
+    let side = block_side_of(texture.pointee.format)
+    let texel = Int(texel_bytes(texture.pointee.format))
+    let width = if box == nil { s.width } else { box.pointee.right - core.min(box.pointee.left, box.pointee.right) }
+    let height = if box == nil { s.height } else { box.pointee.bottom - core.min(box.pointee.top, box.pointee.bottom) }
+    let depth = if box == nil { s.depth } else { box.pointee.back - core.min(box.pointee.front, box.pointee.back) }
+    if width == 0 || height == 0 || depth == 0 { return 0 }
+    let rows = Int((height + side - 1) / side)
+    let row = Int((width + side - 1) / side) * texel
+    return (Int(depth) - 1) * Int(slice_pitch) + (rows - 1) * Int(pitch) + row
+}
+
+// The state of `draw` and its predicate, as setter records in `log`: what replaying them on a
+// cleared context restores. Its getters give public references, which it releases.
+unsafe func capture_state(_ draw: *ImmediateBindings, _ predicate: *mut QueryObject, _ value: i32, _ owner: *mut dx.ID3D11Device,
+    _ log: *mut CallLog) {
+    var layout: *mut dx.ID3D11InputLayout = nil
+    draw.pointee.get_layout(&layout)
+    log.pointee.word(call_set_layout)
+    log.pointee.word(log.pointee.hold(local_child<dx.ID3D11InputLayout, InputLayout, dx.ID3D11InputLayoutVtbl>(layout, owner, &layout_methods)))
+    release_out(layout)
+
+    var buffers: [*mut dx.ID3D11Buffer; api_vertex_slots] = [nil; api_vertex_slots]
+    var strides: [u32; api_vertex_slots] = [0; api_vertex_slots]
+    var offsets: [u32; api_vertex_slots] = [0; api_vertex_slots]
+    draw.pointee.get_vertex_buffers(0, u32(api_vertex_slots), &buffers[0], &strides[0], &offsets[0])
+    log.pointee.set_vertices(owner, 0, u32(api_vertex_slots), raw.as_const(&buffers[0]), raw.as_const(&strides[0]), raw.as_const(&offsets[0]))
+    for i in 0..<api_vertex_slots { release_out(buffers[i]) }
+
+    var index: *mut dx.ID3D11Buffer = nil
+    var format: u32 = 0
+    var offset: u32 = 0
+    draw.pointee.get_index_buffer(&index, &format, &offset)
+    log.pointee.word(call_set_index); log.pointee.word(log.pointee.buffer(index, owner)); log.pointee.word(u64(format)); log.pointee.word(u64(offset))
+    release_out(index)
+    log.pointee.word(call_set_topology); log.pointee.word(u64(draw.pointee.topology))
+
+    var vertex: *mut dx.ID3D11VertexShader = nil
+    var pixel: *mut dx.ID3D11PixelShader = nil
+    var compute: *mut dx.ID3D11ComputeShader = nil
+    draw.pointee.get_vertex_shader(&vertex, nil)
+    draw.pointee.get_pixel_shader(&pixel, nil)
+    draw.pointee.get_compute_shader(&compute, nil)
+    log.pointee.set_shader(vertex_stage, log.pointee.hold(local_child<dx.ID3D11VertexShader, ShaderData, dx.ID3D11VertexShaderVtbl>(vertex, owner, &vertex_methods)))
+    log.pointee.set_shader(pixel_stage, log.pointee.hold(local_child<dx.ID3D11PixelShader, ShaderData, dx.ID3D11PixelShaderVtbl>(pixel, owner, &pixel_methods)))
+    log.pointee.set_shader(compute_stage, log.pointee.hold(local_child<dx.ID3D11ComputeShader, ShaderData, dx.ID3D11ComputeShaderVtbl>(compute, owner,
+        &compute_methods)))
+    release_out(vertex)
+    release_out(pixel)
+    release_out(compute)
+    var geometry: *mut dx.ID3D11GeometryShader = nil
+    var hull: *mut dx.ID3D11HullShader = nil
+    var domain: *mut dx.ID3D11DomainShader = nil
+    draw.pointee.get_geometry_shader(&geometry, nil)
+    draw.pointee.get_hull_shader(&hull, nil)
+    draw.pointee.get_domain_shader(&domain, nil)
+    log.pointee.set_shader(geometry_stage, log.pointee.hold(local_child<dx.ID3D11GeometryShader, ShaderData, dx.ID3D11GeometryShaderVtbl>(geometry,
+        owner, &geometry_methods)))
+    log.pointee.set_shader(hull_stage, log.pointee.hold(local_child<dx.ID3D11HullShader, ShaderData, dx.ID3D11HullShaderVtbl>(hull, owner,
+        &hull_methods)))
+    log.pointee.set_shader(domain_stage, log.pointee.hold(local_child<dx.ID3D11DomainShader, ShaderData, dx.ID3D11DomainShaderVtbl>(domain, owner,
+        &domain_methods)))
+    release_out(geometry)
+    release_out(hull)
+    release_out(domain)
+
+    for stage in 0..<stage_count {
+        var constants: [*mut dx.ID3D11Buffer; constant_registers] = [nil; constant_registers]
+        var firsts: [u32; constant_registers] = [0; constant_registers]
+        var counts: [u32; constant_registers] = [0; constant_registers]
+        draw.pointee.get_constants(stage, 0, u32(constant_registers), &constants[0], &firsts[0], &counts[0])
+        // A whole buffer reports a window of 4,096 constants from 0, which binds the same.
+        log.pointee.set_constants(owner, stage, 0, u32(constant_registers), raw.as_const(&constants[0]), raw.as_const(&firsts[0]),
+            raw.as_const(&counts[0]))
+        for r in 0..<constant_registers { release_out(constants[r]) }
+        var views: [*mut dx.ID3D11ShaderResourceView; view_registers] = [nil; view_registers]
+        draw.pointee.get_views(stage, 0, u32(view_registers), &views[0])
+        log.pointee.set_views(owner, stage, 0, u32(view_registers), raw.as_const(&views[0]))
+        for r in 0..<view_registers { release_out(views[r]) }
+        var samplers: [*mut dx.ID3D11SamplerState; sampler_registers] = [nil; sampler_registers]
+        draw.pointee.get_samplers(stage, 0, u32(sampler_registers), &samplers[0])
+        log.pointee.set_samplers(owner, stage, 0, u32(sampler_registers), raw.as_const(&samplers[0]))
+        for r in 0..<sampler_registers { release_out(samplers[r]) }
+    }
+
+    var targets: [*mut dx.ID3D11RenderTargetView; 8] = [nil; 8]
+    var depth: *mut dx.ID3D11DepthStencilView = nil
+    draw.pointee.get_targets(8, &targets[0], &depth)
+    log.pointee.set_targets(owner, 8, raw.as_const(&targets[0]), depth)
+    for i in 0..<8 { release_out(targets[i]) }
+    release_out(depth)
+    for stage in [pixel_stage, compute_stage] {
+        var uavs: [*mut dx.ID3D11UnorderedAccessView; uav_registers] = [nil; uav_registers]
+        let slots = uav_slots(rules_level(owner))
+        draw.pointee.get_uavs(stage, 0, slots, &uavs[0])
+        log.pointee.set_uavs(owner, stage, 0, slots, raw.as_const(&uavs[0]), nil)
+        for r in 0..<uav_registers { release_out(uavs[r]) }
+    }
+
+    var blend: *mut dx.ID3D11BlendState = nil
+    var factor: [f32; 4] = [0; 4]
+    var mask: u32 = 0
+    draw.pointee.get_blend(&blend, &factor[0], &mask)
+    log.pointee.set_blend(owner, blend, raw.as_const(&factor[0]), mask)
+    release_out(blend)
+    var depth_state: *mut dx.ID3D11DepthStencilState = nil
+    var reference: u32 = 0
+    draw.pointee.get_depth_state(&depth_state, &reference)
+    log.pointee.word(call_set_depth_state)
+    log.pointee.word(log.pointee.hold(local_child<dx.ID3D11DepthStencilState, DepthState, dx.ID3D11DepthStencilStateVtbl>(depth_state, owner,
+        &depth_state_methods)))
+    log.pointee.word(u64(reference))
+    release_out(depth_state)
+    var raster: *mut dx.ID3D11RasterizerState = nil
+    draw.pointee.get_raster(&raster)
+    log.pointee.word(call_set_raster)
+    log.pointee.word(log.pointee.hold(local_child<dx.ID3D11RasterizerState, RasterState, dx.ID3D11RasterizerStateVtbl>(raster, owner, raster_vtable())))
+    release_out(raster)
+
+    var viewports: [dx.D3D11_VIEWPORT; 16] = [dx.D3D11_VIEWPORT(TopLeftX: 0, TopLeftY: 0, Width: 0, Height: 0, MinDepth: 0, MaxDepth: 0); 16]
+    var viewport_count: u32 = 16
+    draw.pointee.get_viewports(&viewport_count, &viewports[0])
+    log.pointee.set_viewports(viewport_count, raw.as_const(&viewports[0]))
+    var rects: [dx.D3D11_RECT; 16] = [dx.D3D11_RECT(left: 0, top: 0, right: 0, bottom: 0); 16]
+    var rect_count: u32 = 16
+    draw.pointee.get_scissors(&rect_count, &rects[0])
+    log.pointee.set_scissors(rect_count, raw.as_const(&rects[0]))
+
+    log.pointee.word(call_set_predication)
+    log.pointee.word(log.pointee.hold(predicate))
+    log.pointee.word(u64(u32(truncating: value)))
+}
+
+// Releases a public reference a getter gave.
+unsafe func release_out<I>(_ object: *mut I) {
+    if object == nil { return }
+    let unknown = raw.cast<I, dx.IUnknown>(object)
+    let _ = unknown.pointee.lpVtbl.pointee.Release(unknown)
+}
+
+extension ImmediateContext {
+    // ExecuteCommandList: the list's packets (lists.yugo), then its log; then the context's own
+    // state restored (`restore`) or cleared.
+    public unsafe mutating func execute_list(_ list: *ListData, _ restore: Bool) {
+        let packets = list.pointee.packets
+        let log = list.pointee.log
+        // Packets alone; else the log, which submits the packets in ranges between its calls.
+        if packets != nil && log.pointee.words.count() == 0 {
+            self.run_all(packets)
+            if !restore { self.clear() }
+            return
+        }
+        if packets == nil {
+            self.execute(raw.as_const(log), restore, nil)
+            return
+        }
+        var run = ListRun(packets: packets)
+        self.execute(raw.as_const(log), restore, &run)
+    }
+
+    // `log` replayed from cleared state, then the context's own state restored (`restore`) or
+    // cleared.
+    public unsafe mutating func execute(_ log: *CallLog, _ restore: Bool, _ run: *mut ListRun) {
+        var saved: *mut CallLog = nil
+        if restore {
+            saved = create_log()
+            if saved != nil { capture_state(raw.as_const(&self.draw), self.predicate, self.predicate_value, self.owner, saved) }
+        }
+        self.clear()
+        self.replay(log, run)
+        self.clear()
+        if saved != nil {
+            self.replay(raw.as_const(saved), nil)
+            target.drop_box(saved)
+        }
+    }
+
+    // `run`: the list's packets, which call_packets submits.
+    unsafe mutating func replay(_ log: *CallLog, _ run: *mut ListRun) {
+        if log.pointee.failed { return }
+        let words = log.pointee.words.span()
+        let owner = self.owner
+        var at = 0
+        let end = log.pointee.words.count()
+        while at < end {
+            let op = words[at]
+            at += 1
+            switch op {
+                case call_set_shader:
+                    let stage = Int(words[at])
+                    let object = words[at + 1]
+                    at += 2
+                    if stage == vertex_stage { self.draw.set_vertex_shader(owner, held_object<dx.ID3D11VertexShader>(log, object), 0) }
+                    else if stage == pixel_stage { self.draw.set_pixel_shader(owner, held_object<dx.ID3D11PixelShader>(log, object), 0) }
+                    else if stage == compute_stage { self.draw.set_compute_shader(owner, held_object<dx.ID3D11ComputeShader>(log, object), 0) }
+                    else if stage == geometry_stage { self.draw.set_geometry_shader(owner, held_object<dx.ID3D11GeometryShader>(log, object), 0) }
+                    else if stage == hull_stage { self.draw.set_hull_shader(owner, held_object<dx.ID3D11HullShader>(log, object), 0) }
+                    else { self.draw.set_domain_shader(owner, held_object<dx.ID3D11DomainShader>(log, object), 0) }
+                case call_set_constants:
+                    let stage = Int(words[at])
+                    let first = u32(words[at + 1])
+                    let count = Int(words[at + 2])
+                    let windows = words[at + 3] != 0
+                    at += 4
+                    var values: [*mut dx.ID3D11Buffer; constant_registers] = [nil; constant_registers]
+                    var firsts: [u32; constant_registers] = [0; constant_registers]
+                    var counts: [u32; constant_registers] = [0; constant_registers]
+                    for i in 0..<count {
+                        values[i] = held_object<dx.ID3D11Buffer>(log, words[at])
+                        firsts[i] = u32(words[at + 1])
+                        counts[i] = u32(words[at + 2])
+                        at += 3
+                    }
+                    self.draw.set_constants(owner, stage, first, u32(count), raw.as_const(&values[0]),
+                        if windows { raw.as_const(&firsts[0]) } else { nil }, if windows { raw.as_const(&counts[0]) } else { nil })
+                case call_set_views:
+                    let stage = Int(words[at])
+                    let first = u32(words[at + 1])
+                    let count = Int(words[at + 2])
+                    at += 3
+                    // Most calls bind a few views: a small array, not 128 entries zeroed each call.
+                    if count <= 4 {
+                        var few: [*mut dx.ID3D11ShaderResourceView; 4] = [nil; 4]
+                        for i in 0..<count { few[i] = held_object<dx.ID3D11ShaderResourceView>(log, words[at + i]) }
+                        at += count
+                        self.draw.set_views(owner, stage, first, u32(count), raw.as_const(&few[0]))
+                    } else {
+                        var values: [*mut dx.ID3D11ShaderResourceView; view_registers] = [nil; view_registers]
+                        for i in 0..<count { values[i] = held_object<dx.ID3D11ShaderResourceView>(log, words[at + i]) }
+                        at += count
+                        self.draw.set_views(owner, stage, first, u32(count), raw.as_const(&values[0]))
+                    }
+                case call_set_samplers:
+                    let stage = Int(words[at])
+                    let first = u32(words[at + 1])
+                    let count = Int(words[at + 2])
+                    at += 3
+                    var values: [*mut dx.ID3D11SamplerState; sampler_registers] = [nil; sampler_registers]
+                    for i in 0..<count { values[i] = held_object<dx.ID3D11SamplerState>(log, words[at + i]) }
+                    at += count
+                    self.draw.set_samplers(owner, stage, first, u32(count), raw.as_const(&values[0]))
+                case call_set_uavs:
+                    let stage = Int(words[at])
+                    let first = u32(words[at + 1])
+                    let count = Int(words[at + 2])
+                    let counted = words[at + 3] != 0
+                    at += 4
+                    var values: [*mut dx.ID3D11UnorderedAccessView; uav_registers] = [nil; uav_registers]
+                    var initial: [u32; uav_registers] = [0; uav_registers]
+                    for i in 0..<count {
+                        values[i] = held_object<dx.ID3D11UnorderedAccessView>(log, words[at])
+                        initial[i] = u32(words[at + 1])
+                        at += 2
+                    }
+                    self.set_uavs(stage, first, u32(count), raw.as_const(&values[0]), if counted { raw.as_const(&initial[0]) } else { nil })
+                case call_set_layout:
+                    self.draw.set_layout(owner, held_object<dx.ID3D11InputLayout>(log, words[at]))
+                    at += 1
+                case call_set_vertices:
+                    let first = u32(words[at])
+                    let count = Int(words[at + 1])
+                    at += 2
+                    var values: [*mut dx.ID3D11Buffer; api_vertex_slots] = [nil; api_vertex_slots]
+                    var strides: [u32; api_vertex_slots] = [0; api_vertex_slots]
+                    var offsets: [u32; api_vertex_slots] = [0; api_vertex_slots]
+                    for i in 0..<count {
+                        values[i] = held_object<dx.ID3D11Buffer>(log, words[at])
+                        strides[i] = u32(words[at + 1])
+                        offsets[i] = u32(words[at + 2])
+                        at += 3
+                    }
+                    self.draw.set_vertex_buffers(owner, first, u32(count), raw.as_const(&values[0]), raw.as_const(&strides[0]), raw.as_const(&offsets[0]))
+                case call_set_index:
+                    self.draw.set_index_buffer(owner, held_object<dx.ID3D11Buffer>(log, words[at]), u32(words[at + 1]), u32(words[at + 2]))
+                    at += 3
+                case call_set_topology:
+                    self.draw.set_topology(u32(words[at]))
+                    at += 1
+                case call_set_raster:
+                    self.draw.set_raster(owner, held_object<dx.ID3D11RasterizerState>(log, words[at]))
+                    at += 1
+                case call_set_viewports:
+                    let count = Int(words[at])
+                    at += 1
+                    var values: [dx.D3D11_VIEWPORT; 16] = [dx.D3D11_VIEWPORT(TopLeftX: 0, TopLeftY: 0, Width: 0, Height: 0, MinDepth: 0, MaxDepth: 0); 16]
+                    for i in 0..<count {
+                        values[i] = dx.D3D11_VIEWPORT(TopLeftX: word_float(words[at]), TopLeftY: word_float(words[at + 1]), Width: word_float(words[at + 2]),
+                            Height: word_float(words[at + 3]), MinDepth: word_float(words[at + 4]), MaxDepth: word_float(words[at + 5]))
+                        at += 6
+                    }
+                    self.draw.set_viewport(u32(count), raw.as_const(&values[0]))
+                case call_set_scissors:
+                    let count = Int(words[at])
+                    at += 1
+                    var values: [dx.D3D11_RECT; 16] = [dx.D3D11_RECT(left: 0, top: 0, right: 0, bottom: 0); 16]
+                    for i in 0..<count {
+                        values[i] = dx.D3D11_RECT(left: word_int(words[at]), top: word_int(words[at + 1]), right: word_int(words[at + 2]),
+                            bottom: word_int(words[at + 3]))
+                        at += 4
+                    }
+                    self.draw.set_scissor(u32(count), raw.as_const(&values[0]))
+                case call_set_targets:
+                    let count = Int(words[at])
+                    at += 1
+                    var values: [*mut dx.ID3D11RenderTargetView; 8] = [nil; 8]
+                    for i in 0..<count { values[i] = held_object<dx.ID3D11RenderTargetView>(log, words[at + i]) }
+                    at += count
+                    let depth = held_object<dx.ID3D11DepthStencilView>(log, words[at])
+                    at += 1
+                    self.set_targets(u32(count), raw.as_const(&values[0]), depth)
+                case call_set_blend:
+                    let blend = held_object<dx.ID3D11BlendState>(log, words[at])
+                    let has_factor = words[at + 1] != 0
+                    var factor: [f32; 4] = [word_float(words[at + 2]), word_float(words[at + 3]), word_float(words[at + 4]), word_float(words[at + 5])]
+                    let mask = u32(words[at + 6])
+                    at += 7
+                    self.draw.set_blend(owner, blend, if has_factor { raw.as_const(&factor[0]) } else { nil }, mask)
+                case call_set_depth_state:
+                    self.draw.set_depth_state(owner, held_object<dx.ID3D11DepthStencilState>(log, words[at]), u32(words[at + 1]))
+                    at += 2
+                case call_set_predication:
+                    self.set_predication(held_object<dx.ID3D11Predicate>(log, words[at]), i32(truncating: u32(words[at + 1])))
+                    at += 2
+                case call_clear_state:
+                    self.clear()
+                case call_draw:
+                    let command = recording.Draw(indices: u32(words[at]), instances: u32(words[at + 1]), first_index: u32(words[at + 2]),
+                        base_vertex: i32(truncating: u32(words[at + 3])), first_instance: u32(words[at + 4]))
+                    let indexed = words[at + 5] != 0
+                    at += 6
+                    self.draw(command, indexed)
+                case call_draw_indirect:
+                    self.draw_indirect(held_object<dx.ID3D11Buffer>(log, words[at]), u32(words[at + 1]), words[at + 2] != 0)
+                    at += 3
+                case call_dispatch:
+                    self.dispatch(u32(words[at]), u32(words[at + 1]), u32(words[at + 2]))
+                    at += 3
+                case call_dispatch_indirect:
+                    self.dispatch_indirect(held_object<dx.ID3D11Buffer>(log, words[at]), u32(words[at + 1]))
+                    at += 2
+                case call_copy:
+                    let dest = held_object<dx.ID3D11Resource>(log, words[at])
+                    let dst_sub = u32(words[at + 1])
+                    let x = u32(words[at + 2])
+                    let y = u32(words[at + 3])
+                    let z = u32(words[at + 4])
+                    let src = held_object<dx.ID3D11Resource>(log, words[at + 5])
+                    let src_sub = u32(words[at + 6])
+                    at += 7
+                    let has_box = words[at] != 0
+                    var region = word_box(words, at + 1)
+                    at += 7
+                    let full = words[at] != 0
+                    at += 1
+                    self.copy(dest, dst_sub, x, y, z, src, src_sub, if has_box { raw.as_const(&region) } else { nil }, full)
+                case call_update:
+                    let dest = held_object<dx.ID3D11Resource>(log, words[at])
+                    let sub = u32(words[at + 1])
+                    at += 2
+                    let has_box = words[at] != 0
+                    var region = word_box(words, at + 1)
+                    at += 7
+                    let data = held_blob(log, words[at])
+                    let pitch = u32(words[at + 1])
+                    let slice_pitch = u32(words[at + 2])
+                    let flags = u32(words[at + 3])
+                    at += 4
+                    self.update(dest, sub, if has_box { raw.as_const(&region) } else { nil }, raw.as_const(data), pitch, slice_pitch, flags)
+                case call_copy_count:
+                    self.copy_structure_count(held_object<dx.ID3D11Buffer>(log, words[at]), u32(words[at + 1]),
+                        held_object<dx.ID3D11UnorderedAccessView>(log, words[at + 2]))
+                    at += 3
+                case call_clear_color:
+                    let view = held_object<dx.ID3D11RenderTargetView>(log, words[at])
+                    var color: [f32; 4] = [word_float(words[at + 1]), word_float(words[at + 2]), word_float(words[at + 3]), word_float(words[at + 4])]
+                    at += 5
+                    self.clear_color(view, raw.as_const(&color[0]))
+                case call_clear_rects:
+                    let view = held_object<dx.ID3D11RenderTargetView>(log, words[at])
+                    var color: [f32; 4] = [word_float(words[at + 1]), word_float(words[at + 2]), word_float(words[at + 3]), word_float(words[at + 4])]
+                    let count = u32(words[at + 5])
+                    let rects = raw.cast<u8, dx.D3D11_RECT>(held_blob(log, words[at + 6]))
+                    at += 7
+                    if self.predicate == nil || !self.skips() { self.draw.clear_color_rects(owner, self.queue, self.stream, self.device(), view, raw.as_const(&color[0]), raw.as_const(rects), count) }
+                case call_clear_uav:
+                    let view = held_object<dx.ID3D11UnorderedAccessView>(log, words[at])
+                    var values: [u32; 4] = [u32(words[at + 1]), u32(words[at + 2]), u32(words[at + 3]), u32(words[at + 4])]
+                    let floats = words[at + 5] != 0
+                    at += 6
+                    self.clear_uav(view, raw.as_const(&values[0]), floats)
+                case call_clear_depth:
+                    self.clear_depth(held_object<dx.ID3D11DepthStencilView>(log, words[at]), u32(words[at + 1]), word_float(words[at + 2]),
+                        u8(truncating: words[at + 3]))
+                    at += 4
+                case call_generate_mips:
+                    self.generate_mips(held_object<dx.ID3D11ShaderResourceView>(log, words[at]))
+                    at += 1
+                case call_resolve:
+                    self.resolve(held_object<dx.ID3D11Resource>(log, words[at]), u32(words[at + 1]), held_object<dx.ID3D11Resource>(log, words[at + 2]),
+                        u32(words[at + 3]), u32(words[at + 4]))
+                    at += 5
+                case call_begin_query:
+                    self.begin_query(held_object<dx.ID3D11Asynchronous>(log, words[at]))
+                    at += 1
+                case call_end_query:
+                    self.end_query(held_object<dx.ID3D11Asynchronous>(log, words[at]))
+                    at += 1
+                case call_write_map:
+                    let resource = held_object<dx.ID3D11Resource>(log, words[at])
+                    let sub = u32(words[at + 1])
+                    let mode = u32(words[at + 2])
+                    let data = held_blob(log, words[at + 3])
+                    let pitch = Int(words[at + 4])
+                    let slice_pitch = Int(words[at + 5])
+                    let row = Int(words[at + 6])
+                    let rows = Int(words[at + 7])
+                    let slices = Int(words[at + 8])
+                    at += 9
+                    var mapped = dx.D3D11_MAPPED_SUBRESOURCE(pData: nil, RowPitch: 0, DepthPitch: 0)
+                    if self.map(resource, sub, mode, 0, &mapped) == 0 && mapped.pData != nil {
+                        let to = raw.cast<Void, u8>(mapped.pData)
+                        for z in 0..<slices {
+                            for r in 0..<rows {
+                                raw.copy_bytes(raw.offset(to, by: z * Int(mapped.DepthPitch) + r * Int(mapped.RowPitch)),
+                                    from: raw.as_const(raw.offset(data, by: z * slice_pitch + r * pitch)), count: row)
+                            }
+                        }
+                        self.unmap(resource, sub)
+                    }
+                case call_adopt:
+                    let buffer = resolve_buffer(held_object<dx.ID3D11Resource>(log, words[at]), self.owner)
+                    if buffer != nil && buffer.pointee.adopt(&self.draw, self.queue, self.stream, self.device(), u32(words[at + 1])) {
+                        self.draw.renamed_buffer(buffer)
+                    }
+                    at += 2
+                case call_packets:
+                    let count = Int(words[at])
+                    let vertices = words[at + 1]
+                    let primitives = words[at + 2]
+                    let open = words[at + 3] != 0
+                    at += 4
+                    if run != nil { self.run_packets(run, count, vertices, primitives, !open) }
+                case call_execute:
+                    let list = held_object<dx.ID3D11CommandList>(log, words[at])
+                    let restore = words[at + 1] != 0
+                    at += 2
+                    if list != nil { self.execute_list(raw.as_const(list_data(list)), restore) }
+                case call_tile_mappings:
+                    let _ = self.update_tile_mappings(held_object<dx.ID3D11Resource>(log, words[at]), u32(words[at + 1]),
+                        raw.cast_const<u8, dx.D3D11_TILED_RESOURCE_COORDINATE>(raw.as_const(optional_blob(log, words[at + 2]))),
+                        raw.cast_const<u8, dx.D3D11_TILE_REGION_SIZE>(raw.as_const(optional_blob(log, words[at + 3]))),
+                        held_object<dx.ID3D11Buffer>(log, words[at + 4]), u32(words[at + 5]),
+                        raw.cast_const<u8, u32>(raw.as_const(optional_blob(log, words[at + 6]))),
+                        raw.cast_const<u8, u32>(raw.as_const(optional_blob(log, words[at + 7]))),
+                        raw.cast_const<u8, u32>(raw.as_const(optional_blob(log, words[at + 8]))), u32(words[at + 9]))
+                    at += 10
+                case call_copy_mappings:
+                    let _ = self.copy_tile_mappings(held_object<dx.ID3D11Resource>(log, words[at]),
+                        raw.cast_const<u8, dx.D3D11_TILED_RESOURCE_COORDINATE>(raw.as_const(optional_blob(log, words[at + 1]))),
+                        held_object<dx.ID3D11Resource>(log, words[at + 2]),
+                        raw.cast_const<u8, dx.D3D11_TILED_RESOURCE_COORDINATE>(raw.as_const(optional_blob(log, words[at + 3]))),
+                        raw.cast_const<u8, dx.D3D11_TILE_REGION_SIZE>(raw.as_const(optional_blob(log, words[at + 4]))), u32(words[at + 5]))
+                    at += 6
+                case call_copy_tiles:
+                    self.copy_tiles_buffer(held_object<dx.ID3D11Resource>(log, words[at]),
+                        raw.cast_const<u8, dx.D3D11_TILED_RESOURCE_COORDINATE>(raw.as_const(optional_blob(log, words[at + 1]))),
+                        raw.cast_const<u8, dx.D3D11_TILE_REGION_SIZE>(raw.as_const(optional_blob(log, words[at + 2]))),
+                        held_object<dx.ID3D11Buffer>(log, words[at + 3]), words[at + 4], u32(words[at + 5]))
+                    at += 6
+                case call_update_tiles:
+                    self.update_tiles(held_object<dx.ID3D11Resource>(log, words[at]),
+                        raw.cast_const<u8, dx.D3D11_TILED_RESOURCE_COORDINATE>(raw.as_const(optional_blob(log, words[at + 1]))),
+                        raw.cast_const<u8, dx.D3D11_TILE_REGION_SIZE>(raw.as_const(optional_blob(log, words[at + 2]))),
+                        raw.cast_const<u8, Void>(raw.as_const(optional_blob(log, words[at + 3]))), u32(words[at + 4]))
+                    at += 5
+                case call_resize_pool:
+                    let _ = self.resize_tile_pool(held_object<dx.ID3D11Buffer>(log, words[at]), words[at + 1])
+                    at += 2
+                default:
+                    return
+            }
+        }
+    }
+}
+
+func word_float(_ word: u64) -> f32 { return core.f32_from_bits(u32(truncating: word)) }
+func word_int(_ word: u64) -> i32 { return i32(truncating: u32(truncating: word)) }
+func word_box(_ words: ReadSpan<u64>, _ at: Int) -> recording.Box {
+    return recording.Box(left: u32(words[at]), top: u32(words[at + 1]), front: u32(words[at + 2]), right: u32(words[at + 3]),
+        bottom: u32(words[at + 4]), back: u32(words[at + 5]))
+}

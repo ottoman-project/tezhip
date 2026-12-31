@@ -1,0 +1,290 @@
+import core
+import raw
+import rumi
+
+// GL 4.0's shader subroutines. Which function each subroutine uniform runs is the context's state, not
+// the program's: a selection a stage, reset whenever the stage's program changes (GL 4.0, 2.11.5). A selection is made on
+// its first use, so the paths that change programs only mark the old ones stale; a draw writes the ones its program reads
+// into the program's uniforms (hidden_uniforms), where Rumi's dispatchers read them.
+
+// GL_MAX_SUBROUTINES and GL_MAX_SUBROUTINE_UNIFORM_LOCATIONS.
+let max_subroutines: Int = 256
+let max_subroutine_locations: Int = 1024
+
+struct SubroutineState {
+    var values: core.Buffer<u32>     // max_subroutine_locations a stage, made on the first use
+    var executables: [u64; 6]        // each stage's executable (GlCode.executable_id) its selection is of, 0 for none
+    var fresh: Bool                  // false once a program was made current: no selection stands
+}
+
+func subroutine_state() -> SubroutineState { return SubroutineState(values: core.buffer<u32>(capacity: 0), executables: [0; 6], fresh: false) }
+
+// The stage (its number less 1, as GlPipeline.stages) shader type `kind` names, or -1 with GL_INVALID_ENUM recorded.
+unsafe func subroutine_stage(_ c: *mut Context, _ kind: GLenum) -> Int {
+    switch kind {
+        case GL_VERTEX_SHADER: return 0
+        case GL_FRAGMENT_SHADER: return 1
+        case GL_GEOMETRY_SHADER: return 2
+        case GL_TESS_CONTROL_SHADER: return 4
+        case GL_TESS_EVALUATION_SHADER: return 5
+        default: if kind == GL_COMPUTE_SHADER && has(c, 43) { return 3 }
+    }
+    record_error(c, GL_INVALID_ENUM)
+    return -1
+}
+
+// The program that gives stage `k` now: the current one, or the bound pipeline's for the stage; nil without the stage.
+unsafe func stage_program(_ c: *mut Context, _ k: Int) -> *mut GlCode {
+    if c.pointee.draw_checks & draw_check_pipeline != 0 { return c.pointee.pipeline.pointee.stages[k] }
+    let p = current_program(c)
+    return if p != nil && p.pointee.held & (u32(1) << u32(k)) != 0 { p } else { nil }
+}
+
+// Stage `k`'s selection for its program `p`, made of each uniform's first function when none stands: its values, a location
+// an element.
+unsafe func subroutine_selection(_ c: *mut Context, _ k: Int, _ p: *mut GlCode) -> *mut u32 {
+    let s = &c.pointee.subroutines
+    if s.pointee.values.count() == 0 { for _ in 0..<(6 * max_subroutine_locations) { s.pointee.values.append(0) } }
+    if !s.pointee.fresh { s.pointee.executables = [0; 6]; s.pointee.fresh = true }
+    let values = &s.pointee.values.mutable_span()[k * max_subroutine_locations]
+    if s.pointee.executables[k] != p.pointee.executable_id {
+        s.pointee.executables[k] = p.pointee.executable_id
+        for u in p.pointee.subroutine_uniforms.span() {
+            if Int(u.stage) != k + 1 { continue }
+            let first = u32(p.pointee.compatible.span()[Int(u.compatible)])
+            for e in 0..<Int(u.size) { raw.offset(values, by: Int(u.location) + e).pointee = first }
+        }
+    }
+    return values
+}
+
+// The selections `p` draws with, in its shadow, its version moved when they changed. Share lock held.
+@inline(.never)
+unsafe func write_subroutines(_ c: *mut Context, _ p: *mut GlCode) {
+    let shadow = p.pointee.shadow.mutable_span()
+    var changed = false
+    for u in p.pointee.subroutine_uniforms.span() {
+        let k = Int(u.stage) - 1
+        let owner = stage_program(c, k)
+        let values = subroutine_selection(c, k, if owner != nil { owner } else { p })
+        for e in 0..<Int(u.size) {
+            let word = raw.offset(values, by: Int(u.location) + e).pointee
+            let at = Int(u.offset) + e * Int(u.stride)
+            if at + 4 > shadow.count { continue }
+            for b in 0..<4 {
+                let byte = u8(truncating: word >> u32(8 * b))
+                if shadow[at + b] != byte { shadow[at + b] = byte; changed = true }
+            }
+        }
+    }
+    if changed { p.pointee.uniform_version &+= 1 }
+}
+
+// The locations stage `k` of `p` has: one past its uniforms' last.
+unsafe func subroutine_locations(_ p: *mut GlCode, _ k: Int) -> Int {
+    var end = 0
+    for u in p.pointee.subroutine_uniforms.span() { if Int(u.stage) == k + 1 { end = core.max(end, Int(u.location + u.size)) } }
+    return end
+}
+
+unsafe func subroutine_count(_ p: *mut GlCode, _ k: Int) -> Int {
+    var count = 0
+    for s in p.pointee.subroutines.span() { if Int(s.stage) == k + 1 { count += 1 } }
+    return count
+}
+
+// The `index`th subroutine uniform of stage `k`, -1 for none.
+unsafe func subroutine_uniform_at(_ p: *mut GlCode, _ k: Int, _ index: GLuint) -> Int {
+    var left = index
+    for n in 0..<p.pointee.subroutine_uniforms.count() {
+        if Int(p.pointee.subroutine_uniforms.span()[n].stage) != k + 1 { continue }
+        if left == 0 { return n }
+        left -= 1
+    }
+    return -1
+}
+
+public unsafe func get_subroutine_uniform_location(_ c: *mut Context, _ program: GLuint, _ kind: GLenum, _ name: *GLchar) -> GLint {
+    if !core40_api(c) { return -1 }
+    let k = subroutine_stage(c, kind)
+    if k < 0 { return -1 }
+    let g = c.pointee.share
+    lock_share(g)
+    defer { unlock_share(g) }
+    let p = linked_program(c, program)
+    if p == nil || name == nil { return -1 }
+    return subroutine_location(p, u32(k) + 1, raw.cast_const<i8, u8>(name))
+}
+
+// The location `text` names among the subroutine uniforms of stage number `stage`: one, or an array's element. -1 for none.
+unsafe func subroutine_location(_ p: *mut GlCode, _ stage: u32, _ text: *u8) -> GLint {
+    var length = c_length(text)
+    let names = p.pointee.names.span()
+    for pass in 0..<2 {
+        // The name as given (an array's also without its "[0]"), then with an element's number taken off.
+        var element = 0
+        if pass == 1 {
+            if length < 4 || raw.offset_const(text, by: length - 1).pointee != 93 { return -1 }
+            var at = length - 2
+            var place = 1
+            while at > 0 && raw.offset_const(text, by: at).pointee >= 48 && raw.offset_const(text, by: at).pointee <= 57 && place <= 100000 {
+                element += place * Int(raw.offset_const(text, by: at).pointee - 48)
+                place *= 10
+                at -= 1
+            }
+            if at == length - 2 || raw.offset_const(text, by: at).pointee != 91 { return -1 }
+            // (No leading zeros: GL 4.0, 2.11.4.)
+            if raw.offset_const(text, by: at + 1).pointee == 48 && at + 1 != length - 2 { return -1 }
+            length = at
+        }
+        for u in p.pointee.subroutine_uniforms.span() {
+            if u.stage != stage { continue }
+            let first = Int(u.first)
+            let count = Int(u.count)
+            if pass == 0 && same_name(names, first, count, text, length) { return u.location }
+            if u.array && element < Int(u.size) && same_name(names, first, count - 3, text, length) { return u.location + GLint(element) }
+        }
+    }
+    return -1
+}
+
+public unsafe func get_subroutine_index(_ c: *mut Context, _ program: GLuint, _ kind: GLenum, _ name: *GLchar) -> GLuint {
+    if !core40_api(c) { return GL_INVALID_INDEX }
+    let k = subroutine_stage(c, kind)
+    if k < 0 { return GL_INVALID_INDEX }
+    let g = c.pointee.share
+    lock_share(g)
+    defer { unlock_share(g) }
+    let p = linked_program(c, program)
+    if p == nil || name == nil { return GL_INVALID_INDEX }
+    let text = raw.cast_const<i8, u8>(name)
+    let length = c_length(text)
+    for s in p.pointee.subroutines.span() {
+        if Int(s.stage) == k + 1 && same_name(p.pointee.names.span(), Int(s.first), Int(s.count), text, length) { return GLuint(s.index) }
+    }
+    return GL_INVALID_INDEX
+}
+
+public unsafe func get_active_subroutine_uniformiv(_ c: *mut Context, _ program: GLuint, _ kind: GLenum, _ index: GLuint, _ pname: GLenum, _ values: *mut GLint) {
+    if !core40_api(c) { return }
+    let k = subroutine_stage(c, kind)
+    if k < 0 { return }
+    let g = c.pointee.share
+    lock_share(g)
+    defer { unlock_share(g) }
+    let p = code_named(c, program, code_program)
+    if p == nil { return }
+    let n = if p.pointee.linked { subroutine_uniform_at(p, k, index) } else { -1 }
+    if n < 0 { record_locked_error(c, GL_INVALID_VALUE); return }
+    let u = p.pointee.subroutine_uniforms.span()[n]
+    switch pname {
+        case GL_NUM_COMPATIBLE_SUBROUTINES: if values != nil { values.pointee = u.compatible_count }
+        case GL_COMPATIBLE_SUBROUTINES:
+            if values != nil { for j in 0..<Int(u.compatible_count) { raw.offset(values, by: j).pointee = p.pointee.compatible.span()[Int(u.compatible) + j] } }
+        case GL_UNIFORM_SIZE: if values != nil { values.pointee = u.size }
+        case GL_UNIFORM_NAME_LENGTH: if values != nil { values.pointee = u.count + 1 }
+        default: record_locked_error(c, GL_INVALID_ENUM)
+    }
+}
+
+public unsafe func get_active_subroutine_uniform_name(_ c: *mut Context, _ program: GLuint, _ kind: GLenum, _ index: GLuint, _ size: GLsizei, _ length: *mut GLsizei,
+    _ name: *mut GLchar) {
+    if !core40_api(c) { return }
+    let k = subroutine_stage(c, kind)
+    if k < 0 { return }
+    let g = c.pointee.share
+    lock_share(g)
+    defer { unlock_share(g) }
+    let p = code_named(c, program, code_program)
+    if p == nil { return }
+    let n = if p.pointee.linked { subroutine_uniform_at(p, k, index) } else { -1 }
+    if n < 0 || size < 0 { record_locked_error(c, GL_INVALID_VALUE); return }
+    let u = p.pointee.subroutine_uniforms.span()[n]
+    copy_text_range(p.pointee.names.span(), Int(u.first), Int(u.count), size, length, name)
+}
+
+public unsafe func get_active_subroutine_name(_ c: *mut Context, _ program: GLuint, _ kind: GLenum, _ index: GLuint, _ size: GLsizei, _ length: *mut GLsizei,
+    _ name: *mut GLchar) {
+    if !core40_api(c) { return }
+    let k = subroutine_stage(c, kind)
+    if k < 0 { return }
+    let g = c.pointee.share
+    lock_share(g)
+    defer { unlock_share(g) }
+    let p = code_named(c, program, code_program)
+    if p == nil { return }
+    if size >= 0 && p.pointee.linked {
+        for s in p.pointee.subroutines.span() {
+            if Int(s.stage) != k + 1 || GLuint(s.index) != index { continue }
+            copy_text_range(p.pointee.names.span(), Int(s.first), Int(s.count), size, length, name)
+            return
+        }
+    }
+    record_locked_error(c, GL_INVALID_VALUE)
+}
+
+public unsafe func uniform_subroutinesuiv(_ c: *mut Context, _ kind: GLenum, _ count: GLsizei, _ indices: *GLuint) {
+    if !core40_api(c) { return }
+    let k = subroutine_stage(c, kind)
+    if k < 0 { return }
+    let g = c.pointee.share
+    lock_share(g)
+    defer { unlock_share(g) }
+    let p = stage_program(c, k)
+    if p == nil { record_locked_error(c, GL_INVALID_OPERATION); return }
+    if count < 0 || Int(count) != subroutine_locations(p, k) { record_locked_error(c, GL_INVALID_VALUE); return }
+    if count == 0 || indices == nil { return }
+    // Every index is checked before one is taken. (Locations no uniform has are ignored.)
+    for u in p.pointee.subroutine_uniforms.span() {
+        if Int(u.stage) != k + 1 { continue }
+        for e in 0..<Int(u.size) {
+            let index = raw.offset_const(indices, by: Int(u.location) + e).pointee
+            var known = false
+            for s in p.pointee.subroutines.span() { if Int(s.stage) == k + 1 && GLuint(s.index) == index { known = true } }
+            if !known { record_locked_error(c, GL_INVALID_VALUE); return }
+            var fits = false
+            for j in 0..<Int(u.compatible_count) { if GLuint(p.pointee.compatible.span()[Int(u.compatible) + j]) == index { fits = true } }
+            if !fits { record_locked_error(c, GL_INVALID_OPERATION); return }
+        }
+    }
+    let values = subroutine_selection(c, k, p)
+    for n in 0..<Int(count) { raw.offset(values, by: n).pointee = raw.offset_const(indices, by: n).pointee }
+}
+
+public unsafe func get_uniform_subroutineuiv(_ c: *mut Context, _ kind: GLenum, _ location: GLint, _ params: *mut GLuint) {
+    if !core40_api(c) { return }
+    let k = subroutine_stage(c, kind)
+    if k < 0 { return }
+    let g = c.pointee.share
+    lock_share(g)
+    defer { unlock_share(g) }
+    let p = stage_program(c, k)
+    if p == nil { record_locked_error(c, GL_INVALID_OPERATION); return }
+    if location < 0 || Int(location) >= subroutine_locations(p, k) { record_locked_error(c, GL_INVALID_VALUE); return }
+    if params != nil { params.pointee = raw.offset(subroutine_selection(c, k, p), by: Int(location)).pointee }
+}
+
+public unsafe func get_program_stageiv(_ c: *mut Context, _ program: GLuint, _ kind: GLenum, _ pname: GLenum, _ values: *mut GLint) {
+    if !core40_api(c) { return }
+    let k = subroutine_stage(c, kind)
+    if k < 0 { return }
+    let g = c.pointee.share
+    lock_share(g)
+    defer { unlock_share(g) }
+    let p = code_named(c, program, code_program)
+    if p == nil { return }
+    var value: GLint = 0
+    let linked = p.pointee.linked
+    switch pname {
+        case GL_ACTIVE_SUBROUTINES: if linked { value = GLint(subroutine_count(p, k)) }
+        case GL_ACTIVE_SUBROUTINE_MAX_LENGTH:
+            if linked { for s in p.pointee.subroutines.span() { if Int(s.stage) == k + 1 { value = core.max(value, s.count + 1) } } }
+        case GL_ACTIVE_SUBROUTINE_UNIFORMS:
+            if linked { for u in p.pointee.subroutine_uniforms.span() { if Int(u.stage) == k + 1 { value += 1 } } }
+        case GL_ACTIVE_SUBROUTINE_UNIFORM_LOCATIONS: if linked { value = GLint(subroutine_locations(p, k)) }
+        case GL_ACTIVE_SUBROUTINE_UNIFORM_MAX_LENGTH:
+            if linked { for u in p.pointee.subroutine_uniforms.span() { if Int(u.stage) == k + 1 { value = core.max(value, u.count + 1) } } }
+        default: record_locked_error(c, GL_INVALID_ENUM); return
+    }
+    if values != nil { values.pointee = value }
+}

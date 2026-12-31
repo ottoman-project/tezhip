@@ -1,0 +1,380 @@
+import conversion.neutral
+import conversion.target
+import core
+import raw
+import rumi
+import rumi.dxbc
+
+// Draws with geometry, hull or domain shaders. Those stages run with the
+// vertex stage: on Metal as one module of them all (target.Device.spirv_mesh_shader, or
+// spirv_tess_shader with tessellation), on host Vulkan as pipeline stages beside it. Either way
+// they read the vertex stage's sets, so their registers bind there: the vertex stage's constant
+// buffers stay in set 0, and set 2 holds its table, then the hull, domain and geometry stages'
+// constant buffers and tables, each at a base past the stage before (a side table, its bindings
+// tagged with their stage, TableSource.stage). The side layout of a combination of shaders holds
+// that table's plan, and on Metal each stage's SPIR-V laid out for it.
+
+// The serials (ShaderData.serial) of a combination's vertex, hull, domain and geometry shaders,
+// 0 for none.
+public struct SideKey: core.Hashable {
+    public let ids: [u64; 4]
+
+    public func hash_into(_ hasher: inout core.Hasher) {
+        var word: UInt = 0
+        for k in 0..<4 { word = (word ^ UInt(self.ids[k])) &* 0x9E37_79B9_7F4A_7C15 }
+        hasher.combine_uint(word)
+    }
+
+    public func equals(_ other: borrowing Self) -> Bool {
+        return self.ids[0] == other.ids[0] && self.ids[1] == other.ids[1] && self.ids[2] == other.ids[2] && self.ids[3] == other.ids[3]
+    }
+}
+
+public struct SideLayout {
+    // Nonzero, the pipeline key's `side` for pipelines of this combination.
+    public let id: u32
+    // Set 2: the vertex stage's table, then the hull, domain and geometry stages' constant buffers
+    // (class rumi.d3d_constants, plain uniform buffers) and tables. Not bindable past
+    // table_limit bindings.
+    public let plan: StagePlan
+    // The hull, domain and geometry stages' layouts, which compile them for this table.
+    public let policies: [rumi.D3DLayoutPolicy; 3]
+    // Metal: the SPIR-V of each stage laid out so (empty for a stage not bound), and the push
+    // bytes of the vertex stage's (its id bases, pushed: rumi's mesh and tessellation modules
+    // read no draw parameters).
+    public let vertex: core.Buffer<u8>
+    public let hull: core.Buffer<u8>
+    public let domain: core.Buffer<u8>
+    public let geometry: core.Buffer<u8>
+    public let push: u32
+}
+
+// The shaders a side draw binds.
+public struct SideShaders {
+    public let vertex: *ShaderData
+    public let hull: *ShaderData
+    public let domain: *ShaderData
+    public let geometry: *ShaderData
+}
+
+// The side layout of `shaders`, made when first met (nil when it cannot be): kept by the cache's
+// `sides` for the context's life, as pipelines are.
+public unsafe func side_layout(_ cache: *mut PipelineCache, _ shaders: SideShaders, _ metal: Bool) -> *mut SideLayout {
+    let key = SideKey(ids: [shaders.vertex.pointee.serial, if shaders.hull != nil { shaders.hull.pointee.serial } else { 0 },
+        if shaders.domain != nil { shaders.domain.pointee.serial } else { 0 }, if shaders.geometry != nil { shaders.geometry.pointee.serial } else { 0 }])
+    if let found = cache.pointee.sides.get(key) { return found.pointee }
+    let made = make_side(cache.pointee.sides.count() + 1, shaders, metal)
+    if made == nil { return nil }
+    if case .err(_) = cache.pointee.sides.try_insert(key, made) { target.drop_box(made); return nil }
+    return made
+}
+
+@inline(.never)
+unsafe func make_side(_ id: Int, _ shaders: SideShaders, _ metal: Bool) -> *mut SideLayout {
+    let vertex_plan = shaders.vertex.pointee.plan
+    var plan = StagePlan(constants: 0, constant_count: 0, first_constant: 0, constant_layout: neutral.empty_set_layout(),
+        constant_key: 0, views: [0, 0], samplers: 0, uavs: 0, counters: 0, table: neutral.empty_set_layout(), table_key: 0, table_count: 0,
+        sources: [TableSource(class_: 0, register: 0, kind: 0); table_limit], bindable: vertex_plan.bindable, push: 0)
+    var next: u32 = 0
+    for b in 0..<Int(vertex_plan.table_count) {
+        var source = vertex_plan.sources[b]
+        source.stage = u32(vertex_stage)
+        plan.sources[b] = source
+        add_binding(&plan.table, u32(b), source.kind)
+    }
+    next = vertex_plan.table_count
+    var policies = [rumi.D3DLayoutPolicy(constants: 2, table: 2, dynamic_first: 0); 3]
+    let stages: [*ShaderData; 3] = [shaders.hull, shaders.domain, shaders.geometry]
+    let numbers = [hull_stage, domain_stage, geometry_stage]
+    for k in 0..<3 {
+        let data = stages[k]
+        if data == nil { continue }
+        let stage_plan = data.pointee.plan
+        if !stage_plan.bindable { plan.bindable = false }
+        let constants = stage_plan.constant_count
+        let total = next + constants + stage_plan.table_count
+        if total > u32(table_limit) { plan.bindable = false; break }
+        policies[k] = rumi.D3DLayoutPolicy(constants: 2, table: 2, dynamic_first: 0, constants_base: next, table_base: next + constants)
+        // Multisampled textures read as arrays on Metal, as their views are (stage_policy); an 8x one's second half unread.
+        if metal { policies[k].robust = 16 }
+        // Constant buffers in register order, as the layout numbers them.
+        var at = next
+        for r in 0..<constant_registers {
+            if stage_plan.constants & (u32(1) << u32(r)) == 0 { continue }
+            plan.sources[Int(at)] = TableSource(class_: rumi.d3d_constants, register: u32(r), kind: neutral.kind_uniform_buffer,
+                stage: u32(numbers[k]))
+            add_binding(&plan.table, at, neutral.kind_uniform_buffer)
+            at += 1
+        }
+        for j in 0..<Int(stage_plan.table_count) {
+            var source = stage_plan.sources[j]
+            source.stage = u32(numbers[k])
+            plan.sources[Int(at)] = source
+            add_binding(&plan.table, at, source.kind)
+            at += 1
+        }
+        next = total
+    }
+    plan.table_count = next
+    plan.table_key = plan.table.key()
+    // Metal builds one module of the stages' SPIR-V for each pipeline.
+    var push: u32 = vertex_plan.push
+    var vertex_code = core.buffer<u8>(capacity: 0)
+    var hull_code = core.buffer<u8>(capacity: 0)
+    var domain_code = core.buffer<u8>(capacity: 0)
+    var geometry_code = core.buffer<u8>(capacity: 0)
+    if metal && plan.bindable {
+        // Only the last stage before the rasterizer makes its position Vulkan's: the geometry stage,
+        // else the domain stage, else (adjacency alone) the vertex stage.
+        let vertex_policy = rumi.D3DLayoutPolicy(constants: 0, table: 2, dynamic_first: 0, robust: 16,
+            keep_y: if shaders.hull != nil || shaders.geometry != nil { 1 } else { 0 })
+        if shaders.geometry != nil { policies[1].keep_y = 1 }
+        guard let v = side_spirv(shaders.vertex, 1, vertex_policy, &push, nil) else { return nil }
+        vertex_code = consume v
+        var unused: u32 = 0
+        if shaders.hull != nil {
+            guard let h = side_spirv(shaders.hull, rumi.spirv_tess_control, policies[0], &unused, nil) else { return nil }
+            hull_code = consume h
+        }
+        if shaders.domain != nil {
+            guard let d = side_spirv(shaders.domain, rumi.spirv_tess_evaluation, policies[1], &unused, nil) else { return nil }
+            domain_code = consume d
+        }
+        if shaders.geometry != nil {
+            // A geometry shader with stream output: its declaration's capture outputs and rasterized stream.
+            guard let g = side_spirv(shaders.geometry, rumi.spirv_geometry, policies[2], &unused,
+                raw.as_const(shaders.geometry.pointee.stream_output)) else { return nil }
+            geometry_code = consume g
+        }
+    }
+    return target.box(SideLayout(id: u32(id), plan: plan, policies: policies, vertex: consume vertex_code, hull: consume hull_code,
+        domain: consume domain_code, geometry: consume geometry_code, push: push))
+}
+
+// A stage's SPIR-V laid out by `policy`, and its push bytes in `push`; .none when it cannot be.
+unsafe func side_spirv(_ data: *ShaderData, _ kind: u32, _ policy: rumi.D3DLayoutPolicy, _ push: *mut u32, _ stream: *StreamOutput)
+    -> core.Buffer<u8>? {
+    let code = data.pointee.code.span()
+    if code.count == 0 { return .none }
+    var declared: dxbc.DxbcStreamOutput? = .none
+    var rasterized = 0
+    if stream != nil && !stream.pointee.vertex {
+        declared = .some(stream.pointee.declared)
+        rasterized = stream.pointee.rasterized
+    }
+    guard case .ok(let laid) = rumi.d3d_layout_stage(code, kind, false, policy, core.system_allocator(), stream_output: declared,
+        rasterized_stream: rasterized) else { return .none }
+    push.pointee = laid.stage.push_bytes
+    guard var copy = core.try_buffer<u8>(capacity: laid.stage.code.count(), allocator: core.system_allocator()) else { return .none }
+    if !core.try_append_bytes(&copy, laid.stage.code.span()) { return .none }
+    return .some(consume copy)
+}
+
+// D3D11's topology as a side pipeline's key names it: the neutral topology (0 to 10, a patch list
+// 10) and a patch list's control points (D3D11's 33 to 64) at bit 4.
+func side_topology(_ topology: u32) -> u32 {
+    if topology >= 33 && topology <= 64 { return 10 | ((topology - 32) << 4) }
+    if topology >= 10 && topology <= 13 { return topology - 4 }
+    return neutral_topology(topology)
+}
+
+extension ImmediateBindings {
+    // The side layout of the bound shaders, into `side`; false when a draw cannot be: a patch list
+    // without hull and domain shaders or the other way, a stage Tezhip cannot lay out, or one host
+    // Vulkan's device lacks.
+    @inline(.never)
+    unsafe mutating func find_side(_ pipelines: *mut PipelineCache, _ device: *target.Device) -> Bool {
+        let patches = self.topology >= 33 && self.topology <= 64
+        let tessellated = self.bound.hull != nil && self.bound.domain != nil
+        if patches != tessellated || (self.bound.hull != nil) != (self.bound.domain != nil) { return false }
+        if self.topology > 13 && !patches { return false }
+        let metal = device.pointee.uses_metal()
+        let staged = self.bound.geometry != nil && !self.captures_vertex()
+        // Host Vulkan takes the stages its device enabled.
+        if !metal && ((staged && !device.pointee.draws_geometry()) || (tessellated && !device.pointee.draws_tessellation())) { return false }
+        let shaders = SideShaders(vertex: raw.as_const(&self.bound.vertex.pointee.data),
+            hull: if self.bound.hull != nil { raw.as_const(&self.bound.hull.pointee.data) } else { nil },
+            domain: if self.bound.domain != nil { raw.as_const(&self.bound.domain.pointee.data) } else { nil },
+            geometry: if self.bound.geometry != nil && !self.captures_vertex() { raw.as_const(&self.bound.geometry.pointee.data) } else { nil })
+        let made = side_layout(pipelines, shaders, metal)
+        if made == nil || !made.pointee.plan.bindable { return false }
+        self.side = made
+        return true
+    }
+
+    // A side table's key word for constant buffer `register` of `stage` (a plain uniform buffer,
+    // which names its offset): its backing, offset and range mixed in turn, or the zeros'; 0 when it
+    // cannot be bound (mapped, or no zeros).
+    unsafe mutating func side_constant_key(_ tables: *mut TableCache, _ stage: Int, _ register: u32) -> u64 {
+        let object = self.bound.stages[stage].constants[Int(register)]
+        let offset = self.bound.stages[stage].constant_offsets[Int(register)]
+        if object == nil || offset >= object.pointee.data.handle.pointee.desc.bytes {
+            return if tables.pointee.zeros() == nil { 0 } else { zeros_id }
+        }
+        let buffer = object.pointee.data.handle
+        if buffer.pointee.mapped { return 0 }
+        let size = self.bound.stages[stage].constant_sizes[Int(register)]
+        let bytes = buffer.pointee.desc.bytes
+        let range = u64(core.min(if size == 0 { bytes } else { core.min(size, bytes - offset) }, u32(65536)))
+        return fixed_constant_id(buffer.pointee.backing_id(), buffer.pointee.base + u64(offset), range)
+    }
+
+    // The write of that constant buffer into a side table (no buffer when it cannot be).
+    unsafe mutating func side_constant_write(_ tables: *mut TableCache, _ stage: Int, _ register: u32) -> TableWrite {
+        let object = self.bound.stages[stage].constants[Int(register)]
+        let offset = self.bound.stages[stage].constant_offsets[Int(register)]
+        if object == nil || offset >= object.pointee.data.handle.pointee.desc.bytes {
+            return buffer_write(neutral.kind_uniform_buffer, tables.pointee.zeros(), 0, u64(zero_bytes))
+        }
+        let buffer = object.pointee.data.handle
+        let size = self.bound.stages[stage].constant_sizes[Int(register)]
+        let bytes = buffer.pointee.desc.bytes
+        let range = u64(core.min(if size == 0 { bytes } else { core.min(size, bytes - offset) }, u32(65536)))
+        return buffer_write(neutral.kind_uniform_buffer, buffer.pointee.backing(), buffer.pointee.base + u64(offset), range)
+    }
+
+    // Host Vulkan's stages of a side pipeline, each laid out for the side table: the vertex stage into `vertex`, and the hull,
+    // domain and geometry stages into `stages` (nil for those not bound). Only the last before the rasterizer makes its position
+    // Vulkan's. False when one cannot be made; the caller drops those that were.
+    @inline(.never)
+    unsafe mutating func side_stages(_ device: *target.Device, _ vertex: *mut *mut target.ShaderHandle,
+        _ stages: *mut [*mut target.ShaderHandle; 3]) -> Bool {
+        let bound: [*ShaderData; 3] = [if self.bound.hull != nil { raw.as_const(&self.bound.hull.pointee.data) } else { nil },
+            if self.bound.domain != nil { raw.as_const(&self.bound.domain.pointee.data) } else { nil },
+            if self.bound.geometry != nil && !self.captures_vertex() { raw.as_const(&self.bound.geometry.pointee.data) } else { nil }]
+        let kinds = [rumi.spirv_tess_control, rumi.spirv_tess_evaluation, rumi.spirv_geometry]
+        for k in 0..<3 {
+            if bound[k] == nil { continue }
+            var policy = self.side.pointee.policies[k]
+            if k == 1 && bound[2] != nil { policy.keep_y = 1 }
+            // A geometry shader with a declaration: its capture outputs, and the stream it rasterizes.
+            if k == 2 && self.stream_output() != nil {
+                if !self.capturing_stage(device, bound[k], kinds[k], policy, &stages.pointee[k]) { return false }
+                continue
+            }
+            let code = bound[k].pointee.code.span()
+            if code.count == 0 || device.pointee.d3d_layout_shader(&code[0], code.count, kinds[k], policy, &stages.pointee[k], nil) != 0 { return false }
+        }
+        var policy = stage_policy(1, device)
+        policy.keep_y = if bound[0] != nil || bound[2] != nil { 1 } else { 0 }
+        let code = self.bound.vertex.pointee.data.code.span()
+        return code.count != 0 && device.pointee.d3d_layout_shader(&code[0], code.count, 1, policy, vertex, nil) == 0
+    }
+
+    // A side pipeline: on host Vulkan of side_stages' stages, and on Metal the vertex, hull, domain and geometry stages as one module pulling
+    // the draw's attributes (target.Device.spirv_tess_shader with tessellation, else
+    // spirv_mesh_shader, adjacency drawn without a geometry stage too), the pixel stage compiled
+    // again where Metal needs it, inserted into the cache with `key`. `desc` holds the inputs,
+    // bindings and states.
+    @inline(.never)
+    unsafe mutating func create_side_pipeline(_ device: *target.Device, _ pipelines: *mut PipelineCache, _ key: PipelineKey,
+        _ desc: *mut neutral.PipelineDesc, _ pixel: *mut target.ShaderHandle, _ pixel_plan: *StagePlan, _ dual: Bool) -> *mut target.ResourceHandle {
+        let side = self.side
+        let topology = side_topology(self.topology)
+        let neutral_kind = topology & 0xf
+        let points = topology >> 4
+        var fetch = [rumi.SpirvFetch(binding: 0, offset: 0, format: 0, stride: 0, step: 0); 16]
+        for location in 0..<16 {
+            let input = desc.pointee.inputs[location]
+            if input.components == 0 || input.binding >= 16 { continue }
+            let binding = desc.pointee.bindings[Int(input.binding)]
+            fetch[location] = rumi.SpirvFetch(binding: input.binding, offset: input.offset, format: input.format, stride: binding.stride,
+                step: binding.per_instance)
+        }
+        // The vertex stage's constant buffers move by their dynamic offsets, as its own compile's do.
+        let dynamic = self.bound.vertex.pointee.data.handle.pointee.summary().dynamic_bindings
+        var module: *mut target.ShaderHandle = nil
+        let vertex_code = side.pointee.vertex.span()
+        let metal = device.pointee.uses_metal()
+        var stages: [*mut target.ShaderHandle; 3] = [nil; 3]
+        defer { for k in 0..<3 { target.drop_box(stages[k]) } }
+        // The bound declaration's rasterized stream, which Metal's module names (host Vulkan's stages number it 0).
+        let declared = self.stream_output()
+        let rasterized: u32 = if declared != nil && declared.pointee.rasterized > 0 { u32(declared.pointee.rasterized) } else { 0 }
+        if !metal {
+            if !self.side_stages(device, &module, &stages) { return nil }
+        } else if side.pointee.hull.count() != 0 {
+            if device.pointee.spirv_tess_shader(vertex_code, side.pointee.hull.span(), side.pointee.domain.span(), side.pointee.geometry.span(),
+                points, 0, dynamic, 0, raw.as_const(&fetch[0]), &module, raster_stream: rasterized) != 0 { return nil }
+        } else if side.pointee.geometry.count() != 0 {
+            let geometry_code = side.pointee.geometry.span()
+            if device.pointee.spirv_mesh_shader(&vertex_code[0], vertex_code.count, &geometry_code[0], geometry_code.count, 0, dynamic, 0,
+                raw.as_const(&fetch[0]), &module, raster_stream: rasterized) != 0 { return nil }
+        } else if self.grow != 0 {
+            // Grown triangles: the viewport at grow_push_word, the pixel stage's flat inputs kept.
+            var flat: u32 = 0
+            if self.bound.pixel != nil { flat = rumi.d3d12_pixel_flat_inputs(self.bound.pixel.pointee.data.code.span(), core.system_allocator()) }
+            let spec = u64(grow_push_word + 1) | (u64(flat) << 32)
+            if device.pointee.spirv_mesh_shader(&vertex_code[0], vertex_code.count, nil, 0, 0, dynamic, 0, raw.as_const(&fetch[0]), &module,
+                5, grow: spec) != 0 { return nil }
+        } else {
+            let adjacency: u32 = if neutral_kind == 6 || neutral_kind == 7 { 1 } else { 2 }
+            if device.pointee.spirv_mesh_shader(&vertex_code[0], vertex_code.count, nil, 0, 0, dynamic, 0, raw.as_const(&fetch[0]), &module,
+                adjacency) != 0 { return nil }
+        }
+        desc.pointee.topology = neutral_kind
+        desc.pointee.primitive_restart = if neutral_kind == 2 || neutral_kind == 4 || neutral_kind == 7 || neutral_kind == 9 { 1 } else { 0 }
+        // An index past the viewports set draws in viewport 0 (tests/d3d11/viewports.c): host Vulkan's draws take copies of it.
+        if device.pointee.repeats_viewports() { desc.pointee.viewports = neutral.viewports_repeat }
+        if points != 0 { desc.pointee.tessellation[0] = points }
+        // Host Vulkan's vertex stage has its own push constants; its other stages take none.
+        desc.pointee.vertex_push = if self.grow != 0 { core.max(side.pointee.push, 4 * (grow_push_word + 4)) } else { side.pointee.push }
+        desc.pointee.fragment_push = if pixel_plan != nil { pixel_plan.pointee.push } else { 0 }
+        // Set 0 the vertex stage's constant buffers, set 2 the side table, sets 1 and 3 the pixel stage's.
+        var layouts = [neutral.empty_set_layout(); 4]
+        var used: u32 = 0
+        let vertex_plan = self.bound.vertex.pointee.data.plan
+        if vertex_plan.constants != 0 {
+            layouts[0] = vertex_plan.constant_layout
+            used |= 1
+        }
+        if side.pointee.plan.table_count != 0 {
+            layouts[2] = side.pointee.plan.table
+            used |= 4
+        }
+        if pixel != nil { used |= stage_layouts(pixel.pointee, &layouts) }
+        var widened: *mut target.ShaderHandle = nil
+        // A pixel stage tested late under depth clamping writes its depth (draw.yugo's pipelines too).
+        let outputs = if pixel != nil { pixel.pointee.summary().outputs } else { u32(0) }
+        let position_depth = desc.pointee.depth_clamp != 0 && neutral.has_depth(desc.pointee.depth_format) && outputs & 1 == 0 &&
+            (outputs & (u32(1) << 24) != 0 || desc.pointee.alpha_to_coverage != 0)
+        if pixel_plan != nil && !self.widen_pixel(device, module, pixel, dual, position_depth, self.pixel_biased(device, pixel), &widened) {
+            target.drop_box(module)
+            return nil
+        }
+        let fragment: *mut target.ShaderHandle = if widened != nil { widened } else { pixel }
+        // A geometry shader with stream output rasterizing no stream draws nothing.
+        let so = self.stream_output()
+        if so != nil && so.pointee.rasterized < 0 { desc.pointee.cull = 4 }
+        let created = device.pointee.staged_pipeline(module.pointee, fragment, raw.as_const(desc), raw.as_const(&layouts[0]), used,
+            stages[0], stages[1], nil, stages[2], later: true)
+        if created == nil {
+            target.drop_box(module)
+            target.drop_box(widened)
+            return nil
+        }
+        if !metal && so != nil && !so.pointee.vertex && self.stream_mask != 0 { created.pointee.mark_captures() }
+        // Metal's capture kernel: the stages' SPIR-V as the module has them, the vertex and geometry stages', or with
+        // tessellation the vertex, hull, domain and geometry stages' (main's tess_capture_shader, patches of `points`).
+        if so != nil && side.pointee.geometry.count() != 0 {
+            let geometry_code = side.pointee.geometry.span()
+            var capture: *mut target.ShaderHandle = nil
+            let made = if side.pointee.hull.count() != 0 {
+                device.pointee.tess_capture_shader(vertex_code, side.pointee.hull.span(), side.pointee.domain.span(), geometry_code, points, 0,
+                    dynamic, 0, raw.as_const(&fetch[0]), &capture)
+            } else {
+                device.pointee.capture_shader(&vertex_code[0], vertex_code.count, 0, dynamic, 0, raw.as_const(&fetch[0]), &capture,
+                    &geometry_code[0], geometry_code.count)
+            }
+            let attached = made == 0 && device.pointee.attach_capture(created, capture.pointee)
+            target.drop_box(capture)
+            if !attached {
+                target.drop_box(created)
+                target.drop_box(module)
+                target.drop_box(widened)
+                return nil
+            }
+        }
+        return pipelines.pointee.insert(key, created, module, widened)
+    }
+}

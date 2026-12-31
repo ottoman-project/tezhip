@@ -1,0 +1,381 @@
+import conversion.d3d
+import conversion.target
+import core
+import d3d12_api as dx
+import raw
+import recording
+import sync
+
+// D3D12's part of DXGI's swap chains (libtezhip_dxgi's src/dxgi/swapchain.yugo,
+// the interfaces conversion/d3d/presenting.yugo). A command queue answers QueryInterface for
+// d3d.presenting_device_iid with its PresentingFace, whose presenters hold a swap chain's buffers
+// (committed resources of the queue's device, in the PRESENT state) and present the current one on
+// the queue, after the work executed on it before, rotating to the next.
+// - The flip effects only, as Direct3D 12 takes (DXGI_ERROR_INVALID_CALL for the blit effects), and
+//   one sample.
+// - A buffer of a format other than B8G8R8A8 (R8G8B8A8, R10G10B10A2, R16G16B16A16_FLOAT), or a
+//   region of one (SetSourceSize), is blitted into a B8G8R8A8 image of the presenter's first, as
+//   D3D11's are.
+// - Present returns once at most three presents are in flight, DXGI's default frame latency.
+// - Each present has a ticket, its number from 1, which a waitable swap chain's object waits for:
+//   the present's serial is logged once it is submitted (at once, or when a queue's Wait holding it
+//   is satisfied), and the wait lasts until the timeline retires it.
+// - Every Direct3D queue's work goes to one ordered target queue (queue.yugo), so the queues
+//   ResizeBuffers1 names each buffer change nothing: each must be one of the device's.
+
+let present_latency: u64 = 3
+// Presents whose serials the log keeps, as DXGI's waitable objects keep theirs (src/dxgi/latency.yugo).
+let logged_presents: u64 = 32
+// The host swapchain images a presenter takes on host Vulkan, and the presenter format (VkFormat
+// B8G8R8A8_UNORM: flip effects take no sRGB formats).
+const presenter_images: u32 = 3
+const present_unorm: u32 = 44
+// DXGI's buffer usages, swap effects and buffer limit.
+let usage_unordered_access: u32 = 0x400
+let effect_flip_sequential: u32 = 3
+let effect_flip_discard: u32 = 4
+let most_buffers: Int = 16
+
+// A queue's PresentingDevice, inside its QueueData; its references are the queue's.
+@repr(ordered) struct PresentingFace {
+    let interface: d3d.PresentingDevice
+    var queue: *mut dx.ID3D12CommandQueue
+}
+
+unsafe func presenting_face() -> PresentingFace {
+    return PresentingFace(interface: d3d.PresentingDevice(methods: &presenting_methods), queue: nil)
+}
+
+unsafe func face_queue(_ this: *mut d3d.PresentingDevice) -> *mut dx.ID3D12CommandQueue {
+    return raw.cast<d3d.PresentingDevice, PresentingFace>(this).pointee.queue
+}
+
+unsafe func face_query(_ this: *mut d3d.PresentingDevice, _ id: *Void, _ output: *mut *mut Void) -> i32 {
+    let queue = face_queue(this)
+    return queue.pointee.lpVtbl.pointee.QueryInterface(queue, raw.cast_const<Void, dx.GUID>(id), output)
+}
+unsafe func face_retain(_ this: *mut d3d.PresentingDevice) -> u32 {
+    let queue = face_queue(this)
+    return queue.pointee.lpVtbl.pointee.AddRef(queue)
+}
+unsafe func face_release(_ this: *mut d3d.PresentingDevice) -> u32 {
+    let queue = face_queue(this)
+    return queue.pointee.lpVtbl.pointee.Release(queue)
+}
+
+unsafe func face_api(_ this: *mut d3d.PresentingDevice) -> u32 { return 12 }
+
+static let presenting_methods: d3d.PresentingDeviceMethods = d3d.PresentingDeviceMethods(query: face_query, add_ref: face_retain,
+    release: face_release, create_presenter: face_create_presenter, api: face_api)
+
+// The swap chain's buffers, `desc`'s, made through the device's committed resources: render targets,
+// unordered access ones where the usage asks, in the PRESENT state.
+unsafe func make_buffers(_ owner: *mut dx.ID3D12Device, _ desc: dx.DXGI_SWAP_CHAIN_DESC1, _ output: *mut *mut dx.ID3D12Resource) -> i32 {
+    let heap = dx.D3D12_HEAP_PROPERTIES(Type: dx.D3D12_HEAP_TYPE_DEFAULT, CPUPageProperty: 0, MemoryPoolPreference: 0,
+        CreationNodeMask: 1, VisibleNodeMask: 1)
+    var flags: u32 = dx.D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+    if desc.BufferUsage & usage_unordered_access != 0 { flags |= dx.D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS }
+    let info = dx.D3D12_RESOURCE_DESC(Dimension: dx.D3D12_RESOURCE_DIMENSION_TEXTURE2D, Alignment: 0, Width: UInt(desc.Width),
+        Height: desc.Height, DepthOrArraySize: 1, MipLevels: 1, Format: desc.Format, SampleDesc: dx.DXGI_SAMPLE_DESC(Count: 1, Quality: 0),
+        Layout: dx.D3D12_TEXTURE_LAYOUT_UNKNOWN, Flags: flags)
+    var id = dx.IID_ID3D12Resource
+    for i in 0..<Int(desc.BufferCount) {
+        var made: *mut Void = nil
+        let status = create_resource(owner, &heap, dx.D3D12_HEAP_FLAG_NONE, &info, dx.D3D12_RESOURCE_STATE_PRESENT, nil, raw.as_const(&id), &made)
+        if status != 0 {
+            for k in 0..<i {
+                let buffer = raw.offset(output, by: k).pointee
+                let _ = buffer.pointee.lpVtbl.pointee.Release(buffer)
+                raw.offset(output, by: k).pointee = nil
+            }
+            return if status == dx.E_INVALIDARG || status == not_implemented { dx.DXGI_ERROR_UNSUPPORTED } else { status }
+        }
+        raw.offset(output, by: i).pointee = raw.from_void<dx.ID3D12Resource>(made)
+    }
+    return 0
+}
+
+unsafe func face_create_presenter(_ this: *mut d3d.PresentingDevice, _ input: *Void, _ layer: *mut Void,
+    _ output: *mut *mut d3d.Presenter) -> i32 {
+    output.pointee = nil
+    let queue = face_queue(this)
+    let desc = raw.cast_const<Void, dx.DXGI_SWAP_CHAIN_DESC1>(input).pointee
+    if (desc.SwapEffect != effect_flip_sequential && desc.SwapEffect != effect_flip_discard) || desc.SampleDesc.Count != 1 {
+        return dx.DXGI_ERROR_INVALID_CALL
+    }
+    let owner = raw.cast<dx.ID3D12CommandQueue, QueueObject>(queue).pointee.owner
+    var buffers: [*mut dx.ID3D12Resource; 16] = [nil; 16]
+    let status = make_buffers(owner, desc, &buffers[0])
+    if status != 0 { return status }
+    let system = core.system_allocator()
+    guard case .ok(let locked) = core.try_mutex(PresentLog(serials: [0; 32]), allocator: system),
+        case .ok(let log) = sync.try_shared(consume locked, allocator: system),
+        let packets = core.try_buffer<recording.Packet>(capacity: 2, allocator: system) else {
+        for i in 0..<most_buffers { if buffers[i] != nil { let _ = buffers[i].pointee.lpVtbl.pointee.Release(buffers[i]) } }
+        return dx.E_OUTOFMEMORY
+    }
+    let _ = queue.pointee.lpVtbl.pointee.AddRef(queue)
+    let object = target.box(PresenterObject(interface: d3d.Presenter(methods: &presenter_methods), refs: sync.atomic(u32(1)),
+        queue: queue, owner: owner, desc: desc, buffers: buffers, current: 0, layer: layer, surface: nil, presenter: nil,
+        presenter_size: [0, 0], synced: true, staging: nil, log: consume log, presents: 0, packets: consume packets))
+    if object == nil {
+        for i in 0..<most_buffers { if buffers[i] != nil { let _ = buffers[i].pointee.lpVtbl.pointee.Release(buffers[i]) } }
+        let _ = queue.pointee.lpVtbl.pointee.Release(queue)
+        return dx.E_OUTOFMEMORY
+    }
+    output.pointee = raw.cast<PresenterObject, d3d.Presenter>(object)
+    return 0
+}
+
+@repr(ordered) struct PresenterObject {
+    let interface: d3d.Presenter
+    let refs: sync.Atomic<u32>
+    // The queue it presents on, which it holds, and its device.
+    let queue: *mut dx.ID3D12CommandQueue
+    let owner: *mut dx.ID3D12Device
+    var desc: dx.DXGI_SWAP_CHAIN_DESC1
+    // Its buffers (BufferCount of them), which it holds, and the one the next Present shows.
+    var buffers: [*mut dx.ID3D12Resource; 16]
+    var current: u32
+    // The window's layer (DXGI holds it while the swap chain lives), its host surface (host Vulkan;
+    // nil on Metal), the presenter (nil until the first Present) and the size and vertical sync it
+    // was made for, and the B8G8R8A8 resource a buffer of another format is blitted into (nil until
+    // needed).
+    let layer: *mut Void
+    var surface: *mut Void
+    var presenter: *mut target.ResourceHandle
+    var presenter_size: [u32; 2]
+    var synced: Bool
+    var staging: *mut dx.ID3D12Resource
+    // Its presents' serials by ticket (queue.yugo's PresentLog), and the presents made.
+    let log: SharedPresentLog
+    var presents: u64
+    // The packets of a present (a blit, the present), reused by the next.
+    var packets: core.Buffer<recording.Packet>
+
+    deinit {
+        unsafe {
+            if self.surface != nil {
+                // The host swapchain goes when the work presenting through it completes, which
+                // comes before its surface goes.
+                let device = device_object(self.owner)
+                let held = core.lock_mutex(device.pointee.state)
+                let _ = held.pointee.timeline.collect(u64.max_value, true)
+                drop(held)
+            }
+            // Flights hold what presents still use: the presenter's handle, the images.
+            target.drop_box(self.presenter)
+            if self.surface != nil { device_object(self.owner).pointee.backend.device().pointee.close_surface(self.surface) }
+            for i in 0..<most_buffers {
+                if self.buffers[i] != nil { let _ = self.buffers[i].pointee.lpVtbl.pointee.Release(self.buffers[i]) }
+            }
+            if self.staging != nil { let _ = self.staging.pointee.lpVtbl.pointee.Release(self.staging) }
+            let _ = self.queue.pointee.lpVtbl.pointee.Release(self.queue)
+        }
+    }
+}
+
+unsafe func presenter_object(_ this: *mut d3d.Presenter) -> *mut PresenterObject { return raw.cast<d3d.Presenter, PresenterObject>(this) }
+
+unsafe func presenter_retain(_ this: *mut d3d.Presenter) -> u32 {
+    return presenter_object(this).pointee.refs.fetch_add(1, ordering: .relaxed) + 1
+}
+
+unsafe func presenter_release(_ this: *mut d3d.Presenter) -> u32 {
+    let object = presenter_object(this)
+    let count = object.pointee.refs.fetch_subtract(1, ordering: .acquiring_and_releasing) - 1
+    if count == 0 { target.drop_box(object) }
+    return count
+}
+
+unsafe func presenter_buffer(_ this: *mut d3d.Presenter, _ index: u32, _ id: *Void, _ output: *mut *mut Void) -> i32 {
+    let buffer = presenter_object(this).pointee.buffers[Int(index)]
+    return buffer.pointee.lpVtbl.pointee.QueryInterface(buffer, raw.cast_const<Void, dx.GUID>(id), output)
+}
+
+unsafe func presenter_current(_ this: *mut d3d.Presenter) -> u32 { return presenter_object(this).pointee.current }
+
+unsafe func resource_of(_ resource: *mut dx.ID3D12Resource) -> sync.Shared<Allocation> {
+    return raw.cast<dx.ID3D12Resource, ResourceObject>(resource).pointee.data.allocation.allocation
+}
+
+// The current buffer shown in the window's layer, its region of `width` by `height` stretched to it,
+// with vertical sync unless the interval is 0, as the queue's next work.
+unsafe func presenter_present(_ this: *mut d3d.Presenter, _ interval: u32, _ flags: u32, _ width: u32, _ height: u32,
+    _ signaled: *mut u64) -> i32 {
+    let object = presenter_object(this)
+    let device = device_object(object.pointee.owner)
+    let platform = device.pointee.backend.device()
+    let desc = object.pointee.desc
+    let sync = interval != 0
+    if object.pointee.presenter == nil || object.pointee.presenter_size[0] != desc.Width || object.pointee.presenter_size[1] != desc.Height ||
+        object.pointee.synced != sync {
+        if object.pointee.surface == nil && !platform.pointee.uses_metal() &&
+            !platform.pointee.open_surface(raw.as_const(object.pointee.layer), &object.pointee.surface) { return dx.DXGI_ERROR_UNSUPPORTED }
+        let made = platform.pointee.presenter(raw.as_const(object.pointee.layer), object.pointee.surface, present_unorm, desc.Width, desc.Height,
+            presenter_images, object.pointee.presenter, sync: sync)
+        if made == nil { return dx.DXGI_ERROR_UNSUPPORTED }
+        target.drop_box(object.pointee.presenter)
+        object.pointee.presenter = made
+        object.pointee.presenter_size = [desc.Width, desc.Height]
+        object.pointee.synced = sync
+    }
+    let packets = &object.pointee.packets
+    packets.pointee.truncate(count: 0)
+    let back = resource_of(object.pointee.buffers[Int(object.pointee.current)])
+    var image = back.pointee.storage.pointee.packet()
+    var blitted: sync.Shared<Allocation>? = .none
+    let stretched = width != desc.Width || height != desc.Height
+    if stretched || (desc.Format != dx.DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format != dx.DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+        if object.pointee.staging == nil {
+            let staging_desc = dx.DXGI_SWAP_CHAIN_DESC1(Width: desc.Width, Height: desc.Height, Format: dx.DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: 0, SampleDesc: dx.DXGI_SAMPLE_DESC(Count: 1, Quality: 0), BufferUsage: 0, BufferCount: 1, Scaling: 0,
+                SwapEffect: effect_flip_discard, AlphaMode: 0, Flags: 0)
+            let status = make_buffers(object.pointee.owner, staging_desc, &object.pointee.staging)
+            if status != 0 { return status }
+        }
+        let staging = resource_of(object.pointee.staging)
+        let to = staging.pointee.storage.pointee.packet()
+        if case .err(_) = packets.pointee.try_append(recording.Packet(op: recording.Opcode.blit_image.raw_value(), repeats: 1,
+            first: image, second: to, offset: 0, length: recording.blit_length(0, [0, 1], [0, 1]),
+            values: [0, 0, width, height, 0, 0, desc.Width, desc.Height])) { return dx.E_OUTOFMEMORY }
+        image = to
+        blitted = .some(staging)
+    }
+    let presenter = object.pointee.presenter
+    if case .err(_) = packets.pointee.try_append(recording.Packet(op: recording.Opcode.present.raw_value(), repeats: 1,
+        first: presenter.pointee.packet(), second: image, offset: 0, length: 0, values: [0; 8])) { return dx.E_OUTOFMEMORY }
+    let queue = raw.cast<dx.ID3D12CommandQueue, QueueObject>(object.pointee.queue)
+    let ticket = object.pointee.presents + 1
+    let report = PresentReport(log: object.pointee.log, index: Int(ticket % logged_presents))
+    report.record(0)
+    let held = core.lock_mutex(device.pointee.state)
+    device.pointee.collect(&held.pointee)
+    // The image shown is the staging one where a blit fills it; both are held.
+    let status = if case .some(let staging) = blitted {
+        held.pointee.timeline.present(platform, queue.pointee.data.id, packets.pointee, staging, .some(back), presenter.pointee, report)
+    } else {
+        held.pointee.timeline.present(platform, queue.pointee.data.id, packets.pointee, back, .none, presenter.pointee, report)
+    }
+    if status != 0 { return status }
+    drop(held)
+    device.pointee.changed.notify_all()
+    object.pointee.current = (object.pointee.current + 1) % object.pointee.desc.BufferCount
+    object.pointee.presents = ticket
+    if signaled != nil { signaled.pointee = ticket }
+    // Presents in flight past the latency complete first (one held behind a Wait has no serial yet).
+    if ticket > present_latency {
+        let wanted = logged_serial(object, ticket - present_latency)
+        if wanted != 0 { return wait_retired(device, wanted) }
+    }
+    return 0
+}
+
+// The serial of present `ticket`, once submitted; 0 before.
+unsafe func logged_serial(_ object: *mut PresenterObject, _ ticket: u64) -> u64 {
+    let held = core.lock_mutex(object.pointee.log.pointee)
+    return held.pointee.serials[Int(ticket % logged_presents)]
+}
+
+// Waits for the timeline to retire `serial`; DXGI_ERROR_DEVICE_REMOVED once the device is lost.
+unsafe func wait_retired(_ device: *mut DeviceObject, _ serial: u64) -> i32 {
+    while true {
+        let held = core.lock_mutex(device.pointee.state)
+        device.pointee.collect(&held.pointee)
+        if held.pointee.timeline.lost { return dx.DXGI_ERROR_DEVICE_REMOVED }
+        if held.pointee.timeline.retired >= serial { return 0 }
+        if held.pointee.timeline.sleeps(serial) {
+            drop(held)
+            let _ = device.pointee.backend.device().pointee.wait_timeline(serial, 1_000_000)
+            continue
+        }
+        let (next, _) = device.pointee.changed.wait_timeout(consume held, device.pointee.state, nanoseconds: 1_000_000)
+        drop(next)
+    }
+}
+
+// Whether the program still holds a buffer (the presenter's reference aside), which ResizeBuffers
+// refuses.
+unsafe func presenter_busy(_ this: *mut d3d.Presenter) -> u32 {
+    let object = presenter_object(this)
+    for i in 0..<Int(object.pointee.desc.BufferCount) {
+        let resource = raw.cast<dx.ID3D12Resource, ResourceObject>(object.pointee.buffers[i])
+        if resource.pointee.refs.load(ordering: .acquiring) > 1 { return 1 }
+    }
+    return 0
+}
+
+unsafe func presenter_takes_queues(_ this: *mut d3d.Presenter) -> u32 { return 1 }
+
+// New buffers of `input`, the next Present showing buffer 0. Each queue ResizeBuffers1 names must be
+// one of the device's, each node mask 0 or 1.
+unsafe func presenter_resize(_ this: *mut d3d.Presenter, _ input: *Void, _ masks: *u32, _ queues: **mut Void) -> i32 {
+    let object = presenter_object(this)
+    let desc = raw.cast_const<Void, dx.DXGI_SWAP_CHAIN_DESC1>(input).pointee
+    if desc.SampleDesc.Count != 1 { return dx.DXGI_ERROR_INVALID_CALL }
+    if queues != nil {
+        for i in 0..<Int(desc.BufferCount) {
+            let queue = raw.from_void<dx.ID3D12CommandQueue>(raw.offset_const(queues, by: i).pointee)
+            if local_queue(queue, raw.as_const(object.pointee.owner)) == nil { return dx.DXGI_ERROR_INVALID_CALL }
+            if masks != nil && raw.offset_const(masks, by: i).pointee > 1 { return dx.DXGI_ERROR_INVALID_CALL }
+        }
+    }
+    var buffers: [*mut dx.ID3D12Resource; 16] = [nil; 16]
+    let status = make_buffers(object.pointee.owner, desc, &buffers[0])
+    if status != 0 { return status }
+    for i in 0..<most_buffers {
+        if object.pointee.buffers[i] != nil { let _ = object.pointee.buffers[i].pointee.lpVtbl.pointee.Release(object.pointee.buffers[i]) }
+    }
+    object.pointee.buffers = buffers
+    object.pointee.desc = desc
+    object.pointee.current = 0
+    // A staging resource of the old size goes; the presenter is made again at the next Present.
+    if object.pointee.staging != nil {
+        let _ = object.pointee.staging.pointee.lpVtbl.pointee.Release(object.pointee.staging)
+        object.pointee.staging = nil
+    }
+    return 0
+}
+
+// Waits at most `nanoseconds` for present `ticket` to complete: submitted (a Wait may hold it), then
+// retired. A lost device's presents count as complete.
+unsafe func presenter_wait(_ this: *mut d3d.Presenter, _ ticket: u64, _ nanoseconds: u64) -> u32 {
+    let object = presenter_object(this)
+    let device = device_object(object.pointee.owner)
+    let slice: u64 = 1_000_000
+    var waited: u64 = 0
+    while true {
+        let held = core.lock_mutex(device.pointee.state)
+        device.pointee.collect(&held.pointee)
+        if held.pointee.timeline.lost { return 1 }
+        let serial = logged_serial(object, ticket)
+        if serial != 0 && held.pointee.timeline.retired >= serial { return 1 }
+        if waited >= nanoseconds { return 0 }
+        if held.pointee.timeline.sleeps(serial) {
+            drop(held)
+            // Only a slice that ran out counts: the GPU's work may be done just before its submission says so.
+            if !device.pointee.backend.device().pointee.wait_timeline(serial, slice) { waited += slice }
+            continue
+        }
+        let (next, _) = device.pointee.changed.wait_timeout(consume held, device.pointee.state, nanoseconds: i64(slice))
+        drop(next)
+        waited += slice
+    }
+}
+
+// GetDevice: the command queue, as the interface `id` names, or its device.
+unsafe func presenter_device(_ this: *mut d3d.Presenter, _ id: *Void, _ output: *mut *mut Void) -> i32 {
+    let queue = presenter_object(this).pointee.queue
+    let guid = raw.cast_const<Void, dx.GUID>(id)
+    if queue.pointee.lpVtbl.pointee.QueryInterface(queue, guid, output) == 0 { return 0 }
+    let owner = presenter_object(this).pointee.owner
+    return owner.pointee.lpVtbl.pointee.QueryInterface(owner, guid, output)
+}
+
+// A D3D12 device has no DXGI adapter object of its own: DXGI uses its factory's.
+unsafe func presenter_adapter(_ this: *mut d3d.Presenter) -> *mut Void { return nil }
+
+static let presenter_methods: d3d.PresenterMethods = d3d.PresenterMethods(add_ref: presenter_retain, release: presenter_release,
+    buffer: presenter_buffer, current: presenter_current, present: presenter_present, busy: presenter_busy,
+    takes_queues: presenter_takes_queues, resize: presenter_resize, wait: presenter_wait, device: presenter_device,
+    adapter: presenter_adapter)

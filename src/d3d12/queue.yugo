@@ -1,0 +1,773 @@
+import conversion.target
+import core
+import d3d12_api as dx
+import io
+import raw
+import recording
+import sync
+
+struct FenceValue {
+    let completed: sync.Atomic<u64>
+    // A shared fence's core in libtezhip_dxgi (src/d3d12/fences.yugo), which holds its value and
+    // its queued signals instead; nil for the others.
+    let core: *mut Void
+    // Its share registry entry (CreateSharedHandle's, or OpenSharedHandle's), held while the fence lives; 0 for none.
+    let token: sync.Atomic<u64>
+
+    deinit {
+        unsafe {
+            if self.core != nil { release_shared(self.core, self.token.load(ordering: .acquiring)) }
+        }
+    }
+
+    func current() -> u64 {
+        if self.core == nil { return self.completed.load(ordering: .relaxed) }
+        unsafe { return shared_value(self.core) }
+    }
+    func store(_ value: u64) {
+        if self.core == nil {
+            self.completed.store(value, ordering: .relaxed)
+            return
+        }
+        unsafe { shared_set(self.core, value) }
+    }
+}
+
+public struct FenceHandle {
+    let state: sync.Shared<FenceValue>
+
+    public func value() -> u64 { return self.state.pointee.current() }
+    public func signal(_ value: u64) { self.state.pointee.store(value) }
+}
+
+struct PendingSignal {
+    let serial: u64
+    let fence: sync.Shared<FenceValue>
+    let value: u64
+}
+
+// Queue waits. Every Direct3D queue's work goes to one ordered target queue,
+// so a Wait for a value a queued Signal reaches needs nothing. A queue whose Wait nothing queued
+// reaches holds its later operations, in order, until a Signal (the CPU's or a queue's) makes the
+// wait satisfiable; the queues that do not wait run on. Held executions carry copies of their
+// packets, since their lists may be reset or recorded again before they run, and their flights,
+// which retain what the packets use.
+enum HeldOperation {
+    case wait(sync.Shared<FenceValue>, u64)
+    case signal(sync.Shared<FenceValue>, u64)
+    case execute(Flight, core.Buffer<recording.Packet>)
+    // UpdateTileMappings and CopyTileMappings (tiles.yugo).
+    case tiles(TileWork)
+}
+
+struct HeldQueue {
+    // The queue's id (QueueData.id), never reused, so a released queue's held work still runs.
+    let queue: u64
+    var operations: core.Deque<HeldOperation>
+}
+
+// The caller serializes operations under the Direct3D device lock.
+public struct QueueTimeline {
+    var signals: core.Deque<PendingSignal>
+    var flights: core.Deque<Flight>
+    // The queues holding operations behind a Wait, in no order.
+    var held: core.Buffer<HeldQueue>
+    // The lists of the execution being encoded, reused across executions.
+    var spans: core.Buffer<recording.PacketSpan>
+    // A retired flight's emptied buffers and access batch, reused by the next
+    // execution so steady frames do not allocate them again.
+    var spare_owners: core.Buffer<RecordedReference>
+    var spare_accesses: *mut AccessBatch
+
+    deinit {
+        unsafe {
+            target.drop_box(self.spare_accesses)
+            for w in self.gpu_waits.span() { target.release_shared(w.event) }
+        }
+    }
+    // Counts executions, including refused ones, so retention stamps never repeat.
+    var executions: u64 = 0
+    var submitted: u64 = 0
+    public var retired: u64 = 0
+    public var lost: Bool = false
+    // Why, for GetDeviceRemovedReason: DXGI_ERROR_INVALID_CALL for a list executed while still
+    // recording; 0 for any other loss (reported as DXGI_ERROR_DEVICE_REMOVED).
+    public var reason: i32 = 0
+    // Whether executions signal the device timeline with their serials, which fence events wait
+    // on (events.yugo): from the first event on. Signaling costs host Vulkan submissions a few
+    // microseconds; programs whose threads never block for the GPU never pay it.
+    public var signal_serials: Bool = false
+    // Shared fences (fences.yugo): the device's target device, which names it to their cores; the last serial that
+    // signaled the device timeline; and whether a signal was queued on a core (the device drains them as it goes).
+    public var context: *mut Void
+    public var last_signaled: u64 = 0
+    public var shared_fences: Bool = false
+    // GPU-only waits (fences.yugo; Metal): whether the device waits for shared fences' events on the GPU, and the waits
+    // the next submission makes (each event retained).
+    public var events: Bool = false
+    var gpu_waits: core.Buffer<GpuWait>
+    // Shared resources the device made or opened (their registry tokens; sharing.yugo): each submission orders with every
+    // one, waiting for the last other device's that used it and recording its own serial.
+    var shares: core.Buffer<u64>
+
+    public func pending() -> Bool { return self.flights.count() != 0 }
+
+    // A shared resource's entry the device's submissions order with from now on (they signal the timeline then).
+    public mutating func add_share(_ token: u64) -> Bool {
+        self.signal_serials = true
+        for k in 0..<self.shares.count() { if self.shares.span()[k] == token { return true } }
+        return if case .ok(_) = self.shares.try_append(token) { true } else { false }
+    }
+
+    // A Signal on queue `queue`: held behind its Wait, at once when nothing is pending, or once the
+    // work submitted before it completes.
+    public unsafe mutating func signal(_ device: *target.Device, _ queue: u64, _ fence: borrowing FenceHandle, _ value: u64) -> i32 {
+        if self.held.count() != 0 && self.held_index(queue) >= 0 {
+            return if self.hold(queue, HeldOperation.signal(fence.state, value)) { 0 } else { out_of_memory }
+        }
+        return self.signal_now(device, fence.state, value)
+    }
+
+    unsafe mutating func signal_now(_ device: *target.Device, _ fence: borrowing sync.Shared<FenceValue>, _ value: u64) -> i32 {
+        if self.submitted == self.retired && self.gpu_waits.count() == 0 {
+            fence.pointee.store(value)
+            return 0
+        }
+        if fence.pointee.core != nil {
+            let status = self.queue_shared(device, fence.pointee.core, value)
+            // Kept until its serial retires, for `settle`.
+            if status == 0 { let _ = self.signals.try_push_back(PendingSignal(serial: self.submitted, fence: fence, value: value)) }
+            return status
+        }
+        // GPU waits not yet submitted come before the signal: an empty submission carries them.
+        if self.gpu_waits.count() != 0 && !self.submit_empty(device, nil, 0) {
+            self.lost = true
+            return dx.DXGI_ERROR_DEVICE_REMOVED
+        }
+        if case .err(_) = self.signals.try_push_back(PendingSignal(serial: self.submitted, fence: fence, value: value)) {
+            return out_of_memory
+        }
+        return 0
+    }
+
+    // Whether work submitted now runs after `fence` has `value`: it has it, or a queued Signal gives it (all Direct3D
+    // queues share an ordered target queue), or, for a shared fence's event on Metal, the next submission waits for it
+    // on the GPU once a signal reaching it was submitted.
+    unsafe mutating func reaches(_ fence: borrowing sync.Shared<FenceValue>, _ value: u64) -> Bool {
+        if fence.pointee.core != nil {
+            if self.events {
+                let event = shared_event_of(fence.pointee.core)
+                if event != nil { return self.admit_event(fence.pointee.core, event, value) }
+            }
+            return shared_reaches(fence.pointee.core, value, self.context)
+        }
+        if fence.pointee.completed.load(ordering: .relaxed) >= value { return true }
+        for entry in borrow self.signals {
+            if entry.pointee.value >= value && &entry.pointee.fence.pointee == &fence.pointee { return true }
+        }
+        return false
+    }
+
+    // ID3D12CommandQueue::Wait on queue `queue`: nothing to do when its later work runs after the
+    // value anyway; otherwise the queue holds its operations from here on.
+    public unsafe mutating func wait(_ queue: u64, _ fence: borrowing FenceHandle, _ value: u64) -> i32 {
+        if (self.held.count() == 0 || self.held_index(queue) < 0) && self.reaches(fence.state, value) { return 0 }
+        return if self.hold(queue, HeldOperation.wait(fence.state, value)) { 0 } else { out_of_memory }
+    }
+
+    func held_index(_ queue: u64) -> Int {
+        for k in 0..<self.held.count() {
+            if self.held.at(k).pointee.queue == queue { return k }
+        }
+        return -1
+    }
+
+    // Holds `operation` behind queue `queue`'s held operations; false without memory.
+    @inline(.never)
+    mutating func hold(_ queue: u64, _ operation: HeldOperation) -> Bool {
+        var k = self.held_index(queue)
+        if k < 0 {
+            guard let operations = core.try_deque<HeldOperation>(capacity: 4, allocator: core.system_allocator()) else { return false }
+            if case .err(_) = self.held.try_append(HeldQueue(queue: queue, operations: consume operations)) { return false }
+            k = self.held.count() - 1
+        }
+        if case .err(_) = self.held.at_mut(k).pointee.operations.try_push_back(consume operation) { return false }
+        return true
+    }
+
+    // Holds an execution: its packets copied, its resource states committed in call order.
+    @inline(.never)
+    unsafe mutating func hold_execution(_ queue: u64, _ flight: Flight) -> Bool {
+        var total = 0
+        for k in 0..<self.spans.count() { total += self.spans.span()[k].count }
+        guard var packets = core.try_buffer<recording.Packet>(capacity: total, allocator: core.system_allocator()) else { return false }
+        for k in 0..<self.spans.count() {
+            let span = self.spans.span()[k]
+            for i in 0..<span.count {
+                if case .err(_) = packets.try_append(raw.offset_const(span.start, by: i).pointee) { return false }
+            }
+        }
+        if flight.accesses != nil { flight.accesses.pointee.commit() }
+        let k = self.held_index(queue)
+        if case .err(_) = self.held.at_mut(k).pointee.operations.try_push_back(HeldOperation.execute(consume flight, consume packets)) {
+            return false
+        }
+        return true
+    }
+
+    // Runs the held operations whose waits are now satisfiable, in each queue's order, until
+    // none is: a Signal one queue releases can satisfy another's Wait. Call after any Signal.
+    @inline(.never)
+    public unsafe mutating func release_held(_ device: *target.Device) {
+        if self.held.count() == 0 { return }
+        if self.lost {
+            self.held.truncate(count: 0)
+            return
+        }
+        var progress = true
+        while progress && !self.lost {
+            progress = false
+            var k = 0
+            while k < self.held.count() && !self.lost {
+                guard let operation = self.held.at_mut(k).pointee.operations.pop_front() else {
+                    // Nothing held: the queue runs freely again.
+                    guard let tail = self.held.pop() else { break }
+                    if k < self.held.count() { self.held.mutable_span()[k] = consume tail }
+                    continue
+                }
+                switch consume operation {
+                    case .wait(let fence, let value):
+                        if !self.reaches(fence, value) {
+                            // Room is there: the operation was just taken from it.
+                            let _ = self.held.at_mut(k).pointee.operations.try_push_front(HeldOperation.wait(fence, value))
+                            k += 1
+                            continue
+                        }
+                    case .signal(let fence, let value):
+                        if self.signal_now(device, fence, value) != 0 { self.lost = true }
+                    case .execute(let flight, let packets):
+                        if !self.submit_held(device, consume flight, packets) { self.lost = true }
+                    case .tiles(let work):
+                        if self.gpu_waits.count() != 0 && !self.submit_empty(device, nil, 0) { self.lost = true }
+                        else if !work.run(device) { self.lost = true }
+                }
+                progress = true
+            }
+        }
+        if self.lost { self.held.truncate(count: 0) }
+    }
+
+    // UpdateTileMappings or CopyTileMappings on queue `queue`: held behind its Wait, or run now, in
+    // the target queue's order (a refused update loses the device).
+    public unsafe mutating func tiles(_ device: *target.Device, _ queue: u64, _ work: TileWork) -> i32 {
+        if self.lost { return dx.DXGI_ERROR_DEVICE_REMOVED }
+        if self.held.count() != 0 && self.held_index(queue) >= 0 {
+            return if self.hold(queue, HeldOperation.tiles(consume work)) { 0 } else { out_of_memory }
+        }
+        // GPU waits not yet submitted come first.
+        if self.gpu_waits.count() != 0 && !self.submit_empty(device, nil, 0) {
+            self.lost = true
+            return dx.DXGI_ERROR_DEVICE_REMOVED
+        }
+        if !work.run(device) {
+            self.lost = true
+            return dx.DXGI_ERROR_DEVICE_REMOVED
+        }
+        return 0
+    }
+
+    // A swap chain's present on queue `queue` (presenter.yugo): `packets` as the queue's next work,
+    // the image shown (and the one blitted into it, if any) and the presenter held until it
+    // completes; held behind the queue's Wait as an execution is. Its serial goes into `report`'s log
+    // once submitted. Steady presents allocate nothing: the references go in a retired flight's
+    // buffer, as executions' do.
+    public unsafe mutating func present(_ device: *target.Device, _ queue: u64, _ packets: borrowing core.Buffer<recording.Packet>,
+        _ image: borrowing sync.Shared<Allocation>, _ blitted: sync.Shared<Allocation>?, _ presenter: borrowing target.ResourceHandle,
+        _ report: PresentReport) -> i32 {
+        if self.lost { return dx.DXGI_ERROR_DEVICE_REMOVED }
+        guard var owners = core.try_buffer<RecordedReference>(capacity: 0, allocator: core.system_allocator()) else { return out_of_memory }
+        core.swap(&owners, &self.spare_owners)
+        if case .err(_) = owners.try_append(.presented(image)) { return out_of_memory }
+        if case .some(let source) = blitted {
+            if case .err(_) = owners.try_append(.presented(source)) { return out_of_memory }
+        }
+        if case .err(_) = owners.try_append(.presenter(presenter)) { return out_of_memory }
+        let flight = Flight(job: nil, accesses: nil, owners: consume owners, serial: self.submitted + 1, report: .some(report))
+        if self.held.count() != 0 && self.held_index(queue) >= 0 {
+            guard var copied = core.try_buffer<recording.Packet>(capacity: packets.count(), allocator: core.system_allocator())
+                else { return out_of_memory }
+            for packet in packets.span() { if case .err(_) = copied.try_append(packet) { return out_of_memory } }
+            let k = self.held_index(queue)
+            if case .err(_) = self.held.at_mut(k).pointee.operations.try_push_back(HeldOperation.execute(consume flight, consume copied)) {
+                return out_of_memory
+            }
+            return 0
+        }
+        if case .err(_) = self.flights.try_push_back(consume flight) { return out_of_memory }
+        let back = self.flights.at_mut(self.flights.count() - 1)
+        let view = packets.span()
+        let span = recording.PacketSpan(start: if view.count == 0 { nil } else { &view[0] }, count: view.count)
+        let batch = recording.Batch(spans: &span, count: 1)
+        let job = submit_batch(&self.gpu_waits, &self.shares, device, &batch, if self.signal_serials { back.pointee.serial } else { 0 }, nil, 0)
+        if job == nil {
+            let _ = self.flights.pop_back()
+            self.lost = true
+            return dx.DXGI_ERROR_DEVICE_REMOVED
+        }
+        if recording.tracing(recording.trace_packets) {
+            io.eprint_line("tezhip_owners retained=\(back.pointee.owners.count())")
+        }
+        back.pointee.job = job
+        self.submitted = back.pointee.serial
+        if self.signal_serials { self.last_signaled = self.submitted }
+        if case .some(let report) = back.pointee.report { report.record(back.pointee.serial) }
+        return 0
+    }
+
+    // Submits a held execution as the next serial; false when the target refuses it.
+    unsafe mutating func submit_held(_ device: *target.Device, _ flight: Flight, _ packets: borrowing core.Buffer<recording.Packet>) -> Bool {
+        var next = consume flight
+        next.serial = self.submitted + 1
+        if case .err(_) = self.flights.try_push_back(consume next) { return false }
+        let back = self.flights.at_mut(self.flights.count() - 1)
+        let view = packets.span()
+        let span = recording.PacketSpan(start: if view.count == 0 { nil } else { &view[0] }, count: view.count)
+        let batch = recording.Batch(spans: &span, count: 1)
+        let job = submit_batch(&self.gpu_waits, &self.shares, device, &batch, if self.signal_serials { back.pointee.serial } else { 0 }, nil, 0)
+        if job == nil {
+            let _ = self.flights.pop_back()
+            return false
+        }
+        back.pointee.job = job
+        self.submitted = back.pointee.serial
+        if self.signal_serials { self.last_signaled = self.submitted }
+        if case .some(let report) = back.pointee.report { report.record(back.pointee.serial) }
+        return true
+    }
+
+    // A Signal on a shared fence with work pending: queued on its core at the last serial, which signals the device
+    // timeline (an empty submission does when that work did not), so other devices see it and wait for it.
+    @inline(.never)
+    unsafe mutating func queue_shared(_ device: *target.Device, _ fence: *mut Void, _ value: u64) -> i32 {
+        // On Metal, a fence's event: an empty submission signals it after the work before, and the core records it.
+        if self.events {
+            let event = shared_event_of(fence)
+            if event != nil {
+                let made = self.submit_empty(device, event, value)
+                target.release_shared(event)
+                if !made {
+                    self.lost = true
+                    return dx.DXGI_ERROR_DEVICE_REMOVED
+                }
+                shared_submitted(fence, value)
+                return 0
+            }
+        }
+        self.shared_fences = true
+        self.signal_serials = true
+        if self.last_signaled != self.submitted && !self.submit_empty(device, nil, 0) {
+            self.lost = true
+            return dx.DXGI_ERROR_DEVICE_REMOVED
+        }
+        return queue_on_core(device, fence, self.context, self.submitted, value)
+    }
+
+    // A held Wait on a shared fence's event (Metal) whose value a submitted signal gives: the next submission waits for
+    // it on the GPU (true); false when nothing has (the queue holds until a signal is submitted: events.yugo).
+    @inline(.never)
+    unsafe mutating func admit_event(_ fence: *mut Void, _ event: *mut Void, _ value: u64) -> Bool {
+        if shared_value(fence) >= value || !shared_signal_submitted(fence, value) {
+            let reached = shared_value(fence) >= value
+            target.release_shared(event)
+            return reached
+        }
+        if case .err(_) = self.gpu_waits.try_append(GpuWait(event: event, value: value)) {
+            target.release_shared(event)
+            self.lost = true
+        }
+        return true
+    }
+
+    // An empty submission signaling the device timeline with the next serial (and `event`, when not nil, with `value`);
+    // false when the target refuses it.
+    unsafe mutating func submit_empty(_ device: *target.Device, _ event: *mut Void, _ value: u64) -> Bool {
+        guard let owners = core.try_buffer<RecordedReference>(capacity: 0, allocator: core.system_allocator()) else { return false }
+        if case .err(_) = self.flights.try_push_back(Flight(job: nil, accesses: nil, owners: consume owners, serial: self.submitted + 1)) {
+            return false
+        }
+        let back = self.flights.at_mut(self.flights.count() - 1)
+        let batch = recording.Batch(spans: nil, count: 0)
+        let job = submit_batch(&self.gpu_waits, &self.shares, device, &batch, back.pointee.serial, event, value)
+        if job == nil {
+            let _ = self.flights.pop_back()
+            return false
+        }
+        back.pointee.job = job
+        self.submitted = back.pointee.serial
+        self.last_signaled = self.submitted
+        return true
+    }
+
+    // A held queue's Wait on a shared fence, which another device's signal may satisfy: its core (retained for the
+    // caller) and value; nil for none. The front of a held queue is the Wait that holds it.
+    @inline(.never)
+    public unsafe func held_shared(_ value: *mut u64) -> *mut Void {
+        for k in 0..<self.held.count() {
+            guard let front = self.held.at(k).pointee.operations.front() else { continue }
+            if case .wait(let fence, let wanted) = borrow front.pointee {
+                let made = fence.pointee.pointee.core
+                if made != nil {
+                    retain_core(made)
+                    value.pointee = wanted.pointee
+                    return made
+                }
+            }
+        }
+        return nil
+    }
+
+    // Whether a thread about to block until `serial` retires can sleep on the device timeline (target.Device.wait_timeline),
+    // which wakes it as the GPU finishes rather than at its next look. Submissions signal the timeline from the first such
+    // wait on; false for work submitted before, or none (serial 0).
+    public mutating func sleeps(_ serial: u64) -> Bool {
+        self.signal_serials = true
+        return serial != 0 && serial <= self.last_signaled
+    }
+
+    // The serial of the first queued Signal that brings `fence` to `value` or past it; 0 when
+    // none is queued (only the CPU or a later Signal can).
+    unsafe func serial_reaching(_ fence: borrowing sync.Shared<FenceValue>, _ value: u64) -> u64 {
+        // A shared fence's is waited for on its core.
+        if fence.pointee.core != nil { return 0 }
+        for entry in borrow self.signals {
+            if entry.pointee.value >= value && &entry.pointee.fence.pointee == &fence.pointee { return entry.pointee.serial }
+        }
+        return 0
+    }
+
+    // Retires `through`, whose work the program may know is done before its submission says so: the GPU gives a shared
+    // fence its value ahead of the submission's completion. True when serials retired; false, waiting for nothing, unless a
+    // shared fence signaled after that work has its value.
+    @inline(.never)
+    public unsafe mutating func settle(_ through: u64) -> Bool {
+        if through <= self.retired { return false }
+        var done = false
+        for entry in borrow self.signals {
+            if entry.pointee.serial >= through && entry.pointee.fence.pointee.core != nil &&
+                entry.pointee.fence.pointee.current() >= entry.pointee.value {
+                done = true
+                break
+            }
+        }
+        return done && self.collect(through, true)
+    }
+
+    mutating func notify_fences(_ serial: u64, _ lost: Bool) {
+        while true {
+            guard let first = self.signals.front(), first.pointee.serial <= serial else { return }
+            guard let signal = self.signals.pop_front() else { return }
+            // Shared fences' values are their cores' (signal_now); their entries are for `settle`.
+            if !lost && signal.fence.pointee.core == nil { signal.fence.pointee.completed.store(signal.value, ordering: .relaxed) }
+        }
+    }
+
+    public unsafe mutating func collect(_ through: u64, _ wait: Bool) -> Bool {
+        let previous = self.retired
+        while self.retired < through {
+            guard let flight = self.flights.front_mut() else { break }
+            let status = flight.pointee.job.pointee.poll(wait)
+            if status == 0 { break }
+            if status == 2 { self.lost = true }
+            self.retired = flight.pointee.serial
+            self.notify_fences(self.retired, self.lost)
+            // Keep the retired flight's storage for reuse; its references are released here.
+            flight.pointee.owners.truncate(count: 0)
+            if flight.pointee.owners.capacity() > self.spare_owners.capacity() { core.swap(&flight.pointee.owners, &self.spare_owners) }
+            if self.spare_accesses == nil && flight.pointee.accesses != nil {
+                flight.pointee.accesses.pointee.resources.clear()
+                self.spare_accesses = flight.pointee.accesses
+                flight.pointee.accesses = nil
+            }
+            let _ = self.flights.pop_front()
+        }
+        return self.retired != previous
+    }
+
+    public unsafe mutating func execute(_ device: *target.Device, _ owner: *dx.ID3D12Device, _ queue: u64, _ kind: i32,
+        _ count: u32, _ input: **mut dx.ID3D12CommandList) -> Bool {
+        if count == 0 || input == nil || self.lost { return false }
+        let copy_queue = kind == dx.D3D12_COMMAND_LIST_TYPE_COPY
+        let system = core.system_allocator()
+        guard var owners = core.try_buffer<RecordedReference>(capacity: 0, allocator: system) else {
+            self.lost = true
+            return true
+        }
+        core.swap(&owners, &self.spare_owners)
+        var flight = Flight(job: nil, accesses: nil, owners: consume owners, serial: self.submitted + 1)
+        self.spans.truncate(count: 0)
+        for i in 0..<count {
+            let list = local_list(raw.offset_const(input, by: Int(i)).pointee, owner, kind)
+            if list == nil { return false }
+            let stamp = &list.pointee.data.stamp
+            if stamp.pointee.recording {
+                // Direct3D removes the device for this, as vkd3d's tests expect.
+                self.lost = true
+                self.reason = dx.DXGI_ERROR_INVALID_CALL
+                return true
+            }
+            if stamp.pointee.error < 0 { return false }
+            if stamp.pointee.last_execution > self.retired { let _ = self.settle(stamp.pointee.last_execution) }
+            if !stamp.pointee.can_submit(list.pointee.data.allocator.pointee, self.retired) {
+                self.lost = true
+                return true
+            }
+            let recorded = &list.pointee.data.recorded
+            let status = flight.capture(raw.as_const(recorded), copy_queue, &self.spare_accesses)
+            if status != 0 {
+                self.lost = true
+                return true
+            }
+            let stream = recorded.pointee.stream
+            if !stream.pointee.ready() { return false }
+            let view = stream.pointee.packets()
+            if recording.tracing(recording.trace_packets) { recording.report_packets(view) }
+            if view.count != 0 {
+                if case .err(_) = self.spans.try_append(recording.PacketSpan(start: &view[0], count: view.count)) {
+                    self.lost = true
+                    return true
+                }
+            }
+        }
+        if self.held.count() != 0 && self.held_index(queue) >= 0 {
+            // Behind a Wait: runs when the queue's held operations do.
+            self.executions += 1
+            if !self.hold_execution(queue, consume flight) { self.lost = true }
+            return true
+        }
+        // Reserve the submission record before the target accepts work, so encoding cannot
+        // fail to allocate. On failure, dropping the record releases what it holds.
+        if case .err(_) = self.flights.try_push_back(consume flight) {
+            self.lost = true
+            return true
+        }
+        let back = self.flights.at_mut(self.flights.count() - 1)
+        self.executions += 1
+        let spans = self.spans.span()
+        let batch = recording.Batch(spans: if spans.count == 0 { nil } else { &spans[0] }, count: spans.count)
+        let job = submit_batch(&self.gpu_waits, &self.shares, device, &batch, if self.signal_serials { back.pointee.serial } else { 0 }, nil, 0)
+        if job == nil {
+            let _ = self.flights.pop_back()
+            self.lost = true
+            return true
+        }
+        if recording.tracing(recording.trace_packets) {
+            io.eprint_line("tezhip_owners retained=\(back.pointee.owners.count())")
+        }
+        back.pointee.job = job
+        if back.pointee.accesses != nil { back.pointee.accesses.pointee.commit() }
+        self.submitted = back.pointee.serial
+        if self.signal_serials { self.last_signaled = self.submitted }
+        // The first pass validated the lists under the same device lock.
+        for i in 0..<count {
+            let list = command_list(raw.offset_const(input, by: Int(i)).pointee)
+            list.pointee.data.stamp.submitted(list.pointee.data.allocator.pointee, self.submitted)
+        }
+        return true
+    }
+}
+
+// A swap chain's log of its presents' serials (presenter.yugo), by ticket: 0 until the present is
+// submitted, which for one held behind a queue's Wait is when the Wait is satisfied.
+struct PresentLog {
+    var serials: [u64; 32]
+}
+
+typealias SharedPresentLog = sync.Shared<Mutex<PresentLog>>
+
+struct PresentReport {
+    let log: SharedPresentLog
+    let index: Int
+
+    func record(_ serial: u64) {
+        let held = core.lock_mutex(self.log.pointee)
+        held.pointee.serials[self.index] = serial
+    }
+}
+
+struct Flight {
+    var job: *mut target.Submission
+    var accesses: *mut AccessBatch
+    var owners: core.Buffer<RecordedReference>
+    // Its submission's serial; a held execution's is set when it is released.
+    var serial: u64
+    // A present's entry in its swap chain's log, which the serial is recorded in once submitted.
+    var report: PresentReport? = .none
+
+    deinit {
+        unsafe {
+            target.drop_box(self.job)
+            target.drop_box(self.accesses)
+        }
+    }
+
+    unsafe mutating func capture(_ list: *RecordedList, _ copy_queue: Bool, _ spare: *mut *mut AccessBatch) -> i32 {
+        let work = &list.pointee.work
+        for reference in work.pointee.references.span() {
+            if case .err(_) = self.owners.try_append(reference) { return out_of_memory }
+        }
+        if work.pointee.accesses.count() != 0 && self.accesses == nil {
+            if spare.pointee != nil {
+                self.accesses = spare.pointee
+                spare.pointee = nil
+                self.accesses.pointee.copy_queue = copy_queue
+            } else {
+                self.accesses = create_access_batch(copy_queue)
+            }
+            if self.accesses == nil { return out_of_memory }
+        }
+        for access in work.pointee.accesses.span() {
+            let status = self.accesses.pointee.apply(access)
+            if status != 0 { return status }
+        }
+        return 0
+    }
+}
+
+// A submission of `batch`, signaling the device timeline with `signal` (0: not), and, with GPU-only waits, first
+// waiting for the events in `waits` (QueueTimeline.gpu_waits, which it empties) and then signaling `event` (nil: none)
+// with `value`.
+unsafe func submit_batch(_ waits: inout core.Buffer<GpuWait>, _ shares: inout core.Buffer<u64>, _ device: *target.Device, _ batch: *recording.Batch,
+    _ signal: u64, _ event: *mut Void, _ value: u64) -> *mut target.Submission {
+    if waits.count() == 0 && shares.count() == 0 && event == nil { return device.pointee.submit_signaled(batch, signal) }
+    return submit_fenced(&waits, &shares, device, batch, signal, event, value)
+}
+
+@inline(.never)
+unsafe func submit_fenced(_ waits: inout core.Buffer<GpuWait>, _ shares: inout core.Buffer<u64>, _ device: *target.Device, _ batch: *recording.Batch,
+    _ signal: u64, _ event: *mut Void, _ value: u64) -> *mut target.Submission {
+    var events = core.buffer<*mut Void>(capacity: waits.count() + shares.count())
+    var values = core.buffer<u64>(capacity: waits.count() + shares.count())
+    for w in waits.span() {
+        events.append(w.event)
+        values.append(w.value)
+    }
+    // Shared resources: the last other device's submission that used each (its timeline retained), this one's serial
+    // recorded; entries no longer live are dropped.
+    var k = 0
+    while signal != 0 && k < shares.count() {
+        var waited: *mut Void = nil
+        var at: u64 = 0
+        if dxgi_share_order(shares.span()[k], device.pointee.timeline_retained(), signal, &waited, &at) == 0 {
+            let last = shares.count() - 1
+            if k != last { let moved = shares.span()[last]; shares.mutable_span()[k] = moved }
+            let _ = shares.pop()
+            continue
+        }
+        if waited != nil {
+            events.append(waited)
+            values.append(at)
+        }
+        k += 1
+    }
+    var signals: [*mut Void; 1] = [event]
+    var signal_values: [u64; 1] = [value]
+    let count = events.count()
+    let job = device.pointee.submit_fenced(batch, signal, if count == 0 { nil } else { raw.as_const(&events.mutable_span()[0]) },
+        if count == 0 { nil } else { raw.as_const(&values.mutable_span()[0]) }, u32(count), raw.as_const(&signals[0]), raw.as_const(&signal_values[0]),
+        if event == nil { 0 } else { 1 })
+    for e in events.span() { target.release_shared(e) }
+    waits.truncate(count: 0)
+    return job
+}
+
+// A wait the next submission makes for a shared fence's event (QueueTimeline.gpu_waits), the event retained.
+struct GpuWait {
+    let event: *mut Void
+    let value: u64
+}
+
+func create_fence(_ initial: u64) -> FenceHandle? {
+    guard case .ok(let state) = sync.try_shared(FenceValue(completed: sync.atomic(initial), core: nil, token: sync.atomic(u64(0))), allocator: core.system_allocator())
+        else { return .none }
+    return .some(FenceHandle(state: state))
+}
+
+// A fence over shared core `fence` (a reference it takes over, with registry entry `token` when not 0); the core and
+// the entry are released when it cannot be made.
+unsafe func shared_fence(_ fence: *mut Void, _ token: u64) -> FenceHandle? {
+    guard case .ok(let state) = sync.try_shared(FenceValue(completed: sync.atomic(u64(0)), core: fence, token: sync.atomic(token)),
+        allocator: core.system_allocator()) else {
+        release_shared(fence, token)
+        return .none
+    }
+    return .some(FenceHandle(state: state))
+}
+
+func create_timeline() -> QueueTimeline? {
+    let system = core.system_allocator()
+    guard let signals = core.try_deque<PendingSignal>(capacity: 0, allocator: system),
+        let flights = core.try_deque<Flight>(capacity: 0, allocator: system),
+        let spans = core.try_buffer<recording.PacketSpan>(capacity: 0, allocator: system),
+        let owners = core.try_buffer<RecordedReference>(capacity: 0, allocator: system),
+        let held = core.try_buffer<HeldQueue>(capacity: 0, allocator: system) else { return .none }
+    return .some(QueueTimeline(signals: consume signals, flights: consume flights, held: consume held, spans: consume spans,
+        spare_owners: consume owners, spare_accesses: nil, context: nil, gpu_waits: core.buffer<GpuWait>(capacity: 0),
+        shares: core.buffer<u64>(capacity: 0)))
+}
+
+struct TrackedResource {
+    let allocation: sync.Shared<Allocation>
+    var state: ExecutionState
+}
+
+public struct AccessBatch {
+    var resources: core.HashMap<u64, TrackedResource>
+    var copy_queue: Bool
+
+    // Retain the allocation selected at execution for the whole submission.
+    unsafe mutating func apply(_ access: borrowing RecordedAccess) -> i32 {
+        let owner = access.source
+        let before = access.before
+        let after = access.after
+        let transition = access.transition
+        let partial = access.partial
+        let id = owner.pointee.id
+        let buffer = owner.pointee.buffer()
+        // Upload and readback resources keep their states (GENERIC_READ, COPY_DEST) whatever they
+        // are used for, as vkd3d's tests use them: they are retained, not checked.
+        let checked = heap_allows_transitions(owner.pointee.heap.Type)
+        // Direct3D's runtime checks no states, and Tezhip's drive nothing: a use its rules refuse (an
+        // application's slip) is taken as it comes, a transition leaving its after-state.
+        if let existing = self.resources.get_mut(id) {
+            if checked && !apply_access(&existing.pointee.state, buffer, before, after, transition: transition, partial: partial) &&
+                transition {
+                existing.pointee.state = ExecutionState(value: if partial { mixed_state } else { after }, promoted_read: 0)
+            }
+            return 0
+        }
+        var state = ExecutionState(value: owner.pointee.state.load(ordering: .relaxed), promoted_read: 0)
+        if checked && !apply_access(&state, buffer, before, after, transition: transition, partial: partial) && transition {
+            state = ExecutionState(value: if partial { mixed_state } else { after }, promoted_read: 0)
+        }
+        let entry = TrackedResource(allocation: owner, state: state)
+        if case .err(_) = self.resources.try_insert(id, entry) { return out_of_memory }
+        return 0
+    }
+
+    // Publish resource states only once the target has accepted the submission.
+    public func commit() {
+        for tracked in borrow self.resources {
+            let entry = tracked.pointee.1
+            if heap_allows_transitions(entry.allocation.pointee.heap.Type) {
+                let state = decay_state(entry.state, buffer: entry.allocation.pointee.buffer(), copy_queue: self.copy_queue)
+                entry.allocation.pointee.state.store(state, ordering: .relaxed)
+            }
+        }
+    }
+}
+
+public unsafe func create_access_batch(_ copy_queue: Bool) -> *mut AccessBatch {
+    guard let resources = core.try_hash_map<u64, TrackedResource>(capacity: 0, allocator: core.system_allocator())
+        else { return nil }
+    return target.box(AccessBatch(resources: consume resources, copy_queue: copy_queue))
+}

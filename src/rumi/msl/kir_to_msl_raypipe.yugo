@@ -1,0 +1,405 @@
+import core
+import rumi.kir as kir
+
+// Ray tracing pipelines (SPV_KHR_ray_tracing) on Metal: a pipeline's stages as one compute kernel,
+// as a geometry pipeline's vertex stage runs inside its mesh function (kir_to_msl_mesh). Each stage
+// module is written in its own namespace, `tezhip_s<k>` for the pipeline's stage k
+// (kir_msl_ray_add), as a static function `ray_call` (role kir_msl_ray_call) taking its resources
+// as parameters and the ray's context (RumiRay: the launch id and size so far); beside it,
+// `ray_entry` takes those resources as untyped buffers by index and casts each to the stage's own
+// type (its set structs are its namespace's, laid out alike by binding slots in every module).
+// The kernel (kir_msl_ray_end) takes every buffer a stage takes, at its index, the launch at
+// kir_msl_launch_buffer, and its thread's position; each thread inside the launch reads the
+// raygen record's group handle (Tezhip's: the group's index + 1 in its first word) and calls that
+// group's raygen stage.
+//
+// Traces: a raygen stage's OpTraceRayKHR calls rumi_trace (kir_msl_trace), declared in the
+// header and defined after the stages, with the stage's context, which carries the kernel's
+// buffers (RumiBuffers, declared then and defined once every stage's are known) and the launch.
+// It runs the ray as a ray query does (kir_to_msl_ray's rumi_rq_next: boxes tested, repeats
+// skipped), committing every triangle (any-hit stages are not yet called), then calls the
+// committed hit's closest-hit stage, by its hit record (the hit region's address + its stride x
+// (the instance's binding table offset, from its structure's side data, + the trace's offset +
+// the geometry's index x the trace's stride)), unless the trace's flags skip it, or else the miss
+// record's (its miss index's) miss stage. The called stage's context holds the ray's built-ins, a
+// pointer to the caller's payload, which its incoming payload names, and to the hit's attributes
+// (a triangle's barycentrics; 32 bytes, maxRayHitAttributeSize), which its hit attributes name.
+
+// The launch Tezhip binds for each vkCmdTraceRaysKHR (RumiLaunch, 112 bytes): the raygen, miss,
+// hit and callable regions (address, stride and size each, as ulongs), then the launch's width,
+// height and depth, and the ray flags every trace's traversal adds (its pipeline's primitive
+// culling: gl_RayFlagsSkipTrianglesEXT or gl_RayFlagsSkipAABBEXT), which incoming ray flags leave
+// out.
+public let kir_msl_launch_buffer: Int = 19
+public let kir_msl_launch_bytes: Int = 112
+// A pipeline's text budget: its stages, each once a ray level its traces and calls reach, in one
+// kernel (CTS large_shader_set.gpu.4096: 4,097 stages, some with long dummy work, 18.5 MB; Metal
+// compiles it in about 15 s).
+let kir_msl_ray_max_bytes: Int = 33554432
+
+// A group of a ray tracing pipeline (kir_msl_group_words words each in kir_msl_ray_end's groups):
+// its type (0 general, 1 triangles hit group, 2 procedural hit group), its general, closest hit,
+// any hit and intersection stages (indices of kir_msl_ray_add's stages, or kir_msl_unused), and its
+// key: its handle's first word, which binding table records hold and the kernel dispatches on
+// (unique in the pipeline, not 0).
+public let kir_msl_unused: u32 = 0xffff_ffff
+public let kir_msl_group_words: Int = 6
+
+struct KirMslRayStage {
+    var stage: kir.KirStage
+    // Its module (the pipeline's stage) and ray level (tezhip_s<module>_l<level>).
+    var module: Int
+    var level: Int
+    // Its parameters in KirMslRayPipeline.params.
+    var first: Int
+    var count: Int
+}
+
+// A ray tracing pipeline's text as its stages are added.
+package struct KirMslRayPipeline {
+    var out: core.Buffer<u8>
+    var stages: core.Buffer<KirMslRayStage>
+    var params: core.Buffer<KirMslParam>
+    // The pipeline's ray levels (maxPipelineRayRecursionDepth, at least 1).
+    var depth: Int
+    // The levels traces reach (bit L: rumi_trace_L and rumi_report_L, and hit and miss stages
+    // there) and calls reach (rumi_call_L and callable stages there).
+    var trace_levels: u64
+    var call_levels: u64
+}
+
+func kir_rp_put(_ out: inout core.Buffer<u8>, _ text: StaticString) { for b in core.string_bytes(text) { out.append(b) } }
+
+func kir_rp_int(_ out: inout core.Buffer<u8>, _ value: Int) {
+    if value < 0 { out.append(45); kir_rp_int(&out, 0 - value); return }
+    if value >= 10 { kir_rp_int(&out, value / 10) }
+    out.append(u8(48 + value % 10))
+}
+
+func kir_rp_copy(_ out: inout core.Buffer<u8>, _ start: Int, _ end: Int) {
+    for k in start..<end { let b = out.span()[k]; out.append(b) }
+}
+
+// The pipeline's header: Metal's headers, ray tracing's included once for every namespace, and the
+// launch and context types every stage takes.
+package func kir_msl_ray_begin(_ depth: Int, _ trace_levels: u64, _ call_levels: u64) -> KirMslRayPipeline {
+    var p = KirMslRayPipeline(out: core.buffer<u8>(capacity: 65536), stages: core.buffer<KirMslRayStage>(capacity: 8),
+        params: core.buffer<KirMslParam>(capacity: 32), depth: core.max(depth, 1), trace_levels: trace_levels, call_levels: call_levels)
+    kir_rp_put(&p.out, "#pragma clang diagnostic ignored \"-Wunused-variable\"\n")
+    kir_rp_put(&p.out, "#pragma clang diagnostic ignored \"-Wunused-parameter\"\n")
+    kir_rp_put(&p.out, "#pragma clang diagnostic ignored \"-Wunused-function\"\n")
+    kir_rp_put(&p.out, "#pragma clang diagnostic ignored \"-Wmissing-prototypes\"\n")
+    kir_rp_put(&p.out, "#pragma clang fp contract(off)\n")
+    kir_rp_put(&p.out, "#include <metal_stdlib>\n#include <metal_atomic>\n#include <metal_raytracing>\n")
+    kir_rp_put(&p.out, "using namespace metal;\nusing namespace metal::raytracing;\n\n")
+    kir_msl_helpers(&p.out)
+    kir_msl_ray_text(&p.out)
+    kir_rp_put(&p.out, "struct RumiLaunch { ulong raygen[3]; ulong miss[3]; ulong hit[3]; ulong callable[3]; uint size[4]; };\n")
+    kir_rp_put(&p.out, "struct RumiBuffers;\n")
+    // A trace's state as its intersection stage reports hits (rumi_report): the distance hits
+    // must not pass, the box's procedural group (handle), whether it is opaque, and the hit it committed.
+    kir_rp_put(&p.out, "struct RumiHits { float t_max; uint group; bool opaque; bool committed; bool terminate; uint kind; float attributes[8]; };\n")
+    kir_rp_put(&p.out, "struct RumiRay\n{\n    uint3 launch_id; uint3 launch_size;\n")
+    kir_rp_put(&p.out, "    float3 world_origin; float3 world_direction; float3 object_origin; float3 object_direction; float t_min; float t_max;\n")
+    kir_rp_put(&p.out, "    uint flags; uint cull_mask; uint custom_index; uint instance_id; uint primitive_id; uint geometry_index; uint hit_kind;\n")
+    kir_rp_put(&p.out, "    float4x3 object_to_world; float4x3 world_to_object;\n")
+    kir_rp_put(&p.out, "    thread void* payload; thread void* attributes; constant RumiLaunch* launch; thread const RumiBuffers* buffers;\n")
+    kir_rp_put(&p.out, "    thread uint* status; thread RumiHits* hits; ulong record; ulong side;\n};\n")
+    // Each ray level's trace and report (1 to the depth) and call (0 to the depth).
+    for level in 0..<(p.depth + 1) {
+        if level > 0 {
+            kir_rp_put(&p.out, "static void rumi_trace_"); kir_rp_int(&p.out, level)
+            kir_rp_put(&p.out, "(thread const RumiRay& caller, rumi_as as, uint flags, uint mask, uint sbt_offset, uint sbt_stride, uint miss, ")
+            kir_rp_put(&p.out, "float3 origin, float t_min, float3 direction, float t_max, thread void* payload);\n")
+            kir_rp_put(&p.out, "static bool rumi_report_"); kir_rp_int(&p.out, level); kir_rp_put(&p.out, "(thread const RumiRay& r, float t, uint kind);\n")
+        }
+        kir_rp_put(&p.out, "static void rumi_call_"); kir_rp_int(&p.out, level); kir_rp_put(&p.out, "(thread const RumiRay& caller, uint index, thread void* data);\n")
+    }
+    kir_rp_put(&p.out, "\n")
+    return consume p
+}
+
+// Whether a parameter's declared type (text `start..<name`) is in constant memory.
+func kir_rp_constant(_ out: borrowing core.Buffer<u8>, _ start: Int) -> Bool {
+    let constant: StaticString = "constant"
+    var k = 0
+    for b in core.string_bytes(constant) {
+        if start + k >= out.count() || out.span()[start + k] != b { return false }
+        k += 1
+    }
+    return true
+}
+
+// The last character of a parameter's declared type, spaces after it skipped: `&` for a reference,
+// `*` for a pointer.
+func kir_rp_type_end(_ out: borrowing core.Buffer<u8>, _ start: Int, _ name: Int) -> Int {
+    var at = name - 1
+    while at > start && out.span()[at] == 32 { at -= 1 }
+    return at
+}
+
+// Adds stage `s` (a ray tracing stage) as `tezhip_s<k>`, k the stages added before it: its function
+// and its entry taking untyped buffers. Resources are fixed slots of argument sets, or for
+// `direct_sets` the set's uniform buffer itself, so the stage takes buffers alone.
+package func kir_msl_ray_add(_ p: inout KirMslRayPipeline, _ s: borrowing kir.KirShader, _ module: Int, _ level: Int, _ direct_sets: u32,
+    _ dynamic_bindings: u64,
+    _ dynamic_starts: u32, _ robust: Bool, robust_images: Bool = false, nulls: Bool = false, texel_alpha: Bool = false, texel_triples: Bool = false,
+    heap: Bool = false) -> Result<(), kir.ShaderError> {
+    switch s.entry.stage {
+        case .ray_generation, .intersection, .any_hit, .closest_hit, .miss, .callable: {}
+        default: return .err(kir.spv_error(.malformed, .entry_point))
+    }
+    var m = kir_msl_state(s, kir_msl_ray_call, 0xffff_ffff, dual: false, sample_rate: false, point_facing: false, fixed_slots: true,
+        direct_sets: direct_sets, dynamic_bindings: dynamic_bindings, dynamic_starts: dynamic_starts, robust: robust, pulling: false,
+        fetch: [KirMslFetch(binding: 0, offset: 0, format: 0, stride: 0, step: 0); 16], input_widths: 0, robust_images: robust_images,
+        output_variant: 0, nulls: nulls, texel_alpha: texel_alpha, texel_triples: texel_triples)?
+    m.out = core.replace(&p.out, core.buffer<u8>(capacity: 0))
+    // Direct3D 12's stages read descriptor heaps, their constant buffers in rows, as kir_to_msl_vulkan's do.
+    m.heap = heap
+    if heap { m.constant_rows = m.robust; m.bounded_texels = m.robust_images }
+    m.ray_level = level; m.ray_depth = p.depth; m.max_bytes = kir_msl_ray_max_bytes
+    kir_msl_name(&m, "namespace tezhip_s", module); kir_msl_name(&m, "_l", level); kir_msl_put(&m, "\n{\n\n")
+    kir_msl_write(&m, s)?
+    // The entry: each buffer the function takes, untyped at its index, cast to its type.
+    kir_msl_put(&m, "\nstatic void ray_entry(")
+    let first = p.params.count()
+    for i in 0..<m.params.count() {
+        let c = m.params.span()[i]
+        if c.kind != 1 && c.kind != 4 { return .err(kir.spv_error(.unsupported, .interface)) }
+        let constant = kir_rp_constant(m.out, c.start)
+        kir_msl_put(&m, if constant { "constant uchar* rumi_b" } else { "device uchar* rumi_b" }); kir_msl_int(&m, c.index)
+        kir_msl_put(&m, ", ")
+        p.params.append(c)
+    }
+    kir_msl_put(&m, "thread const RumiRay& rumi_ray)\n{\n    ray_call(")
+    for i in 0..<m.params.count() {
+        let c = m.params.span()[i]
+        let end = kir_rp_type_end(m.out, c.start, c.name)
+        if m.out.span()[end] == 38 {
+            // A reference: `*(T*)` of the buffer.
+            kir_msl_put(&m, "*("); kir_msl_copy(&m, c.start, end); kir_msl_put(&m, "*)")
+        } else {
+            kir_msl_put(&m, "("); kir_msl_copy(&m, c.start, end + 1); kir_msl_put(&m, ")")
+        }
+        kir_msl_name(&m, "rumi_b", c.index); kir_msl_put(&m, ", ")
+    }
+    kir_msl_put(&m, "rumi_ray);\n}\n\n")
+    kir_msl_name(&m, "} // namespace tezhip_s", module); kir_msl_name(&m, "_l", level); kir_msl_put(&m, "\n\n")
+    p.out = core.replace(&m.out, core.buffer<u8>(capacity: 0))
+    p.stages.append(KirMslRayStage(stage: s.entry.stage, module: module, level: level, first: first, count: p.params.count() - first))
+    if p.out.count() > kir_msl_ray_max_bytes { return .err(kir.spv_error(.budget, .instruction)) }
+    return .ok(())
+}
+
+// The stage translated from module `module` at ray level `level` (its index in stages), or -1.
+func kir_rp_stage(_ p: borrowing KirMslRayPipeline, _ module: Int, _ level: Int) -> Int {
+    for k in 0..<p.stages.count() { if p.stages.span()[k].module == module && p.stages.span()[k].level == level { return k } }
+    return -1
+}
+
+// Stage k's call: its entry with the kernel's buffers it takes (`prefix`<index>: the kernel's
+// parameters, or RumiBuffers' members) and the context `context`.
+func kir_rp_call(_ p: inout KirMslRayPipeline, _ k: Int, _ prefix: StaticString, _ context: StaticString) {
+    let stage = p.stages.span()[k]
+    kir_rp_put(&p.out, "tezhip_s"); kir_rp_int(&p.out, stage.module); kir_rp_put(&p.out, "_l"); kir_rp_int(&p.out, stage.level)
+    kir_rp_put(&p.out, "::ray_entry(")
+    for i in stage.first..<(stage.first + stage.count) {
+        kir_rp_put(&p.out, prefix); kir_rp_int(&p.out, p.params.span()[i].index); kir_rp_put(&p.out, ", ")
+    }
+    kir_rp_put(&p.out, context); kir_rp_put(&p.out, ");")
+}
+
+// The stages a dispatch (kir_rp_dispatch) calls: hit groups' closest-hit stages; general groups'
+// miss and callable stages; triangle hit groups' any-hit stages; procedural hit groups'
+// intersection and any-hit stages.
+let kir_rp_closest: Int = 0
+let kir_rp_miss: Int = 1
+let kir_rp_callable: Int = 2
+let kir_rp_triangle_any: Int = 3
+let kir_rp_intersection: Int = 4
+let kir_rp_procedural_any: Int = 5
+
+// A switch over a group handle (`subject`, an expression) calling the stage of `which`
+// (kir_rp_closest and the others) each group of `groups` has, with the context `context`.
+func kir_rp_dispatch(_ p: inout KirMslRayPipeline, _ groups: ReadSpan<u32>, _ which: Int, _ subject: StaticString, _ context: StaticString,
+    _ level: Int) -> Result<(), kir.ShaderError> {
+    kir_rp_put(&p.out, "    switch ("); kir_rp_put(&p.out, subject); kir_rp_put(&p.out, ") {\n")
+    let width = kir_msl_group_words
+    for g in 0..<(groups.count / width) {
+        let kind = groups[width * g]
+        let word = if which == kir_rp_closest { 2 } else if which == kir_rp_miss || which == kir_rp_callable { 1 }
+            else if which == kir_rp_intersection { 4 } else { 3 }
+        let stage = groups[width * g + word]
+        let kinds = if which == kir_rp_closest { kind == 1 || kind == 2 } else if which == kir_rp_miss || which == kir_rp_callable { kind == 0 }
+            else if which == kir_rp_triangle_any { kind == 1 } else { kind == 2 }
+        if !kinds || stage == kir_msl_unused { continue }
+        let at = kir_rp_stage(p, Int(stage), level)
+        if at < 0 { continue }
+        let found = p.stages.span()[at].stage
+        let wanted = if which == kir_rp_closest { found == .closest_hit } else if which == kir_rp_miss { found == .miss }
+            else if which == kir_rp_callable { found == .callable } else if which == kir_rp_intersection { found == .intersection } else { found == .any_hit }
+        if !wanted { continue }
+        kir_rp_put(&p.out, "        case "); kir_rp_int(&p.out, Int(groups[width * g + 5])); kir_rp_put(&p.out, "u: ")
+        kir_rp_call(&p, at, "rumi_buffers.b", context)
+        kir_rp_put(&p.out, " break;\n")
+    }
+    kir_rp_put(&p.out, "        default: break;\n    }\n")
+    return .ok(())
+}
+
+// The kernel, after every stage: its buffers (each index's space as the stages declare it, which
+// must agree), the launch, and each thread's raygen call by the raygen record's group handle.
+// `groups` holds kir_msl_group_words words a group (kir_msl_unused for none), their keys not 0 and
+// unique (a repeated key repeats a case label, which fails the kernel's compile).
+package func kir_msl_ray_end(_ p: inout KirMslRayPipeline, _ groups: ReadSpan<u32>) -> Result<core.Array<u8>, kir.ShaderError> {
+    let width = kir_msl_group_words
+    if groups.count % width != 0 { return .err(kir.spv_error(.malformed, .entry_point)) }
+    for g in 0..<(groups.count / width) {
+        let key = groups[width * g + 5]
+        if key == 0 { return .err(kir.spv_error(.malformed, .entry_point)) }
+    }
+    // Each buffer index's space: 0 none, 1 constant, 2 device.
+    var spaces = [0; 32]
+    for i in 0..<p.params.count() {
+        let c = p.params.span()[i]
+        if c.index < 0 || c.index >= 32 { return .err(kir.spv_error(.unsupported, .interface)) }
+        let space = if kir_rp_constant(p.out, c.start) { 1 } else { 2 }
+        if spaces[c.index] != 0 && spaces[c.index] != space { return .err(kir.spv_error(.unsupported, .interface)) }
+        spaces[c.index] = space
+    }
+    // The kernel's buffers, which traces pass on to the stages they call.
+    kir_rp_put(&p.out, "struct RumiBuffers\n{\n")
+    for index in 0..<32 {
+        if spaces[index] == 0 { continue }
+        kir_rp_put(&p.out, if spaces[index] == 1 { "    constant uchar* b" } else { "    device uchar* b" }); kir_rp_int(&p.out, index); kir_rp_put(&p.out, ";\n")
+    }
+    kir_rp_put(&p.out, "    uint unused;\n};\n\n")
+    // Each ray level's trace and report (levels 1 to the depth), dispatching to that level's stages.
+    for level in 1..<(p.depth + 1) {
+        if p.trace_levels & (u64(1) << u64(level)) == 0 { continue }
+        // rumi_trace: the ray's traversal, any-hit and intersection stages run on its candidates, then
+        // its closest-hit or miss stage.
+        kir_rp_put(&p.out, "static void rumi_trace_"); kir_rp_int(&p.out, level); kir_rp_put(&p.out, "(thread const RumiRay& caller, rumi_as as, uint flags, uint mask, uint sbt_offset, uint sbt_stride, uint miss, ")
+        kir_rp_put(&p.out, "float3 origin, float t_min, float3 direction, float t_max, thread void* payload)\n{\n")
+        kir_rp_put(&p.out, "    thread const RumiBuffers& rumi_buffers = *caller.buffers;\n    constant RumiLaunch& launch = *caller.launch;\n")
+        // The binding table offset and stride take their low 4 bits, the miss index its low 16
+        // (as Vulkan's traceRayEXT reads them; the cull mask's 8 rumi_rq_init takes).
+        kir_rp_put(&p.out, "    sbt_offset &= 0xfu; sbt_stride &= 0xfu; miss &= 0xffffu;\n")
+        kir_rp_put(&p.out, "    RumiRay rumi_ray = caller;\n    float rumi_attributes[8] = {}; float rumi_candidate[8] = {};\n")
+        kir_rp_put(&p.out, "    rumi_ray.payload = payload; rumi_ray.attributes = (thread void*)rumi_attributes; rumi_ray.flags = flags; rumi_ray.cull_mask = mask & 0xffu; rumi_ray.side = as.side;\n")
+        kir_rp_put(&p.out, "    rumi_ray.world_origin = origin; rumi_ray.world_direction = direction; rumi_ray.t_min = t_min; rumi_ray.t_max = t_max;\n")
+        kir_rp_put(&p.out, "    RumiHits rumi_hits = {}; rumi_hits.t_max = t_max; uint rumi_status = 0u; uint rumi_kind = 0u;\n")
+        kir_rp_put(&p.out, "    intersection_query<instancing, triangle_data> q; rumi_rq s = {};\n")
+        kir_rp_put(&p.out, "    rumi_rq_init(q, s, as, flags | launch.size[3], mask, origin, t_min, direction, t_max);\n")
+        kir_rp_put(&p.out, "    while (rumi_rq_next(q, s)) {\n")
+        kir_rp_put(&p.out, "        uint instance = q.get_candidate_instance_id(); uint geometry = q.get_candidate_geometry_id();\n")
+        kir_rp_put(&p.out, "        uint offset = uint(((device const ulong*)s.side)[2u * instance + 1u]);\n")
+        kir_rp_put(&p.out, "        ulong rumi_hit_record = launch.hit[0] + launch.hit[1] * ulong(offset + sbt_offset + geometry * sbt_stride);\n")
+        kir_rp_put(&p.out, "        uint rumi_group = launch.hit[0] == 0ul ? 0u : *(const device uint*)rumi_hit_record;\n")
+        kir_rp_put(&p.out, "        RumiRay hit = rumi_ray; hit.record = rumi_hit_record;\n")
+        kir_rp_put(&p.out, "        hit.instance_id = instance; hit.geometry_index = geometry; hit.custom_index = q.get_candidate_user_instance_id();\n")
+        kir_rp_put(&p.out, "        hit.primitive_id = q.get_candidate_primitive_id(); hit.object_origin = q.get_candidate_ray_origin(); hit.object_direction = q.get_candidate_ray_direction();\n")
+        kir_rp_put(&p.out, "        hit.object_to_world = q.get_candidate_object_to_world_transform(); hit.world_to_object = q.get_candidate_world_to_object_transform();\n")
+        kir_rp_put(&p.out, "        for (int k = 0; k < 8; ++k) { rumi_candidate[k] = 0.0f; }\n")
+        kir_rp_put(&p.out, "        hit.attributes = (thread void*)rumi_candidate; rumi_status = 0u; hit.status = &rumi_status;\n")
+        kir_rp_put(&p.out, "        if (q.get_candidate_intersection_type() == intersection_type::triangle) {\n")
+        kir_rp_put(&p.out, "            float2 b = q.get_candidate_triangle_barycentric_coord(); rumi_candidate[0] = b.x; rumi_candidate[1] = b.y;\n")
+        kir_rp_put(&p.out, "            hit.t_max = q.get_candidate_triangle_distance(); hit.hit_kind = q.is_candidate_triangle_front_facing() ? 0xfeu : 0xffu;\n")
+        kir_rp_dispatch(&p, groups, kir_rp_triangle_any, "rumi_group", "hit", level)?
+        kir_rp_put(&p.out, "            if (rumi_status == 1u) { continue; }\n")
+        kir_rp_put(&p.out, "            q.commit_triangle_intersection(); rumi_hits.t_max = hit.t_max; rumi_kind = hit.hit_kind;\n")
+        kir_rp_put(&p.out, "            for (int k = 0; k < 8; ++k) { rumi_attributes[k] = rumi_candidate[k]; }\n")
+        kir_rp_put(&p.out, "            if (rumi_status == 2u || (flags & 4u) != 0u) { q.abort(); break; }\n")
+        kir_rp_put(&p.out, "            continue;\n        }\n")
+        kir_rp_put(&p.out, "        hit.t_max = rumi_hits.t_max; rumi_hits.group = rumi_group; rumi_hits.opaque = !q.is_candidate_non_opaque_bounding_box();\n")
+        kir_rp_put(&p.out, "        rumi_hits.committed = false; rumi_hits.terminate = false; hit.hits = &rumi_hits;\n")
+        kir_rp_dispatch(&p, groups, kir_rp_intersection, "rumi_group", "hit", level)?
+        kir_rp_put(&p.out, "        if (rumi_hits.committed) {\n")
+        kir_rp_put(&p.out, "            q.commit_bounding_box_intersection(rumi_hits.t_max); rumi_kind = rumi_hits.kind;\n")
+        kir_rp_put(&p.out, "            for (int k = 0; k < 8; ++k) { rumi_attributes[k] = rumi_hits.attributes[k]; }\n        }\n")
+        kir_rp_put(&p.out, "        if (rumi_hits.terminate) { q.abort(); break; }\n    }\n")
+        kir_rp_put(&p.out, "    intersection_type committed = q.get_committed_intersection_type();\n")
+        kir_rp_put(&p.out, "    if (committed != intersection_type::none) {\n")
+        kir_rp_put(&p.out, "        if ((flags & 8u) != 0u || launch.hit[0] == 0ul) { return; }\n")
+        kir_rp_put(&p.out, "        uint instance = q.get_committed_instance_id();\n")
+        kir_rp_put(&p.out, "        rumi_ray.t_max = q.get_committed_distance(); rumi_ray.instance_id = instance;\n")
+        kir_rp_put(&p.out, "        rumi_ray.custom_index = q.get_committed_user_instance_id(); rumi_ray.primitive_id = q.get_committed_primitive_id();\n")
+        kir_rp_put(&p.out, "        rumi_ray.geometry_index = q.get_committed_geometry_id();\n")
+        kir_rp_put(&p.out, "        rumi_ray.object_origin = q.get_committed_ray_origin(); rumi_ray.object_direction = q.get_committed_ray_direction();\n")
+        kir_rp_put(&p.out, "        rumi_ray.object_to_world = q.get_committed_object_to_world_transform(); rumi_ray.world_to_object = q.get_committed_world_to_object_transform();\n")
+        // An opaque triangle Metal committed itself: its facing and barycentrics now.
+        kir_rp_put(&p.out, "        if (committed == intersection_type::triangle) {\n")
+        kir_rp_put(&p.out, "            rumi_ray.hit_kind = q.is_committed_triangle_front_facing() ? 0xfeu : 0xffu;\n")
+        kir_rp_put(&p.out, "            float2 b = q.get_committed_triangle_barycentric_coord(); rumi_attributes[0] = b.x; rumi_attributes[1] = b.y;\n")
+        kir_rp_put(&p.out, "        } else { rumi_ray.hit_kind = rumi_kind; }\n")
+        kir_rp_put(&p.out, "        uint offset = uint(((device const ulong*)s.side)[2u * instance + 1u]);\n")
+        kir_rp_put(&p.out, "        ulong rumi_record = launch.hit[0] + launch.hit[1] * ulong(offset + sbt_offset + rumi_ray.geometry_index * sbt_stride);\n")
+        kir_rp_put(&p.out, "        rumi_ray.record = rumi_record;\n")
+        kir_rp_dispatch(&p, groups, kir_rp_closest, "*(const device uint*)rumi_record", "rumi_ray", level)?
+        kir_rp_put(&p.out, "        return;\n    }\n")
+        kir_rp_put(&p.out, "    if (launch.miss[0] == 0ul) { return; }\n")
+        kir_rp_put(&p.out, "    ulong rumi_record = launch.miss[0] + launch.miss[1] * ulong(miss);\n")
+        kir_rp_put(&p.out, "    rumi_ray.record = rumi_record;\n")
+        kir_rp_dispatch(&p, groups, kir_rp_miss, "*(const device uint*)rumi_record", "rumi_ray", level)?
+        kir_rp_put(&p.out, "}\n\n")
+        // rumi_report: an intersection stage's hit, inside the trace's distances; its procedural
+        // group's any-hit stage, unless the box is opaque, may ignore it or terminate the ray (which
+        // also ends the intersection stage: its status 2).
+        kir_rp_put(&p.out, "static bool rumi_report_"); kir_rp_int(&p.out, level); kir_rp_put(&p.out, "(thread const RumiRay& r, float t, uint kind)\n{\n")
+        kir_rp_put(&p.out, "    thread RumiHits& h = *r.hits;\n    if (t < r.t_min || t > h.t_max) { return false; }\n")
+        kir_rp_put(&p.out, "    thread const RumiBuffers& rumi_buffers = *r.buffers;\n")
+        kir_rp_put(&p.out, "    RumiRay hit = r; hit.t_max = t; hit.hit_kind = kind; uint rumi_status = 0u; hit.status = &rumi_status;\n")
+        kir_rp_put(&p.out, "    if (!h.opaque) {\n")
+        kir_rp_dispatch(&p, groups, kir_rp_procedural_any, "h.group", "hit", level)?
+        kir_rp_put(&p.out, "    }\n    if (rumi_status == 1u) { return false; }\n")
+        kir_rp_put(&p.out, "    h.t_max = t; h.committed = true; h.kind = kind;\n")
+        kir_rp_put(&p.out, "    for (int k = 0; k < 8; ++k) { h.attributes[k] = ((thread const float*)r.attributes)[k]; }\n")
+        kir_rp_put(&p.out, "    if (rumi_status == 2u || (r.flags & 4u) != 0u) { h.terminate = true; *r.status = 2u; }\n")
+        kir_rp_put(&p.out, "    return true;\n}\n\n")
+    }
+    // Each level's call (0 to the depth): its callable stages at the caller's level.
+    for level in 0..<(p.depth + 1) {
+        if p.call_levels & (u64(1) << u64(level)) == 0 { continue }
+        // rumi_call: a callable record's callable stage, its data the caller's.
+        kir_rp_put(&p.out, "static void rumi_call_"); kir_rp_int(&p.out, level); kir_rp_put(&p.out, "(thread const RumiRay& caller, uint index, thread void* data)\n{\n")
+        kir_rp_put(&p.out, "    constant RumiLaunch& launch = *caller.launch;\n    if (launch.callable[0] == 0ul) { return; }\n")
+        kir_rp_put(&p.out, "    thread const RumiBuffers& rumi_buffers = *caller.buffers;\n")
+        kir_rp_put(&p.out, "    RumiRay rumi_ray = caller; rumi_ray.payload = data;\n")
+        kir_rp_put(&p.out, "    ulong rumi_record = launch.callable[0] + launch.callable[1] * ulong(index);\n")
+        kir_rp_put(&p.out, "    rumi_ray.record = rumi_record;\n")
+        kir_rp_dispatch(&p, groups, kir_rp_callable, "*(const device uint*)rumi_record", "rumi_ray", level)?
+        kir_rp_put(&p.out, "}\n\n")
+    }
+    kir_rp_put(&p.out, "kernel void main0(")
+    for index in 0..<32 {
+        if spaces[index] == 0 { continue }
+        kir_rp_put(&p.out, if spaces[index] == 1 { "constant uchar* rumi_b" } else { "device uchar* rumi_b" }); kir_rp_int(&p.out, index)
+        kir_rp_put(&p.out, " [[buffer("); kir_rp_int(&p.out, index); kir_rp_put(&p.out, ")]], ")
+    }
+    kir_rp_put(&p.out, "constant RumiLaunch& rumi_launch [[buffer("); kir_rp_int(&p.out, kir_msl_launch_buffer)
+    kir_rp_put(&p.out, ")]], uint3 rumi_id [[thread_position_in_grid]])\n{\n")
+    kir_rp_put(&p.out, "    if (rumi_id.x >= rumi_launch.size[0] || rumi_id.y >= rumi_launch.size[1] || rumi_id.z >= rumi_launch.size[2]) { return; }\n")
+    kir_rp_put(&p.out, "    RumiBuffers rumi_buffers = {")
+    for index in 0..<32 {
+        if spaces[index] == 0 { continue }
+        kir_rp_put(&p.out, " rumi_b"); kir_rp_int(&p.out, index); kir_rp_put(&p.out, ",")
+    }
+    kir_rp_put(&p.out, " 0u };\n")
+    kir_rp_put(&p.out, "    RumiRay rumi_ray = {};\n    rumi_ray.launch_id = rumi_id;\n")
+    kir_rp_put(&p.out, "    rumi_ray.launch_size = uint3(rumi_launch.size[0], rumi_launch.size[1], rumi_launch.size[2]);\n")
+    kir_rp_put(&p.out, "    rumi_ray.launch = &rumi_launch; rumi_ray.buffers = &rumi_buffers; rumi_ray.record = rumi_launch.raygen[0];\n")
+    kir_rp_put(&p.out, "    uint rumi_group = *(const device uint*)rumi_launch.raygen[0];\n")
+    kir_rp_put(&p.out, "    switch (rumi_group) {\n")
+    for g in 0..<(groups.count / width) {
+        let general = groups[width * g + 1]
+        if groups[width * g] != 0 || general == kir_msl_unused { continue }
+        let at = kir_rp_stage(p, Int(general), 0)
+        if at < 0 || p.stages.span()[at].stage != .ray_generation { continue }
+        kir_rp_put(&p.out, "        case "); kir_rp_int(&p.out, Int(groups[width * g + 5])); kir_rp_put(&p.out, "u: ")
+        kir_rp_call(&p, at, "rumi_b", "rumi_ray")
+        kir_rp_put(&p.out, " break;\n")
+    }
+    kir_rp_put(&p.out, "        default: break;\n    }\n}\n")
+    if p.out.count() > kir_msl_ray_max_bytes { return .err(kir.spv_error(.budget, .instruction)) }
+    return kir.spv_freeze(core.replace(&p.out, core.buffer<u8>(capacity: 0)))
+}

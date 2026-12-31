@@ -1,0 +1,693 @@
+import core
+import dxil
+import rumi.kir
+
+// DXIL libraries (lib_6_3 and later): each ray tracing entry point translates to
+// a module of its own, in the form the SPIR-V front end gives a ray tracing stage: payloads,
+// attributes and callable data in KIR's ray storage classes, KirRay operations and built-ins.
+//
+// What a library's functions have that a program's have not:
+// - resources are globals, loaded and turned into handles by createHandleForLib (160); an array's
+//   element is a GEP of its global. A function declares those it uses alone;
+// - a hit, miss or callable program's payload, attributes and data are its pointer parameters;
+// - memory (payloads, attributes) holds vectors, which KIR's hold as arrays of their scalars and
+//   whose values are their lanes (DxVal.parts), as every value here is a scalar.
+
+// A library's entry point: its name's bytes in `names` (mangled, as the module has it), its stage
+// as DXIL's shader kind (7 ray generation, 8 intersection, 9 any hit, 10 closest hit, 11 miss, 12
+// callable; other programs' kinds are listed too), and the payload (or callable data) and attribute
+// bytes it declares.
+@repr("C") public struct DxilExport {
+    public let name: u32
+    public let name_bytes: u32
+    public let kind: u32
+    public let payload: u32
+    public let attributes: u32
+}
+
+public struct DxilLibrary {
+    public var exports: core.Buffer<DxilExport>
+    public var names: core.Buffer<u8>
+    // The state subobjects it declares (dxil_subobjects.yugo).
+    public var subobjects: core.Buffer<DxilSubobject>
+    public var texts: core.Buffer<DxilText>
+}
+
+// The KIR ray storage classes: a trace's payload, its hit's attributes and the payload a stage is
+// given; a call's data and the data a callable stage is given.
+let dx_ray_payload: Int = 5338
+let dx_ray_attributes: Int = 5339
+let dx_ray_incoming: Int = 5342
+let dx_ray_data: Int = 5328
+let dx_ray_incoming_data: Int = 5329
+
+// The value of `tag` in an entry's properties; 0 without one.
+func dx_property(_ m: borrowing dxil.IrModule, _ id: Int, _ tag: u64) -> Result<u64, kir.ShaderError> {
+    if id < 0 { return .ok(0) }
+    let p = dx_md_node(m, id)?
+    var k = 0
+    while k + 1 < p.count {
+        if dx_md_int(m, p[k])? == tag { return dx_md_int(m, p[k + 1]) }
+        k += 2
+    }
+    return .ok(0)
+}
+
+// The entry points of a DXIL library, in dx.entryPoints' order, which import_dxil's `library` counts.
+public func dxil_library(_ bytes: ReadSpan<u8>) -> Result<DxilLibrary, kir.ShaderError> {
+    guard case .ok(let m) = dxil.read_ir(bytes) else { return .err(kir.spv_error(.malformed, .header)) }
+    if m.program.model >> 4 != 6 || m.program.stage != 6 { return .err(kir.spv_error(.unsupported, .entry_point)) }
+    var out = DxilLibrary(exports: core.buffer<DxilExport>(capacity: 8), names: core.buffer<u8>(capacity: 256),
+        subobjects: core.buffer<DxilSubobject>(capacity: 0), texts: core.buffer<DxilText>(capacity: 0))
+    let named = m.named_index("dx.entryPoints")
+    if named < 0 { return .err(dx_bad()) }
+    let entries = m.named.span()[named]
+    for k in 0..<entries.count {
+        let entry = dx_md_node(m, m.md_operands.span()[entries.first + k])?
+        if entry.count != 5 { return .err(dx_bad()) }
+        if entry[0] < 0 { continue }   // the library's own entry: its resources and flags
+        if entry[1] < 0 || m.metadata.span()[entry[1]].kind != .string { return .err(dx_bad()) }
+        let text = m.metadata.span()[entry[1]]
+        let first = out.names.count()
+        for j in 0..<text.count { let b = m.names.span()[text.first + j]; out.names.append(b) }
+        out.exports.append(DxilExport(name: u32(first), name_bytes: u32(text.count), kind: u32(truncating: dx_property(m, entry[4], 8)?),
+            payload: u32(truncating: dx_property(m, entry[4], 6)?), attributes: u32(truncating: dx_property(m, entry[4], 7)?)))
+    }
+    let _ = dx_subobjects(bytes, &out)?
+    return .ok(consume out)
+}
+
+// Entry point `index` of a library (dxil_library's order): its function and properties, and the
+// library's resources.
+func dx_library_entry(_ m: borrowing dxil.IrModule, _ index: Int) -> Result<(DxEntry, Int, kir.KirStage), kir.ShaderError> {
+    let named = m.named_index("dx.entryPoints")
+    if named < 0 || m.program.stage != 6 { return .err(dx_bad()) }
+    let entries = m.named.span()[named]
+    var resources = -1
+    var flags = -1
+    var function = -1
+    var properties = -1
+    var seen = 0
+    for k in 0..<entries.count {
+        let entry = dx_md_node(m, m.md_operands.span()[entries.first + k])?
+        if entry.count != 5 { return .err(dx_bad()) }
+        if entry[0] < 0 { resources = entry[3]; flags = entry[4]; continue }
+        if seen == index {
+            let fmd = m.metadata.span()[entry[0]]
+            if fmd.kind != .value || fmd.value < 0 || fmd.value >= m.values.count() { return .err(dx_bad()) }
+            let fv = m.values.span()[fmd.value]
+            if fv.kind != .function { return .err(dx_bad()) }
+            function = fv.index
+            properties = entry[4]
+        }
+        seen += 1
+    }
+    if function < 0 { return .err(dx_bad()) }
+    let f = m.functions.span()[function]
+    if f.declaration || !f.read || m.types.span()[m.types.span()[f.type_].element].kind != .void_ { return .err(dx_bad()) }
+    let stage = switch dx_property(m, properties, 8)? {
+        case 7: kir.KirStage.ray_generation
+        case 8: kir.KirStage.intersection
+        case 9: kir.KirStage.any_hit
+        case 10: kir.KirStage.closest_hit
+        case 11: kir.KirStage.miss
+        case 12: kir.KirStage.callable
+        default: return .err(dx_missing())
+    }
+    return .ok((DxEntry(function: function, signatures: -1, resources: resources, properties: properties), flags, stage))
+}
+
+func dx_is_ray_stage(_ stage: kir.KirStage) -> Bool {
+    return stage == .ray_generation || stage == .intersection || stage == .any_hit || stage == .closest_hit || stage == .miss || stage == .callable
+}
+
+
+// The global a resource value comes from: itself, or through a GEP, a load, a bitcast,
+// createHandleForLib (160) and annotateHandle (216); -1 for any other value.
+func dx_resource_global(_ d: borrowing Dx, _ m: borrowing dxil.IrModule, _ id: Int) -> Int {
+    var at = id
+    for _ in 0..<8 {
+        if at < 0 || at >= m.value_count(d.function) { return -1 }
+        let v = m.value(d.function, at)
+        switch v.kind {
+            case .global: return v.index
+            case .constant:
+                let c = m.constants.span()[v.index]
+                if (c.kind != .gep && c.kind != .cast) || c.count < 1 { return -1 }
+                at = Int(truncating: m.words.span()[c.first])
+            case .instruction:
+                let i = m.instructions.span()[v.index]
+                let o = m.operand_span(i)
+                if o.count < 1 { return -1 }
+                if i.op == .load || i.op == .gep || i.op == .cast { at = o[0]; continue }
+                if i.op != .call || o.count < 3 { return -1 }
+                guard let op = m.constant_integer(d.function, o[1]) else { return -1 }
+                if op != 160 && op != 216 { return -1 }
+                at = o[2]
+            default: return -1
+        }
+    }
+    return -1
+}
+
+// The globals of the library's resources (each range's symbol), and which of them the function uses.
+func dx_library_globals(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ resources: Int) -> Result<(), kir.ShaderError> {
+    for _ in 0..<m.globals.count() { d.library_globals.append(DxLibraryGlobal(class_: 0, range: 0, bound: false, used: false, resource: -1)) }
+    if resources < 0 { return .ok(()) }
+    let classes = dx_md_node(m, resources)?
+    if classes.count != 4 { return .err(dx_bad()) }
+    for c in 0..<4 {
+        if classes[c] < 0 { continue }
+        for r in dx_md_node(m, classes[c])? {
+            let a = dx_md_node(m, r)?
+            if a.count < 6 || a[1] < 0 { return .err(dx_bad()) }
+            let symbol = m.metadata.span()[a[1]]
+            if symbol.kind != .value { return .err(dx_bad()) }
+            let global = dx_resource_global(d, m, symbol.value)
+            // A range the linker left without a symbol: nothing names it.
+            if global < 0 { continue }
+            d.library_globals.mutable_span()[global] = DxLibraryGlobal(class_: u32(c), range: dx_md_int(m, a[0])?, bound: true, used: false, resource: -1)
+        }
+    }
+    let f = m.functions.span()[d.function]
+    for k in f.instructions..<f.instructions + f.instruction_count {
+        let i = m.instructions.span()[k]
+        if i.op != .call { continue }
+        let a = m.operand_span(i)
+        if a.count < 3 { continue }
+        guard let op = m.constant_integer(d.function, a[1]) else { continue }
+        if op != 160 { continue }
+        let global = dx_resource_global(d, m, a[2])
+        if global >= 0 { d.library_globals.mutable_span()[global].used = true }
+    }
+    return .ok(())
+}
+
+// Whether a library's function uses range `range` of class `class_`.
+func dx_library_uses(_ d: borrowing Dx, _ class_: u32, _ range: u64) -> Bool {
+    for g in d.library_globals.span() { if g.bound && g.used && g.class_ == class_ && g.range == range { return true } }
+    return false
+}
+
+// A resource global as a handle of its range's first descriptor; .none for other globals.
+func dx_library_handle(_ d: inout Dx, _ global: Int) -> DxVal {
+    if global >= d.library_globals.count() { return .none }
+    let g = d.library_globals.span()[global]
+    if !g.bound || !g.used { return .none }
+    for k in 0..<d.resources.count() {
+        let r = d.resources.span()[k]
+        if r.class_ != g.class_ || r.id != g.range { continue }
+        if r.count == 1 { return .handle(k, kir.kir_none()) }
+        guard case .ok(let zero) = dx_uint(&d, 0) else { return .none }
+        return .handle(k, zero)
+    }
+    return .none
+}
+
+// A GEP into a resource array: the element its indices name (an array of arrays' counted in
+// order), non-uniform where the instruction says so.
+func dx_library_element(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ resource: Int, _ global: Int, _ indices: ReadSpan<kir.KirRef>, _ non_uniform: Bool)
+    -> Result<DxVal, kir.ShaderError> {
+    if d.resources.span()[resource].count == 1 { return .ok(.handle(resource, kir.kir_none())) }
+    var type_ = m.globals.span()[global].type_
+    var element = kir.kir_none()
+    for index in indices {
+        let t = m.types.span()[type_]
+        if t.kind != .array { break }
+        if element.kind == .none { element = index } else {
+            let width = dx_uint(&d, u32(t.count))?
+            let scaled = dx_make(&d, .alu(.imul), d.uint_, core.read_span([element, width]))?
+            element = dx_make(&d, .alu(.iadd), d.uint_, core.read_span([scaled, index]))?
+        }
+        type_ = t.element
+    }
+    if element.kind == .none { element = dx_uint(&d, 0)? }
+    if non_uniform && element.kind == .instruction { d.s.instructions.mutable_span()[element.index].flags |= kir.kir_flag_nonuniform }
+    return .ok(.handle(resource, element))
+}
+
+// Whether the instruction being translated has a `dx.nonuniform` attachment.
+func dx_marked_non_uniform(_ d: borrowing Dx, _ m: borrowing dxil.IrModule) -> Bool {
+    let at = m.functions.span()[d.function].instructions + d.word
+    for kind in m.kinds.span() {
+        if !m.name_is(kind.name, "dx.nonuniform") { continue }
+        for a in m.attachments.span() { if a.instruction == at && a.kind == kind.id { return true } }
+    }
+    return false
+}
+
+// Vectors, held as their lanes.
+
+// The lanes of a value: a vector's parts, or a scalar's one.
+func dx_lanes_of(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ id: Int, _ out: inout core.Buffer<kir.KirRef>) -> Result<(), kir.ShaderError> {
+    switch dx_value(&d, m, id)? {
+        case .parts(let first, let count): for k in 0..<count { let r = d.parts.span()[first + k]; out.append(r) }
+        case .ref(let r): out.append(r)
+        default: return .err(dx_unsupported(d))
+    }
+    return .ok(())
+}
+
+// A vector constant as its lanes.
+func dx_vector_constant(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ c: dxil.IrConst) -> Result<DxVal, kir.ShaderError> {
+    let t = m.types.span()[c.type_]
+    let scalar = dx_scalar_type(d, m, t.element)?
+    var lanes = core.buffer<kir.KirRef>(capacity: t.count)
+    for k in 0..<t.count {
+        if c.kind == .aggregate {
+            if c.count != t.count { return .err(dx_malformed(d)) }
+            lanes.append(dx_ref(&d, m, Int(truncating: m.words.span()[c.first + k]))?)
+        } else {
+            let word = if c.kind == .data && k < c.count { m.words.span()[c.first + k] } else { u64(0) }
+            if scalar == d.uint64_ { lanes.append(dx_wide(&d, word)?) }
+            else if scalar == d.bool_ { lanes.append(dx_bool(&d, word != 0)?) }
+            else { lanes.append(kir.kir_make_constant(&d.s, scalar, dx_constant_bits(m, t.element, word))?) }
+        }
+    }
+    let first = d.parts.count()
+    for r in lanes.span() { d.parts.append(r) }
+    return .ok(.parts(first, t.count))
+}
+
+// Loads and stores of vectors, a lane at a time.
+func dx_vector_load(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ pointer: kir.KirRef) -> Result<(), kir.ShaderError> {
+    let t = m.types.span()[i.type_]
+    let scalar = dx_scalar_type(d, m, t.element)?
+    var lanes = core.buffer<kir.KirRef>(capacity: t.count)
+    for k in 0..<t.count {
+        let index = dx_uint(&d, u32(k))?
+        let at = kir.kir_make_chain(&d.s, d.block, pointer, core.read_span([index]))?
+        let pointee = dx_pointee(d, at)
+        if pointee < 0 { return .err(dx_unsupported(d)) }
+        let word = kir.kir_make_load(&d.s, d.block, pointee, at)?
+        lanes.append(if pointee == scalar { word } else { dx_make(&d, .alu(.bitcast), scalar, core.read_span([word]))? })
+    }
+    dx_set_parts(&d, m, i.value, lanes.span())
+    return .ok(())
+}
+
+func dx_vector_store(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ value: Int, _ pointer: kir.KirRef) -> Result<(), kir.ShaderError> {
+    var lanes = core.buffer<kir.KirRef>(capacity: 4)
+    dx_lanes_of(&d, m, value, &lanes)?
+    for k in 0..<lanes.count() {
+        let index = dx_uint(&d, u32(k))?
+        let at = kir.kir_make_chain(&d.s, d.block, pointer, core.read_span([index]))?
+        let pointee = dx_pointee(d, at)
+        if pointee < 0 { return .err(dx_unsupported(d)) }
+        let lane = lanes.span()[k]
+        let bits = if kir.kir_ref_type(d.s, lane) == pointee { lane } else { dx_make(&d, .alu(.bitcast), pointee, core.read_span([lane]))? }
+        kir.kir_make_store(&d.s, d.block, at, bits)?
+    }
+    return .ok(())
+}
+
+// extractelement, insertelement, shufflevector and select on vectors; indices are constants, or
+// select among the lanes.
+func dx_vector_op(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst) -> Result<(), kir.ShaderError> {
+    let o = m.operand_span(i)
+    var lanes = core.buffer<kir.KirRef>(capacity: 4)
+    switch i.op {
+        case .extract_element:
+            dx_lanes_of(&d, m, o[0], &lanes)?
+            if let index = dx_const_u32(d, m, o[1]) {
+                if Int(index) >= lanes.count() { return .err(dx_malformed(d)) }
+                let lane = lanes.span()[Int(index)]
+                dx_set(&d, m, i.value, .ref(lane))
+                return .ok(())
+            }
+            let index = dx_ref(&d, m, o[1])?
+            var chosen = lanes.span()[0]
+            let type_ = kir.kir_ref_type(d.s, chosen)
+            for k in 1..<lanes.count() {
+                let at = dx_uint(&d, u32(k))?
+                let same = dx_make(&d, .alu(.ieq), d.bool_, core.read_span([index, at]))?
+                let lane = lanes.span()[k]
+                chosen = dx_make(&d, .alu(.select), type_, core.read_span([same, lane, chosen]))?
+            }
+            dx_set(&d, m, i.value, .ref(chosen))
+        case .insert_element:
+            dx_lanes_of(&d, m, o[0], &lanes)?
+            let value = dx_ref(&d, m, o[1])?
+            if let index = dx_const_u32(d, m, o[2]) {
+                if Int(index) >= lanes.count() { return .err(dx_malformed(d)) }
+                lanes.mutable_span()[Int(index)] = value
+            } else {
+                let index = dx_ref(&d, m, o[2])?
+                let type_ = kir.kir_ref_type(d.s, value)
+                for k in 0..<lanes.count() {
+                    let at = dx_uint(&d, u32(k))?
+                    let same = dx_make(&d, .alu(.ieq), d.bool_, core.read_span([index, at]))?
+                    let lane = lanes.span()[k]
+                    lanes.mutable_span()[k] = dx_make(&d, .alu(.select), type_, core.read_span([same, value, lane]))?
+                }
+            }
+            dx_set_parts(&d, m, i.value, lanes.span())
+        case .shuffle:
+            dx_lanes_of(&d, m, o[0], &lanes)?
+            dx_lanes_of(&d, m, o[1], &lanes)?
+            var picked = core.buffer<kir.KirRef>(capacity: 4)
+            let mask = m.value(d.function, o[2])
+            if mask.kind != .constant { return .err(dx_malformed(d)) }
+            let c = m.constants.span()[mask.index]
+            for k in 0..<m.types.span()[i.type_].count {
+                var at = 0
+                if c.kind == .data { at = Int(truncating: m.words.span()[c.first + k]) }
+                else if c.kind == .aggregate { at = Int(m.constant_integer(d.function, Int(truncating: m.words.span()[c.first + k])) ?? 0) }
+                if at >= lanes.count() { return .err(dx_malformed(d)) }
+                let lane = lanes.span()[at]
+                picked.append(lane)
+            }
+            dx_set_parts(&d, m, i.value, picked.span())
+        case .select:
+            let c = dx_ref(&d, m, o[0])?
+            var other = core.buffer<kir.KirRef>(capacity: 4)
+            dx_lanes_of(&d, m, o[1], &lanes)?
+            dx_lanes_of(&d, m, o[2], &other)?
+            if other.count() != lanes.count() { return .err(dx_malformed(d)) }
+            for k in 0..<lanes.count() {
+                let t = lanes.span()[k]; let f = other.span()[k]
+                let type_ = kir.kir_ref_type(d.s, t)
+                lanes.mutable_span()[k] = dx_make(&d, .alu(.select), type_, core.read_span([c, t, f]))?
+            }
+            dx_set_parts(&d, m, i.value, lanes.span())
+        default: return .err(dx_unsupported(d))
+    }
+    return .ok(())
+}
+
+
+// A library stage's memory types, one KIR type for each IR type, so that a trace's payload and the
+// variable it is copied from are of one type.
+func dx_ray_memory(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ type_: Int) -> Result<Int, kir.ShaderError> {
+    for (from, to) in d.ray_types.span() { if from == type_ { return .ok(to) } }
+    let made = dx_memory_type(&d, m, type_)?
+    d.ray_types.append((type_, made))
+    return .ok(made)
+}
+
+// The global of storage class `storage` and type `type_` that traces, calls and reports of that
+// type pass their memory through (Vulkan takes no function variable).
+func dx_ray_variable(_ d: inout Dx, _ storage: Int, _ type_: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    for v in 0..<d.s.variables.count() {
+        let x = d.s.variables.span()[v]
+        if x.function < 0 && x.storage == storage && d.s.types.span()[x.type_].element == type_ { return .ok(kir.KirRef(kind: .variable, index: v)) }
+    }
+    let pointer = kir.kir_pointer_type(&d.s, storage, type_)?
+    return kir.kir_make_variable(&d.s, pointer)
+}
+
+// The function's parameters: a payload, then a hit's attributes; a callable program's data.
+func dx_ray_parameters(_ d: inout Dx, _ m: borrowing dxil.IrModule) -> Result<(), kir.ShaderError> {
+    let ft = m.types.span()[m.functions.span()[d.function].type_]
+    let stage = d.s.entry.stage
+    let expected = if stage == .any_hit || stage == .closest_hit { 2 } else if stage == .miss || stage == .callable { 1 } else { 0 }
+    if ft.count != expected { return .err(dx_bad()) }
+    for k in 0..<ft.count {
+        let p = m.types.span()[m.type_lists.span()[ft.first + k]]
+        if p.kind != .pointer { return .err(dx_bad()) }
+        let type_ = dx_ray_memory(&d, m, p.element)?
+        let storage = if stage == .callable { dx_ray_incoming_data } else if k == 0 { dx_ray_incoming } else { dx_ray_attributes }
+        let variable = dx_ray_variable(&d, storage, type_)?
+        d.vals.mutable_span()[k] = .pointer(variable)
+    }
+    return .ok(())
+}
+
+// A pointer operand's pointee type and the ray variable its memory passes through.
+func dx_ray_memory_at(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ id: Int, _ storage: Int) -> Result<(kir.KirRef, kir.KirRef, Int), kir.ShaderError> {
+    guard case .pointer(let memory) = dx_value(&d, m, id)? else { return .err(dx_unsupported(d)) }
+    let pointer = kir.kir_ref_type(d.s, memory)
+    if pointer < 0 || d.s.types.span()[pointer].kind != .pointer { return .err(dx_malformed(d)) }
+    let type_ = d.s.types.span()[pointer].element
+    let passed = dx_ray_variable(&d, storage, type_)?
+    return .ok((memory, passed, type_))
+}
+
+func dx_ray_copy(_ d: inout Dx, _ from: kir.KirRef, _ to: kir.KirRef, _ type_: Int) -> Result<(), kir.ShaderError> {
+    let value = kir.kir_make_load(&d.s, d.block, type_, from)?
+    return kir.kir_make_store(&d.s, d.block, to, value)
+}
+
+// Three components of a call's operands as a float vector.
+func dx_ray_vector(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ a: ReadSpan<Int>, _ first: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    let x = dx_ref(&d, m, a[first])?; let y = dx_ref(&d, m, a[first + 1])?; let z = dx_ref(&d, m, a[first + 2])?
+    let type_ = d.vectors[kir.rumi_kind_float * 5 + 3]
+    return dx_make(&d, .alu(.construct), type_, core.read_span([x, y, z]))
+}
+
+// A handle's acceleration structure.
+func dx_structure(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ id: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    let h = dx_handle(&d, m, id)?
+    let r = d.resources.span()[h.resource]
+    if r.kind != dx_kind_structure { return .err(dx_malformed(d)) }
+    return kir.kir_make_load(&d.s, d.block, r.image, h.pointer)
+}
+
+
+// Lane `lane` of the three-lane built-in `builtin` (float or unsigned), or the scalar itself (-1).
+func dx_ray_builtin(_ d: inout Dx, _ builtin: Int, _ kind: Int, _ lanes: Int, _ lane: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    var variable = kir.kir_none()
+    for v in 0..<d.s.variables.count() {
+        let x = d.s.variables.span()[v]
+        if x.function < 0 && x.builtin == builtin && x.storage == kir.kir_input { variable = kir.KirRef(kind: .variable, index: v) }
+    }
+    if variable.kind == .none {
+        let pointer = kir.kir_pointer_type(&d.s, kir.kir_input, d.vectors[kind * 5 + lanes])?
+        variable = kir.kir_make_variable(&d.s, pointer, builtin: builtin)?
+    }
+    let scalar = d.vectors[kind * 5 + 1]
+    if lanes == 1 { return kir.kir_make_load(&d.s, d.block, scalar, variable) }
+    if lane < 0 || lane >= lanes { return .err(dx_malformed(d)) }
+    let index = dx_uint(&d, u32(lane))?
+    let at = kir.kir_make_chain(&d.s, d.block, variable, core.read_span([index]))?
+    return kir.kir_make_load(&d.s, d.block, scalar, at)
+}
+
+// A transform's type: four columns of three floats, Direct3D's 3 x 4 matrix read [column][row].
+func dx_transform_type(_ d: inout Dx) -> Result<Int, kir.ShaderError> {
+    var t = kir.kir_empty_type(.matrix)
+    t.element = d.vectors[kir.rumi_kind_float * 5 + 3]; t.count = 4
+    return kir.kir_intern_type(&d.s, t)
+}
+
+// ObjectToWorld (151) and WorldToObject (152): [row, column].
+func dx_ray_transform(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>, _ builtin: Int) -> Result<(), kir.ShaderError> {
+    if a.count != 4 { return .err(dx_malformed(d)) }
+    var variable = kir.kir_none()
+    for v in 0..<d.s.variables.count() {
+        let x = d.s.variables.span()[v]
+        if x.function < 0 && x.builtin == builtin { variable = kir.KirRef(kind: .variable, index: v) }
+    }
+    if variable.kind == .none {
+        let type_ = dx_transform_type(&d)?
+        let pointer = kir.kir_pointer_type(&d.s, kir.kir_input, type_)?
+        variable = kir.kir_make_variable(&d.s, pointer, builtin: builtin)?
+    }
+    let row = dx_ref(&d, m, a[2])?
+    let column = dx_ref(&d, m, a[3])?
+    let at = kir.kir_make_chain(&d.s, d.block, variable, core.read_span([column, row]))?
+    let value = kir.kir_make_load(&d.s, d.block, d.float_, at)?
+    dx_set(&d, m, i.value, .ref(value))
+    return .ok(())
+}
+
+// A library's operations (141-161, 213): a hit's and launch's values, traces, calls and reports.
+func dx_ray_op(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>, _ op: u32) -> Result<(), kir.ShaderError> {
+    if !dx_is_ray_stage(d.s.entry.stage) { return .err(dx_malformed(d)) }
+    let float_ = kir.rumi_kind_float
+    let unsigned = kir.rumi_kind_unsigned
+    let lane = if a.count > 2 { Int(dx_const_u32(d, m, a[2]) ?? 0) } else { 0 }
+    let none: [kir.KirRef; 0] = []
+    var value = kir.kir_none()
+    switch op {
+        case 108, 161: value = dx_ray_builtin(&d, 7, unsigned, 1, -1)?   // PrimitiveIndex
+        case 141: value = dx_ray_builtin(&d, 5327, unsigned, 1, -1)?     // InstanceID: the instance's own value
+        case 142: value = dx_ray_builtin(&d, 6, unsigned, 1, -1)?        // InstanceIndex
+        case 143: value = dx_ray_builtin(&d, 5333, unsigned, 1, -1)?     // HitKind: 254 a front face, 255 a back one, as Vulkan's
+        case 144: value = dx_ray_builtin(&d, 5351, unsigned, 1, -1)?     // RayFlags
+        case 145: value = dx_ray_builtin(&d, 5319, unsigned, 3, lane)?
+        case 146: value = dx_ray_builtin(&d, 5320, unsigned, 3, lane)?
+        case 147: value = dx_ray_builtin(&d, 5321, float_, 3, lane)?
+        case 148: value = dx_ray_builtin(&d, 5322, float_, 3, lane)?
+        case 149: value = dx_ray_builtin(&d, 5323, float_, 3, lane)?
+        case 150: value = dx_ray_builtin(&d, 5324, float_, 3, lane)?
+        case 151: return dx_ray_transform(&d, m, i, a, 5330)
+        case 152: return dx_ray_transform(&d, m, i, a, 5331)
+        case 153: value = dx_ray_builtin(&d, 5325, float_, 1, -1)?       // RayTMin
+        case 154: value = dx_ray_builtin(&d, 5326, float_, 1, -1)?       // RayTCurrent: the hit's distance, or the ray's end
+        case 213: value = dx_ray_builtin(&d, 5352, unsigned, 1, -1)?     // GeometryIndex
+        case 155, 156:   // IgnoreHit, AcceptHitAndEndSearch: they end the program
+            if d.s.entry.stage != .any_hit { return .err(dx_malformed(d)) }
+            _ = kir.kir_append(&d.s, d.block, .ray(if op == 155 { .ignore_hit } else { .terminate_ray }), -1, core.read_span(none), d.word, 0)?
+            dx_jump(&d, .kill, -1)?
+            return .ok(())
+        case 157:
+            // TraceRay: [structure, flags, mask, hit group offset, geometry stride, miss index, origin, minimum, direction,
+            // maximum, payload], as OpTraceRayKHR takes them.
+            if a.count != 17 { return .err(dx_malformed(d)) }
+            let structure = dx_structure(&d, m, a[2])?
+            var words: [kir.KirRef; 5] = [kir.kir_none(); 5]
+            for k in 0..<5 { words[k] = dx_ref(&d, m, a[3 + k])? }
+            let origin = dx_ray_vector(&d, m, a, 8)?
+            let least = dx_ref(&d, m, a[11])?
+            let direction = dx_ray_vector(&d, m, a, 12)?
+            let most = dx_ref(&d, m, a[15])?
+            let (memory, passed, type_) = dx_ray_memory_at(&d, m, a[16], dx_ray_payload)?
+            dx_ray_copy(&d, memory, passed, type_)?
+            _ = kir.kir_append(&d.s, d.block, .ray(.trace), -1, core.read_span([structure, words[0], words[1], words[2], words[3], words[4], origin,
+                least, direction, most, passed]), d.word, 0)?
+            return dx_ray_copy(&d, passed, memory, type_)
+        case 158:   // ReportHit: [distance, kind, attributes] → whether it was accepted
+            if a.count != 5 || d.s.entry.stage != .intersection { return .err(dx_malformed(d)) }
+            let distance = dx_ref(&d, m, a[2])?
+            let kind = dx_ref(&d, m, a[3])?
+            let (memory, passed, type_) = dx_ray_memory_at(&d, m, a[4], dx_ray_attributes)?
+            dx_ray_copy(&d, memory, passed, type_)?
+            value = dx_make(&d, .ray(.report), d.bool_, core.read_span([distance, kind]))?
+        case 159:   // CallShader: [record index, data]
+            if a.count != 4 { return .err(dx_malformed(d)) }
+            let index = dx_ref(&d, m, a[2])?
+            let (memory, passed, type_) = dx_ray_memory_at(&d, m, a[3], dx_ray_data)?
+            dx_ray_copy(&d, memory, passed, type_)?
+            _ = kir.kir_append(&d.s, d.block, .ray(.call), -1, core.read_span([index, passed]), d.word, 0)?
+            return dx_ray_copy(&d, passed, memory, type_)
+        default: return .err(dx_unsupported(d))
+    }
+    dx_set(&d, m, i.value, .ref(value))
+    return .ok(())
+}
+
+// createHandleForLib (160): [the resource's loaded value]: its handle.
+func dx_handle_for_library(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>) -> Result<(), kir.ShaderError> {
+    if a.count != 3 { return .err(dx_malformed(d)) }
+    guard case .handle(let resource, let element) = dx_value(&d, m, a[2])? else { return .err(dx_unsupported(d)) }
+    dx_set(&d, m, i.value, .handle(resource, element))
+    return .ok(())
+}
+
+// Inline ray queries (Shader Model 6.5, RayQuery), in any stage: a query's handle is the pointer of its KIR query variable.
+
+// The query variable a handle names; one the program chooses while running (a phi, an array's) is refused.
+func dx_query(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ id: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    guard case .pointer(let p) = dx_value(&d, m, id)? else { return .err(dx_unsupported(d)) }
+    if p.kind != .variable { return .err(dx_unsupported(d)) }
+    return .ok(p)
+}
+
+// AllocateRayQuery (178), TraceRayInline (179), Proceed (180), Abort (181) and the commits (182, 183).
+func dx_query_op(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>, _ op: u32) -> Result<(), kir.ShaderError> {
+    if a.count != (if op == 179 { 14 } else if op == 183 { 4 } else { 3 }) { return .err(dx_malformed(d)) }
+    if op == 178 {
+        dx_capability(&d, 4472)   // RayQueryKHR
+        if let bits = dx_const_u32(d, m, a[2]) { if bits & 0x300 != 0 { dx_capability(&d, 4478) } }   // RayTraversalPrimitiveCullingKHR
+        let type_ = kir.kir_intern_type(&d.s, kir.kir_empty_type(.ray_query))?
+        let variable = dx_local(&d, type_)?
+        let flags = dx_ref(&d, m, a[2])?
+        d.ray_queries.append((variable.index, flags))
+        dx_set(&d, m, i.value, .pointer(variable))
+        return .ok(())
+    }
+    let query = dx_query(&d, m, a[2])?
+    switch op {
+        case 179:   // [query, structure, flags, mask, origin, minimum, direction, maximum], as OpRayQueryInitializeKHR's
+            let structure = dx_structure(&d, m, a[3])?
+            if let bits = dx_const_u32(d, m, a[4]) { if bits & 0x300 != 0 { dx_capability(&d, 4478) } }
+            var flags = dx_ref(&d, m, a[4])?
+            for (variable, constant) in d.ray_queries.span() {
+                if variable == query.index { flags = dx_make(&d, .alu(.ior), d.uint_, core.read_span([flags, constant]))? }
+            }
+            let mask = dx_ref(&d, m, a[5])?
+            let origin = dx_ray_vector(&d, m, a, 6)?
+            let least = dx_ref(&d, m, a[9])?
+            let direction = dx_ray_vector(&d, m, a, 10)?
+            let most = dx_ref(&d, m, a[13])?
+            _ = kir.kir_append(&d.s, d.block, .ray(.initialize), -1, core.read_span([query, structure, flags, mask, origin, least, direction, most]), d.word, 0)?
+        case 180:
+            let value = dx_make(&d, .ray(.proceed), d.bool_, core.read_span([query]))?
+            dx_set(&d, m, i.value, .ref(value))
+        case 183:
+            let distance = dx_ref(&d, m, a[3])?
+            _ = kir.kir_append(&d.s, d.block, .ray(.generate), -1, core.read_span([query, distance]), d.word, 0)?
+        default:
+            _ = kir.kir_append(&d.s, d.block, .ray(if op == 181 { .terminate } else { .confirm }), -1, core.read_span([query]), d.word, 0)?
+    }
+    return .ok(())
+}
+
+// A query's values (184-212, 214, 215): the candidate's or the committed hit's, or the ray's own.
+func dx_query_value(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>, _ op: u32) -> Result<(), kir.ShaderError> {
+    if a.count < 3 { return .err(dx_malformed(d)) }
+    let query = dx_query(&d, m, a[2])?
+    let committed = switch op { case 184, 188, 189, 192, 194, 200, 207, 208, 209, 210, 211, 212, 215: true; default: false }
+    let which = dx_uint(&d, if committed { 1 } else { 0 })?
+    let triple = d.vectors[kir.rumi_kind_float * 5 + 3]
+    let pair = d.vectors[kir.rumi_kind_float * 5 + 2]
+    var type_ = d.uint_
+    // A vector's lanes; 12 a transform's.
+    var lanes = 1
+    var ray: kir.KirRay = .flags
+    switch op {
+        case 184, 185: ray = .intersection_type
+        case 186, 188: ray = .object_to_world; lanes = 12
+        case 187, 189: ray = .world_to_object; lanes = 12
+        case 190: ray = .aabb_opaque; type_ = d.bool_
+        case 191, 192: ray = .front_face; type_ = d.bool_
+        case 193, 194: ray = .barycentrics; lanes = 2
+        case 195: ray = .flags
+        case 196: ray = .world_origin; lanes = 3
+        case 197: ray = .world_direction; lanes = 3
+        case 198: ray = .t_min; type_ = d.float_
+        case 199, 200: ray = .t; type_ = d.float_
+        case 201, 207: ray = .instance_id
+        case 202, 208: ray = .custom_index
+        case 203, 209: ray = .geometry_index
+        case 204, 210: ray = .primitive_index
+        case 205, 211: ray = .object_origin; lanes = 3
+        case 206, 212: ray = .object_direction; lanes = 3
+        default: ray = .sbt_offset
+    }
+    if lanes == 2 { type_ = pair } else if lanes == 3 { type_ = triple } else if lanes == 12 { type_ = dx_transform_type(&d)? }
+    let plain = op == 190 || (op >= 195 && op <= 198)
+    var value = if plain { dx_make(&d, .ray(ray), type_, core.read_span([query]))? } else { dx_make(&d, .ray(ray), type_, core.read_span([query, which]))? }
+    // CandidateProceduralPrimitiveNonOpaque asks the opposite of KIR's.
+    if op == 190 { value = dx_make(&d, .alu(.lnot), d.bool_, core.read_span([value]))? }
+    if lanes > 1 {
+        if a.count != (if lanes == 12 { 5 } else { 4 }) { return .err(dx_malformed(d)) }
+        if lanes == 12 {
+            // [row, column]: select the column's vec3 first (const or dynamic).
+            if let column = dx_const_u32(d, m, a[4]) {
+                if column > 3 { return .err(dx_malformed(d)) }
+                value = dx_make(&d, .alu(.extract), triple, core.read_span([value, kir.kir_literal(column)]))?
+            } else {
+                let col_idx = dx_ref(&d, m, a[4])?
+                let bool3 = kir.kir_vector_type(&d.s, d.bool_, 3)?
+                var picked = dx_make(&d, .alu(.extract), triple, core.read_span([value, kir.kir_literal(0)]))?
+                for c in 1..<4 {
+                    let cand = dx_make(&d, .alu(.extract), triple, core.read_span([value, kir.kir_literal(u32(c))]))?
+                    let k = dx_uint(&d, u32(c))?
+                    let eq = dx_make(&d, .alu(.ieq), d.bool_, core.read_span([col_idx, k]))?
+                    let mask = dx_make(&d, .alu(.construct), bool3, core.read_span([eq, eq, eq]))?
+                    picked = dx_make(&d, .alu(.select), triple, core.read_span([mask, cand, picked]))?
+                }
+                value = picked
+            }
+        }
+        let max_lane = u32(core.min(lanes, 3))
+        if let lane = dx_const_u32(d, m, a[3]) {
+            if lane >= max_lane { return .err(dx_malformed(d)) }
+            value = dx_make(&d, .alu(.extract), d.float_, core.read_span([value, kir.kir_literal(lane)]))?
+        } else {
+            let row_idx = dx_ref(&d, m, a[3])?
+            var picked = dx_make(&d, .alu(.extract), d.float_, core.read_span([value, kir.kir_literal(0)]))?
+            for r in 1..<Int(max_lane) {
+                let cand = dx_make(&d, .alu(.extract), d.float_, core.read_span([value, kir.kir_literal(u32(r))]))?
+                let k = dx_uint(&d, u32(r))?
+                let eq = dx_make(&d, .alu(.ieq), d.bool_, core.read_span([row_idx, k]))?
+                picked = dx_make(&d, .alu(.select), d.float_, core.read_span([eq, cand, picked]))?
+            }
+            value = picked
+        }
+    }
+    dx_set(&d, m, i.value, .ref(value))
+    return .ok(())
+}

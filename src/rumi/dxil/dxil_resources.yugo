@@ -1,0 +1,828 @@
+import core
+import dxil
+import rumi.d3d
+import rumi.kir
+
+// Resources (dx.entryPoints' fourth operand: shader resources, UAVs, constant buffers, samplers).
+// An entry is !{ID, symbol, name, space, first register, registers (-1 unbounded), class
+// properties...}. Each range is a variable, an array of descriptors when it has more than one
+// register (a runtime array unbounded), recorded in d3d_ranges.
+func dx_resources(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ id: Int) -> Result<(), kir.ShaderError> {
+    if id < 0 { return .ok(()) }
+    let classes = dx_md_node(m, id)?
+    if classes.count != 4 { return .err(dx_bad()) }
+    dx_index_uses(&d, m)
+    for c in 0..<4 {
+        if classes[c] < 0 { continue }
+        let list = dx_md_node(m, classes[c])?
+        for r in list {
+            if d.library && !dx_library_uses(d, u32(c), dx_md_int(m, dx_md_node(m, r)?[0])?) { continue }
+            dx_resource(&d, m, r, u32(c))?
+        }
+    }
+    return .ok(())
+}
+
+// DXIL's resource classes (0 SRV, 1 UAV, 2 CBV, 3 sampler) as the D3D layouts' (0 CBV, 1 SRV, 2
+// sampler, 3 UAV).
+func dx_layout_class(_ class_: u32) -> u32 { return if class_ == 0 { 1 } else if class_ == 1 { 3 } else if class_ == 2 { 0 } else { 2 } }
+
+// The pointer type of a range of `count` descriptors of `element` (0 unbounded).
+func dx_range_pointer(_ d: inout Dx, _ storage: Int, _ element: Int, _ count: Int) -> Result<Int, kir.ShaderError> {
+    if count == 1 { return kir.kir_pointer_type(&d.s, storage, element) }
+    // Arrays of descriptors: descriptor indexing, as the SPIR-V front end declares it for them.
+    d.s.descriptor_indexing = true
+    if count == 0 {
+        let array = kir.kir_descriptor_array(&d.s, element)?
+        return kir.kir_pointer_type(&d.s, storage, array)
+    }
+    var array = kir.kir_empty_type(.array)
+    array.element = element
+    array.count = count
+    array.length = kir.kir_scalar_constant(&d.s, d.uint_, u32(count))?
+    let array_type = kir.kir_add_type(&d.s, array)?
+    return kir.kir_pointer_type(&d.s, storage, array_type)
+}
+
+// A resource's KIR image dimension, arrayed and multisampled flags, from DXIL's ResourceKind:
+// -1 for the kinds that are no image.
+func dx_image_shape(_ kind: u32) -> (Int, Int, Int) {
+    switch kind {
+        case 1: return (0, 0, 0)
+        case 2: return (1, 0, 0)
+        case 3: return (1, 0, 1)
+        case 4: return (2, 0, 0)
+        case 5: return (3, 0, 0)
+        case 6: return (0, 1, 0)
+        case 7: return (1, 1, 0)
+        case 8: return (1, 1, 1)
+        case 9: return (3, 1, 0)
+        case 10: return (5, 0, 0)
+        default: return (-1, 0, 0)
+    }
+}
+
+// DXIL's RTAccelerationStructure.
+let dx_kind_structure: u32 = 16
+
+func dx_resource(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ id: Int, _ class_: u32) -> Result<(), kir.ShaderError> {
+    let a = dx_md_node(m, id)?
+    let expected = if class_ == 0 { 9 } else if class_ == 1 { 11 } else { 8 }
+    if a.count != expected { return .err(dx_bad()) }
+    let range = dx_md_int(m, a[0])?
+    let space = dx_md_int(m, a[3])?
+    let lower = dx_md_int(m, a[4])?
+    let size = dx_md_int(m, a[5])?
+    if space > 0xffff_ffff || lower > 0xffff_ffff || size == 0 { return .err(dx_bad()) }
+    let unbounded = size == 0xffff_ffff
+    if !unbounded && (size > 65536 || lower + size - 1 > 0xffff_ffff) { return .err(dx_bad()) }
+    var decl = DxDecl(class_: class_, range: range, space: u32(space), lower: u32(lower),
+        upper: if unbounded { u32(0xffff_ffff) } else { u32(lower + size - 1) }, count: if unbounded { 0 } else { Int(size) },
+        binding: Int(lower), kind: 0, component: 0, stride: 0, bytes: 0, compared: false, counted: false, ordered: false, coherent: false)
+    if class_ == 2 {
+        decl.bytes = dx_md_int(m, a[6])?
+    } else if class_ == 3 {
+        let mode = dx_md_int(m, a[6])?
+        d.reason = 2399
+        if mode > 1 { return .err(dx_unsupported(d)) }
+        decl.compared = mode == 1
+    } else {
+        decl.kind = u32(dx_md_int(m, a[6])?)
+        d.reason = 2000 + Int(class_) * 100 + Int(decl.kind)
+        // A UAV's globally coherent flag (7) is decorated as such (kir_decoration_coherent); its counter (8) is a
+        // structured UAV's; a rasterizer-ordered one (9) is decorated as such (kir_decoration_rov).
+        if class_ == 1 {
+            decl.coherent = dx_md_int(m, a[7])? != 0
+            decl.counted = dx_md_int(m, a[8])? != 0
+            decl.ordered = dx_md_int(m, a[9])? != 0
+        }
+        // Extended properties: the element type (tag 0), a structure's stride (tag 1).
+        let extended = a[if class_ == 1 { 10 } else { 8 }]
+        if extended >= 0 {
+            let props = dx_md_node(m, extended)?
+            var k = 0
+            while k + 1 < props.count {
+                let tag = dx_md_int(m, props[k])?
+                if tag == 0 { decl.component = dx_md_int(m, props[k + 1])? }
+                if tag == 1 { decl.stride = dx_md_int(m, props[k + 1])? }
+                k += 2
+            }
+        }
+    }
+    let use = dx_use(d.resource_uses, class_, range, space, lower)
+    return dx_declare(&d, decl, use)
+}
+
+// A range to declare: its class, ID, space and registers (count 0 unbounded), the binding its
+// variable takes before a layout binds it, and its class's properties: a resource's DXIL kind,
+// element kind (rumi_kind_*, -1 none) and structure stride; a constant buffer's bytes; a
+// sampler's comparison mode; a structured UAV's counter.
+struct DxDecl {
+    let class_: u32; let range: u64; let space: u32; let lower: u32; let upper: u32; let count: Int; let binding: Int
+    var kind: u32; var component: u64; var stride: u64; var bytes: u64; var compared: Bool; var counted: Bool; var ordered: Bool; var coherent: Bool
+}
+
+// A range declared: its variable (an array of descriptors for more than one register, a runtime
+// array unbounded), recorded in d.resources and d3d_ranges. Errors report d.reason as set.
+func dx_declare(_ d: inout Dx, _ decl: DxDecl, _ use: u8) -> Result<(), kir.ShaderError> {
+    let class_ = decl.class_; let range = decl.range; let count = decl.count; let lower = decl.lower; let binding = decl.binding
+    let space = decl.space; let upper = decl.upper
+    let layout = dx_layout_class(class_)
+    var resource = DxResource(class_: class_, id: range, variable: -1, lower: lower, count: count, kind: 0, element: -1, stride: 0, image: -1,
+        vectors: 0, compared: false, counter: -1)
+    if class_ == 2 {
+        // { uvec4 data[rows]; }, a uniform block, its rows 16 bytes apart.
+        let bytes = decl.bytes
+        if bytes > 65536 { return .err(dx_bad()) }
+        let rows = core.max(1, Int((bytes + 15) / 16))
+        let length = kir.kir_scalar_constant(&d.s, d.uint_, u32(rows))?
+        var array = kir.kir_empty_type(.array)
+        array.element = d.vectors[kir.rumi_kind_unsigned * 5 + 4]; array.count = rows; array.length = length; array.stride = 16
+        let data = kir.kir_add_type(&d.s, array)?
+        let block = kir.kir_make_struct(&d.s, core.read_span([data]), core.read_span([0]), block: true, buffer_block: false)?
+        let pointer = dx_range_pointer(&d, kir.kir_uniform, block, count)?
+        let variable = kir.kir_make_variable(&d.s, pointer, set: 0, binding: binding)?
+        resource = DxResource(class_: class_, id: range, variable: variable.index, lower: lower, count: count, kind: 13, element: -1, stride: 0,
+            image: -1, vectors: rows, compared: false, counter: -1)
+    } else if class_ == 3 {
+        let sampler = kir.kir_intern_type(&d.s, kir.kir_empty_type(.sampler))?
+        let pointer = dx_range_pointer(&d, kir.kir_uniform_constant, sampler, count)?
+        let variable = kir.kir_make_variable(&d.s, pointer, set: 2, binding: binding)?
+        resource = DxResource(class_: class_, id: range, variable: variable.index, lower: lower, count: count, kind: 14, element: -1, stride: 0,
+            image: sampler, vectors: 0, compared: decl.compared, counter: -1)
+    } else {
+        let kind = decl.kind
+        let (dim, arrayed, multisampled) = dx_image_shape(kind)
+        let uav = class_ == 1
+        let counted = decl.counted
+        let wide = uav && use & dx_use_wide_atomic != 0
+        let element = if wide && (decl.component == 6 || decl.component == 7) { kir.rumi_kind_unsigned }
+            else { dx_component_kind(decl.component) }
+        let stride = decl.stride
+        if kind == 11 || kind == 12 {
+            if kind == 12 && (stride == 0 || stride > 2048) { return .err(dx_bad()) }
+            if kind == 12 && stride % 2 != 0 { return .err(dx_bad()) }   // 16-bit members' strides are even
+            if counted && kind != 12 { return .err(dx_bad()) }
+            let block = dx_words_block(&d)?
+            let pointer = dx_range_pointer(&d, kir.kir_uniform, block, count)?
+            let variable = kir.kir_make_variable(&d.s, pointer, set: if uav { 3 } else { 1 }, binding: binding)?
+            if !uav { d.s.decorations.append(kir.KirDecoration(target: .variable, index: variable.index, member: -1, decoration: 24, value: 0)) }   // NonWritable
+            if uav && decl.coherent {
+                d.s.decorations.append(kir.KirDecoration(target: .variable, index: variable.index, member: -1, decoration: kir.kir_decoration_coherent, value: 0))
+            }
+            if uav && decl.ordered {
+                d.s.decorations.append(kir.KirDecoration(target: .variable, index: variable.index, member: -1, decoration: kir.kir_decoration_rov, value: 0))
+            }
+            var counter = -1
+            if counted {
+                if count != 1 { return .err(dx_unsupported(d)) }
+                let counter_block = dx_words_block(&d)?
+                let counter_pointer = kir.kir_pointer_type(&d.s, kir.kir_uniform, counter_block)?
+                counter = kir.kir_make_variable(&d.s, counter_pointer, set: 3, binding: binding + 64)?.index
+            }
+            resource = DxResource(class_: class_, id: range, variable: variable.index, lower: lower, count: count, kind: kind, element: -1,
+                stride: u32(stride), image: -1, vectors: 0, compared: false, counter: counter)
+            for r in d.resources.span() { if r.class_ == class_ && r.id == range { return .err(dx_bad()) } }
+            d.s.d3d_ranges.append(kir.KirD3DRange(variable: resource.variable, class_: layout, space: space, lower: lower, upper: upper))
+            d.resources.append(resource)
+            return .ok(())
+        }
+        if kind == dx_kind_structure && !uav {
+            // An acceleration structure, which a layout reads by its address (d3d12_bind_structure).
+            let structure = kir.kir_intern_type(&d.s, kir.kir_empty_type(.acceleration))?
+            let pointer = dx_range_pointer(&d, kir.kir_uniform_constant, structure, count)?
+            let variable = kir.kir_make_variable(&d.s, pointer, set: 1, binding: binding)?
+            for r in d.resources.span() { if r.class_ == class_ && r.id == range { return .err(dx_bad()) } }
+            d.s.d3d_ranges.append(kir.KirD3DRange(variable: variable.index, class_: layout, space: space, lower: lower, upper: upper))
+            d.resources.append(DxResource(class_: class_, id: range, variable: variable.index, lower: lower, count: count, kind: kind, element: -1,
+                stride: 0, image: structure, vectors: 0, compared: false, counter: -1))
+            return .ok(())
+        }
+        if dim < 0 || element < 0 { return .err(dx_unsupported(d)) }
+        if uav {
+            // A 64-bit texture atomic accesses both RG32_UINT lanes through an R64ui view.
+            // Typed buffers and ordinary loads have different view requirements.
+            if wide {
+                if !d.image_atomics || d.uint64_ < 0 || dim == 5 || use & dx_use_loaded != 0 || decl.component < 4 || decl.component > 7 {
+                    return .err(dx_unsupported(d))
+                }
+                dx_capability(&d, 5016)   // Int64ImageEXT
+                dx_capability(&d, 12)     // Int64Atomics
+            }
+            if dim == 3 || multisampled == 1 || counted { return .err(dx_bad()) }
+            if use & dx_use_atomic != 0 && element == kir.rumi_kind_float { return .err(dx_bad()) }
+            var image = kir.kir_empty_type(.image)
+            image.element = if wide { d.uint64_ } else if element == kir.rumi_kind_float { d.float_ } else if element == kir.rumi_kind_signed { d.int_ } else { d.uint_ }
+            image.dim = dim; image.arrayed = arrayed; image.sampled = 2
+            image.format = if wide { 40 } else if use & dx_use_atomic == 0 { 0 } else if element == kir.rumi_kind_signed { 24 } else { 33 }
+            if image.format == 0 { dx_capability(&d, 56) }
+            if image.format == 0 && use & dx_use_loaded != 0 { dx_capability(&d, 55) }
+            if dim == 0 { dx_capability(&d, 44) }
+            if dim == 5 { dx_capability(&d, 47) }
+            let image_type = kir.kir_intern_type(&d.s, image)?
+            let pointer = dx_range_pointer(&d, kir.kir_uniform_constant, image_type, count)?
+            let variable = kir.kir_make_variable(&d.s, pointer, set: 3, binding: binding)?
+            if decl.coherent {
+                d.s.decorations.append(kir.KirDecoration(target: .variable, index: variable.index, member: -1, decoration: kir.kir_decoration_coherent, value: 0))
+            }
+            if decl.ordered {
+                d.s.decorations.append(kir.KirDecoration(target: .variable, index: variable.index, member: -1, decoration: kir.kir_decoration_rov, value: 0))
+            }
+            if use & dx_use_loaded == 0 && use & dx_use_atomic == 0 {
+                d.s.decorations.append(kir.KirDecoration(target: .variable, index: variable.index, member: -1, decoration: 25, value: 0))   // NonReadable
+            }
+            resource = DxResource(class_: class_, id: range, variable: variable.index, lower: lower, count: count, kind: kind, element: element,
+                stride: 0, image: image_type, vectors: 0, compared: false, counter: -1)
+            for r in d.resources.span() { if r.class_ == class_ && r.id == range { return .err(dx_bad()) } }
+            d.s.d3d_ranges.append(kir.KirD3DRange(variable: resource.variable, class_: layout, space: space, lower: lower, upper: upper))
+            d.resources.append(resource)
+            return .ok(())
+        }
+        let is_compared = use & dx_use_compared != 0
+        if is_compared && element != kir.rumi_kind_float { return .err(dx_bad()) }
+        var image = kir.kir_empty_type(.image)
+        image.element = if element == kir.rumi_kind_float { d.float_ } else if element == kir.rumi_kind_signed { d.int_ } else { d.uint_ }
+        image.dim = dim; image.arrayed = arrayed; image.multisampled = multisampled; image.sampled = 1
+        if is_compared { image.depth = 1 }
+        if dim == 0 { dx_capability(&d, 43) }
+        if dim == 5 { dx_capability(&d, 46) }
+        if dim == 3 && arrayed == 1 { dx_capability(&d, 45) }
+        let image_type = kir.kir_intern_type(&d.s, image)?
+        let pointer = dx_range_pointer(&d, kir.kir_uniform_constant, image_type, count)?
+        let variable = kir.kir_make_variable(&d.s, pointer, set: 1, binding: binding)?
+        resource = DxResource(class_: class_, id: range, variable: variable.index, lower: lower, count: count, kind: kind, element: element, stride: 0,
+            image: image_type, vectors: 0, compared: is_compared, counter: -1)
+    }
+    for r in d.resources.span() { if r.class_ == class_ && r.id == range { return .err(dx_bad()) } }
+    d.s.d3d_ranges.append(kir.KirD3DRange(variable: resource.variable, class_: layout, space: space, lower: lower, upper: upper))
+    d.resources.append(resource)
+    return .ok(())
+}
+
+// A 64-bit integer from its low and high words.
+func dx_join_words(_ d: inout Dx, _ low: kir.KirRef, _ high: kir.KirRef) -> Result<kir.KirRef, kir.ShaderError> {
+    let low64 = dx_make(&d, .alu(.uconvert), d.uint64_, core.read_span([low]))?
+    let high64 = dx_make(&d, .alu(.uconvert), d.uint64_, core.read_span([high]))?
+    let thirty_two = dx_wide(&d, 32)?
+    let raised = dx_make(&d, .alu(.shl), d.uint64_, core.read_span([high64, thirty_two]))?
+    return dx_make(&d, .alu(.ior), d.uint64_, core.read_span([raised, low64]))
+}
+
+// createHandleFromBinding (216's handle, 217): [binding (ResBind: first and last register, space,
+// class), register, non-uniform]: the range the binding names, as createHandle's.
+func dx_handle_from_binding(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>) -> Result<(), kir.ShaderError> {
+    if a.count != 5 { return .err(dx_malformed(d)) }
+    guard let bind = dx_const_words(d, m, a[2], 4) else { return .err(dx_malformed(d)) }
+    var found = -1
+    for k in 0..<d.resources.count() {
+        let r = d.resources.span()[k]
+        if u64(r.class_) != bind[3] || u64(r.lower) != bind[0] { continue }
+        for range in d.s.d3d_ranges.span() { if range.variable == r.variable && u64(range.space) == bind[2] && range.space != kir.kir_d3d_heap_space { found = k } }
+    }
+    if found < 0 { return .err(dx_malformed(d)) }
+    let element = dx_range_element(&d, m, found, a[3], a[4])?
+    dx_set(&d, m, i.value, .handle(found, element))
+    return .ok(())
+}
+
+// createHandleFromHeap (218): [heap index, sampler heap, non-uniform]: the index, its resource's
+// type given by the annotateHandle that follows.
+func dx_handle_from_heap(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>) -> Result<(), kir.ShaderError> {
+    if a.count != 5 { return .err(dx_malformed(d)) }
+    let index = dx_ref(&d, m, a[2])?
+    guard let samplers = dx_const_u32(d, m, a[3]) else { return .err(dx_malformed(d)) }
+    let non_uniform = dx_const_u32(d, m, a[4]) ?? 1
+    if non_uniform != 0 && index.kind == .instruction { d.s.instructions.mutable_span()[index.index].flags |= kir.kir_flag_nonuniform }
+    dx_set(&d, m, i.value, .heap(index, samplers != 0))
+    return .ok(())
+}
+
+// Ranges read straight from a heap get IDs from here on, and their variables bindings from 128 on
+// before a layout binds them (rumic's unlaid output).
+let dx_heap_range_base: u64 = 0x1_0000_0000
+
+// annotateHandle (216): [handle, properties (ResourceProperties: two words)]. A bound handle is
+// itself; a heap handle becomes an unbounded range of the properties' resource, read straight from
+// the heap (kir_d3d_heap_space) at its index:
+// - word 0: the DXIL resource kind (bits 0-7), UAV (bit 12), rasterizer-ordered (13), globally
+//   coherent (14), and a sampler's comparison or a structured buffer's counter (15);
+// - word 1: a typed resource's component type (bits 0-7), a structured buffer's stride, a constant
+//   buffer's bytes.
+func dx_annotate_handle(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>) -> Result<(), kir.ShaderError> {
+    if a.count != 4 { return .err(dx_malformed(d)) }
+    let value = dx_value(&d, m, a[2])?
+    if case .handle(let resource, let element) = value {
+        dx_set(&d, m, i.value, .handle(resource, element))
+        return .ok(())
+    }
+    guard case .heap(let index, let samplers) = value else { return .err(dx_malformed(d)) }
+    guard let props = dx_const_words(d, m, a[3], 2) else { return .err(dx_malformed(d)) }
+    let kind = u32(truncating: props[0] & 0xff)
+    let uav = (props[0] >> 12) & 1 == 1
+    let class_: u32 = if kind == 14 { 3 } else if kind == 13 { 2 } else if uav { 1 } else { 0 }
+    if (class_ == 3) != samplers || kind == 0 || (kind > 14 && kind != dx_kind_structure) { return .err(dx_malformed(d)) }
+    d.reason = 2500 + Int(class_) * 100 + Int(kind)
+    // Heap handles carry IsROV on the annotation instead of in resource
+    // metadata. Use the same decoration only if the backend orders accesses.
+    let ordered = (props[0] >> 13) & 1 != 0
+    if ordered && (class_ != 1 || !d.ordered_heaps) { return .err(dx_unsupported(d)) }
+    let flag = (props[0] >> 15) & 1 == 1
+    var decl = DxDecl(class_: class_, range: dx_heap_range_base + u64(d.resources.count()), space: kir.kir_d3d_heap_space, lower: 0,
+        upper: 0xffff_ffff, count: 0, binding: 128 + d.resources.count(), kind: kind, component: 0, stride: 0, bytes: 0, compared: false,
+        counted: false, ordered: ordered,
+        coherent: class_ == 1 && (props[0] >> 14) & 1 == 1)
+    if class_ == 2 { decl.bytes = props[1] }
+    else if class_ == 3 { decl.compared = flag }
+    else if kind == 12 {
+        decl.stride = props[1]
+        if flag { return .err(dx_unsupported(d)) }   // counters of heap UAVs
+    } else if kind != 11 { decl.component = props[1] & 0xff }
+    dx_index_uses(&d, m)
+    let use = dx_local_use(d, i.value - m.values.count())
+    dx_declare(&d, decl, use)?
+    dx_set(&d, m, i.value, .handle(d.resources.count() - 1, index))
+    return .ok(())
+}
+
+// A handle's element in range `found`: its register less the range's first (none for a range of
+// one register), non-uniform as the handle says.
+func dx_range_element(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ found: Int, _ register_id: Int, _ non_uniform_id: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    let r = d.resources.span()[found]
+    if r.count == 1 { return .ok(kir.kir_none()) }
+    let non_uniform = dx_const_u32(d, m, non_uniform_id) ?? 1
+    let register = dx_ref(&d, m, register_id)?
+    let lower = dx_uint(&d, r.lower)?
+    let element = dx_make(&d, .alu(.isub), d.uint_, core.read_span([register, lower]))?
+    if non_uniform != 0 && element.kind == .instruction { d.s.instructions.mutable_span()[element.index].flags |= kir.kir_flag_nonuniform }
+    return .ok(element)
+}
+
+// createHandle (57): [class, range ID, register, non-uniform].
+func dx_create_handle(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>) -> Result<(), kir.ShaderError> {
+    if a.count != 6 { return .err(dx_malformed(d)) }
+    guard let class_ = dx_const_u32(d, m, a[2]) else { return .err(dx_malformed(d)) }
+    guard let range = dx_const_u32(d, m, a[3]) else { return .err(dx_malformed(d)) }
+    var found = -1
+    for k in 0..<d.resources.count() {
+        let r = d.resources.span()[k]
+        if r.class_ == class_ && r.id == u64(range) { found = k }
+    }
+    if found < 0 { return .err(dx_malformed(d)) }
+    let r = d.resources.span()[found]
+    let non_uniform = dx_const_u32(d, m, a[5]) ?? 1
+    var element = kir.kir_none()
+    if r.count != 1 {
+        let register = dx_ref(&d, m, a[4])?
+        let lower = dx_uint(&d, r.lower)?
+        element = dx_make(&d, .alu(.isub), d.uint_, core.read_span([register, lower]))?
+        if non_uniform != 0 && element.kind == .instruction { d.s.instructions.mutable_span()[element.index].flags |= kir.kir_flag_nonuniform }
+    }
+    dx_set(&d, m, i.value, .handle(found, element))
+    return .ok(())
+}
+
+struct DxHandle { let resource: Int; let pointer: kir.KirRef }
+
+// A handle operand: its range and the pointer its descriptor loads through.
+func dx_handle(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ id: Int) -> Result<DxHandle, kir.ShaderError> {
+    guard case .handle(let resource, let element) = dx_value(&d, m, id)? else { return .err(dx_malformed(d)) }
+    let r = d.resources.span()[resource]
+    let base = kir.KirRef(kind: .variable, index: r.variable)
+    if element.kind == .none { return .ok(DxHandle(resource: resource, pointer: base)) }
+    let chain = kir.kir_make_chain(&d.s, d.block, base, core.read_span([element]))?
+    let flagged = if element.kind == .instruction { (d.s.instructions.span()[element.index].flags & kir.kir_flag_nonuniform) != 0 } else { false }
+    if flagged && chain.kind == .instruction { d.s.instructions.mutable_span()[chain.index].flags |= kir.kir_flag_nonuniform }
+    return .ok(DxHandle(resource: resource, pointer: chain))
+}
+
+// A function-local uvec4 scratch slot for guarded dynamic constant-buffer row loads.
+func dx_cbuffer_scratch(_ d: inout Dx, _ type_: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    if d.cbuffer_scratch.kind == .variable && d.s.variables.span()[d.cbuffer_scratch.index].function == d.kir_function {
+        return .ok(d.cbuffer_scratch)
+    }
+    let slot = dx_local(&d, type_)?
+    d.cbuffer_scratch = slot
+    return .ok(slot)
+}
+
+// A constant buffer's 16-byte row `row_id`, returning zero past the declared size so dynamic
+// indices never dereference past a root CBV's range or wrap a 32-bit byte offset on table CBVs.
+func dx_cbuffer_words(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ h: DxHandle, _ r: DxResource, _ row_id: Int)
+    -> Result<kir.KirRef, kir.ShaderError> {
+    let uvec4 = d.vectors[kir.rumi_kind_unsigned * 5 + 4]
+    let zero_word = kir.kir_scalar_constant(&d.s, d.uint_, 0)?
+    let zero_vec = kir.kir_constant_ref(kir.kir_composite_constant(&d.s, uvec4, core.read_span([zero_word, zero_word, zero_word, zero_word]), false)?)
+    if let constant = dx_const_u32(d, m, row_id) {
+        if constant >= u32(r.vectors) { return .ok(zero_vec) }
+        let row = dx_uint(&d, constant)?
+        let zero = dx_signed(&d, 0)?
+        let pointer = kir.kir_make_chain(&d.s, d.block, h.pointer, core.read_span([zero, row]))?
+        return kir.kir_make_load(&d.s, d.block, uvec4, pointer)
+    }
+    let row = dx_ref(&d, m, row_id)?
+    let limit = dx_uint(&d, u32(r.vectors))?
+    let inside = dx_make(&d, .alu(.ult), d.bool_, core.read_span([row, limit]))?
+    let slot = dx_cbuffer_scratch(&d, uvec4)?
+    kir.kir_make_store(&d.s, d.block, slot, zero_vec)?
+    let parent = d.parent
+    let list = d.list
+    let node = dx_open_if(&d, inside)?
+    let zero = dx_signed(&d, 0)?
+    let pointer = kir.kir_make_chain(&d.s, d.block, h.pointer, core.read_span([zero, row]))?
+    let loaded = kir.kir_make_load(&d.s, d.block, uvec4, pointer)?
+    kir.kir_make_store(&d.s, d.block, slot, loaded)?
+    _ = kir.kir_list_block(&d.s, node, 1, 0)?
+    dx_after(&d, parent, list)?
+    return kir.kir_make_load(&d.s, d.block, uvec4, slot)
+}
+
+// cbufferLoadLegacy (59): [handle, row] → a row's four words, as floats or integers.
+func dx_cbuffer_row(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>) -> Result<(), kir.ShaderError> {
+    if a.count != 4 { return .err(dx_malformed(d)) }
+    let h = dx_handle(&d, m, a[2])?
+    let r = d.resources.span()[h.resource]
+    if r.class_ != 2 { return .err(dx_malformed(d)) }
+    let t = m.types.span()[i.type_]
+    if t.kind != .struct_ || (t.count != 2 && t.count != 4 && t.count != 8) { return .err(dx_unsupported(d)) }
+    let member = m.types.span()[m.type_lists.span()[t.first]]
+    // 64-bit rows (CBufRet.i64, CBufRet.f64): two values, each a pair of words, low first.
+    if t.count == 2 {
+        let double_ = member.kind == .double_
+        if double_ {
+            if d.double_ < 0 { return .err(dx_unsupported(d)) }
+        } else if member.kind != .integer || member.width != 64 || d.uint64_ < 0 {
+            return .err(dx_unsupported(d))
+        }
+        let words = dx_cbuffer_words(&d, m, h, r, a[3])?
+        var parts: [kir.KirRef; 2] = [kir.kir_none(); 2]
+        for c in 0..<2 {
+            let low = kir.kir_make_extract(&d.s, d.block, d.uint_, words, 2 * c)?
+            let high = kir.kir_make_extract(&d.s, d.block, d.uint_, words, 2 * c + 1)?
+            parts[c] = if double_ { dx_pack_double(&d, low, high)? } else { dx_join_words(&d, low, high)? }
+        }
+        dx_set_parts(&d, m, i.value, core.read_span(parts))
+        return .ok(())
+    }
+    let narrow = member.kind == .half || (member.kind == .integer && member.width == 16)
+    let float_ = member.kind == .float_
+    if !narrow && (t.count != 4 || (!float_ && !(member.kind == .integer && member.width == 32))) { return .err(dx_unsupported(d)) }
+    let words = dx_cbuffer_words(&d, m, h, r, a[3])?
+    // 16-bit rows: eight packed values (native 16-bit types) or four words (minimum precision).
+    if narrow { return dx_cbuffer_row16(&d, m, i, words, t.count, member.kind == .half) }
+    var parts: [kir.KirRef; 4] = [kir.kir_none(); 4]
+    for c in 0..<4 {
+        let word = kir.kir_make_extract(&d.s, d.block, d.uint_, words, c)?
+        parts[c] = if float_ { dx_make(&d, .alu(.bitcast), d.float_, core.read_span([word]))? } else { word }
+    }
+    dx_set_parts(&d, m, i.value, core.read_span(parts))
+    return .ok(())
+}
+
+// A resource's image value.
+func dx_image(_ d: inout Dx, _ h: DxHandle) -> Result<kir.KirRef, kir.ShaderError> {
+    let r = d.resources.span()[h.resource]
+    if r.image < 0 || r.class_ != 0 { return .err(dx_malformed(d)) }
+    return kir.kir_make_load(&d.s, d.block, r.image, h.pointer)
+}
+
+// A float or integer vector of the first `n` of `ids` (n 1: the scalar).
+func dx_vector(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ ids: ReadSpan<Int>, _ n: Int, _ kind: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    var parts: [kir.KirRef; 4] = [kir.kir_none(); 4]
+    for c in 0..<n {
+        let v = dx_ref(&d, m, ids[c])?
+        parts[c] = if kind == kir.rumi_kind_signed { dx_make(&d, .alu(.bitcast), d.int_, core.read_span([v]))? } else { v }
+    }
+    if n == 1 { return .ok(parts[0]) }
+    let all = core.read_span(parts)
+    return dx_make(&d, .alu(.construct), d.vectors[kind * 5 + n], all[0..<n])
+}
+
+// Immediate offsets: an int vector constant of the first `n` of `ids` when any is defined.
+func dx_offsets(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ ids: ReadSpan<Int>, _ n: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    if n == 0 { return .ok(kir.kir_none()) }
+    var bits: [u32; 3] = [0; 3]
+    var any = false
+    for c in 0..<n {
+        let v = m.value(d.function, ids[c])
+        if v.kind == .constant && m.constants.span()[v.index].kind == .undef { continue }
+        guard let b = dx_const_u32(d, m, ids[c]) else { return .err(dx_malformed(d)) }
+        bits[c] = b
+        any = true
+    }
+    if !any { return .ok(kir.kir_none()) }
+    if n == 1 { return kir.kir_make_constant(&d.s, d.int_, bits[0]) }
+    var parts: [Int; 3] = [0; 3]
+    for c in 0..<n { parts[c] = kir.kir_scalar_constant(&d.s, d.int_, bits[c])? }
+    let all = core.read_span(parts)
+    let vector = d.vectors[kir.rumi_kind_signed * 5 + n]
+    return .ok(kir.kir_constant_ref(kir.kir_composite_constant(&d.s, vector, all[0..<n], false)?))
+}
+
+// Whether offsets are constants or undefined.
+func dx_offsets_constant(_ d: borrowing Dx, _ m: borrowing dxil.IrModule, _ ids: ReadSpan<Int>, _ n: Int) -> Bool {
+    for c in 0..<n {
+        let v = m.value(d.function, ids[c])
+        if v.kind != .constant { return false }
+    }
+    return true
+}
+
+// The ResRet parts of a texel vector of `kind` (a scalar replicated), and its status: 1 where
+// every texel it read was resident, else 0, as Direct3D 12's tiled resources report it (vkd3d's
+// tiled-status); read (kir_flag_residency, KirTex.residency) where the program extracts it from a
+// sample, fetch or gather, else 1. A 16-bit ResRet's (.f16, .i16) are the texel's values rounded or
+// masked (dxil_narrow.yugo).
+func dx_texel_parts(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ texel: kir.KirRef, _ kind: Int, _ scalar: Bool) -> Result<(), kir.ShaderError> {
+    let t = m.types.span()[i.type_]
+    if t.kind != .struct_ || t.count != 5 { return .err(dx_unsupported(d)) }
+    let member_type = m.type_lists.span()[t.first]
+    let member = m.types.span()[member_type]
+    let float_ = member.kind == .float_ || member.kind == .half
+    if !float_ && !(member.kind == .integer && (member.width == 32 || member.width == 16)) { return .err(dx_unsupported(d)) }
+    var parts: [kir.KirRef; 5] = [kir.kir_none(); 5]
+    let have = if kind == kir.rumi_kind_float { d.float_ } else if kind == kir.rumi_kind_signed { d.int_ } else { d.uint_ }
+    for c in 0..<4 {
+        let x = if scalar { texel } else { kir.kir_make_extract(&d.s, d.block, have, texel, c)? }
+        parts[c] = if float_ && have != d.float_ { dx_make(&d, .alu(.bitcast), d.float_, core.read_span([x]))? }
+            else if !float_ && have != d.uint_ { dx_make(&d, .alu(.bitcast), d.uint_, core.read_span([x]))? } else { x }
+        parts[c] = dx_narrowed(&d, m, member_type, parts[c])?
+    }
+    parts[4] = dx_status(&d, m, i, texel)?
+    dx_set_parts(&d, m, i.value, core.read_span(parts))
+    return .ok(())
+}
+
+// A texel's status (dx_texel_parts).
+func dx_status(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ texel: kir.KirRef) -> Result<kir.KirRef, kir.ShaderError> {
+    let mapped = dx_uint(&d, 1)?
+    if texel.kind != .instruction { return .ok(mapped) }
+    dx_index_uses(&d, m)
+    if i.value < m.values.count() { return .ok(mapped) }
+    let local = i.value - m.values.count()
+    if dx_local_use(d, local) & dx_use_status == 0 { return .ok(mapped) }
+    guard case .tex(let tex) = d.s.instructions.span()[texel.index].op else { return .ok(mapped) }
+    switch tex {
+        case .sample, .sample_lod, .sample_dref, .sample_dref_lod, .fetch, .gather, .gather_dref: {}
+        default: return .ok(mapped)
+    }
+    d.s.instructions.mutable_span()[texel.index].flags |= kir.kir_flag_residency
+    let zero = dx_uint(&d, 0)?
+    let residency = dx_make(&d, .tex(.residency), d.uint_, core.read_span([texel, zero]))?
+    let resident = dx_make(&d, .alu(.ieq), d.bool_, core.read_span([residency, zero]))?
+    return dx_make(&d, .alu(.select), d.uint_, core.read_span([resident, mapped, zero]))
+}
+
+// The samples (60 sample, 61 bias, 62 level, 63 gradients, 64 comparison, 65 comparison at
+// level 0) and gathers (73, 74): [srv, sampler, c0..c3, o0..o2, then the form's own].
+func dx_sample(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>, _ op: u32) -> Result<(), kir.ShaderError> {
+    let gather = op == 73 || op == 74
+    let expected = switch op { case 60: 12; case 61: 13; case 62: 12; case 63: 18; case 64: 13; case 65: 12; case 73: 11; default: 12 }
+    if a.count != expected { return .err(dx_malformed(d)) }
+    let image_handle = dx_handle(&d, m, a[2])?
+    let sampler_handle = dx_handle(&d, m, a[3])?
+    let r = d.resources.span()[image_handle.resource]
+    let sr = d.resources.span()[sampler_handle.resource]
+    if r.class_ != 0 || sr.class_ != 3 || r.kind == 10 || r.kind == 3 || r.kind == 8 { return .err(dx_malformed(d)) }
+    let image_type = d.s.types.span()[r.image]
+    let dim = image_type.dim
+    let arrayed = image_type.arrayed
+    let coordinates = kir.rumi_dim_components(dim) + arrayed
+    let gradients = kir.rumi_dim_components(dim)
+    // Implicit LOD outside pixel programs: a compute program's samples (Shader Model 6.6) take their
+    // coordinates' quad derivatives as gradients (a bias scaling them by 2^bias); its comparisons
+    // are refused (Metal's depth comparisons take no gradients on macOS).
+    let quad_lod = d.s.entry.stage == .compute && (op == 60 || op == 61)
+    if (op == 60 || op == 61 || op == 64) && d.s.entry.stage != .fragment && !quad_lod {
+        return .err(if d.s.entry.stage == .compute { dx_unsupported(d) } else { dx_malformed(d) })
+    }
+    let image = dx_image(&d, image_handle)?
+    let sampler_type = kir.kir_intern_type(&d.s, kir.kir_empty_type(.sampler))?
+    let sampler = kir.kir_make_load(&d.s, d.block, sampler_type, sampler_handle.pointer)?
+    var combined = kir.kir_empty_type(.sampled_image); combined.element = r.image
+    let combined_type = kir.kir_intern_type(&d.s, combined)?
+    let handle = kir.kir_make_texture(&d.s, d.block, .combine, combined_type, core.read_span([image, sampler]))?
+    let coordinate = dx_vector(&d, m, a[4..<8], coordinates, kir.rumi_kind_float)?
+    // Gathers may take offsets that are no constants: the Offset operand (16), with
+    // ImageGatherExtended, as the DXBC front end's gather4_po.
+    var offset = kir.kir_none()
+    var dynamic_offset = false
+    if dim != 3 {
+        let ids = a[8..<(if gather { 10 } else { 11 })]
+        let n = if gather { core.min(gradients, 2) } else { gradients }
+        if gather && !dx_offsets_constant(d, m, ids, n) {
+            offset = dx_vector(&d, m, ids, n, kir.rumi_kind_signed)?
+            dynamic_offset = true
+            dx_capability(&d, 25)
+        } else { offset = dx_offsets(&d, m, ids, n)? }
+    }
+    var parts: [kir.KirRef; 6] = [handle, coordinate, kir.kir_none(), kir.kir_none(), kir.kir_none(), kir.kir_none()]
+    var n = 2
+    var mask = 0
+    var tex: kir.KirTex = .sample
+    let texel_type = d.vectors[r.element * 5 + 4]
+    var result_type = texel_type
+    var scalar = false
+    if quad_lod {
+        let vector = d.vectors[kir.rumi_kind_float * 5 + gradients]
+        var scale = kir.kir_none()
+        if op == 61 {
+            let bias = dx_ref(&d, m, a[11])?
+            scale = dx_make(&d, .glsl(.exp2), d.float_, core.read_span([bias]))?
+        }
+        for vertical in 0..<2 {
+            var lanes: [kir.KirRef; 3] = [kir.kir_none(); 3]
+            for c in 0..<gradients {
+                let component = dx_ref(&d, m, a[4 + c])?
+                var g = dx_derivative(&d, component, true, vertical == 1)?
+                if op == 61 { g = dx_exact(&d, .alu(.fmul), d.float_, core.read_span([g, scale]))? }
+                lanes[c] = g
+            }
+            let all = core.read_span(lanes)
+            parts[2 + vertical] = if gradients == 1 { lanes[0] } else { dx_make(&d, .alu(.construct), vector, all[0..<gradients])? }
+        }
+        n = 4; mask = 4; tex = .sample_lod
+    } else {
+    switch op {
+        case 61: parts[2] = dx_ref(&d, m, a[11])?; n = 3; mask = 1
+        case 62: parts[2] = dx_ref(&d, m, a[11])?; n = 3; mask = 2; tex = .sample_lod
+        case 63:
+            parts[2] = dx_vector(&d, m, a[11..<14], gradients, kir.rumi_kind_float)?
+            parts[3] = dx_vector(&d, m, a[14..<17], gradients, kir.rumi_kind_float)?
+            n = 4; mask = 4; tex = .sample_lod
+        case 64: parts[2] = dx_ref(&d, m, a[11])?; n = 3; tex = .sample_dref; result_type = d.float_; scalar = true
+        case 65:
+            parts[2] = dx_ref(&d, m, a[11])?
+            parts[3] = dx_float(&d, 0)?
+            n = 4; mask = 2; tex = .sample_dref_lod; result_type = d.float_; scalar = true
+        case 73:
+            if dim != 1 && dim != 3 { return .err(dx_malformed(d)) }
+            guard let channel = dx_const_u32(d, m, a[10]) else { return .err(dx_malformed(d)) }
+            if channel > 3 { return .err(dx_malformed(d)) }
+            parts[2] = dx_signed(&d, channel)?; n = 3; tex = .gather
+        case 74:
+            if dim != 1 && dim != 3 { return .err(dx_malformed(d)) }
+            parts[2] = dx_ref(&d, m, a[11])?; n = 3; tex = .gather_dref; result_type = d.vectors[kir.rumi_kind_float * 5 + 4]
+        default: {}
+    }
+    }
+    if offset.kind != .none { parts[n] = offset; n += 1; mask |= if dynamic_offset { 16 } else { 8 } }
+    // Clamps (sample, bias, gradients, comparison: their last operand) unless undefined: MinLod, the
+    // mask's last operand.
+    if op == 60 || op == 61 || op == 63 || op == 64 {
+        let clamp = m.value(d.function, a[a.count - 1])
+        if !(clamp.kind == .constant && m.constants.span()[clamp.index].kind == .undef) {
+            parts[n] = dx_ref(&d, m, a[a.count - 1])?; n += 1; mask |= 0x80
+        }
+    }
+    let all = core.read_span(parts)
+    let texel = kir.kir_make_texture(&d.s, d.block, tex, result_type, all[0..<n], mask: if mask == 0 { -1 } else { mask })?
+    return dx_texel_parts(&d, m, i, texel, if scalar || op == 74 { kir.rumi_kind_float } else { r.element }, scalar)
+}
+
+// CalculateLOD (81): [srv, sampler, c0..c2, clamped]: the level a sample would use (clamped to the
+// view's levels), or the unclamped level, as the DXBC front end's lod; a pixel program's.
+func dx_calculate_lod(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>) -> Result<(), kir.ShaderError> {
+    if a.count != 8 { return .err(dx_malformed(d)) }
+    if d.s.entry.stage != .fragment { return .err(dx_unsupported(d)) }   // compute derivatives (SM 6.6)
+    let image_handle = dx_handle(&d, m, a[2])?
+    let sampler_handle = dx_handle(&d, m, a[3])?
+    let r = d.resources.span()[image_handle.resource]
+    let sr = d.resources.span()[sampler_handle.resource]
+    if r.class_ != 0 || sr.class_ != 3 || r.kind == 10 || r.kind == 11 || r.kind == 12 || r.kind == 3 || r.kind == 8 { return .err(dx_malformed(d)) }
+    guard let clamped = dx_const_u32(d, m, a[7]) else { return .err(dx_malformed(d)) }
+    let image_type = d.s.types.span()[r.image]
+    let image = dx_image(&d, image_handle)?
+    let sampler_type = kir.kir_intern_type(&d.s, kir.kir_empty_type(.sampler))?
+    let sampler = kir.kir_make_load(&d.s, d.block, sampler_type, sampler_handle.pointer)?
+    var combined = kir.kir_empty_type(.sampled_image); combined.element = r.image
+    let combined_type = kir.kir_intern_type(&d.s, combined)?
+    let handle = kir.kir_make_texture(&d.s, d.block, .combine, combined_type, core.read_span([image, sampler]))?
+    let coordinate = dx_vector(&d, m, a[4..<7], kir.rumi_dim_components(image_type.dim), kir.rumi_kind_float)?
+    dx_capability(&d, 50)
+    let levels = kir.kir_make_texture(&d.s, d.block, .query_lod, d.vectors[kir.rumi_kind_float * 5 + 2], core.read_span([handle, coordinate]))?
+    let produced = kir.kir_make_extract(&d.s, d.block, d.float_, levels, if clamped != 0 { 0 } else { 1 })?
+    dx_set(&d, m, i.value, .ref(produced))
+    return .ok(())
+}
+
+// Texture2DMSGetSamplePosition (75): [srv, sample]; RenderTargetGetSamplePosition (76): [sample];
+// RenderTargetGetSampleCount (77): []. A position is the standard pattern's (rumi.d3d), (0, 0)
+// past the count, as the DXBC front end's samplepos; the render target's count is the pipeline's.
+func dx_sample_info(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>, _ op: u32) -> Result<(), kir.ShaderError> {
+    if a.count != (if op == 75 { 4 } else if op == 76 { 3 } else { 2 }) { return .err(dx_malformed(d)) }
+    var count = kir.kir_none()
+    if op == 75 {
+        let h = dx_handle(&d, m, a[2])?
+        let r = d.resources.span()[h.resource]
+        if r.class_ != 0 || (r.kind != 3 && r.kind != 8) { return .err(dx_malformed(d)) }
+        let image = dx_image(&d, h)?
+        dx_capability(&d, 50)
+        let samples = kir.kir_make_texture(&d.s, d.block, .query_samples, d.int_, core.read_span([image]))?
+        count = dx_make(&d, .alu(.bitcast), d.uint_, core.read_span([samples]))?
+    } else {
+        if d.s.entry.stage != .fragment { return .err(dx_malformed(d)) }
+        if d.raster_samples == 0 { return .err(dx_unsupported(d)) }
+        count = dx_uint(&d, d.raster_samples)?
+        if op == 77 {
+            dx_set(&d, m, i.value, .ref(count))
+            return .ok(())
+        }
+    }
+    let sample = dx_ref(&d, m, a[if op == 75 { 3 } else { 2 }])?
+    let vec2 = d.vectors[kir.rumi_kind_float * 5 + 2]
+    let bool2 = kir.kir_vector_type(&d.s, d.bool_, 2)?
+    let picked = d3d.d3d_sample_position(&d.s, dx_lanes(d), vec2, bool2, count, sample)?
+    let x = kir.kir_make_extract(&d.s, d.block, d.float_, picked, 0)?
+    let y = kir.kir_make_extract(&d.s, d.block, d.float_, picked, 1)?
+    dx_set_parts(&d, m, i.value, core.read_span([x, y]))
+    return .ok(())
+}
+
+// textureLoad (66): [srv, level or sample, c0..c2, o0..o2]; bufferLoad (68) of a typed buffer:
+// [srv, index, unused].
+func dx_texture_load(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>, _ op: u32) -> Result<(), kir.ShaderError> {
+    if (op == 66 && a.count != 10) || (op == 68 && a.count != 5) { return .err(dx_malformed(d)) }
+    let h = dx_handle(&d, m, a[2])?
+    let r = d.resources.span()[h.resource]
+    if op == 68 && (r.kind == 11 || r.kind == 12) { return dx_words_load(&d, m, i, h, r, a[3], a[4]) }
+    if r.class_ == 1 { return dx_uav_read(&d, m, i, h, if op == 66 { a[4..<7] } else { a[3..<4] }) }
+    if r.class_ != 0 || (op == 68) != (r.kind == 10) { return .err(dx_unsupported(d)) }
+    let image = dx_image(&d, h)?
+    let image_type = d.s.types.span()[r.image]
+    let texel_type = d.vectors[r.element * 5 + 4]
+    if op == 68 {
+        let index = dx_ref(&d, m, a[3])?
+        let texel = kir.kir_make_texture(&d.s, d.block, .fetch, texel_type, core.read_span([image, index]))?
+        return dx_texel_parts(&d, m, i, texel, r.element, false)
+    }
+    let dim = image_type.dim
+    let coordinates = kir.rumi_dim_components(dim) + image_type.arrayed
+    if dim == 3 { return .err(dx_malformed(d)) }
+    let coordinate = dx_vector(&d, m, a[4..<7], coordinates, kir.rumi_kind_signed)?
+    let offset = dx_offsets(&d, m, a[7..<10], kir.rumi_dim_components(dim))?
+    var parts: [kir.KirRef; 4] = [image, coordinate, kir.kir_none(), kir.kir_none()]
+    var n = 2
+    var mask = 0
+    let level = dx_ref(&d, m, a[3])?
+    if image_type.multisampled == 1 { parts[2] = level; n = 3; mask = 0x40 }   // Sample
+    else { parts[2] = level; n = 3; mask = 2 }   // Lod
+    if offset.kind != .none {
+        if image_type.multisampled == 1 { return .err(dx_unsupported(d)) }
+        parts[n] = offset; n += 1; mask |= 8
+    }
+    let all = core.read_span(parts)
+    let texel = kir.kir_make_texture(&d.s, d.block, .fetch, texel_type, all[0..<n], mask: mask)?
+    return dx_texel_parts(&d, m, i, texel, r.element, false)
+}
+
+// getDimensions (72): [handle, level] → (width, height, depth or layers, levels), D3D's: a
+// buffer's elements; levels for mipmapped textures, samples for multisampled ones.
+func dx_dimensions(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>) -> Result<(), kir.ShaderError> {
+    if a.count != 4 { return .err(dx_malformed(d)) }
+    let h = dx_handle(&d, m, a[2])?
+    let r = d.resources.span()[h.resource]
+    let zero_word = dx_uint(&d, 0)?
+    if r.kind == 11 || r.kind == 12 {
+        // A raw buffer's bytes; a structured buffer's structures.
+        let words = dx_buffer_words(&d, h)?
+        let four = dx_uint(&d, 4)?
+        let bytes = dx_make(&d, .alu(.imul), d.uint_, core.read_span([words, four]))?
+        var size = bytes
+        if r.kind == 12 {
+            let stride = dx_uint(&d, r.stride)?
+            size = dx_make(&d, .alu(.udiv), d.uint_, core.read_span([bytes, stride]))?
+        }
+        dx_set_parts(&d, m, i.value, core.read_span([size, zero_word, zero_word, zero_word]))
+        return .ok(())
+    }
+    if (r.class_ != 0 && r.class_ != 1) || r.image < 0 { return .err(dx_unsupported(d)) }
+    dx_capability(&d, 50)   // ImageQuery
+    let image = if r.class_ == 1 { dx_storage_image(&d, h)? } else { dx_image(&d, h)? }
+    let image_type = d.s.types.span()[r.image]
+    let components = if image_type.dim == 5 { 1 } else { kir.rumi_dim_components(image_type.dim) - (if image_type.dim == 3 { 1 } else { 0 }) + image_type.arrayed }
+    let size_type = if components == 1 { d.int_ } else { d.vectors[kir.rumi_kind_signed * 5 + components] }
+    var parts: [kir.KirRef; 4] = [kir.kir_none(); 4]
+    var size = kir.kir_none()
+    if image_type.dim == 5 || image_type.multisampled == 1 || r.class_ == 1 {
+        size = kir.kir_make_texture(&d.s, d.block, .query_size, size_type, core.read_span([image]))?
+    } else {
+        let level = dx_ref(&d, m, a[3])?
+        size = kir.kir_make_texture(&d.s, d.block, .query_size_lod, size_type, core.read_span([image, level]))?
+    }
+    let zero = dx_uint(&d, 0)?
+    for c in 0..<3 {
+        if c < components {
+            let x = if components == 1 { size } else { kir.kir_make_extract(&d.s, d.block, d.int_, size, c)? }
+            parts[c] = dx_make(&d, .alu(.bitcast), d.uint_, core.read_span([x]))?
+        } else { parts[c] = zero }
+    }
+    if image_type.multisampled == 1 {
+        let samples = kir.kir_make_texture(&d.s, d.block, .query_samples, d.int_, core.read_span([image]))?
+        parts[3] = dx_make(&d, .alu(.bitcast), d.uint_, core.read_span([samples]))?
+    } else if image_type.dim == 5 || r.class_ == 1 { parts[3] = zero } else {
+        let levels = kir.kir_make_texture(&d.s, d.block, .query_levels, d.int_, core.read_span([image]))?
+        parts[3] = dx_make(&d, .alu(.bitcast), d.uint_, core.read_span([levels]))?
+    }
+    dx_set_parts(&d, m, i.value, core.read_span(parts))
+    return .ok(())
+}

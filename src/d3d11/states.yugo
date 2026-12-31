@@ -1,0 +1,314 @@
+import conversion.d3d
+import conversion.neutral
+import core
+import d3d11_api as dx
+
+// Blend, depth-stencil and rasterizer states: each D3D11 description, validated and converted to
+// the parts of a neutral pipeline it sets, with an id naming its content. Ids are interned per
+// device (StateTable), so states made separately with one description share pipelines, as when
+// an application makes its states every frame; and they are never reused for another description.
+
+// A state's content as words: its kind, then the converted fields it sets.
+public const state_words = 72
+
+public struct StateKey: core.Hashable {
+    public var words: [u32; state_words]
+
+    public func hash_into(_ hasher: inout core.Hasher) {
+        var word: UInt = 0
+        for i in 0..<state_words { word = (word ^ UInt(self.words[i])) &* 0x9E37_79B9_7F4A_7C15 }
+        hasher.combine_uint(word)
+    }
+
+    public func equals(_ other: borrowing Self) -> Bool {
+        for i in 0..<state_words { if self.words[i] != other.words[i] { return false } }
+        return true
+    }
+}
+
+func empty_state_key(_ kind: u32) -> StateKey {
+    var key = StateKey(words: [0; state_words])
+    key.words[0] = kind
+    return key
+}
+
+// A state object a description has, and the serial that tells it from a later one.
+public struct LiveState {
+    public let object: *mut Void
+    public let serial: u64
+}
+
+// The device's states, under its lock: each description's id, from 1, and the object made for it
+// while one lives, which D3D11 hands out again for the same description. The ids grow with the
+// distinct descriptions an application makes, which D3D11 bounds at 4096 live objects a kind.
+public struct StateTable {
+    var ids: core.HashMap<StateKey, u32>
+    var objects: core.HashMap<StateKey, LiveState>
+
+    // `key`'s id, interned on first sight; 0 when the table cannot grow.
+    public mutating func id(_ key: borrowing StateKey) -> u32 {
+        if let id = self.ids.get(key) { return id.pointee }
+        let id = u32(self.ids.count()) + 1
+        return if case .ok(_) = self.ids.try_insert(key, id) { id } else { 0 }
+    }
+
+    public func live(_ key: borrowing StateKey) -> LiveState? {
+        guard let found = self.objects.get(key) else { return .none }
+        return .some(found.pointee)
+    }
+
+    public mutating func set_live(_ key: StateKey, _ state: LiveState) {
+        let _ = self.objects.remove(key)
+        let _ = self.objects.try_insert(key, state)
+    }
+
+    // Forgets `key`'s object if it is still the one of `serial`.
+    public mutating func forget(_ key: borrowing StateKey, _ serial: u64) {
+        guard let found = self.objects.get(key) else { return }
+        if found.pointee.serial == serial { let _ = self.objects.remove(key) }
+    }
+}
+
+public func create_state_table() -> StateTable? {
+    guard let ids = core.try_hash_map<StateKey, u32>(capacity: 0, allocator: core.system_allocator()),
+        let objects = core.try_hash_map<StateKey, LiveState>(capacity: 0, allocator: core.system_allocator()) else { return .none }
+    return .some(StateTable(ids: consume ids, objects: consume objects))
+}
+
+// What each state object keeps to leave its device's table when it is destroyed.
+public struct StateEntry {
+    public let owner: *mut dx.ID3D11Device
+    public let key: StateKey
+    public let serial: u64
+
+    deinit { unsafe { forget_state(self.owner, self.key, self.serial) } }
+}
+
+let blend_kind: u32 = 1
+let depth_kind: u32 = 2
+let raster_kind: u32 = 3
+let sampler_kind: u32 = 4
+
+// A sampler's key: its description's words, as D3D11 returns the same object for the same one.
+func sampler_key(_ desc: dx.D3D11_SAMPLER_DESC) -> StateKey {
+    var key = empty_state_key(sampler_kind)
+    key.words[1] = u32(desc.Filter)
+    key.words[2] = u32(desc.AddressU)
+    key.words[3] = u32(desc.AddressV)
+    key.words[4] = u32(desc.AddressW)
+    key.words[5] = core.bit_pattern32(desc.MipLODBias)
+    key.words[6] = desc.MaxAnisotropy
+    key.words[7] = u32(desc.ComparisonFunc)
+    for i in 0..<4 { key.words[8 + i] = core.bit_pattern32(desc.BorderColor[i]) }
+    key.words[12] = core.bit_pattern32(desc.MinLOD)
+    key.words[13] = core.bit_pattern32(desc.MaxLOD)
+    return key
+}
+
+// A blend state as its targets' blending (neutral.ColorTarget, the format left to the pipeline)
+// and alpha to coverage.
+public struct BlendState {
+    public let desc: dx.D3D11_BLEND_DESC
+    public let colors: [neutral.ColorTarget; neutral.color_targets]
+    public let alpha_to_coverage: u32
+    // Whether a target blends with the blend factor, which draws then set.
+    public let reads_factor: Bool
+    // Whether the first target blends with the pixel shader's second output (SRC1 factors,
+    // dual-source blending).
+    public var dual: Bool = false
+    // Every target's logic operation (D3D11_BLEND_DESC1's): D3D11_LOGIC_OP plus 1, 0 for none.
+    public var logic: u32 = 0
+    public let id: u32
+    public let key: StateKey
+    public var entry: StateEntry? = .none
+}
+
+func blend_factor(_ blend: u32, _ alpha: Bool) -> u32? { return d3d.blend_factor(blend, alpha) }
+func blend_op(_ op: u32) -> u32? { return d3d.blend_op(op) }
+
+// D3D11 reports a blend state as it applies it: without independent blending every target as the
+// first, and a target that does not blend with ONE, ZERO and ADD, its factors unchecked.
+// `logic` is every target's logic operation (D3D11_LOGIC_OP plus 1, 0 for none; the targets blend not), which the
+// pipelines' key names.
+public unsafe func blend_state(_ input: dx.D3D11_BLEND_DESC, _ table: *mut StateTable, logic: u32 = 0) -> BlendState? {
+    var desc = input
+    for i in 0..<neutral.color_targets {
+        var t = input.RenderTarget[if input.IndependentBlendEnable != 0 { i } else { 0 }]
+        if t.BlendEnable == 0 {
+            t = dx.D3D11_RENDER_TARGET_BLEND_DESC(BlendEnable: 0, SrcBlend: 2, DestBlend: 1, BlendOp: 1, SrcBlendAlpha: 2,
+                DestBlendAlpha: 1, BlendOpAlpha: 1, RenderTargetWriteMask: t.RenderTargetWriteMask)
+        }
+        desc.RenderTarget[i] = t
+    }
+    var colors = [neutral.empty_color_target(); neutral.color_targets]
+    var key = empty_state_key(blend_kind)
+    key.words[1] = if desc.AlphaToCoverageEnable != 0 { 1 } else { 0 }
+    for i in 0..<neutral.color_targets {
+        let t = desc.RenderTarget[i]
+        if t.RenderTargetWriteMask > 0xf { return .none }
+        var color = neutral.empty_color_target()
+        color.mask = u32(t.RenderTargetWriteMask)
+        if t.BlendEnable != 0 {
+            guard let src = blend_factor(t.SrcBlend, false), let dst = blend_factor(t.DestBlend, false), let op = blend_op(t.BlendOp),
+                let src_alpha = blend_factor(t.SrcBlendAlpha, true), let dst_alpha = blend_factor(t.DestBlendAlpha, true),
+                let op_alpha = blend_op(t.BlendOpAlpha) else { return .none }
+            color.blend = 1
+            color.blend_color = [src, dst, op]
+            color.blend_alpha = [src_alpha, dst_alpha, op_alpha]
+        }
+        colors[i] = color
+        let at = 2 + 8 * i
+        key.words[at] = color.mask
+        key.words[at + 1] = color.blend
+        for k in 0..<3 {
+            key.words[at + 2 + k] = color.blend_color[k]
+            key.words[at + 5 + k] = color.blend_alpha[k]
+        }
+    }
+    key.words[2 + 8 * neutral.color_targets] = logic
+    // Pipelines read the blending; the object is the whole description's.
+    let id = table.pointee.id(key)
+    if id == 0 { return .none }
+    var whole = key
+    whole.words[state_words - 1] = if desc.IndependentBlendEnable != 0 { 1 } else { 0 }
+    var factor = false
+    for i in 0..<neutral.color_targets {
+        if colors[i].blend == 0 { continue }
+        for k in 0..<2 {
+            let f = colors[i].blend_color[k]
+            let a = colors[i].blend_alpha[k]
+            if (f >= 10 && f <= 13) || (a >= 10 && a <= 13) { factor = true }
+        }
+    }
+    var state = BlendState(desc: desc, colors: colors, alpha_to_coverage: key.words[1], reads_factor: factor, logic: logic, id: id, key: whole)
+    if colors[0].blend != 0 {
+        for k in 0..<2 {
+            if colors[0].blend_color[k] >= 15 || colors[0].blend_alpha[k] >= 15 { state.dual = true }
+        }
+    }
+    return .some(consume state)
+}
+
+// A depth-stencil state as the pipeline's depth test and write, and its stencil faces (their
+// reference set when bound).
+public struct DepthState {
+    public let desc: dx.D3D11_DEPTH_STENCIL_DESC
+    public let test: u32
+    public let write: u32
+    public let compare: u32
+    public let stencil_test: u32
+    public let stencil: [neutral.StencilFace; 2]
+    public let id: u32
+    public let key: StateKey
+    public var entry: StateEntry? = .none
+}
+
+func compare_op(_ func_: u32) -> u32? { return d3d.compare_op(func_) }
+func stencil_op(_ op: u32) -> u32? { return d3d.stencil_op(op) }
+
+func stencil_face(_ face: dx.D3D11_DEPTH_STENCILOP_DESC, _ read: u8, _ write: u8) -> neutral.StencilFace? {
+    guard let fail = stencil_op(face.StencilFailOp), let depth_fail = stencil_op(face.StencilDepthFailOp),
+        let pass = stencil_op(face.StencilPassOp), let compare = compare_op(face.StencilFunc) else { return .none }
+    return .some(neutral.StencilFace(fail: fail, pass: pass, depth_fail: depth_fail, compare: compare, compare_mask: u32(read),
+        write_mask: u32(write), reference: 0))
+}
+
+// D3D11 reports a depth-stencil state as it applies it: without depth testing, writing ALL and
+// testing LESS; without stencil testing, D3D11's default masks and faces. What is disabled is
+// unchecked.
+public unsafe func depth_state(_ input: dx.D3D11_DEPTH_STENCIL_DESC, _ table: *mut StateTable) -> DepthState? {
+    var desc = input
+    if desc.DepthEnable == 0 {
+        desc.DepthWriteMask = 1
+        desc.DepthFunc = 2
+    }
+    if desc.StencilEnable == 0 {
+        let face = dx.D3D11_DEPTH_STENCILOP_DESC(StencilFailOp: 1, StencilDepthFailOp: 1, StencilPassOp: 1, StencilFunc: 8)
+        desc.StencilReadMask = 0xff
+        desc.StencilWriteMask = 0xff
+        desc.FrontFace = face
+        desc.BackFace = face
+    }
+    if desc.DepthWriteMask > 1 { return .none }
+    guard let compare = compare_op(desc.DepthFunc), let front = stencil_face(desc.FrontFace, desc.StencilReadMask, desc.StencilWriteMask),
+        let back = stencil_face(desc.BackFace, desc.StencilReadMask, desc.StencilWriteMask) else { return .none }
+    // A disabled test neither tests nor writes.
+    let test: u32 = if desc.DepthEnable != 0 { 1 } else { 0 }
+    let write: u32 = if desc.DepthEnable != 0 && desc.DepthWriteMask != 0 { 1 } else { 0 }
+    let stencil_test: u32 = if desc.StencilEnable != 0 { 1 } else { 0 }
+    var key = empty_state_key(depth_kind)
+    key.words[1] = test
+    key.words[2] = write
+    key.words[3] = if test != 0 { compare } else { 7 }
+    key.words[4] = stencil_test
+    if stencil_test != 0 {
+        let faces = [front, back]
+        for f in 0..<2 {
+            let at = 5 + 6 * f
+            key.words[at] = faces[f].fail
+            key.words[at + 1] = faces[f].pass
+            key.words[at + 2] = faces[f].depth_fail
+            key.words[at + 3] = faces[f].compare
+            key.words[at + 4] = faces[f].compare_mask
+            key.words[at + 5] = faces[f].write_mask
+        }
+    }
+    let id = table.pointee.id(key)
+    if id == 0 { return .none }
+    return .some(DepthState(desc: desc, test: test, write: write, compare: key.words[3], stencil_test: stencil_test,
+        stencil: [front, back], id: id, key: key))
+}
+
+// A rasterizer state as the pipeline's culling, winding, fill, depth bias and clamp. Scissoring
+// is applied when drawing; multisample and antialiased-line rasterization are not distinguished
+// (lines are drawn aliased).
+public struct RasterState {
+    public let desc: dx.D3D11_RASTERIZER_DESC
+    public let cull: u32
+    public let counter_clockwise: u32
+    public let polygon_mode: u32
+    public let depth_clamp: u32
+    public let depth_bias: u32
+    public let depth_bias_factors: [f32; 3]
+    public let scissor: Bool
+    // D3D11_RASTERIZER_DESC1's forced sample count and DESC2's conservative rasterization, and the
+    // grown triangles they ask of triangle draws (rumi.D3DLayoutPolicy.grow: 1 conservative, 0x100 | N a forced count
+    // N of 2 or more, 0 for none), which pipelines read.
+    public var forced: u32 = 0
+    public var conservative: u32 = 0
+    public var grow: u32 = 0
+    public let id: u32
+    public let key: StateKey
+    public var entry: StateEntry? = .none
+}
+
+public unsafe func raster_state(_ desc: dx.D3D11_RASTERIZER_DESC, _ table: *mut StateTable, forced: u32 = 0, conservative: u32 = 0) -> RasterState? {
+    if desc.FillMode < 2 || desc.FillMode > 3 || desc.CullMode < 1 || desc.CullMode > 3 { return .none }
+    if !(desc.DepthBiasClamp == desc.DepthBiasClamp) || !(desc.SlopeScaledDepthBias == desc.SlopeScaledDepthBias) { return .none }
+    // D3D11_CULL_FRONT and BACK as neutral's 1 and 2.
+    let cull = desc.CullMode - 1
+    let bias: u32 = if desc.DepthBias != 0 || desc.SlopeScaledDepthBias != 0 { 1 } else { 0 }
+    let factors: [f32; 3] = if bias != 0 { [f32(desc.DepthBias), desc.DepthBiasClamp, desc.SlopeScaledDepthBias] } else { [0, 0, 0] }
+    var key = empty_state_key(raster_kind)
+    key.words[1] = cull
+    key.words[2] = if desc.FrontCounterClockwise != 0 { 1 } else { 0 }
+    key.words[3] = if desc.FillMode == 2 { 1 } else { 0 }
+    key.words[4] = if desc.DepthClipEnable == 0 { 1 } else { 0 }
+    key.words[5] = bias
+    for k in 0..<3 { key.words[6 + k] = core.bit_pattern32(factors[k]) }
+    let grow: u32 = if conservative != 0 { 1 } else if forced >= 2 { 0x100 | forced } else { 0 }
+    key.words[13] = grow
+    key.words[14] = forced
+    key.words[15] = conservative
+    // Pipelines read the fields above; the object is the whole description's.
+    let id = table.pointee.id(key)
+    if id == 0 { return .none }
+    var whole = key
+    whole.words[9] = if desc.ScissorEnable != 0 { 1 } else { 0 }
+    whole.words[10] = if desc.MultisampleEnable != 0 { 1 } else { 0 }
+    whole.words[11] = if desc.AntialiasedLineEnable != 0 { 1 } else { 0 }
+    whole.words[12] = u32(truncating: desc.DepthBias)
+    return .some(RasterState(desc: desc, cull: cull, counter_clockwise: key.words[2], polygon_mode: key.words[3], depth_clamp: key.words[4],
+        depth_bias: bias, depth_bias_factors: factors, scissor: desc.ScissorEnable != 0, forced: forced, conservative: conservative,
+        grow: grow, id: id, key: whole))
+}

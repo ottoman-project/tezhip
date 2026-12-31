@@ -1,0 +1,469 @@
+import conversion.sharing
+import conversion.d3d
+import conversion.target
+import core
+import d3d9_api as dx
+import raw
+import sync
+
+// Surfaces (IDirect3DSurface9): render targets, depth-stencil surfaces, offscreen plain surfaces and a swap
+// chain's back buffers (texture levels arrive with textures).
+//
+// References. Direct3D 9 counts a resource's references from programs apart from the device's own uses
+// (binding a render target takes none): `count` holds the program's in its low 32 bits and the device's
+// holds above them. A surface holds its device while programs hold it, and goes when neither does. A
+// surface in a container (a back buffer in its swap chain) counts its references in the container instead.
+//
+// Memory. A GPU surface (DEFAULT pool) is an image; a CPU surface (SYSTEMMEM, SCRATCH) is a host-visible
+// buffer, so GetRenderTargetData copies into it directly. Its rows are `pitch` bytes, 4-byte aligned as
+// Direct3D 9's surfaces are.
+
+const surface_iid = dx.GUID(Data1: 0x0cfbaf3a, Data2: 0x9ff6, Data3: 0x429a, Data4: [0x99, 0xb3, 0xa2, 0x79, 0x6a, 0xf8, 0xb8, 0x9b])
+const resource_iid = dx.GUID(Data1: 0x05eec05d, Data2: 0x8f7d, Data3: 0x4362, Data4: [0xb9, 0x99, 0xd1, 0xba, 0xf3, 0x57, 0xc7, 0x04])
+static let surface_ids: sync.Atomic<u64> = sync.atomic(u64(1))
+
+@repr(ordered) struct SurfaceObject {
+    let interface: dx.IDirect3DSurface9
+    let count: sync.Atomic<u64>
+    let device: *mut DeviceObject
+    let destroy: unsafe (*mut Void) -> Void
+    // An id never reused, which the targets cache knows it by (targets.yugo).
+    var id: u64
+    // The object whose references a contained surface's count in (its swap chain or texture); nil for a
+    // standalone surface.
+    var container: *mut Void
+    var desc: dx.D3DSURFACE_DESC
+    let format: d3d.D3d9Format
+    // A GPU surface's image, at `level` and `layer`; nil for a CPU surface.
+    var image: *mut target.ResourceHandle
+    let level: u32
+    let layer: u32
+    // A CPU surface's buffer, or a GPU surface's buffer for locks (made on its first); `pitch` bytes a row.
+    var buffer: *mut target.ResourceHandle
+    // A 9Ex SYSTEMMEM surface's or texture level's memory the program gave (CreateTexture's or
+    // CreateOffscreenPlainSurface's shared handle), its rows unpadded: in place of `buffer` (d3d9ex.c's test_user_memory).
+    var user: *mut u8
+    var pitch: u32
+    let rows: u32
+    var locked: Bool
+    var lock_flags: u32
+    // Whether a GPU surface locks (a render target made lockable, a lockable back buffer, an offscreen
+    // plain surface, a _LOCKABLE depth format's surface, a MANAGED or DYNAMIC texture's level).
+    var lockable: Bool
+    var private_data: *mut d3d.PrivateData
+    // A multisampled surface's single-sampled twin, which StretchRect and Present resolve it into (made on first use).
+    var resolved: *mut target.ResourceHandle
+    // The implicit depth-stencil surface (EnableAutoDepthStencil), which does not block Reset.
+    var implicit: Bool = false
+    // Where its memory starts in `buffer`: a non-DEFAULT texture's levels share one (texture.yugo's level_memory).
+    var buffer_offset: u64 = 0
+    // A back buffer a Reset replaced while the program held it: its container is the device, as Windows detaches it
+    // (its references still count on the swap chain, which keeps it).
+    var detached: Bool = false
+    // A GPU surface whose buffer always holds its contents (a MANAGED or DYNAMIC texture's level, which only
+    // uploads write): its locks read nothing back, and an unlock uploads the rectangle locked.
+    var shadow: Bool = false
+    var locked_rect: dx.RECT = dx.RECT(left: 0, top: 0, right: 0, bottom: 0)
+    // A shadowed surface the GPU wrote since its buffer was (StretchRect, ColorFill, UpdateSurface): its next
+    // lock reads it back.
+    var stale: Bool = false
+    // A shared surface's entry in libtezhip_dxgi's registry (sharing.yugo), released as it goes; 0 for others.
+    var share: u64 = 0
+
+    deinit {
+        unsafe {
+            d3d.drop_private(self.private_data)
+            target.drop_box(self.image)
+            target.drop_box(self.buffer)
+            target.drop_box(self.resolved)
+            if self.share != 0 { sharing.dxgi_share_release(self.share, 0) }
+        }
+    }
+
+    // Whether its contents live on the GPU.
+    func gpu() -> Bool { return self.image != nil }
+    // Its image's width: a YUV surface's is a texel a 4:2:2 pair (d3d9_yuv).
+    func image_width() -> u32 { return image_width_of(self.format, self.desc.Width) }
+    unsafe func memory() -> *mut u8 {
+        if self.user != nil { return self.user }
+        return if self.buffer == nil { nil } else { raw.offset(raw.from_void<u8>(self.buffer.pointee.mapping()), by: Int(self.buffer_offset)) }
+    }
+    // The samples it renders with (sample_count).
+    func samples() -> u32 {
+        let n = sample_count(self.desc.MultiSampleType, self.desc.MultiSampleQuality)
+        return if n > 1 { n } else { 1 }
+    }
+}
+
+unsafe func surface_of<I>(_ interface: *mut I) -> *mut SurfaceObject { return raw.cast<I, SurfaceObject>(interface) }
+unsafe func surface_interface(_ surface: *mut SurfaceObject) -> *mut dx.IDirect3DSurface9 {
+    return raw.cast<SurfaceObject, dx.IDirect3DSurface9>(surface)
+}
+
+// `interface` as one of `device`'s surfaces, or nil for another's or for an object not a Tezhip surface.
+// Known by the header's destroy function, not the vtable (a Direct3D 8 device's surfaces have Direct3D 8's).
+unsafe func local_surface(_ interface: *mut dx.IDirect3DSurface9, _ device: *mut DeviceObject) -> *mut SurfaceObject {
+    if interface == nil || raw.cast<dx.IDirect3DSurface9, ResourceHeader>(interface).pointee.destroy != destroy_surface { return nil }
+    let surface = surface_of(interface)
+    return if surface.pointee.device == device { surface } else { nil }
+}
+
+func d3d9_format_of(_ format: u32) -> d3d.D3d9Format? { return d3d.d3d9_format(format) }
+
+// The samples a surface of MultiSampleType `kind` and quality `quality` renders with: 1 for none (whose quality
+// Windows ignores), 2 and 4 as counted, NONMASKABLE's two quality levels as 2 and 4 (D3D11's counts); 0 for
+// multisampling Tezhip does not take.
+func sample_count(_ kind: u32, _ quality: u32) -> u32 {
+    if kind == dx.D3DMULTISAMPLE_NONE { return 1 }
+    if kind == dx.D3DMULTISAMPLE_NONMASKABLE { return if quality == 0 { 2 } else if quality == 1 { 4 } else { 0 } }
+    if (kind == dx.D3DMULTISAMPLE_2_SAMPLES || kind == dx.D3DMULTISAMPLE_4_SAMPLES) && quality == 0 { return kind }
+    return 0
+}
+
+func image_width_of(_ format: d3d.D3d9Format, _ width: u32) -> u32 { return if format.kind == d3d.d3d9_yuv { (width + 1) / 2 } else { width } }
+func surface_pitch(_ format: d3d.D3d9Format, _ width: u32) -> u32 { return (d3d.d3d9_row_bytes(format, width) + 3) & ~u32(3) }
+
+// ATI1 and ATI2 (BC4, BC5): Windows' runtime locks them as if a byte a texel. Pitch is the width, a slice and a texture
+// level take width x height bytes (texture.yugo's level_memory), and a locked rectangle's or box's pointer is that
+// many texels in (device.c's test_volume_blocks and test_miptree_layout). Within a level or slice the blocks lie as
+// usual (programs copy them in whole), so the GPU copies read block rows at their own pitch.
+func texel_pitched(_ d3d_format: u32) -> Bool { return d3d_format == 0x3149_5441 || d3d_format == 0x3249_5441 }
+
+// The bytes a `width` x `height` surface or slice of `format` takes in its block rows.
+func block_bytes(_ format: d3d.D3d9Format, _ width: u32, _ height: u32) -> u64 {
+    return u64(surface_pitch(format, width)) * u64((height + format.block - 1) / format.block)
+}
+
+// Where the next level or slice starts after a `width` x `height` one: its block rows, or a texel-pitched format's
+// width x height bytes.
+func lock_stride(_ d3d_format: u32, _ format: d3d.D3d9Format, _ width: u32, _ height: u32) -> u64 {
+    return if texel_pitched(d3d_format) { u64(width) * u64(height) } else { block_bytes(format, width, height) }
+}
+
+// The bytes a lone CPU copy of a surface takes: its block rows, and room for every texel-pitched lock.
+func lock_bytes(_ d3d_format: u32, _ format: d3d.D3d9Format, _ width: u32, _ height: u32) -> u64 {
+    return core.max(block_bytes(format, width, height), lock_stride(d3d_format, format, width, height))
+}
+
+// A new surface of `desc`: an image when `gpu`, else a buffer. A standalone surface starts with one program
+// reference (and a device reference), or when `held` with the device's hold alone (an implicit surface); a
+// contained one with neither.
+unsafe func new_surface(_ device: *mut DeviceObject, _ desc: dx.D3DSURFACE_DESC, _ format: d3d.D3d9Format, _ gpu: Bool,
+    _ container: *mut Void, _ held: Bool, shared: Bool = false) -> *mut SurfaceObject {
+    let platform = device.pointee.platform
+    var image: *mut target.ResourceHandle = nil
+    var buffer: *mut target.ResourceHandle = nil
+    if gpu && format.kind != d3d.d3d9_null {
+        let depth = format.kind == d3d.d3d9_depth
+        let counted = sample_count(desc.MultiSampleType, desc.MultiSampleQuality)
+        let samples = if counted > 1 { counted } else { u32(1) }
+        let shape = neutral_shape(1, 1, 0, samples, d3d.d3d9_srgb_view(format.view) != 0)
+        // Offscreen plain surfaces render too where their format does: StretchRect and ColorFill draw into them.
+        let target_usage = desc.Usage & (dx.D3DUSAGE_RENDERTARGET | dx.D3DUSAGE_DEPTHSTENCIL) != 0 ||
+            (desc.Pool == dx.D3DPOOL_DEFAULT && (format.flags & d3d.d3d9_renders != 0 || format.kind == d3d.d3d9_yuv))
+        let width = image_width_of(format, desc.Width)
+        let sampled = !depth || format.flags & d3d.d3d9_sampled_depth != 0
+        if shared && !platform.pointee.uses_metal() {
+            // One other devices will open (sharing.yugo): host Vulkan makes it so from the start.
+            image = platform.pointee.shared_image(width, desc.Height, format.view, target_usage, sampled, shape)
+        } else {
+            var size: u64 = 0
+            var alignment: u64 = 0
+            if !platform.pointee.image_requirements(width, desc.Height, format.view, target_usage, sampled, shape, &size, &alignment) { return nil }
+            image = platform.pointee.whole_image(size, width, desc.Height, format.view, target_usage, sampled, shape)
+        }
+        if image == nil { return nil }
+    } else if !gpu {
+        let bytes = lock_bytes(desc.Format, format, desc.Width, desc.Height)
+        if bytes > u64(u32.max_value) || bytes == 0 { return nil }
+        buffer = platform.pointee.reachable_buffer(u32(bytes))
+        if buffer == nil { return nil }
+        raw.fill_bytes(raw.from_void<u8>(buffer.pointee.mapping()), with: 0, count: Int(bytes))
+    }
+    return surface_with(device, desc, format, image, buffer, container, held)
+}
+
+// A surface of `desc` over `image` (a GPU surface's) or `buffer` (a CPU surface's), which it takes (dropping them
+// when it cannot be made): new_surface's, and a shared surface's opened (sharing.yugo).
+unsafe func surface_with(_ device: *mut DeviceObject, _ desc: dx.D3DSURFACE_DESC, _ format: d3d.D3d9Format, _ image: *mut target.ResourceHandle,
+    _ buffer: *mut target.ResourceHandle, _ container: *mut Void, _ held: Bool) -> *mut SurfaceObject {
+    let pitch = surface_pitch(format, desc.Width)
+    let rows = (desc.Height + format.block - 1) / format.block
+    let count: u64 = if container != nil { 0 } else if held { hold_unit } else { 1 }
+    let surface = target.box_object(SurfaceObject(interface: dx.IDirect3DSurface9(lpVtbl: surface_vtable(device)), count: sync.atomic(count),
+        device: device, destroy: destroy_surface, id: surface_ids.fetch_add(1, ordering: .relaxed), container: container, desc: desc, format: format,
+        image: image, level: 0, layer: 0, buffer: buffer, user: nil, pitch: pitch, rows: rows, locked: false, lock_flags: 0, lockable: false, private_data: nil, resolved: nil))
+    if surface == nil {
+        target.drop_box(image)
+        target.drop_box(buffer)
+        return nil
+    }
+    if count == 1 {
+        let _ = device_add_ref(device)
+        note_created(raw.erase(surface))
+    }
+    return surface
+}
+
+unsafe func destroy_surface(_ object: *mut Void) { target.drop_object(raw.from_void<SurfaceObject>(object)) }
+
+// A shadowed surface's buffer, zeroed, made on its first lock.
+unsafe func shadow_buffer(_ surface: *mut SurfaceObject) -> i32 {
+    if surface.pointee.buffer != nil { return ok }
+    let bytes = lock_bytes(surface.pointee.desc.Format, surface.pointee.format, surface.pointee.desc.Width, surface.pointee.desc.Height)
+    if bytes == 0 || bytes > u64(u32.max_value) { return out_of_memory }
+    let buffer = surface.pointee.device.pointee.platform.pointee.reachable_buffer(u32(bytes))
+    if buffer == nil { return out_of_memory }
+    raw.fill_bytes(raw.from_void<u8>(buffer.pointee.mapping()), with: 0, count: Int(bytes))
+    surface.pointee.buffer = buffer
+    return ok
+}
+
+// The device's own hold on a surface (a binding, or an implicit surface), and its end; a contained surface's
+// count in its container.
+// Whose count a surface's references and holds go to: a texture level's, its texture's (Windows forwards them); any
+// other surface's, its own. Back buffers count their own (a program's first reference holds the device, not the swap
+// chain, which holds them: swapchain.yugo's back_buffers).
+unsafe func counted(_ surface: *mut SurfaceObject) -> *mut Void {
+    let container = surface.pointee.container
+    return if container != nil && !surface.pointee.detached && header_of(container).pointee.destroy == destroy_texture { container }
+        else { raw.erase(surface) }
+}
+
+unsafe func hold_surface(_ surface: *mut SurfaceObject) {
+    if surface == nil { return }
+    hold_resource(counted(surface))
+}
+unsafe func unhold_surface(_ surface: *mut SurfaceObject) {
+    if surface == nil { return }
+    unhold_resource(counted(surface))
+}
+
+unsafe func surface_add_ref<I>(_ this: *mut I) -> u32 { return resource_add_ref(counted(surface_of(this))) }
+
+unsafe func surface_release<I>(_ this: *mut I) -> u32 { return resource_release(counted(surface_of(this))) }
+
+unsafe func surface_query<I>(_ this: *mut I, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if output == nil { return bad_pointer }
+    output.pointee = nil
+    if id == nil { return invalid_call }
+    let guid = id.pointee
+    if !same_iid(guid, surface_iid) && !same_iid(guid, resource_iid) && !same_iid(guid, unknown_iid) { return no_interface }
+    let _ = surface_add_ref(this)
+    output.pointee = raw.erase(this)
+    return ok
+}
+
+unsafe func surface_device<I>(_ this: *mut I, _ output: *mut *mut dx.IDirect3DDevice9) -> i32 {
+    if output == nil { return invalid_call }
+    let device = surface_of(this).pointee.device
+    let _ = device_add_ref(device)
+    output.pointee = raw.cast<DeviceObject, dx.IDirect3DDevice9>(device)
+    return ok
+}
+
+unsafe func surface_set_private<I>(_ this: *mut I, _ guid: *dx.GUID, _ data: *Void, _ size: u32, _ flags: u32) -> i32 {
+    return set_private(&surface_of(this).pointee.private_data, guid, data, size, flags)
+}
+unsafe func surface_get_private<I>(_ this: *mut I, _ guid: *dx.GUID, _ data: *mut Void, _ size: *mut u32) -> i32 {
+    return get_private(&surface_of(this).pointee.private_data, guid, data, size)
+}
+unsafe func surface_free_private<I>(_ this: *mut I, _ guid: *dx.GUID) -> i32 { return free_private(&surface_of(this).pointee.private_data, guid) }
+unsafe func surface_set_priority<I>(_ this: *mut I, _ priority: u32) -> u32 { return 0 }
+unsafe func surface_priority<I>(_ this: *mut I) -> u32 { return 0 }
+unsafe func surface_type<I>(_ this: *mut I) -> u32 { return dx.D3DRTYPE_SURFACE }
+
+// QueryInterface of a surface's or volume's container: its texture, its swap chain or the device. Known by the header, not by its method
+// table, which programs may replace.
+unsafe func query_container(_ device: *mut DeviceObject, _ container: *mut Void, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if container == nil {
+        let own = raw.cast<DeviceObject, dx.IDirect3DDevice9Ex>(device)
+        return device_vtable(device.pointee.multithreaded, device.pointee.d3d8 != nil).pointee.QueryInterface(own, id, output)
+    }
+    if header_of(container).pointee.destroy == destroy_swapchain {
+        return swapchain_vtable(device).pointee.QueryInterface(raw.from_void<dx.IDirect3DSwapChain9Ex>(container), id, output)
+    }
+    return texture_vtable(device, raw.from_void<TextureObject>(container).pointee.kind).pointee.QueryInterface(raw.from_void<dx.IDirect3DTexture9>(container), id, output)
+}
+
+// GetContainer: the container (its swap chain or texture), or for a standalone surface its device, as
+// QueryInterface for `id` answers it.
+unsafe func surface_container<I>(_ this: *mut I, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if output == nil { return invalid_call }
+    output.pointee = nil
+    let surface = surface_of(this)
+    let container: *mut Void = if surface.pointee.detached { nil } else { surface.pointee.container }
+    let status = query_container(surface.pointee.device, container, id, output)
+    return if status == ok { ok } else { no_interface }
+}
+
+unsafe func surface_desc<I>(_ this: *mut I, _ output: *mut dx.D3DSURFACE_DESC) -> i32 {
+    if output == nil { return invalid_call }
+    output.pointee = surface_of(this).pointee.desc
+    return ok
+}
+
+// LockRect: `rect` (all of it for nil) of a CPU surface, or of a lockable GPU surface (a render target
+// made lockable, a lockable back buffer or a _LOCKABLE depth format), whose contents the device reads
+// back first (device.yugo, lock_gpu_surface). D3DERR_INVALIDCALL for a surface locked already, a rectangle
+// outside it or not on block boundaries, and for other GPU surfaces.
+unsafe func surface_lock<I>(_ this: *mut I, _ output: *mut dx.D3DLOCKED_RECT, _ rect: *dx.RECT, _ flags: u32) -> i32 {
+    return lock_surface(surface_of(this), output, rect, flags, true)
+}
+
+// Whether `surface` is a cube texture's face.
+unsafe func cube_face(_ surface: *mut SurfaceObject) -> Bool {
+    let container = surface.pointee.container
+    if container == nil || header_of(container).pointee.destroy != destroy_texture { return false }
+    return raw.from_void<TextureObject>(container).pointee.kind == cube_kind
+}
+
+// LockRect's work. A rectangle is checked in the DEFAULT pool alone, through a texture as through a surface (`checked`
+// says which, kept for the callers).
+unsafe func lock_surface(_ surface: *mut SurfaceObject, _ output: *mut dx.D3DLOCKED_RECT, _ rect: *dx.RECT, _ flags: u32, _ checked: Bool) -> i32 {
+    if output == nil { return invalid_call }
+    // Direct3D 8 checks an image surface's and a cube texture face's rectangle in any pool, and clears the output of
+    // their refused locks (Windows; Direct3D 8's device.c, test_lockrect_invalid).
+    let strict8 = surface.pointee.device.pointee.d3d8 != nil && (surface.pointee.container == nil || cube_face(surface))
+    // A second lock leaves the output as it was, as Windows does (Direct3D 9).
+    if surface.pointee.locked {
+        if strict8 {
+            output.pointee.Pitch = 0
+            output.pointee.pBits = nil
+        }
+        return invalid_call
+    }
+    output.pointee.Pitch = 0
+    output.pointee.pBits = nil
+    let desc = surface.pointee.desc
+    // NULL surfaces have no memory to read: their lock gives scratch memory of 4 bytes a texel, made on the first lock
+    // (Windows returns memory too; device.c's test_surface_format_null).
+    if surface.pointee.format.kind == d3d.d3d9_null {
+        let pitch = u64(desc.Width) * 4
+        if surface.pointee.buffer == nil {
+            let bytes = pitch * u64(desc.Height)
+            if bytes == 0 || bytes > u64(u32.max_value) { return out_of_memory }
+            surface.pointee.buffer = surface.pointee.device.pointee.platform.pointee.reachable_buffer(u32(bytes))
+            if surface.pointee.buffer == nil { return out_of_memory }
+        }
+        let r = if rect != nil { rect.pointee } else { dx.RECT(left: 0, top: 0, right: 0, bottom: 0) }
+        surface.pointee.locked = true
+        surface.pointee.lock_flags = flags
+        surface.pointee.locked_rect = dx.RECT(left: 0, top: 0, right: 0, bottom: 0)
+        output.pointee.Pitch = i32(pitch)
+        output.pointee.pBits = raw.erase(raw.offset(surface.pointee.memory(), by: Int(r.top) * Int(pitch) + Int(r.left) * 4))
+        return ok
+    }
+    // Multisampled surfaces do not lock.
+    if surface.pointee.samples() > 1 { return invalid_call }
+    var left: i32 = 0
+    var top: i32 = 0
+    let whole = rect == nil
+    var area = dx.RECT(left: 0, top: 0, right: i32(desc.Width), bottom: i32(desc.Height))
+    if rect != nil {
+        let r = rect.pointee
+        let outside = r.left < 0 || r.top < 0 || r.left >= r.right || r.top >= r.bottom || u32(r.right) > desc.Width || u32(r.bottom) > desc.Height
+        let side = i32(surface.pointee.format.block)
+        // YUV formats' blocks are their 4:2:2 pairs, 2 by 1.
+        let pair = surface.pointee.format.kind == d3d.d3d9_yuv && (r.left % 2 != 0 || (r.right % 2 != 0 && u32(r.right) != desc.Width))
+        let partial = pair || (side > 1 && (r.left % side != 0 || r.top % side != 0 || (r.right % side != 0 && u32(r.right) != desc.Width) ||
+            (r.bottom % side != 0 && u32(r.bottom) != desc.Height)))
+        // DEFAULT-pool surfaces and texture levels check the rectangle (inside, whole blocks; device.c's
+        // test_surface_blocks); the other pools' take any, the pointer at its top left as given (Windows' runtime checks
+        // none, and programs rely on it: test_lockrect_invalid), what they mark dirty and upload clamped to the surface.
+        if (desc.Pool == dx.D3DPOOL_DEFAULT || strict8) && (outside || partial) { return invalid_call }
+        if !whole {
+            left = r.left
+            top = r.top
+            // Whole blocks, for the uploads it marks.
+            area = dx.RECT(left: core.max(r.left, 0) / side * side, top: core.max(r.top, 0) / side * side,
+                right: core.min((r.right + side - 1) / side * side, i32(desc.Width)), bottom: core.min((r.bottom + side - 1) / side * side, i32(desc.Height)))
+            if area.left >= area.right || area.top >= area.bottom { area = dx.RECT(left: 0, top: 0, right: 0, bottom: 0) }
+        }
+    }
+    if surface.pointee.gpu() {
+        if !surface.pointee.lockable { return invalid_call }
+        let reads = !surface.pointee.shadow || surface.pointee.stale
+        let status = if reads { lock_gpu_surface(surface.pointee.device, surface, flags) } else { shadow_buffer(surface) }
+        surface.pointee.stale = false
+        if status != ok { return status }
+    }
+    let texels = texel_pitched(desc.Format)
+    // A texel-pitched lock's rectangle does not name its blocks: the whole surface is marked and uploaded.
+    surface.pointee.locked_rect = if texels { dx.RECT(left: 0, top: 0, right: i32(desc.Width), bottom: i32(desc.Height)) } else { area }
+    let format = surface.pointee.format
+    let base = surface.pointee.memory()
+    if base == nil { return invalid_call }
+    let block = Int(format.block)
+    let offset = if texels { Int(top) * Int(desc.Width) + Int(left) } else { Int(top) / block * Int(surface.pointee.pitch) + Int(left) / block * Int(format.bytes) }
+    surface.pointee.locked = true
+    surface.pointee.lock_flags = flags
+    // A SYSTEMMEM texture level's lock adds to the texture's dirty region (dirty.yugo).
+    if marks_dirty(flags) {
+        let owner = dirty_owner(surface)
+        let r = surface.pointee.locked_rect
+        if owner != nil && r.left < r.right {
+            owner.pointee.add_dirty(surface.pointee.layer, surface.pointee.level, .some([u32(r.left), u32(r.top), 0, u32(r.right), u32(r.bottom), 1]))
+        }
+    }
+    output.pointee.Pitch = if texels { i32(desc.Width) } else { i32(surface.pointee.pitch) }
+    output.pointee.pBits = raw.erase(raw.offset(base, by: offset))
+    return ok
+}
+
+unsafe func surface_unlock<I>(_ this: *mut I) -> i32 {
+    let surface = surface_of(this)
+    // Unlocking an unlocked 2D texture level answers D3D_OK, as Windows does; any other surface D3DERR_INVALIDCALL.
+    if !surface.pointee.locked { return if unlocked_level_answers(surface) { ok } else { invalid_call } }
+    return unlock_surface(surface)
+}
+
+// Whether unlocking `surface`, not locked, answers D3D_OK through the surface: a 2D texture's level.
+unsafe func unlocked_level_answers(_ surface: *mut SurfaceObject) -> Bool {
+    // A level that does not lock (a DEFAULT texture's, not DYNAMIC) refuses its unlock too (device.c's test_resource_access).
+    if surface.pointee.gpu() && !surface.pointee.lockable { return false }
+    let container = surface.pointee.container
+    if container == nil || surface.pointee.detached || header_of(container).pointee.destroy != destroy_texture { return false }
+    return raw.from_void<TextureObject>(container).pointee.kind == plane_kind
+}
+
+unsafe func unlock_surface(_ surface: *mut SurfaceObject) -> i32 {
+    surface.pointee.locked = false
+    // A MANAGED level's NO_DIRTY_UPDATE lock uploads nothing (dirty.yugo).
+    let kept = surface.pointee.desc.Pool == dx.D3DPOOL_MANAGED && surface.pointee.lock_flags & dx.D3DLOCK_NO_DIRTY_UPDATE != 0
+    if surface.pointee.gpu() && surface.pointee.lock_flags & dx.D3DLOCK_READONLY == 0 && !kept {
+        let r = surface.pointee.locked_rect
+        // A rectangle wholly outside the surface writes nothing it keeps.
+        if r.left >= r.right { return ok }
+        if surface.pointee.desc.Pool == dx.D3DPOOL_MANAGED && r.left == 0 && r.top == 0 && u32(r.right) == surface.pointee.desc.Width &&
+            u32(r.bottom) == surface.pointee.desc.Height { synced(surface.pointee.container, surface.pointee.layer, surface.pointee.level) }
+        let status = if surface.pointee.shadow { upload_surface(surface.pointee.device, surface) } else { unlock_gpu_surface(surface.pointee.device, surface) }
+        if status == ok && surface.pointee.desc.Pool == dx.D3DPOOL_MANAGED && surface.pointee.level == 0 { dirty_sublevels(surface) }
+        return status
+    }
+    return ok
+}
+
+// GDI device contexts are not offered on macOS.
+// Refused, the output left as it was (Windows leaves it on its refusals: device.c's test_lockable_backbuffer).
+unsafe func surface_get_dc<I>(_ this: *mut I, _ output: *mut *mut dx.HDC__) -> i32 { return invalid_call }
+unsafe func surface_release_dc<I>(_ this: *mut I, _ dc: *mut dx.HDC__) -> i32 { return invalid_call }
+
+static let surface_methods: dx.IDirect3DSurface9Vtbl = dx.IDirect3DSurface9Vtbl(
+    QueryInterface: surface_query<dx.IDirect3DSurface9>,
+    AddRef: surface_add_ref<dx.IDirect3DSurface9>,
+    Release: surface_release<dx.IDirect3DSurface9>,
+    GetDevice: surface_device<dx.IDirect3DSurface9>,
+    SetPrivateData: surface_set_private<dx.IDirect3DSurface9>,
+    GetPrivateData: surface_get_private<dx.IDirect3DSurface9>,
+    FreePrivateData: surface_free_private<dx.IDirect3DSurface9>,
+    SetPriority: surface_set_priority<dx.IDirect3DSurface9>,
+    GetPriority: surface_priority<dx.IDirect3DSurface9>,
+    PreLoad: ignore0<dx.IDirect3DSurface9>,
+    GetType: surface_type<dx.IDirect3DSurface9>,
+    GetContainer: surface_container<dx.IDirect3DSurface9>,
+    GetDesc: surface_desc<dx.IDirect3DSurface9>,
+    LockRect: surface_lock<dx.IDirect3DSurface9>,
+    UnlockRect: surface_unlock<dx.IDirect3DSurface9>,
+    GetDC: surface_get_dc<dx.IDirect3DSurface9>,
+    ReleaseDC: surface_release_dc<dx.IDirect3DSurface9>)

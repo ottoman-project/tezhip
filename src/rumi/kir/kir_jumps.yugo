@@ -1,0 +1,193 @@
+import core
+
+// Multi-level jumps and the dominance they leave, for SPIR-V, whose
+// structured control flow lets a break leave only the innermost loop or switch and a continue only
+// the innermost loop. Rumi's MSL takes KIR's multi-level jumps as they are (kir_to_msl_cf.yugo);
+// these passes make them plain for both backends.
+//
+// kir_jumps: a break or continue whose target is not its innermost construct sets a flag (a
+// function variable per target and kind, false until then), and breaks its innermost loop or
+// switch; after each construct between it and its target, `if (flag)` breaks on outward, the last
+// clearing the flag and taking the original jump.
+//
+// kir_spill: a value whose definition no longer dominates a use (the flags' paths make the
+// structure's dominance coarser than the jumps it replaces) goes through a function variable,
+// stored after its definition and loaded before the use; a pointer, image, sampler or sampled
+// image, which Vulkan's SPIR-V keeps out of function variables, is computed again before the use.
+
+// The innermost construct enclosing `block` that a break (loop or switch) or a continue (loop)
+// leaves, and the chain of breakable constructs from it out to `target` (exclusive).
+func kir_jump_chain(_ s: borrowing KirShader, _ block: Int, _ target: Int, _ chain: inout core.Buffer<Int>) {
+    while chain.count() > 0 { _ = chain.pop() }
+    var node = s.nodes.span()[block].parent
+    while node >= 0 && node != target {
+        let k = s.nodes.span()[node].kind
+        if k == .loop || k == .switch_ { chain.append(node) }
+        node = s.nodes.span()[node].parent
+    }
+}
+
+struct KirFlag { let target: Int; let continue_: Bool; let variable: KirRef }
+
+struct KirCheck { let after: Int; let flag: Int }
+
+// A bool function variable, false, in `function`.
+func kir_flag_variable(_ s: inout KirShader, _ function: Int) -> Result<KirRef, ShaderError> {
+    let bool_type = kir_intern_type(&s, kir_empty_type(.bool_))?
+    let pointer = kir_pointer_type(&s, 7, bool_type)?
+    let no = kir_simple_constant(&s, .false_, bool_type)?
+    let index = kir_add_variable(&s, KirVar(type_: pointer, storage: 7, initializer: no, function: function, set: -1, binding: -1, location: -1,
+        builtin: -1, interpolation: rumi_smooth))?
+    return .ok(KirRef(kind: .variable, index: index))
+}
+
+// After construct `after`: `if (flag) { ...; jump }`, the jump `kind` out of `to`; the last level
+// clears the flag first.
+func kir_insert_check(_ s: inout KirShader, _ after: Int, _ flag: KirRef, _ kind: KirJump, _ to: Int, _ last: Bool) -> Result<(), ShaderError> {
+    let function = s.nodes.span()[after].function
+    let word = s.nodes.span()[after].word
+    let bool_type = kir_intern_type(&s, kir_empty_type(.bool_))?
+    let before = kir_add_node(&s, .block, function, word)?
+    kir_list_insert_after(&s, after, before)
+    let set = kir_append(&s, before, .intrinsic(.load), bool_type, core.read_span([flag]), word, 0)?
+    let check = kir_add_node(&s, .if_, function, word)?
+    s.nodes.mutable_span()[check].condition = kir_instruction_ref(set)
+    kir_list_insert_after(&s, before, check)
+    let then_block = kir_list_block(&s, check, 0, word)?
+    _ = kir_list_block(&s, check, 1, word)?
+    if last {
+        let no = kir_constant_ref(kir_simple_constant(&s, .false_, bool_type)?)
+        _ = kir_append(&s, then_block, .intrinsic(.store), -1, core.read_span([flag, no]), word, 0)?
+    }
+    let none: [KirRef; 0] = []
+    let jump = kir_append(&s, then_block, .jump(kind), -1, core.read_span(none), word, 0)?
+    s.instructions.mutable_span()[jump].aux = to
+    return .ok(())
+}
+
+public func kir_jumps(_ s: inout KirShader) -> Result<(), ShaderError> {
+    var flags = core.buffer<KirFlag>(capacity: 4)
+    var checks = core.buffer<KirCheck>(capacity: 4)
+    var chain = core.buffer<Int>(capacity: 8)
+    let n = s.instructions.count()
+    for at in 0..<n {
+        let i = s.instructions.span()[at]
+        if i.block < 0 { continue }
+        guard case .jump(let jump) = i.op else { continue }
+        if jump != .break_ && jump != .continue_ { continue }
+        let target = i.aux
+        kir_jump_chain(s, i.block, target, &chain)
+        // Plain already: nothing breakable between it and its target, or (a continue) only
+        // switches, which a continue leaves to its loop.
+        if chain.count() == 0 { continue }
+        if jump == .continue_ {
+            var loops = 0
+            for c in chain.span() { if s.nodes.span()[c].kind == .loop { loops += 1 } }
+            if loops == 0 { continue }
+        }
+        let continuing = jump == .continue_
+        var flag = -1
+        for f in 0..<flags.count() { if flags.span()[f].target == target && flags.span()[f].continue_ == continuing { flag = f } }
+        if flag < 0 {
+            let function = s.nodes.span()[i.block].function
+            flags.append(KirFlag(target: target, continue_: continuing, variable: kir_flag_variable(&s, function)?))
+            flag = flags.count() - 1
+        }
+        let variable = flags.span()[flag].variable
+        // The jump: the flag set, then a break of its innermost construct.
+        let bool_type = kir_intern_type(&s, kir_empty_type(.bool_))?
+        let yes = kir_constant_ref(kir_simple_constant(&s, .true_, bool_type)?)
+        _ = kir_insert_before(&s, at, .intrinsic(.store), -1, core.read_span([variable, yes]), i.word)?
+        s.instructions.mutable_span()[at].op = .jump(.break_)
+        s.instructions.mutable_span()[at].aux = chain.span()[0]
+        // A check after each construct of the chain, once per construct and flag.
+        for c in 0..<chain.count() {
+            let after = chain.span()[c]
+            var done = false
+            for k in checks.span() { if k.after == after && k.flag == flag { done = true } }
+            if done { continue }
+            checks.append(KirCheck(after: after, flag: flag))
+            let last = c == chain.count() - 1
+            let kind: KirJump = if last { jump } else { .break_ }
+            let to = if last { target } else { chain.span()[c + 1] }
+            kir_insert_check(&s, after, variable, kind, to, last)?
+        }
+    }
+    return .ok(())
+}
+
+// Types Vulkan's SPIR-V keeps out of function variables.
+func kir_opaque(_ s: borrowing KirShader, _ type_: Int) -> Bool {
+    if type_ < 0 { return true }
+    let k = s.types.span()[type_].kind
+    return k == .pointer || k == .image || k == .sampler || k == .sampled_image || k == .acceleration || k == .ray_query
+}
+
+public func kir_spill(_ s: inout KirShader, allocator: Allocator) -> Result<(), ShaderError> {
+    let jumps = kir_jump_sources(s)
+    let dom = kir_dominators(s, jumps.span(), allocator)?
+    // A defining instruction's variable, once made.
+    var spilled = core.buffer<(Int, KirRef)>(capacity: 4)
+    var at = 0
+    while at < s.instructions.count() {
+        let i = s.instructions.span()[at]
+        at += 1
+        if i.block < 0 { continue }
+        if case .phi = i.op { continue }
+        for k in 0..<i.count {
+            let r = s.operands.span()[i.first + k]
+            if r.kind != .instruction { continue }
+            let def = s.instructions.span()[r.index]
+            if def.block < 0 || def.block == i.block || kir_dominates(dom, def.block, i.block) { continue }
+            let use = at - 1
+            if kir_opaque(s, def.type_) {
+                // Computed again before the use, from the same operands (checked in turn).
+                var operands = core.buffer<KirRef>(capacity: def.count)
+                for o in def.first..<def.first + def.count { operands.append(s.operands.span()[o]) }
+                let copy = kir_insert_before(&s, use, def.op, def.type_, operands.span(), def.word)?
+                s.instructions.mutable_span()[copy].aux = def.aux
+                s.instructions.mutable_span()[copy].flags = def.flags
+                s.operands.mutable_span()[s.instructions.span()[use].first + k] = kir_instruction_ref(copy)
+                at = use   // the use again, for its other operands; the copy is checked when reached
+                break
+            }
+            var variable = kir_none()
+            for p in spilled.span() { if p.0 == r.index { variable = p.1 } }
+            if variable.kind == .none {
+                let function = s.nodes.span()[def.block].function
+                let pointer = kir_pointer_type(&s, 7, def.type_)?
+                let index = kir_add_variable(&s, KirVar(type_: pointer, storage: 7, initializer: -1, function: function, set: -1, binding: -1,
+                    location: -1, builtin: -1, interpolation: rumi_smooth))?
+                variable = KirRef(kind: .variable, index: index)
+                spilled.append((r.index, variable))
+                let store = kir_new_instruction(&s, .intrinsic(.store), -1, core.read_span([variable, r]), def.word, 0)?
+                kir_link_after(&s, def.block, r.index, store)
+            }
+            let load = kir_insert_before(&s, use, .intrinsic(.load), def.type_, core.read_span([variable]), def.word)?
+            s.operands.mutable_span()[s.instructions.span()[use].first + k] = kir_instruction_ref(load)
+        }
+    }
+    // Conditions of ifs and switches, read in the block before their construct.
+    for n in 0..<s.nodes.count() {
+        let node = s.nodes.span()[n]
+        if (node.kind != .if_ && node.kind != .switch_) || node.condition.kind != .instruction || node.prev < 0 { continue }
+        let def = s.instructions.span()[node.condition.index]
+        if def.block < 0 || def.block == node.prev || kir_dominates(dom, def.block, node.prev) { continue }
+        if kir_opaque(s, def.type_) || kir_block_has_jump(s, node.prev) { return .err(spv_error(.unsupported, .control_flow, def.word)) }
+        var variable = kir_none()
+        for p in spilled.span() { if p.0 == node.condition.index { variable = p.1 } }
+        if variable.kind == .none {
+            let function = s.nodes.span()[def.block].function
+            let pointer = kir_pointer_type(&s, 7, def.type_)?
+            let index = kir_add_variable(&s, KirVar(type_: pointer, storage: 7, initializer: -1, function: function, set: -1, binding: -1,
+                location: -1, builtin: -1, interpolation: rumi_smooth))?
+            variable = KirRef(kind: .variable, index: index)
+            spilled.append((node.condition.index, variable))
+            let store = kir_new_instruction(&s, .intrinsic(.store), -1, core.read_span([variable, node.condition]), def.word, 0)?
+            kir_link_after(&s, def.block, node.condition.index, store)
+        }
+        let load = kir_append(&s, node.prev, .intrinsic(.load), def.type_, core.read_span([variable]), def.word, 0)?
+        s.nodes.mutable_span()[n].condition = kir_instruction_ref(load)
+    }
+    return .ok(())
+}

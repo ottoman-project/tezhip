@@ -1,0 +1,310 @@
+import core
+import dxil
+import rumi.kir
+
+// The stages whose waves are Vulkan's and Metal's subgroups.
+func dx_waves(_ d: borrowing Dx) -> Bool {
+    switch d.s.entry.stage { case .compute, .fragment, .mesh, .task: return true; default: return false }
+}
+
+// Wave and quad operations (SM 6.0) as KIR's group operations over the subgroup (scope 3), in
+// compute, pixel, mesh and amplification programs, with the SPIR-V capabilities they take: votes, ballots, reads of a
+// lane, reductions and exclusive scans, and quad reads.
+func dx_group(_ d: inout Dx, _ g: kir.KirGroup, _ type_: Int, _ values: ReadSpan<kir.KirRef>, _ aux: Int, _ capability: u32) -> Result<kir.KirRef, kir.ShaderError> {
+    // D3D12 sets groups for vertex shaders only on Vulkan hosts offering
+    // vertex subgroups and the common wave profile, including arithmetic.
+    // Quad operations can still be limited to fragment and compute stages.
+    if !dx_waves(d) {
+        if !d.s.groups || d.s.entry.stage != .vertex { return .err(dx_unsupported(d)) }
+        if g != .broadcast_first && !kir.kir_group_operated(g) { return .err(dx_unsupported(d)) }
+    }
+    dx_capability(&d, 61)   // GroupNonUniform, SPIR-V 1.3's
+    dx_capability(&d, capability)
+    if d.s.version < 0x0001_0300 { d.s.version = 0x0001_0300 }
+    if !kir.kir_group_votes(g) { d.s.needs_lane = true }
+    let scope = dx_uint(&d, 3)?
+    var operands: [kir.KirRef; 4] = [scope, kir.kir_none(), kir.kir_none(), kir.kir_none()]
+    for k in 0..<values.count { operands[k + 1] = values[k] }
+    let all = core.read_span(operands)
+    // Lanes the program discarded are no part of Direct3D's waves, but Vulkan's subgroups may keep them as helpers: there the live ones
+    // operate alone, and the others get zeros nothing sees. Reads of a given lane and of quads, which want helpers, stay as they are.
+    let live = !d.windows && d.s.entry.stage == .fragment && d.s.demotes && dx_live_group(g)
+    let parent = d.parent
+    let list = d.list
+    var result = kir.kir_none()
+    var node = -1
+    if live {
+        result = dx_local(&d, type_)?
+        let zeros = kir.kir_constant_ref(kir.kir_simple_constant(&d.s, .null, type_)?)
+        kir.kir_make_store(&d.s, d.block, result, zeros)?
+        let bool_ = d.bool_
+        let none: [kir.KirRef; 0] = []
+        let helper = dx_make(&d, .intrinsic(.is_helper), bool_, core.read_span(none))?
+        let alive = dx_make(&d, .alu(.lnot), bool_, core.read_span([helper]))?
+        node = dx_open_if(&d, alive)?
+    }
+    let at = kir.kir_append(&d.s, d.block, .group(g), type_, all[0..<values.count + 1], d.word, 0)?
+    d.s.instructions.mutable_span()[at].aux = aux
+    if !live { return .ok(kir.kir_instruction_ref(at)) }
+    kir.kir_make_store(&d.s, d.block, result, kir.kir_instruction_ref(at))?
+    _ = kir.kir_list_block(&d.s, node, 1, 0)?
+    dx_after(&d, parent, list)?
+    return .ok(kir.kir_make_load(&d.s, d.block, type_, result)?)
+}
+
+func dx_live_group(_ g: kir.KirGroup) -> Bool {
+    switch g { case .shuffle, .quad_broadcast, .quad_swap: return false; default: return true }
+}
+
+// A subgroup input built-in (SubgroupLocalInvocationId 41, SubgroupSize 36), made once.
+func dx_subgroup_input(_ d: inout Dx, _ builtin: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    for v in 0..<d.s.variables.count() {
+        let x = d.s.variables.span()[v]
+        if x.function < 0 && x.builtin == builtin && x.storage == kir.kir_input { return .ok(kir.KirRef(kind: .variable, index: v)) }
+    }
+    let pointer = kir.kir_pointer_type(&d.s, kir.kir_input, d.uint_)?
+    let input = kir.kir_make_variable(&d.s, pointer, builtin: builtin)?
+    // A pixel stage's integer inputs are flat.
+    if d.s.entry.stage == .fragment { d.s.variables.mutable_span()[input.index].interpolation = kir.rumi_flat }
+    return .ok(input)
+}
+
+// The lane input a module with lane-reading group operations declares (as the SPIR-V front end's).
+func dx_declare_lane(_ d: inout Dx) -> Result<(), kir.ShaderError> {
+    if !d.s.needs_lane { return .ok(()) }
+    _ = dx_subgroup_input(&d, 41)?
+    return .ok(())
+}
+
+// WaveMatch (165, [value]): the lanes holding the same value as this one, a uint4 ballot. A loop
+// takes the first remaining lane's value each pass, the lanes holding it leaving with their ballot;
+// floats compare by their bits (a NaN matches itself).
+func dx_wave_match(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>) -> Result<(), kir.ShaderError> {
+    if a.count != 3 { return .err(dx_malformed(d)) }
+    let type_ = dx_scalar_type(d, m, m.value(d.function, a[2]).type_)?
+    if type_ != d.uint_ && type_ != d.float_ { return .err(dx_unsupported(d)) }
+    let value = dx_ref(&d, m, a[2])?
+    let bits = if type_ == d.float_ { dx_make(&d, .alu(.bitcast), d.uint_, core.read_span([value]))? } else { value }
+    let uvec4 = d.vectors[kir.rumi_kind_unsigned * 5 + 4]
+    let bvec4 = kir.kir_vector_type(&d.s, d.bool_, 4)?
+    let result = dx_local(&d, uvec4)?
+    let none = kir.kir_constant_ref(kir.kir_simple_constant(&d.s, .null, uvec4)?)
+    kir.kir_make_store(&d.s, d.block, result, none)?
+    let pass = kir.kir_make_loop(&d.s, d.block)?
+    d.block = pass.body
+    let unsigned = d.uint_
+    let first = dx_group(&d, .broadcast_first, unsigned, core.read_span([bits]), 0, 64)?
+    let same = dx_make(&d, .alu(.ieq), d.bool_, core.read_span([bits, first]))?
+    let ballot = dx_group(&d, .ballot, uvec4, core.read_span([same]), 0, 64)?
+    let old = kir.kir_make_load(&d.s, d.block, uvec4, result)?
+    let same4 = dx_make(&d, .alu(.construct), bvec4, core.read_span([same, same, same, same]))?
+    let chosen = dx_make(&d, .alu(.select), uvec4, core.read_span([same4, ballot, old]))?
+    kir.kir_make_store(&d.s, d.block, result, chosen)?
+    _ = kir.kir_make_break_if(&d.s, d.block, pass.node, same)?
+    d.block = pass.after
+    let found = kir.kir_make_load(&d.s, d.block, uvec4, result)?
+    var parts: [kir.KirRef; 4] = [kir.kir_none(); 4]
+    for k in 0..<4 { parts[k] = kir.kir_make_extract(&d.s, d.block, d.uint_, found, k)? }
+    dx_set_parts(&d, m, i.value, core.read_span(parts))
+    return .ok(())
+}
+
+// WaveMultiPrefixBitCount (167, [bool, mask x4]): the lanes below this one in the mask whose bool
+// is true. Waves are 32 lanes (OPTIONS1), the mask's first word theirs.
+func dx_wave_multi_prefix_bits(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>) -> Result<(), kir.ShaderError> {
+    if a.count != 7 { return .err(dx_malformed(d)) }
+    let value = dx_ref(&d, m, a[2])?
+    let mask = dx_ref(&d, m, a[3])?
+    let uvec4 = d.vectors[kir.rumi_kind_unsigned * 5 + 4]
+    let ballot = dx_group(&d, .ballot, uvec4, core.read_span([value]), 0, 64)?
+    let first = kir.kir_make_extract(&d.s, d.block, d.uint_, ballot, 0)?
+    let below = dx_lanes_below(&d)?
+    let in_mask = dx_make(&d, .alu(.iand), d.uint_, core.read_span([first, mask]))?
+    let counted = dx_make(&d, .alu(.iand), d.uint_, core.read_span([in_mask, below]))?
+    let produced = dx_make(&d, .alu(.bit_count), d.uint_, core.read_span([counted]))?
+    dx_set(&d, m, i.value, .ref(produced))
+    return .ok(())
+}
+
+// The lanes below this one, as a mask of a 32-lane wave's: (1 << lane) - 1.
+func dx_lanes_below(_ d: inout Dx) -> Result<kir.KirRef, kir.ShaderError> {
+    dx_capability(&d, 61)
+    if d.s.version < 0x0001_0300 { d.s.version = 0x0001_0300 }
+    let input = dx_subgroup_input(&d, 41)?
+    let lane = kir.kir_make_load(&d.s, d.block, d.uint_, input)?
+    let one = dx_uint(&d, 1)?
+    let bit = dx_make(&d, .alu(.shl), d.uint_, core.read_span([one, lane]))?
+    return dx_make(&d, .alu(.isub), d.uint_, core.read_span([bit, one]))
+}
+
+// WaveMultiPrefixOp (166, [value, mask x4, operation, signedness]): the operation (0 sum, 1 and,
+// 2 or, 3 xor, 4 product) over the values of the lanes below this one in the mask, each lane's read
+// in a loop over the wave's 32 lanes; the operation's identity for none.
+func dx_wave_multi_prefix(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>) -> Result<(), kir.ShaderError> {
+    if a.count != 9 { return .err(dx_malformed(d)) }
+    guard let operation = dx_const_u32(d, m, a[7]) else { return .err(dx_malformed(d)) }
+    let type_ = dx_scalar_type(d, m, i.type_)?
+    let float_ = type_ == d.float_ || (d.double_ >= 0 && type_ == d.double_)
+    if operation > 4 || (float_ && operation >= 1 && operation <= 3) { return .err(dx_malformed(d)) }
+    if type_ != d.uint_ && !float_ { return .err(dx_unsupported(d)) }
+    let value = dx_ref(&d, m, a[2])?
+    let mask = dx_ref(&d, m, a[3])?
+    let below = dx_lanes_below(&d)?
+    let identity: u32 = switch operation { case 1: 0xffff_ffff; case 4: if float_ { 0x3f80_0000 } else { 1 }; default: 0 }
+    let start = if type_ == d.double_ { dx_double(&d, if operation == 4 { 0x3ff0_0000_0000_0000 } else { 0 })? }
+        else if float_ { dx_float(&d, identity)? } else { dx_uint(&d, identity)? }
+    let total = dx_local(&d, type_)?
+    kir.kir_make_store(&d.s, d.block, total, start)?
+    let counter = dx_local(&d, d.uint_)?
+    let zero = dx_uint(&d, 0)?
+    kir.kir_make_store(&d.s, d.block, counter, zero)?
+    let pass = kir.kir_make_loop(&d.s, d.block)?
+    d.block = pass.body
+    let lane = kir.kir_make_load(&d.s, d.block, d.uint_, counter)?
+    let lanes = dx_uint(&d, 32)?
+    let done = dx_make(&d, .alu(.uge), d.bool_, core.read_span([lane, lanes]))?
+    d.block = kir.kir_make_break_if(&d.s, d.block, pass.node, done)?
+    let read = dx_group(&d, .shuffle, type_, core.read_span([value, lane]), 0, 65)?
+    let one = dx_uint(&d, 1)?
+    let bit = dx_make(&d, .alu(.shl), d.uint_, core.read_span([one, lane]))?
+    let wanted = dx_make(&d, .alu(.iand), d.uint_, core.read_span([mask, below]))?
+    let hit = dx_make(&d, .alu(.iand), d.uint_, core.read_span([wanted, bit]))?
+    let take = dx_make(&d, .alu(.ine), d.bool_, core.read_span([hit, zero]))?
+    let now = kir.kir_make_load(&d.s, d.block, type_, total)?
+    let op: kir.KirAlu = switch operation {
+        case 0: if float_ { .fadd } else { .iadd }
+        case 1: .iand
+        case 2: .ior
+        case 3: .ixor
+        default: if float_ { .fmul } else { .imul }
+    }
+    let combined = if float_ { dx_exact(&d, .alu(op), type_, core.read_span([now, read]))? } else { dx_make(&d, .alu(op), type_, core.read_span([now, read]))? }
+    let chosen = dx_make(&d, .alu(.select), type_, core.read_span([take, combined, now]))?
+    kir.kir_make_store(&d.s, d.block, total, chosen)?
+    let next = dx_make(&d, .alu(.iadd), d.uint_, core.read_span([lane, one]))?
+    kir.kir_make_store(&d.s, d.block, counter, next)?
+    d.block = pass.after
+    let produced = kir.kir_make_load(&d.s, d.block, type_, total)?
+    dx_set(&d, m, i.value, .ref(produced))
+    return .ok(())
+}
+
+// A reduction's or scan's operation: WaveActiveOp's and WavePrefixOp's (0 sum, 1 product, 2 min,
+// 3 max; signed 0, unsigned 1), WaveActiveBit's (0 and, 1 or, 2 xor).
+func dx_wave_arithmetic(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>, _ op: u32) -> Result<(), kir.ShaderError> {
+    let bit = op == 120
+    if (bit && a.count != 4) || (!bit && a.count != 5) { return .err(dx_malformed(d)) }
+    let type_ = dx_scalar_type(d, m, i.type_)?
+    let value = dx_ref(&d, m, a[2])?
+    guard let operation = dx_const_u32(d, m, a[3]) else { return .err(dx_malformed(d)) }
+    let unsigned = if bit { true } else { (dx_const_u32(d, m, a[4]) ?? 0) != 0 }
+    let float_ = type_ == d.float_ || (d.double_ >= 0 && type_ == d.double_)
+    if type_ == d.bool_ { return .err(dx_unsupported(d)) }
+    var g: kir.KirGroup = .iadd
+    var signed = false
+    if bit {
+        if float_ { return .err(dx_malformed(d)) }
+        g = switch operation { case 0: .and_; case 1: .or_; default: .xor }
+    } else {
+        switch operation {
+            case 0: g = if float_ { .fadd } else { .iadd }
+            case 1: g = if float_ { .fmul } else { .imul }
+            case 2: g = if float_ { .fmin } else if unsigned { .umin } else { .smin }; signed = !float_ && !unsigned
+            default: g = if float_ { .fmax } else if unsigned { .umax } else { .smax }; signed = !float_ && !unsigned
+        }
+    }
+    let aux = if op == 121 { 2 } else { 0 }   // WavePrefixOp: an exclusive scan
+    var result = kir.kir_none()
+    if signed {
+        // The value's own width, 64-bit ones' too.
+        let group_type = if type_ == d.uint64_ { d.int64_ } else { d.int_ }
+        let s = dx_make(&d, .alu(.bitcast), group_type, core.read_span([value]))?
+        let r = dx_group(&d, g, group_type, core.read_span([s]), aux, 63)?
+        result = dx_make(&d, .alu(.bitcast), type_, core.read_span([r]))?
+    } else { result = dx_group(&d, g, type_, core.read_span([value]), aux, 63)? }
+    dx_set(&d, m, i.value, .ref(result))
+    return .ok(())
+}
+
+func dx_wave(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>, _ op: u32) -> Result<(), kir.ShaderError> {
+    var result = kir.kir_none()
+    switch op {
+        case 110:
+            let none: [kir.KirRef; 0] = []
+            let group_type = d.bool_
+            result = dx_group(&d, .elect, group_type, core.read_span(none), 0, 62)?
+        case 111, 112:   // WaveGetLaneIndex, WaveGetLaneCount
+            if !dx_waves(d) { return .err(dx_unsupported(d)) }
+            dx_capability(&d, 61)   // GroupNonUniform, SPIR-V 1.3's, for the subgroup built-ins
+            if d.s.version < 0x0001_0300 { d.s.version = 0x0001_0300 }
+            let input = dx_subgroup_input(&d, if op == 111 { 41 } else { 36 })?
+            result = kir.kir_make_load(&d.s, d.block, d.uint_, input)?
+        case 113, 114:   // WaveAnyTrue, WaveAllTrue
+            let c = dx_ref(&d, m, a[2])?
+            let g: kir.KirGroup = if op == 113 { .any } else { .all }
+            let group_type = d.bool_
+            result = dx_group(&d, g, group_type, core.read_span([c]), 0, 62)?
+        case 115:   // WaveActiveAllEqual
+            let v = dx_ref(&d, m, a[2])?
+            let group_type = d.bool_
+            result = dx_group(&d, .all_equal, group_type, core.read_span([v]), 0, 62)?
+        case 116:   // WaveActiveBallot: four words
+            let c = dx_ref(&d, m, a[2])?
+            let uvec4 = d.vectors[kir.rumi_kind_unsigned * 5 + 4]
+            let ballot = dx_group(&d, .ballot, uvec4, core.read_span([c]), 0, 64)?
+            var parts: [kir.KirRef; 4] = [kir.kir_none(); 4]
+            for k in 0..<4 { parts[k] = kir.kir_make_extract(&d.s, d.block, d.uint_, ballot, k)? }
+            dx_set_parts(&d, m, i.value, core.read_span(parts))
+            return .ok(())
+        case 117:   // WaveReadLaneAt
+            let type_ = dx_scalar_type(d, m, i.type_)?
+            let v = dx_ref(&d, m, a[2])?
+            let lane = dx_ref(&d, m, a[3])?
+            result = dx_group(&d, .shuffle, type_, core.read_span([v, lane]), 0, 65)?
+        case 118:   // WaveReadLaneFirst
+            let type_ = dx_scalar_type(d, m, i.type_)?
+            let v = dx_ref(&d, m, a[2])?
+            result = dx_group(&d, .broadcast_first, type_, core.read_span([v]), 0, 64)?
+        case 119, 120, 121: return dx_wave_arithmetic(&d, m, i, a, op)
+        case 122:   // QuadReadLaneAt: a lane of the quad
+            let type_ = dx_scalar_type(d, m, i.type_)?
+            let v = dx_ref(&d, m, a[2])?
+            // A lane the program computes: read as WaveReadLaneAt of this quad's lane (quads are
+            // lanes 4q to 4q + 3), (this lane & ~3) | (lane & 3).
+            guard let lane = dx_const_u32(d, m, a[3]) else {
+                if !dx_waves(d) { return .err(dx_unsupported(d)) }
+                dx_capability(&d, 61)
+                if d.s.version < 0x0001_0300 { d.s.version = 0x0001_0300 }
+                let input = dx_subgroup_input(&d, 41)?
+                let own = kir.kir_make_load(&d.s, d.block, d.uint_, input)?
+                let quad_mask = dx_uint(&d, 0xffff_fffc)?
+                let three = dx_uint(&d, 3)?
+                let base = dx_make(&d, .alu(.iand), d.uint_, core.read_span([own, quad_mask]))?
+                let wanted = dx_ref(&d, m, a[3])?
+                let within = dx_make(&d, .alu(.iand), d.uint_, core.read_span([wanted, three]))?
+                let target = dx_make(&d, .alu(.ior), d.uint_, core.read_span([base, within]))?
+                result = dx_group(&d, .shuffle, type_, core.read_span([v, target]), 0, 65)?
+                dx_set(&d, m, i.value, .ref(result))
+                return .ok(())
+            }
+            if lane > 3 { return .err(dx_malformed(d)) }
+            let l = dx_uint(&d, lane)?
+            result = dx_group(&d, .quad_broadcast, type_, core.read_span([v, l]), 0, 68)?
+        case 123:   // QuadOp: read across x (0), y (1) or the diagonal (2)
+            let type_ = dx_scalar_type(d, m, i.type_)?
+            let v = dx_ref(&d, m, a[2])?
+            guard let direction = dx_const_u32(d, m, a[3]) else { return .err(dx_malformed(d)) }
+            if direction > 2 { return .err(dx_malformed(d)) }
+            let dir = dx_uint(&d, direction)?
+            result = dx_group(&d, .quad_swap, type_, core.read_span([v, dir]), 0, 68)?
+        case 135, 136:   // WaveAllBitCount, WavePrefixBitCount: of a ballot
+            let c = dx_ref(&d, m, a[2])?
+            let uvec4 = d.vectors[kir.rumi_kind_unsigned * 5 + 4]
+            let ballot = dx_group(&d, .ballot, uvec4, core.read_span([c]), 0, 64)?
+            let group_type = d.uint_
+            result = dx_group(&d, .ballot_bit_count, group_type, core.read_span([ballot]), if op == 136 { 2 } else { 0 }, 64)?
+        default: return .err(dx_unsupported(d))
+    }
+    dx_set(&d, m, i.value, .ref(result))
+    return .ok(())
+}

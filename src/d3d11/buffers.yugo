@@ -1,0 +1,619 @@
+import conversion.sharing
+import conversion.target
+import core
+import d3d11_api as dx
+import raw
+import recording
+import sync
+
+// Buffer admission and CPU access rules shared by both D3D11 routes.
+@repr("C") public struct BufferDesc {
+    public let bytes: u32
+    public let usage: u32
+    public let bind: u32
+    public let cpu: u32
+    public let misc: u32
+    public let stride: u32
+}
+public let invalid: i32 = i32(truncating: u32(0x80070057))
+public let unsupported: i32 = i32(truncating: u32(0x887a0004))
+let write: u32 = 0x10000
+let read: u32 = 0x20000
+
+// D3D11's bind flags buffers take (vertex, index, constant, shader resource, stream output, render
+// target, unordered access) and their misc flags (indirect arguments, raw views, structured). A
+// render target or stream output buffer is made for its other bindings: no view renders to a
+// buffer, and stream output arrives with geometry shaders.
+let buffer_binds: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x80
+let bind_render_target: u32 = 0x20
+let bind_stream_output: u32 = 0x10
+let bind_shader_resource: u32 = 0x8
+let bind_unordered_access: u32 = 0x80
+public let misc_indirect: u32 = 0x10
+public let misc_raw: u32 = 0x20
+public let misc_structured: u32 = 0x40
+
+public func admit(_ d: BufferDesc, initialized: Bool) -> i32 {
+    if d.bytes == 0 || d.usage > 3 || (d.cpu & ~(read | write)) != 0 { return invalid }
+    // Sharing's flags are the object's to check (sharing.yugo's sharing_of).
+    if d.bind & ~buffer_binds != 0 || d.misc & ~(misc_indirect | misc_raw | misc_structured | misc_shared | misc_shared_keyed_mutex | misc_shared_nthandle) != 0 { return invalid }
+    if (d.bind & 4) != 0 && (d.bind != 4 || d.bytes % 16 != 0 || d.bytes > 65536) { return invalid }
+    if d.misc & misc_structured != 0 {
+        if d.misc & misc_raw != 0 || d.stride == 0 || d.stride % 4 != 0 || d.stride > 2048 || d.bytes % d.stride != 0 ||
+            d.bind & (0x1 | 0x2) != 0 { return invalid }
+    }
+    if d.misc & misc_raw != 0 && d.bind & (bind_shader_resource | bind_unordered_access) == 0 { return invalid }
+    // UAVs, render targets and stream output take DEFAULT buffers alone.
+    if d.bind & (bind_unordered_access | bind_render_target | bind_stream_output) != 0 && (d.usage == 1 || d.usage == 2) { return invalid }
+    switch d.usage {
+        // DEFAULT: with CPU access when bound as shader resources or UAVs alone (D3D11.2's MapOnDefaultBuffers; feature
+        // level 11_0 on, which the device checks: Wine's d3d11 tests, test_resource_access).
+        case 0: if d.cpu != 0 && (d.bind == 0 || d.bind & ~(bind_shader_resource | bind_unordered_access) != 0) { return invalid }
+        // IMMUTABLE: bound, or read as indirect arguments.
+        case 1: if !initialized || d.cpu != 0 || (d.bind == 0 && d.misc & misc_indirect == 0) { return invalid }
+        case 2: if d.cpu != write || d.bind == 0 { return invalid } // DYNAMIC
+        case 3: if d.cpu == 0 || d.bind != 0 { return invalid } // STAGING
+        default: return invalid
+    }
+    return 0
+}
+func map_access(_ d: BufferDesc, _ mode: u32, _ flags: u32) -> i32 {
+    if flags != 0 && flags != 0x100000 { return invalid }
+    // A dynamic buffer maps WRITE_DISCARD or WRITE_NO_OVERWRITE, a constant buffer included
+    // (D3D11.1's MapNoOverwriteOnDynamicConstantBuffer).
+    if d.usage == 2 {
+        if mode != 4 && mode != 5 { return invalid }
+        return if flags == 0 { 0 } else { invalid }
+    }
+    // STAGING, and DEFAULT with CPU access (D3D11.2), map READ, WRITE or READ_WRITE as their access allows.
+    if (d.usage != 3 && !(d.usage == 0 && d.cpu != 0)) || mode < 1 || mode > 3 { return invalid }
+    let needs: u32 = if mode == 1 { read } else if mode == 2 { write } else { read | write }
+    return if (d.cpu & needs) == needs { 0 } else { invalid }
+}
+
+@repr("C") public struct MapPlan {
+    public let through: u64
+    public let replace: u32
+    public let flush: u32
+    public let retire: u32
+    public let wait: u32
+}
+
+public func map_plan(_ desc: BufferDesc, _ mode: u32, _ flags: u32, _ last: u64, _ current: u64, _ retired: u64,
+    _ texture: Bool, _ lost: Bool) -> Result<MapPlan, i32> {
+    let status = map_access(desc, mode, flags)
+    if status != 0 { return .err(status) }
+    if lost && !texture { return .err(device_removed) }
+    let pending = last > retired
+    let replace = pending && mode == 4 // WRITE_DISCARD
+    let synchronize = texture || (pending && !replace && mode != 5) // WRITE_NO_OVERWRITE
+    return .ok(MapPlan(through: last, replace: if replace { 1 } else { 0 }, flush: if synchronize && last == current { 1 } else { 0 },
+        retire: if synchronize { 1 } else { 0 }, wait: if flags == 0 { 1 } else { 0 }))
+}
+
+public func can_copy(_ dst: BufferDesc, _ src: BufferDesc, _ to: u32, _ from: u32, _ end: u32) -> Bool {
+    return dst.usage != 1 && from <= end && end <= src.bytes && to <= dst.bytes && end-from <= dst.bytes-to
+}
+
+const constant_binding: u32 = 4
+
+// A version of a buffer's storage (BufferData.versions): its id, as tables name it, and the last
+// serial that used it.
+struct Version {
+    let storage: *mut target.ResourceHandle
+    let id: u64
+    var held: u64
+    // The command lists whose deferred maps wrote it (BufferData.lend): only they write it until they are gone.
+    var lent: u32 = 0
+}
+const max_versions = 8
+// Deferred maps of buffers larger than this write a version of the buffer, which their list's execution makes current;
+// those of smaller ones write memory of the list's, which its execution copies.
+const least_lent: u32 = 65536
+const no_version: u32 = 0xffff_ffff
+
+// Dedicated storages' ids, from above any address so they never meet a ring chunk's.
+let storage_ids: sync.Atomic<u64> = sync.atomic(u64(1) << 62)
+
+// A buffer's contents live in its own native storage, or, after a
+// WRITE_DISCARD while the GPU still reads the previous contents, in a slice of
+// the context's upload ring (see upload.yugo). A sliced buffer has no storage
+// of its own; `chunk` and `view` belong to the ring.
+public struct BufferData {
+    public let desc: BufferDesc
+    var storage: *mut target.ResourceHandle
+    var uniform: *mut target.ResourceHandle
+    var chunk: *mut target.ResourceHandle
+    var view: *mut target.ResourceHandle
+    var contents: *mut u8
+    var base: u64 = 0
+    // The last serial that used the slice. The chunk's own stamp covers every
+    // slice in it, so maps of this buffer read this one.
+    var slice_use: u64 = 0
+    var lease: Lease? = .none
+    var mapped: Bool = false
+    // The dedicated storage's id, unique for the life of the process, which tables name it by (a
+    // released storage's address can come back for another).
+    var storage_id: u64 = 0
+    // The constant set (TableCache slot) it was last bound with, a hint for the next binding.
+    var constant_set: u32 = 0xffff_ffff
+    // The last serial that drew with its dedicated storage, which it keeps itself: the storage
+    // and binding are buried until that serial retires rather than held in the submission's
+    // owners (queue.yugo, Graveyard). Copies still hold the storage there, and stamp its handle.
+    var held: u64 = 0
+    var graves: *mut Graveyard
+    // A stream output buffer's written bytes (Direct3D's BufferFilledSize; stream_output.yugo): a word in a native
+    // buffer of its own, made when first bound, which SOSetTargets' offsets set and sessions load and store.
+    var stream_counter: *mut target.ResourceHandle
+    // A DYNAMIC or DEFAULT buffer that typed views read renames among versions of its own storage (at most
+    // max_versions), each free once the serials that used it retire, so the views make one texel
+    // view of each (View.texels_of) rather than one each rename. So does one too large for the ring. Past
+    // that, renames take ring slices, or storage of their own. `version` is the current one's index, or no_version.
+    var typed: Bool = false
+    var versions: core.Buffer<Version>
+    var version: u32 = no_version
+    // Guards `versions` and `version`, which deferred contexts' threads read to borrow one (lend). The immediate context
+    // alone changes `version`, and reads it without.
+    let versions_lock: sync.Atomic<u32>
+    // A shared buffer's entry in libtezhip_dxgi's registry (sharing.yugo), 0 for others.
+    var share: u64 = 0
+    // A tiled buffer's tiles, and a tile pool's (tiles.yugo); nil for others.
+    var tiles: *mut TiledState
+    var pool: *mut TilePool
+    // An 11on12 wrapped buffer's D3D12 resource (on12.yugo), held; nil for others.
+    var wrapped: *mut dx.IUnknown
+
+    deinit {
+        unsafe { if self.share != 0 { sharing.dxgi_share_release(self.share, 0) } }
+        unsafe {
+            if self.wrapped != nil { let _ = self.wrapped.pointee.lpVtbl.pointee.Release(self.wrapped) }
+            target.drop_box(self.tiles)
+            target.drop_box(self.pool)
+            self.bury()
+            if self.stream_counter != nil {
+                if self.graves == nil { target.drop_box(self.stream_counter) }
+                else { self.graves.pointee.bury(self.stream_counter, self.stream_counter.pointee.last_use) }
+            }
+            for k in 0..<self.versions.count() {
+                let v = self.versions.span()[k]
+                let serial = core.max(v.held, v.storage.pointee.last_use)
+                if self.graves == nil { target.drop_box(v.storage) } else { self.graves.pointee.bury(v.storage, serial) }
+            }
+        }
+    }
+
+    // Buries the dedicated storage and binding until the last serial that read them retires; a
+    // version's storage stays with the versions, stamped with that serial.
+    unsafe mutating func bury() {
+        if self.version != no_version {
+            self.lock_versions()
+            defer { self.unlock_versions() }
+            self.stamp_version()
+            self.storage = nil
+            self.version = no_version
+            self.held = 0
+            return
+        }
+        if self.storage == nil && self.uniform == nil { return }
+        var serial = self.held
+        if self.storage != nil { serial = core.max(serial, self.storage.pointee.last_use) }
+        if self.uniform != nil { serial = core.max(serial, self.uniform.pointee.last_use) }
+        if self.graves == nil {
+            target.drop_box(self.uniform)
+            target.drop_box(self.storage)
+        } else {
+            self.graves.pointee.bury(self.uniform, serial)
+            self.graves.pointee.bury(self.storage, serial)
+        }
+        self.uniform = nil
+        self.storage = nil
+        self.held = 0
+    }
+
+    public func can_bind(_ flag: u32) -> Bool { return self.desc.bind & flag != 0 }
+
+    // The native buffer holding the current contents, which start at `base`.
+    unsafe func backing() -> *mut target.ResourceHandle { return if self.chunk != nil { self.chunk } else { self.storage } }
+
+    // The uniform set for a constant buffer and the offset to bind it at.
+    unsafe func binding() -> *mut target.ResourceHandle { return if self.chunk != nil { self.view } else { self.uniform } }
+
+    unsafe func last_use() -> u64 {
+        return if self.chunk != nil { self.slice_use } else { core.max(self.held, self.storage.pointee.last_use) }
+    }
+
+    // Keeps the current contents, and a constant buffer's binding, until the current serial
+    // retires: a ring slice's chunk in the submission's owners, dedicated storage by its own stamp
+    // (bury).
+    @inline(.always)
+    unsafe mutating func hold(_ queue: *mut ImmediateQueue, _ binding: Bool) -> Bool {
+        if queue.pointee.deferred { return self.hold_in_list(queue, binding) }
+        if self.chunk == nil {
+            self.held = queue.pointee.serial
+            return true
+        }
+        if !queue.pointee.keep(self.chunk) { return false }
+        if binding && !queue.pointee.keep(self.view) { return false }
+        self.slice_use = queue.pointee.serial
+        return true
+    }
+
+    // A command list keeps what its packets name itself (lists.yugo).
+    @inline(.never)
+    unsafe func hold_in_list(_ queue: *mut ImmediateQueue, _ binding: Bool) -> Bool {
+        return queue.pointee.keep(self.backing()) && (!binding || queue.pointee.keep(self.binding()))
+    }
+
+    // The contents' backing as tables name it: a ring chunk by its address (chunks live as long as
+    // the ring), dedicated storage by its id.
+    unsafe func backing_id() -> u64 {
+        return if self.chunk != nil { u64(raw.distance(raw.as_const(raw.cast<target.ResourceHandle, u8>(self.chunk)), from: nil)) }
+            else { self.storage_id }
+    }
+
+    unsafe mutating func rename(_ queue: *mut ImmediateQueue, _ device: *target.Device) -> Bool {
+        // A buffer render targets may name keeps its storage: their textures share it (create_buffer_color_object); and a
+        // stream output buffer, which the GPU writes; and a tiled buffer, whose storage its mappings are (tiles.yugo).
+        // A shared buffer keeps its storage, which other devices hold (sharing.yugo).
+        if self.desc.bind & (bind_render_target | bind_stream_output) != 0 || self.tiles != nil || self.pool != nil || self.share != 0 { return false }
+        // One the CPU does not see keeps the storage copies fill.
+        if self.contents == nil { return false }
+        let retired = queue.pointee.retired_serial()
+        let constant = self.desc.bind == constant_binding
+        if (self.typed || (u64(self.desc.bytes) > max_slice && !constant)) && (self.desc.usage == dx.D3D11_USAGE_DYNAMIC || self.desc.usage == dx.D3D11_USAGE_DEFAULT) &&
+            self.next_version(queue, device) { return true }
+        // DYNAMIC buffers rename on WRITE_DISCARD, DEFAULT buffers on a whole-buffer update.
+        if self.desc.usage == dx.D3D11_USAGE_DYNAMIC || self.desc.usage == dx.D3D11_USAGE_DEFAULT {
+            if let slice = queue.pointee.ring.allocate(device, u64(self.desc.bytes), retired) {
+                let view = if constant { queue.pointee.ring.view(device, slice, self.desc.bytes) } else { nil }
+                if !constant || view != nil {
+                    // The previous contents stay alive until the flights that read them retire.
+                    self.lease = .some(queue.pointee.ring.lease(slice))
+                    self.bury()
+                    self.chunk = slice.chunk
+                    self.view = view
+                    self.contents = slice.mapping
+                    self.base = slice.base
+                    self.slice_use = 0
+                    return true
+                }
+            }
+        }
+        // A write too large for the ring, or a full ring, renames to a dedicated buffer; but for one the CPU would not see.
+        let fresh = self.seen_storage(device)
+        if fresh == nil { return false }
+        var binding: *mut target.ResourceHandle = nil
+        if constant {
+            binding = device.pointee.uniform(fresh.pointee, 0, self.desc.bytes)
+            if binding == nil { target.drop_box(fresh); return false }
+        }
+        self.bury()
+        self.uniform = binding
+        self.storage = fresh
+        self.storage_id = storage_ids.fetch_add(1, ordering: .relaxed)
+        self.chunk = nil
+        self.view = nil
+        self.contents = raw.from_void<u8>(fresh.pointee.mapping())
+        self.base = 0
+        self.lease = .none
+        return true
+    }
+
+    // New storage the CPU sees, for a rename; nil where new_storage's would be none (a staged copy is then better than system memory).
+    unsafe func seen_storage(_ device: *target.Device) -> *mut target.ResourceHandle {
+        if self.desc.cpu != 0 || self.desc.bind == constant_binding || device.pointee.uses_metal() || !device.pointee.has_video_room(0) {
+            return new_storage(device, self.desc, false)
+        }
+        return device.pointee.seen_video_buffer(self.desc.bytes)
+    }
+
+    // Renames to a version no pending serial reads, made if none is and fewer than max_versions
+    // are; false when neither (the caller takes a ring slice).
+    unsafe mutating func next_version(_ queue: *mut ImmediateQueue, _ device: *target.Device) -> Bool {
+        let retired = queue.pointee.retired_serial()
+        self.lock_versions()
+        defer { self.unlock_versions() }
+        // Dedicated storage of its own joins the versions the first time.
+        if self.version == no_version && self.chunk == nil && self.storage != nil && self.uniform == nil &&
+            self.versions.count() < max_versions {
+            if case .err(_) = self.versions.try_append(Version(storage: self.storage, id: self.storage_id, held: 0)) { return false }
+            self.version = u32(self.versions.count() - 1)
+        }
+        if self.version != no_version { self.stamp_version() }
+        var pick = self.free_version(retired)
+        if pick < 0 {
+            if self.versions.count() >= max_versions || (self.version == no_version && self.storage != nil) { return false }
+            let fresh = self.seen_storage(device)
+            if fresh == nil { return false }
+            if case .err(_) = self.versions.try_append(Version(storage: fresh, id: storage_ids.fetch_add(1, ordering: .relaxed), held: 0)) {
+                target.drop_box(fresh)
+                return false
+            }
+            pick = self.versions.count() - 1
+        }
+        self.use_version(pick)
+        return true
+    }
+
+    func lock_versions() {
+        while true {
+            if case .ok(_) = self.versions_lock.compare_exchange(expected: 0, desired: 1, ordering: .acquiring, failure_ordering: .relaxed) { return }
+            sync.spin_loop_hint()
+        }
+    }
+    func unlock_versions() { self.versions_lock.store(0, ordering: .releasing) }
+
+    // The current version's last use, which its entry keeps once it is not current.
+    unsafe mutating func stamp_version() {
+        let v = Int(self.version)
+        let serial = core.max(self.held, self.storage.pointee.last_use)
+        let previous = self.versions.span()[v].held
+        self.versions.mutable_span()[v].held = core.max(previous, serial)
+    }
+
+    // A version no submission reads and no list wrote, not the current one; -1 for none.
+    unsafe func free_version(_ retired: u64) -> Int {
+        for k in 0..<self.versions.count() {
+            if u32(k) == self.version { continue }
+            let v = self.versions.span()[k]
+            if v.lent == 0 && core.max(v.held, v.storage.pointee.last_use) <= retired { return k }
+        }
+        return -1
+    }
+
+    unsafe mutating func use_version(_ pick: Int) {
+        let v = self.versions.span()[pick]
+        self.storage = v.storage
+        self.storage_id = v.id
+        self.chunk = nil
+        self.view = nil
+        self.contents = raw.from_void<u8>(v.storage.pointee.mapping())
+        self.base = 0
+        self.lease = .none
+        // A list executed again brings back a version submissions may still read.
+        self.held = v.held
+        self.version = u32(pick)
+    }
+
+    // Deferred maps of large buffers. A WRITE_DISCARD map on a deferred context borrows a
+    // version for the program to write, which the list's execution makes current (adopt) without copying it. While the list
+    // lives it may execute again, so nothing else writes the version: the immediate context moves off it first (leave_lent).
+    // Any thread: lends a version, or no_version when the buffer has none to lend (its map then writes the list's memory).
+    unsafe mutating func lend(_ device: *target.Device, _ data: *mut *mut u8) -> u32 {
+        if self.desc.bytes <= least_lent || self.desc.usage != dx.D3D11_USAGE_DYNAMIC || self.desc.bind == constant_binding ||
+            self.desc.bind & (bind_render_target | bind_stream_output) != 0 || self.tiles != nil || self.pool != nil || self.share != 0 ||
+            self.wrapped != nil || self.graves == nil { return no_version }
+        self.lock_versions()
+        var pick = self.free_version(self.graves.pointee.retired.load(ordering: .acquiring))
+        let full = self.versions.count() >= max_versions
+        if pick >= 0 { self.versions.mutable_span()[pick].lent = 1 }
+        self.unlock_versions()
+        if pick < 0 {
+            if full { return no_version }
+            let fresh = self.seen_storage(device)
+            if fresh == nil { return no_version }
+            self.lock_versions()
+            // Another context may have added the last one meanwhile.
+            if self.versions.count() < max_versions, case .ok(_) = self.versions.try_append(Version(storage: fresh,
+                id: storage_ids.fetch_add(1, ordering: .relaxed), held: 0, lent: 1)) { pick = self.versions.count() - 1 }
+            self.unlock_versions()
+            if pick < 0 { target.drop_box(fresh); return no_version }
+        }
+        self.lock_versions()
+        data.pointee = raw.from_void<u8>(self.versions.span()[pick].storage.pointee.mapping())
+        self.unlock_versions()
+        return u32(pick)
+    }
+
+    // Any thread: the list that wrote version `k` is gone.
+    unsafe mutating func give_back(_ k: u32) {
+        self.lock_versions()
+        self.versions.mutable_span()[Int(k)].lent -= 1
+        self.unlock_versions()
+    }
+
+    // The immediate context: version `k`, which an executing list wrote, holds the contents from here.
+    // Whether the contents moved: the caller marks the bindings (renamed_buffer).
+    unsafe mutating func adopt(_ draw: *mut ImmediateBindings, _ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream,
+        _ device: *target.Device, _ k: u32) -> Bool {
+        if self.mapped || draw.pointee.prepare_map(queue, stream, device, self.desc, 4, 0, 0, false, nil) != 0 || self.version == k { return false }
+        self.bury()
+        self.lock_versions()
+        self.use_version(Int(k))
+        self.unlock_versions()
+        return true
+    }
+
+    // Moves the contents off a version a list may execute again, before the immediate context writes it in place: `kept`
+    // as they are, else undefined. Whether they moved; `failed` without memory.
+    unsafe mutating func leave_lent(_ queue: *mut ImmediateQueue, _ device: *target.Device, _ kept: Bool, _ failed: *mut Bool) -> Bool {
+        if self.version == no_version { return false }
+        self.lock_versions()
+        let lent = self.versions.span()[Int(self.version)].lent
+        self.unlock_versions()
+        if lent == 0 { return false }
+        // The versions keep the previous one, which no submission writes, being lent.
+        let previous = self.contents
+        if !self.rename(queue, device) { failed.pointee = true; return false }
+        if kept { raw.copy_bytes(self.contents, from: raw.as_const(previous), count: Int(self.desc.bytes)) }
+        return true
+    }
+
+    public unsafe mutating func map(_ draw: *mut ImmediateBindings, _ queue: *mut ImmediateQueue,
+        _ stream: *mut recording.Stream, _ device: *target.Device, _ sub: u32, _ mode: u32, _ flags: u32,
+        _ output: *mut dx.D3D11_MAPPED_SUBRESOURCE, _ renamed: *mut u32) -> i32 {
+        if sub != 0 || self.mapped { return invalid }
+        var replace: u32 = 0
+        let status = draw.pointee.prepare_map(queue, stream, device, self.desc, mode, flags, self.last_use(), false, &replace)
+        if status != 0 { return status }
+        if replace != 0 {
+            if !self.rename(queue, device) { return queue_allocation_failed }
+        } else if self.version != no_version {
+            var failed = false
+            if self.leave_lent(queue, device, mode != 4, &failed) { replace = 1 }
+            if failed { return queue_allocation_failed }
+        }
+        self.mapped = true
+        renamed.pointee = replace
+        output.pointee = dx.D3D11_MAPPED_SUBRESOURCE(pData: raw.erase(self.contents), RowPitch: self.desc.bytes,
+            DepthPitch: self.desc.bytes)
+        return 0
+    }
+
+    public mutating func unmap(_ sub: u32) { if sub == 0 { self.mapped = false } }
+}
+
+// Storage for a buffer, which the program may map if it has CPU access; all of it written next when `filled`.
+unsafe func new_storage(_ device: *target.Device, _ desc: BufferDesc, _ filled: Bool) -> *mut target.ResourceHandle {
+    if desc.misc & (misc_shared | misc_shared_keyed_mutex) != 0 && !device.pointee.uses_metal() { return device.pointee.shared_buffer(u64(desc.bytes)) }
+    if desc.cpu != 0 { return device.pointee.mappable_buffer(desc.bytes) }
+    // Without room in the video memory the CPU writes, video memory it does not see (`contents` nil): staged copies fill it.
+    // (Constant buffers are small and written often.)
+    if desc.bind != constant_binding && !device.pointee.uses_metal() {
+        let seen = device.pointee.seen_video_buffer(desc.bytes)
+        if seen != nil { return seen }
+        let unseen = device.pointee.unseen_buffer(desc.bytes, zeroed: !filled)
+        if unseen != nil { return unseen }
+    }
+    return device.pointee.video_buffer(desc.bytes)
+}
+
+public unsafe func create_buffer(_ queue: *ImmediateQueue, _ device: *target.Device, _ desc: *BufferDesc,
+    _ initial: *dx.D3D11_SUBRESOURCE_DATA, _ output: *mut *mut BufferData) -> i32 {
+    if desc == nil || (initial != nil && initial.pointee.pSysMem == nil) { return invalid }
+    let value = desc.pointee
+    // Tiled buffers and tile pools (tiles.yugo).
+    if value.misc & (misc_tiled | misc_tile_pool) != 0 {
+        let tiled = admit_tiled_buffer(device, value, initial != nil)
+        if tiled != 0 { return tiled }
+        if output == nil { return 1 }
+        if queue.pointee.lost { return device_removed }
+        return create_tiled_buffer(queue, device, value, output)
+    }
+    let status = admit(value, initialized: initial != nil)
+    if status != 0 { return status }
+    if output == nil { return 1 }
+    if queue.pointee.lost { return device_removed }
+    let storage = new_storage(device, value, initial != nil)
+    if storage == nil { return queue_allocation_failed }
+    var uniform: *mut target.ResourceHandle = nil
+    if value.bind == constant_binding {
+        uniform = device.pointee.uniform(storage.pointee, 0, value.bytes)
+        if uniform == nil { target.drop_box(storage); return queue_allocation_failed }
+    }
+    let contents = raw.from_void<u8>(storage.pointee.mapping())
+    if initial != nil && contents != nil {
+        raw.copy_bytes(contents, from: raw.cast_const<Void, u8>(initial.pointee.pSysMem), count: Int(value.bytes))
+    }
+    output.pointee = target.box(BufferData(desc: value, storage: storage, uniform: uniform, chunk: nil, view: nil,
+        contents: contents, storage_id: storage_ids.fetch_add(1, ordering: .relaxed), graves: queue.pointee.graves, stream_counter: nil,
+        versions: core.buffer<Version>(capacity: 0), versions_lock: sync.atomic(u32(0)), tiles: nil, pool: nil, wrapped: nil))
+    return if output.pointee == nil { queue_allocation_failed } else { 0 }
+}
+
+// A new buffer's initial contents, where the CPU does not see its storage: a staged copy ahead of its first use. 0, or a failure.
+public unsafe func fill_unseen(_ draw: *mut ImmediateBindings, _ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ device: *target.Device,
+    _ buffer: *mut BufferData, _ data: *u8) -> i32 {
+    let bytes = buffer.pointee.desc.bytes
+    let staged = open_staging(queue, device, u64(bytes))
+    if staged.handle == nil { return queue_allocation_failed }
+    defer { staged.close() }
+    raw.copy_bytes(staged.mapping, from: data, count: Int(bytes))
+    let status = draw.pointee.prepare(queue, stream, device)
+    if status != 0 { return status }
+    draw.pointee.end_pass(stream)
+    let source = BufferDesc(bytes: bytes, usage: 0, bind: 0, cpu: 0, misc: 0, stride: 0)
+    let target_desc = BufferDesc(bytes: bytes, usage: dx.D3D11_USAGE_DEFAULT, bind: 0, cpu: 0, misc: 0, stride: 0)
+    return queue.pointee.copy(stream, target_desc, source, Location(handle: buffer.pointee.backing(), base: buffer.pointee.base),
+        Location(handle: staged.handle, base: staged.base), 0, 0, bytes)
+}
+
+func linear_box(_ box: recording.Box) -> Bool {
+    return box.top == 0 && box.front == 0 && box.bottom == 1 && box.back == 1
+}
+
+public unsafe func copy_buffer(_ draw: *mut ImmediateBindings, _ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream,
+    _ device: *target.Device, _ dst: *mut BufferData, _ dst_sub: u32, _ x: u32, _ y: u32, _ z: u32,
+    _ src: *mut BufferData, _ src_sub: u32, _ box: *recording.Box, _ full: Bool) {
+    if dst == nil || src == nil || dst == src || src.pointee.mapped || dst.pointee.mapped ||
+        src_sub != 0 || dst_sub != 0 || y != 0 || z != 0 || dst.pointee.pool != nil || src.pointee.pool != nil { return }
+    let dest = dst.pointee.desc
+    let source = src.pointee.desc
+    if full && dest.bytes != source.bytes { return }
+    if box != nil && !linear_box(box.pointee) { return }
+    let first: u32 = if box == nil { 0 } else { box.pointee.left }
+    let end = if box == nil { source.bytes } else { box.pointee.right }
+    if draw.pointee.prepare(queue, stream, device) != 0 { return }
+    draw.pointee.end_pass(stream)
+    if dst.pointee.version != no_version {
+        var failed = false
+        if dst.pointee.leave_lent(queue, device, true, &failed) { draw.pointee.renamed_buffer(dst) }
+        if failed { return }
+    }
+    let destination = Location(handle: dst.pointee.backing(), base: dst.pointee.base)
+    let origin = Location(handle: src.pointee.backing(), base: src.pointee.base)
+    if queue.pointee.copy(stream, dest, source, destination, origin, x, first, end) == 0 && first != end {
+        let serial = queue.pointee.serial
+        if dst.pointee.chunk != nil { dst.pointee.slice_use = serial }
+        if src.pointee.chunk != nil { src.pointee.slice_use = serial }
+    }
+}
+
+// UpdateSubresource1's flags (D3D11_COPY_NO_OVERWRITE 1, D3D11_COPY_DISCARD 2), and that it is
+// UpdateSubresource1, which may update part of a constant buffer.
+public const update_no_overwrite: u32 = 1
+public const update_discard: u32 = 2
+public const update_one: u32 = 0x100
+
+public unsafe func update_buffer(_ draw: *mut ImmediateBindings, _ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream,
+    _ device: *target.Device, _ dst: *mut BufferData, _ sub: u32, _ box: *recording.Box, _ data: *u8, _ flags: u32) {
+    let dest = dst.pointee.desc
+    if data == nil || sub != 0 || dst.pointee.mapped || dest.usage != dx.D3D11_USAGE_DEFAULT || dst.pointee.pool != nil ||
+        (box != nil && ((dest.bind == constant_binding && flags & update_one == 0) || !linear_box(box.pointee))) { return }
+    let first: u32 = if box == nil { 0 } else { box.pointee.left }
+    let end = if box == nil { dest.bytes } else { box.pointee.right }
+    if first >= end || end > dest.bytes { return }
+    if first != 0 || end != dest.bytes {
+        // Part of the buffer, written by the CPU where nothing earlier can see it: in place when
+        // no submission, sent or recorded, reads the buffer, or when the application promises
+        // none reads that part (NO_OVERWRITE); into a fresh slice when it lets the rest go
+        // (DISCARD). Otherwise a staged copy below, outside passes.
+        if draw.pointee.prepare(queue, stream, device) != 0 { return }
+        // A buffer render targets may name is written by passes its own uses do not count: never in place.
+        let pending = dst.pointee.last_use() > queue.pointee.retired_serial() || dst.pointee.desc.bind & (bind_render_target | bind_stream_output) != 0
+        let in_place = !pending || flags & update_no_overwrite != 0
+        let renamed = !in_place && flags & update_discard != 0 && dst.pointee.rename(queue, device)
+        if (in_place || renamed) && dst.pointee.contents != nil {
+            if renamed { draw.pointee.renamed_buffer(dst) }
+            raw.copy_bytes(raw.offset(dst.pointee.contents, by: Int(first)), from: data, count: Int(end - first))
+            return
+        }
+    }
+    if first == 0 && end == dest.bytes {
+        // A whole-buffer update defines every byte, so the CPU can write the new
+        // contents: in place when no submission, sent or recorded, reads the
+        // buffer, else into a fresh slice. Earlier commands keep the previous
+        // contents, and the render pass continues.
+        if draw.pointee.prepare(queue, stream, device) != 0 { return }
+        let pending = dst.pointee.last_use() > queue.pointee.retired_serial() || dst.pointee.desc.bind & (bind_render_target | bind_stream_output) != 0
+        // A tiled buffer, which the CPU does not see, takes the staged copy.
+        let written = dst.pointee.contents != nil && (!pending || dst.pointee.rename(queue, device))
+        if written {
+            if pending { draw.pointee.renamed_buffer(dst) }
+            raw.copy_bytes(dst.pointee.contents, from: data, count: Int(dest.bytes))
+            return
+        }
+    }
+    let staged = open_staging(queue, device, u64(end - first))
+    if staged.handle == nil { return }
+    defer { staged.close() }
+    raw.copy_bytes(staged.mapping, from: data, count: Int(end - first))
+    if draw.pointee.prepare(queue, stream, device) != 0 { return }
+    draw.pointee.end_pass(stream)
+    let source = BufferDesc(bytes: end - first, usage: 0, bind: 0, cpu: 0, misc: 0, stride: 0)
+    let destination = Location(handle: dst.pointee.backing(), base: dst.pointee.base)
+    if queue.pointee.copy(stream, dest, source, destination, Location(handle: staged.handle, base: staged.base),
+        first, 0, end - first) == 0 && dst.pointee.chunk != nil {
+        dst.pointee.slice_use = queue.pointee.serial
+    }
+}

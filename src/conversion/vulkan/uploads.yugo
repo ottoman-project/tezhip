@@ -1,0 +1,227 @@
+import conversion.neutral
+import core
+import raw
+import recording
+import vk
+
+// Copies between a buffer and an image. Each packet covers one layer of a level, or one slice of a volume.
+// Independent copies of a mip chain or a run of slices can go in one command, in either direction.
+
+// The most regions one command takes.
+const copy_regions: Int = 16
+
+// A portability driver's image-to-image blit may overwrite the other aspect of a combined
+// depth-stencil texture. Its buffer copies select just the requested plane. Bound temporary
+// storage to one MiB per device and order both uses of each strip, including across submissions.
+extension Encoder {
+    @inline(.never)
+    unsafe mutating func copy_plane(_ src: *mut Image, _ dst: *mut Image, _ read: u32, _ write: u32, _ region: vk.VkImageCopy) -> Bool {
+        if src.pointee.samples != 1 || dst.pointee.samples != 1 { return false }
+        let limit: u32 = 1024 * 1024
+        let bytes: u32 = if region.srcSubresource.aspectMask == vk.VK_IMAGE_ASPECT_STENCIL_BIT { 1 } else { 4 }
+        if region.extent.width == 0 || region.extent.width > limit / bytes { return false }
+        let rows = limit / (region.extent.width * bytes)
+        if self.device.pointee.plane_buffer == nil {
+            self.device.pointee.plane_buffer = create_buffer(self.device, limit)
+        }
+        let buffer = self.device.pointee.plane_buffer
+        if buffer == nil { return false }
+        var y: u32 = 0
+        while y < region.extent.height {
+            let height = core.min(rows, region.extent.height - y)
+            var part = vk.VkBufferImageCopy(bufferOffset: 0, bufferRowLength: 0, bufferImageHeight: 0,
+                imageSubresource: region.srcSubresource, imageOffset: region.srcOffset, imageExtent: region.extent)
+            part.imageOffset.y += i32(y)
+            part.imageExtent.height = height
+            self.order_transfer(nil, buffer.pointee.handle)
+            self.fns.pointee.vkCmdCopyImageToBuffer(self.command, src.pointee.handle, read, buffer.pointee.handle, 1, raw.as_const(&part))
+            part.imageSubresource = region.dstSubresource
+            part.imageOffset = region.dstOffset
+            part.imageOffset.y += i32(y)
+            self.order_transfer(buffer.pointee.handle, nil)
+            self.fns.pointee.vkCmdCopyBufferToImage(self.command, buffer.pointee.handle, dst.pointee.handle, write, 1, raw.as_const(&part))
+            y += height
+        }
+        return true
+    }
+}
+
+// The region between a buffer and an image that a buffer_to_image or image_to_buffer packet copies; none for one that does not fit.
+// values[4] names the aspect, and the image's format gives its texel size; values[5] and values[6] name the level and layer.
+@inline
+unsafe func buffer_region(_ image: *mut Image, _ packet: recording.Packet) -> vk.VkBufferImageCopy? {
+    let texel = u64(neutral.copy_texel_bytes(image.pointee.format, packet.values[4]))
+    let level = packet.values[5]
+    let layer = packet.values[6]
+    if texel == 0 || packet.length % texel != 0 || level >= image.pointee.mips || layer >= image.pointee.slices(level) ||
+        !within_level(image, level, packet.values[0], packet.values[1], packet.values[2], packet.values[3]) { return .none }
+    let aspect = if packet.values[4] == neutral.copy_depth { vk.VK_IMAGE_ASPECT_DEPTH_BIT }
+        else if packet.values[4] == neutral.copy_stencil { vk.VK_IMAGE_ASPECT_STENCIL_BIT } else { vk.VK_IMAGE_ASPECT_COLOR_BIT }
+    // A 3D image's packet layer is its depth slice.
+    let three = image.pointee.dims == 3
+    var at = origin(packet, 0)
+    if three { at.z = i32(layer) }
+    return .some(vk.VkBufferImageCopy(bufferOffset: UInt(packet.offset),
+        bufferRowLength: u32(truncating: packet.length / texel) * neutral.copy_block_size(image.pointee.format).width, bufferImageHeight: 0,
+        imageSubresource: vk.VkImageSubresourceLayers(aspectMask: aspect, mipLevel: level,
+            baseArrayLayer: if three { 0 } else { layer }, layerCount: 1),
+        imageOffset: at, imageExtent: extent(packet)))
+}
+
+func ranges_meet(_ a: i32, _ a_count: u32, _ b: i32, _ b_count: u32) -> Bool {
+    return i64(a) < i64(b) + i64(b_count) && i64(b) < i64(a) + i64(a_count)
+}
+
+// Whether two regions of an image write a texel both, or write other aspects, which may share memory.
+func regions_meet(_ a: vk.VkBufferImageCopy, _ b: vk.VkBufferImageCopy) -> Bool {
+    if a.imageSubresource.aspectMask != b.imageSubresource.aspectMask { return true }
+    return a.imageSubresource.mipLevel == b.imageSubresource.mipLevel &&
+        ranges_meet(i32(a.imageSubresource.baseArrayLayer), a.imageSubresource.layerCount, i32(b.imageSubresource.baseArrayLayer),
+            b.imageSubresource.layerCount) &&
+        ranges_meet(a.imageOffset.x, a.imageExtent.width, b.imageOffset.x, b.imageExtent.width) &&
+        ranges_meet(a.imageOffset.y, a.imageExtent.height, b.imageOffset.y, b.imageExtent.height) &&
+        ranges_meet(a.imageOffset.z, a.imageExtent.depth, b.imageOffset.z, b.imageExtent.depth)
+}
+
+// Adds `next` to `region` when it is the slice after it, of the same rectangle, as far into the buffer from the last one as that is from the
+// one before, in whole rows of `pitch` bytes and blocks `block` texels high.
+unsafe func take_slice(_ region: *mut vk.VkBufferImageCopy, _ next: vk.VkBufferImageCopy, _ volume: Bool, _ pitch: u64, _ block: u32) -> Bool {
+    let r = region.pointee
+    let slices = if volume { r.imageExtent.depth } else { r.imageSubresource.layerCount }
+    if next.bufferRowLength != r.bufferRowLength || next.imageSubresource.mipLevel != r.imageSubresource.mipLevel ||
+        next.imageOffset.x != r.imageOffset.x || next.imageOffset.y != r.imageOffset.y ||
+        next.imageExtent.width != r.imageExtent.width || next.imageExtent.height != r.imageExtent.height { return false }
+    let follows = if volume { next.imageOffset.z == r.imageOffset.z + i32(slices) }
+        else { next.imageSubresource.baseArrayLayer == r.imageSubresource.baseArrayLayer + slices }
+    if !follows || next.bufferOffset <= r.bufferOffset || pitch == 0 { return false }
+    let distance = u64(next.bufferOffset - r.bufferOffset)
+    if slices == 1 {
+        let rows = distance / pitch
+        if distance % pitch != 0 || rows < u64((r.imageExtent.height + block - 1) / block) || rows > 0xffff { return false }
+        region.pointee.bufferImageHeight = u32(rows) * block
+    } else if distance != u64(slices) * u64(r.bufferImageHeight / block) * pitch { return false }
+    if volume { region.pointee.imageExtent.depth += 1 } else { region.pointee.imageSubresource.layerCount += 1 }
+    return true
+}
+
+// Readbacks can read the same texels repeatedly. Their writes must be disjoint. Take only increasing
+// offsets, counting even the last row's padding. Pitches are in bytes per row of blocks. Checking each
+// adjacent pair suffices even after several slices have already become a single region.
+func follows_rows(_ previous: recording.Packet, _ next: recording.Packet, _ block: u32) -> Bool {
+    if previous.length == 0 || previous.length > u64(u32.max_value) || next.offset <= previous.offset { return false }
+    let rows = (u64(previous.values[3]) + u64(block) - 1) / u64(block)
+    return next.offset - previous.offset >= rows * previous.length
+}
+
+// A shared import may be another view of the same bytes. A sparse binding can even repeat
+// the same pages within one resource. Placed resources are separate only in distinct allocations.
+// A placement's export record may be created later, so use only its immutable allocation identity.
+unsafe func copy_separately(_ buffer: *Buffer) -> Bool {
+    return buffer.pointee.tiles != nil || (buffer.pointee.placement == nil && buffer.pointee.record != nil)
+}
+
+unsafe func separate_readback(_ buffer: *Buffer, _ image: *Image) -> Bool {
+    if copy_separately(buffer) || image.pointee.tiles != nil { return true }
+    if image.pointee.placement == nil { return image.pointee.record != nil }
+    return image.pointee.placement == buffer.pointee.placement
+}
+
+func copy_pair(_ a: recording.Packet, _ b: recording.Packet) -> Bool {
+    return a.op == b.op && a.first == b.first && a.second == b.second
+}
+
+// Look ahead before reserving a region array. Keep single copies and repeated overwrites
+// on the ordinary transfer path. Each batch checks the full destination ranges below.
+func forward_copy_pair(_ a: recording.Packet, _ b: recording.Packet) -> Bool {
+    if !copy_pair(a, b) { return false }
+    if a.op == recording.Opcode.image_to_buffer.raw_value() { return b.offset > a.offset }
+    return b.destination_offset() > a.destination_offset()
+}
+
+extension Encoder {
+    // The packets taken from `first`, or 0 for a malformed one.
+    @inline(.never)
+    unsafe mutating func buffer_image_copies(_ packets: ReadSpan<recording.Packet>, _ first: Int) -> Int {
+        let packet = packets[first]
+        let image = raw.from_void<Image>(packet.second)
+        let buffer = raw.from_void<Buffer>(packet.first)
+        let upload = packet.op == recording.Opcode.buffer_to_image.raw_value()
+        if image.pointee.blocks != nil || (!upload && separate_readback(raw.as_const(buffer), raw.as_const(image))) {
+            return if self.transfer(packet) { 1 } else { 0 }
+        }
+        guard case .some(let start) = buffer_region(image, packet) else { return 0 }
+        var regions = [start; copy_regions]
+        var count = 1
+        var taken = 1
+        let block = neutral.copy_block_size(image.pointee.format).height
+        while first + taken < packets.count {
+            let next = packets[first + taken]
+            if !copy_pair(packet, next) { break }
+            guard case .some(let region) = buffer_region(image, next) else { return 0 }
+            if upload {
+                var meets = false
+                for k in 0..<count { meets = meets || regions_meet(regions[k], region) }
+                if meets { break }
+            } else if region.imageSubresource.aspectMask != start.imageSubresource.aspectMask ||
+                !follows_rows(packets[first + taken - 1], next, block) { break }
+            if !take_slice(&regions[count - 1], region, image.pointee.dims == 3, next.length, block) {
+                if count == copy_regions { break }
+                regions[count] = region
+                count += 1
+            }
+            taken += 1
+        }
+        self.work += u64(taken)
+        let handle = buffer.pointee.handle
+        if upload {
+            self.order_transfer(handle, nil)
+            let layout = copy_layout(image, vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+            if !self.transition(image, layout, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_ACCESS_TRANSFER_WRITE_BIT) { return 0 }
+            self.fns.pointee.vkCmdCopyBufferToImage(self.command, handle, image.pointee.handle, layout, u32(count), raw.as_const(&regions[0]))
+        } else {
+            self.order_transfer(nil, handle)
+            let layout = copy_layout(image, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+            if !self.transition(image, layout, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_ACCESS_TRANSFER_READ_BIT) { return 0 }
+            self.fns.pointee.vkCmdCopyImageToBuffer(self.command, image.pointee.handle, layout, handle, u32(count), raw.as_const(&regions[0]))
+        }
+        return taken
+    }
+
+    // One transfer between two independent buffers. Only the destinations have to be
+    // disjoint. The sources can be in any order or repeat. The encoder still remembers
+    // the whole source as read and the whole destination as written after this command.
+    @inline(.never)
+    unsafe mutating func buffer_copies(_ packets: ReadSpan<recording.Packet>, _ first: Int) -> Int {
+        let packet = packets[first]
+        let src = raw.from_void<Buffer>(packet.first)
+        let dst = raw.from_void<Buffer>(packet.second)
+        if src == dst || copy_separately(raw.as_const(src)) || copy_separately(raw.as_const(dst)) ||
+            (src.pointee.placement != nil && src.pointee.placement == dst.pointee.placement) {
+            return if self.transfer(packet) { 1 } else { 0 }
+        }
+        let start = vk.VkBufferCopy(srcOffset: UInt(packet.offset), dstOffset: UInt(packet.destination_offset()), size: UInt(packet.length))
+        var regions = [start; copy_regions]
+        var count = 1
+        var taken = 1
+        while first + taken < packets.count {
+            let next = packets[first + taken]
+            if !copy_pair(packet, next) { break }
+            let last = regions[count - 1]
+            let to = UInt(next.destination_offset())
+            if to < last.dstOffset || to - last.dstOffset < last.size { break }
+            let from = UInt(next.offset)
+            if to - last.dstOffset == last.size && from >= last.srcOffset && from - last.srcOffset == last.size {
+                regions[count - 1].size += UInt(next.length)
+            } else {
+                if count == copy_regions { break }
+                regions[count] = vk.VkBufferCopy(srcOffset: from, dstOffset: to, size: UInt(next.length))
+                count += 1
+            }
+            taken += 1
+        }
+        self.work += u64(taken)
+        self.order_transfer(src.pointee.handle, dst.pointee.handle)
+        self.fns.pointee.vkCmdCopyBuffer(self.command, src.pointee.handle, dst.pointee.handle, u32(count), raw.as_const(&regions[0]))
+        return taken
+    }
+}

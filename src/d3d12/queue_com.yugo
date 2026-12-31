@@ -1,0 +1,270 @@
+import conversion.d3d
+import core
+import d3d12_api as dx
+import raw
+import sync
+
+typealias QueueObject = ChildObject<dx.ID3D12CommandQueue, QueueData>
+
+struct QueueData {
+    let desc: dx.D3D12_COMMAND_QUEUE_DESC
+    // Names the queue's held operations (QueueTimeline.held); never reused.
+    let id: u64
+    // Its part of DXGI's swap chains (presenter.yugo).
+    var presenting: PresentingFace
+}
+
+static let queue_ids: sync.Atomic<u64> = zeroed
+typealias FenceObject = ChildObject<dx.ID3D12Fence, FenceHandle>
+
+// The flags queues take: DISABLE_GPU_TIMEOUT. Tezhip times no work out itself, and neither Metal nor Vulkan lets a program change
+// when the system does.
+let queue_flags: u32 = 1
+
+// The priorities queues take: NORMAL, and HIGH, which every Direct3D device has. A high queue's work goes to the same native queue
+// as the others', in the order they submit it. GLOBAL_REALTIME, which Windows gives privileged programs, is refused.
+func queue_priority(_ priority: i32) -> Bool {
+    return priority == i32(dx.D3D12_COMMAND_QUEUE_PRIORITY_NORMAL) || priority == i32(dx.D3D12_COMMAND_QUEUE_PRIORITY_HIGH)
+}
+
+unsafe func create_queue(_ owner: *mut dx.ID3D12Device, _ desc: *dx.D3D12_COMMAND_QUEUE_DESC,
+    _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if output != nil { output.pointee = nil }
+    if desc == nil { return invalid_argument }
+    var queue = desc.pointee
+    // One node: a mask of 0 means it.
+    if queue.NodeMask == 0 { queue.NodeMask = 1 }
+    if !command_list_type(queue.Type) || queue.NodeMask > 1 || queue.Flags & ~queue_flags != 0 ||
+        !queue_priority(queue.Priority) { return invalid_argument }
+    if !create_iid(id, dx.IID_ID3D12CommandQueue) { return dx.E_NOINTERFACE }
+    if output == nil { return 1 }
+    let data = QueueData(desc: queue, id: queue_ids.fetch_add(1, ordering: .relaxed) + 1, presenting: presenting_face())
+    let object = new_child(dx.ID3D12CommandQueue(lpVtbl: &queue_methods), owner, data)
+    if object != nil { object.pointee.data.presenting.queue = raw.cast<QueueObject, dx.ID3D12CommandQueue>(object) }
+    return publish_child(object, output)
+}
+
+unsafe func queue_query(_ interface: *mut dx.ID3D12CommandQueue, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    // DXGI's swap chains ask for the queue's presenting face (presenter.yugo).
+    if output != nil && id != nil && equal_guid(id.pointee, header_guid(d3d.presenting_device_iid)) {
+        let _ = child_add_ref<dx.ID3D12CommandQueue, QueueData>(interface)
+        output.pointee = raw.erase(&raw.cast<dx.ID3D12CommandQueue, QueueObject>(interface).pointee.data.presenting)
+        return 0
+    }
+    return child_query<dx.ID3D12CommandQueue, QueueData>(interface, id, output, dx.IID_ID3D12CommandQueue,
+        dx.IID_ID3D12Pageable)
+}
+
+// `interface` when it is one of `owner`'s queues; nil otherwise.
+unsafe func local_queue(_ interface: *mut dx.ID3D12CommandQueue, _ owner: *dx.ID3D12Device) -> *mut QueueObject {
+    return child_local<dx.ID3D12CommandQueue, QueueData, dx.ID3D12CommandQueueVtbl>(interface, owner, &queue_methods)
+}
+
+// A Tezhip GUID (conversion/d3d) as the header's.
+func header_guid(_ id: d3d.Guid) -> dx.GUID {
+    let w = id.words
+    return dx.GUID(Data1: w[0], Data2: u16(truncating: w[1]), Data3: u16(truncating: w[1] >> 16),
+        Data4: [u8(truncating: w[2]), u8(truncating: w[2] >> 8), u8(truncating: w[2] >> 16), u8(truncating: w[2] >> 24),
+            u8(truncating: w[3]), u8(truncating: w[3] >> 8), u8(truncating: w[3] >> 16), u8(truncating: w[3] >> 24)])
+}
+
+unsafe func queue_desc(_ interface: *mut dx.ID3D12CommandQueue) -> dx.D3D12_COMMAND_QUEUE_DESC {
+    return raw.cast<dx.ID3D12CommandQueue, QueueObject>(interface).pointee.data.desc
+}
+
+// The GPU timestamp counter's rate (E_FAIL where the target has none).
+unsafe func timestamp_frequency(_ interface: *mut dx.ID3D12CommandQueue, _ output: *mut UInt) -> i32 {
+    if output == nil { return invalid_argument }
+    let queue = raw.cast<dx.ID3D12CommandQueue, QueueObject>(interface)
+    let rate = device_object(queue.pointee.owner).pointee.backend.device().pointee.timestamp_frequency()
+    if rate == 0 { return dx.E_FAIL }
+    output.pointee = UInt(rate)
+    return 0
+}
+
+// A GPU timestamp and the CPU's clock sampled together (E_FAIL where the target cannot).
+unsafe func clock_calibration(_ interface: *mut dx.ID3D12CommandQueue, _ gpu: *mut UInt, _ cpu: *mut UInt) -> i32 {
+    if gpu == nil || cpu == nil { return invalid_argument }
+    let queue = raw.cast<dx.ID3D12CommandQueue, QueueObject>(interface)
+    var gpu_time: u64 = 0
+    var cpu_time: u64 = 0
+    if !device_object(queue.pointee.owner).pointee.backend.device().pointee.clock_calibration(&gpu_time, &cpu_time) { return dx.E_FAIL }
+    gpu.pointee = UInt(gpu_time)
+    cpu.pointee = UInt(cpu_time)
+    return 0
+}
+
+unsafe func queue_execute(_ interface: *mut dx.ID3D12CommandQueue, _ count: u32, _ input: **mut dx.ID3D12CommandList) {
+    let queue = raw.cast<dx.ID3D12CommandQueue, QueueObject>(interface)
+    let owner = queue.pointee.owner
+    let object = device_object(owner)
+    let held = core.lock_mutex(object.pointee.state)
+    object.pointee.collect(&held.pointee)
+    let tables = core.lock_mutex(object.pointee.registry)
+    execute_structures(&tables.pointee.structures, raw.as_const(owner), queue.pointee.data.desc.Type, count, input)
+    drop(tables)
+    if held.pointee.timeline.execute(object.pointee.backend.device(), raw.as_const(owner), queue.pointee.data.id, queue.pointee.data.desc.Type,
+        count, input) {
+        object.pointee.changed.notify_all()
+    }
+}
+
+unsafe func queue_signal(_ interface: *mut dx.ID3D12CommandQueue, _ input: *mut dx.ID3D12Fence, _ value: UInt) -> i32 {
+    let queue = raw.cast<dx.ID3D12CommandQueue, QueueObject>(interface)
+    let owner = queue.pointee.owner
+    let fence = local_fence(input, raw.as_const(owner))
+    if fence == nil { return invalid_argument }
+    let object = device_object(owner)
+    let held = core.lock_mutex(object.pointee.state)
+    object.pointee.collect(&held.pointee)
+    if held.pointee.timeline.lost { return dx.DXGI_ERROR_DEVICE_REMOVED }
+    let status = held.pointee.timeline.signal(object.pointee.backend.device(), queue.pointee.data.id, fence.pointee.data, u64(value))
+    if status == 0 {
+        // A queued Signal can satisfy another queue's Wait; a queue with nothing pending signals
+        // at once, setting the events that completes.
+        held.pointee.timeline.release_held(object.pointee.backend.device())
+        signal_reached_events(&held.pointee)
+        object.pointee.changed.notify_all()
+    }
+    return status
+}
+
+// Wait: the queue's later work runs once the fence has the value (QueueTimeline.wait).
+unsafe func queue_wait(_ interface: *mut dx.ID3D12CommandQueue, _ input: *mut dx.ID3D12Fence, _ value: UInt) -> i32 {
+    let queue = raw.cast<dx.ID3D12CommandQueue, QueueObject>(interface)
+    let owner = queue.pointee.owner
+    let fence = local_fence(input, raw.as_const(owner))
+    if fence == nil { return invalid_argument }
+    let object = device_object(owner)
+    let held = core.lock_mutex(object.pointee.state)
+    object.pointee.collect(&held.pointee)
+    if held.pointee.timeline.lost { return dx.DXGI_ERROR_DEVICE_REMOVED }
+    let status = held.pointee.timeline.wait(queue.pointee.data.id, fence.pointee.data, u64(value))
+    // A held Wait on a shared fence, which another device's signal may satisfy: the waiter releases it (fences.yugo).
+    if status == 0 && fence.pointee.data.state.pointee.core != nil && held.pointee.timeline.held.count() != 0 &&
+        !start_waiter(object, &held.pointee) {
+        return out_of_memory
+    }
+    return status
+}
+
+unsafe func create_fence_object(_ owner: *mut dx.ID3D12Device, _ initial: UInt, _ flags: u32, _ id: *dx.GUID,
+    _ output: *mut *mut Void) -> i32 {
+    if output != nil { output.pointee = nil }
+    // A shared fence (D3D12_FENCE_FLAG_SHARED, 1) keeps its value in a core of libtezhip_dxgi's, which
+    // D3D11's fences and other devices' open (fences.yugo); fences across adapters, unmonitored or for
+    // barriers within lists are not offered.
+    if flags & ~u32(1) != 0 { return dx.DXGI_ERROR_UNSUPPORTED }
+    if !create_iid(id, dx.IID_ID3D12Fence) { return dx.E_NOINTERFACE }
+    if output == nil { return 1 }
+    if flags & 1 != 0 {
+        let made = shared_fence_core(device_object(owner).pointee.backend.device(), u64(initial))
+        if made == nil { return out_of_memory }
+        guard let fence = shared_fence(made, 0) else { return out_of_memory }
+        return publish_child(new_child(dx.ID3D12Fence(lpVtbl: &fence_methods), owner, fence), output)
+    }
+    guard let fence = create_fence(u64(initial)) else { return out_of_memory }
+    return publish_child(new_child(dx.ID3D12Fence(lpVtbl: &fence_methods), owner, fence), output)
+}
+
+unsafe func local_fence(_ interface: *mut dx.ID3D12Fence, _ owner: *dx.ID3D12Device) -> *mut FenceObject {
+    return child_local<dx.ID3D12Fence, FenceHandle, dx.ID3D12FenceVtbl>(interface, owner, &fence_methods)
+}
+
+unsafe func fence_query(_ interface: *mut dx.ID3D12Fence, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return child_query<dx.ID3D12Fence, FenceHandle>(interface, id, output, dx.IID_ID3D12Fence, dx.IID_ID3D12Pageable)
+}
+
+unsafe func fence_completed(_ interface: *mut dx.ID3D12Fence) -> UInt {
+    let fence = raw.cast<dx.ID3D12Fence, FenceObject>(interface)
+    let object = device_object(fence.pointee.owner)
+    let held = core.lock_mutex(object.pointee.state)
+    object.pointee.collect(&held.pointee)
+    return if held.pointee.timeline.lost { UInt.max_value } else { UInt(fence.pointee.data.value()) }
+}
+
+unsafe func fence_signal(_ interface: *mut dx.ID3D12Fence, _ value: UInt) -> i32 {
+    let fence = raw.cast<dx.ID3D12Fence, FenceObject>(interface)
+    let object = device_object(fence.pointee.owner)
+    let held = core.lock_mutex(object.pointee.state)
+    object.pointee.collect(&held.pointee)
+    if held.pointee.timeline.lost { return dx.DXGI_ERROR_DEVICE_REMOVED }
+    fence.pointee.data.signal(u64(value))
+    held.pointee.timeline.release_held(object.pointee.backend.device())
+    signal_reached_events(&held.pointee)
+    object.pointee.changed.notify_all()
+    return 0
+}
+
+unsafe func fence_wait(_ interface: *mut dx.ID3D12Fence, _ value: UInt, _ event: *mut Void) -> i32 {
+    let fence = raw.cast<dx.ID3D12Fence, FenceObject>(interface)
+    let object = device_object(fence.pointee.owner)
+    if event != nil {
+        // Signaled through the embedder's function (events.yugo), now or by the device's waiter.
+        if !signals_events() { return not_implemented }
+        let held = core.lock_mutex(object.pointee.state)
+        object.pointee.collect(&held.pointee)
+        if !held.pointee.timeline.lost && fence.pointee.data.value() < u64(value) {
+            return if queue_event(object, &held.pointee, fence.pointee.data, u64(value), event) { 0 } else { out_of_memory }
+        }
+        drop(held)
+        signal_event(event)
+        return 0
+    }
+    let shared = fence.pointee.data.state.pointee.core
+    while true {
+        let held = core.lock_mutex(object.pointee.state)
+        object.pointee.collect(&held.pointee)
+        if held.pointee.timeline.lost { return dx.DXGI_ERROR_DEVICE_REMOVED }
+        if fence.pointee.data.value() >= u64(value) { return 0 }
+        if shared != nil {
+            // Other devices' signals change it: wait on its core, a slice at a time.
+            drop(held)
+            wait_core(shared, u64(value))
+            continue
+        }
+        // A queued Signal gives it the value: sleep until the GPU has done its work, a slice at a time for signals from elsewhere.
+        let serial = held.pointee.timeline.serial_reaching(fence.pointee.data.state, u64(value))
+        if held.pointee.timeline.sleeps(serial) {
+            drop(held)
+            let _ = object.pointee.backend.device().pointee.wait_timeline(serial, 1_000_000)
+            continue
+        }
+        if held.pointee.timeline.pending() {
+            // Poll GPU progress while letting CPU signals wake the waiter early.
+            let (next, _) = object.pointee.changed.wait_timeout(consume held, object.pointee.state, nanoseconds: 1_000_000)
+            drop(next)
+        } else {
+            let next = object.pointee.changed.wait(consume held, object.pointee.state)
+            drop(next)
+        }
+    }
+}
+
+static var fence_methods: dx.ID3D12FenceVtbl = dx.ID3D12FenceVtbl(QueryInterface: fence_query,
+    AddRef: child_add_ref<dx.ID3D12Fence, FenceHandle>, Release: child_release<dx.ID3D12Fence, FenceHandle>,
+    GetPrivateData: get_private<dx.ID3D12Fence>, SetPrivateData: set_private<dx.ID3D12Fence>,
+    SetPrivateDataInterface: set_private_interface<dx.ID3D12Fence>, SetName: set_name<dx.ID3D12Fence>,
+    GetDevice: child_device<dx.ID3D12Fence, FenceHandle>, GetCompletedValue: fence_completed,
+    SetEventOnCompletion: fence_wait, Signal: fence_signal)
+
+static var queue_methods: dx.ID3D12CommandQueueVtbl = dx.ID3D12CommandQueueVtbl(
+    QueryInterface: queue_query,
+    AddRef: child_add_ref<dx.ID3D12CommandQueue, QueueData>,
+    Release: child_release<dx.ID3D12CommandQueue, QueueData>,
+    GetPrivateData: get_private<dx.ID3D12CommandQueue>,
+    SetPrivateData: set_private<dx.ID3D12CommandQueue>,
+    SetPrivateDataInterface: set_private_interface<dx.ID3D12CommandQueue>,
+    SetName: set_name<dx.ID3D12CommandQueue>,
+    GetDevice: child_device<dx.ID3D12CommandQueue, QueueData>,
+    UpdateTileMappings: update_tile_mappings,
+    CopyTileMappings: copy_tile_mappings,
+    ExecuteCommandLists: queue_execute,
+    SetMarker: ignored3<dx.ID3D12CommandQueue, u32, *Void, u32>,
+    BeginEvent: ignored3<dx.ID3D12CommandQueue, u32, *Void, u32>,
+    EndEvent: ignored0<dx.ID3D12CommandQueue>,
+    Signal: queue_signal,
+    Wait: queue_wait,
+    GetTimestampFrequency: timestamp_frequency,
+    GetClockCalibration: clock_calibration,
+    GetDesc: queue_desc_method)

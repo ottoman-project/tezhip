@@ -1,0 +1,218 @@
+import conversion.target
+import core
+import raw
+import sync
+
+// Upload memory for WRITE_DISCARD maps, UpdateSubresource and texture uploads.
+// Slices are carved in order from large native buffers, so steady-state frames
+// create no native objects.
+//
+// Constants:
+// - Chunks are 4 MiB: one holds a frame of 4,096 discarded 256-byte slices.
+// - A slice is at most 1 MiB, so one large write cannot exhaust a chunk.
+//   Larger writes use a dedicated allocation, as before the ring existed.
+// - At most 64 chunks (256 MiB) exist, made as the submissions in flight need
+//   them. When none is free, writes also use a dedicated allocation, which
+//   costs ten times as much and more.
+// - Chunks count what lives in them by 64 KiB pages, 64 to a chunk, so that a
+//   buffer written once and kept holds a page or two rather than its chunk.
+// - Slices start on 256-byte boundaries. That is Metal's macOS rule for
+//   constant-buffer offsets and the largest minUniformBufferOffsetAlignment
+//   Vulkan allows, and it satisfies vertex, index and copy offset rules too.
+//
+// Invariants:
+// - A packet names a chunk only after `ImmediateQueue.keep(chunk)` ran in the
+//   same serial, so the chunk's handle records its last use.
+// - A chunk is reset only when its last use has retired. Slices are then carved
+//   only from the pages where no buffer's contents lived at the reset (`open`):
+//   a page left later may still be read by the submissions since.
+// - Only the immediate context that owns the ring dereferences its chunk and
+//   view handles. A buffer released on another thread only drops its lease.
+// - Views never change after they are created.
+const chunk_bytes: u64 = 4 * 1024 * 1024
+public let max_slice: u64 = 1024 * 1024
+const max_chunks = 64
+const page_bytes: u64 = 64 * 1024
+const chunk_pages = 64
+// Pages a retired chunk must have open to be worth carving again.
+const least_open = 16
+public let slice_alignment: u64 = 256
+
+// The buffers whose current contents live in each page of a chunk.
+struct Residents {
+    let pages: [sync.Atomic<u32>; 64]
+}
+
+// Counts one buffer whose current contents live in pages `first` to `last` of a chunk, until released.
+public struct Lease {
+    let residents: sync.Shared<Residents>
+    let first: u32
+    let last: u32
+
+    deinit {
+        for k in Int(self.first)...Int(self.last) { let _ = self.residents.pointee.pages[k].fetch_subtract(1, ordering: .releasing) }
+    }
+}
+
+// A uniform view over a chunk, used at any 256-byte-aligned offset.
+struct ChunkView {
+    let bytes: u32
+    let handle: *mut target.ResourceHandle
+}
+
+struct Chunk {
+    let storage: *mut target.ResourceHandle
+    let mapping: *mut u8
+    // Slices are carved from `head` to `end`, a run of open pages; then from the open pages past it.
+    var head: u64 = 0
+    var end: u64 = chunk_bytes
+    var open: u64 = u64.max_value
+    let residents: sync.Shared<Residents>
+    var views: core.Buffer<ChunkView>
+
+    deinit {
+        unsafe {
+            for view in self.views.span() { target.drop_box(view.handle) }
+            target.drop_box(self.storage)
+        }
+    }
+
+    // Starts over in the pages nothing lives in; false when the GPU may read the chunk, or few are open.
+    unsafe mutating func reset(_ retired: u64) -> Bool {
+        if self.storage.pointee.last_use > retired { return false }
+        var open: u64 = 0
+        for k in 0..<chunk_pages {
+            if self.residents.pointee.pages[k].load(ordering: .acquiring) == 0 { open |= u64(1) << u64(k) }
+        }
+        if core.count_ones(open) < least_open { return false }
+        self.open = open
+        self.head = 0
+        self.end = 0
+        return true
+    }
+
+    // Moves `head` to the next run of open pages with room for `size` bytes; false when there is none.
+    mutating func seek(_ size: u64) -> Bool {
+        var page = Int(self.end / page_bytes)
+        while page < chunk_pages {
+            if self.open & (u64(1) << u64(page)) == 0 { page += 1; continue }
+            let first = page
+            while page < chunk_pages && self.open & (u64(1) << u64(page)) != 0 { page += 1 }
+            if u64(page - first) * page_bytes >= size {
+                self.head = u64(first) * page_bytes
+                self.end = u64(page) * page_bytes
+                return true
+            }
+        }
+        return false
+    }
+}
+
+// A place in the ring. `chunk` and `view` belong to the ring.
+public struct Slice {
+    public let chunk: *mut target.ResourceHandle
+    public let mapping: *mut u8
+    public let base: u64
+    let bytes: u64
+    let chunk_index: Int
+}
+
+public struct UploadRing {
+    var chunks: core.Buffer<Chunk>
+    var current: Int = -1
+
+    // A slice of `bytes` whose memory no pending submission reads, or none when
+    // the write is too large or every chunk is in use.
+    public unsafe mutating func allocate(_ device: *target.Device, _ bytes: u64, _ retired: u64) -> Slice? {
+        if bytes == 0 || bytes > max_slice { return .none }
+        let size = (bytes + slice_alignment - 1) & ~(slice_alignment - 1)
+        if self.current < 0 || self.chunks.at(self.current).pointee.head + size > self.chunks.at(self.current).pointee.end {
+            if !self.advance(device, size, retired) { return .none }
+        }
+        let chunk = self.chunks.at_mut(self.current)
+        let base = chunk.pointee.head
+        chunk.pointee.head = base + size
+        return .some(Slice(chunk: chunk.pointee.storage, mapping: raw.offset(chunk.pointee.mapping, by: Int(base)),
+            base: base, bytes: size, chunk_index: self.current))
+    }
+
+    // Makes room for `size` bytes current: further in the current chunk, in a retired one or in a new one.
+    @cold
+    unsafe mutating func advance(_ device: *target.Device, _ size: u64, _ retired: u64) -> Bool {
+        if self.current >= 0 && self.chunks.at_mut(self.current).pointee.seek(size) { return true }
+        // From the chunk after the current one: the least recently used come first.
+        let count = self.chunks.count()
+        for step in 1..<(count + 1) {
+            let i = (core.max(self.current, 0) + step) % count
+            let chunk = self.chunks.at_mut(i)
+            if chunk.pointee.reset(retired) && chunk.pointee.seek(size) {
+                self.current = i
+                return true
+            }
+        }
+        if self.chunks.count() >= max_chunks { return false }
+        let storage = device.pointee.mappable_buffer(u32(chunk_bytes))
+        if storage == nil { return false }
+        let mapping = raw.from_void<u8>(storage.pointee.mapping())
+        guard case .ok(let residents) = sync.try_shared(raw.assume_init(raw.zeroed<Residents>()), allocator: core.system_allocator()),
+            let views = core.try_buffer<ChunkView>(capacity: 0, allocator: core.system_allocator()) else {
+            target.drop_box(storage)
+            return false
+        }
+        let chunk = Chunk(storage: storage, mapping: mapping, residents: consume residents, views: consume views)
+        if case .err(_) = self.chunks.try_append(consume chunk) { return false }
+        self.current = self.chunks.count() - 1
+        return true
+    }
+
+    // Records that a buffer's contents now live in the slice's pages.
+    public mutating func lease(_ slice: Slice) -> Lease {
+        let residents = self.chunks.at(slice.chunk_index).pointee.residents
+        let first = slice.base / page_bytes
+        let last = (slice.base + slice.bytes - 1) / page_bytes
+        for k in Int(first)...Int(last) { let _ = residents.pointee.pages[k].fetch_add(1, ordering: .relaxed) }
+        return Lease(residents: residents, first: u32(first), last: u32(last))
+    }
+
+    // A uniform view of `bytes` over the slice's chunk, created once per size.
+    public unsafe mutating func view(_ device: *target.Device, _ slice: Slice, _ bytes: u32) -> *mut target.ResourceHandle {
+        let chunk = self.chunks.at_mut(slice.chunk_index)
+        for view in chunk.pointee.views.span() {
+            if view.bytes == bytes { return view.handle }
+        }
+        let handle = device.pointee.uniform(chunk.pointee.storage.pointee, 0, bytes)
+        if handle == nil { return nil }
+        if case .err(_) = chunk.pointee.views.try_append(ChunkView(bytes: bytes, handle: handle)) {
+            target.drop_box(handle)
+            return nil
+        }
+        return handle
+    }
+}
+
+public func open_ring() -> UploadRing? {
+    guard let chunks = core.try_buffer<Chunk>(capacity: 0, allocator: core.system_allocator()) else { return .none }
+    return .some(UploadRing(chunks: consume chunks))
+}
+
+// Staging bytes for one copy: a transient ring slice when it fits, else a
+// dedicated buffer that `close` releases. The copy's submission keeps its own
+// reference either way.
+public struct Staging {
+    public let handle: *mut target.ResourceHandle
+    public let mapping: *mut u8
+    public let base: u64
+    let dedicated: Bool
+
+    public unsafe func close() { if self.dedicated { target.drop_box(self.handle) } }
+}
+
+public unsafe func open_staging(_ queue: *mut ImmediateQueue, _ device: *target.Device, _ bytes: u64) -> Staging {
+    let retired = queue.pointee.retired_serial()
+    if let slice = queue.pointee.ring.allocate(device, bytes, retired) {
+        return Staging(handle: slice.chunk, mapping: slice.mapping, base: slice.base, dedicated: false)
+    }
+    let handle: *mut target.ResourceHandle = if bytes <= u64(u32.max_value) { device.pointee.reachable_buffer(u32(bytes)) } else { nil }
+    let mapping: *mut u8 = if handle == nil { nil } else { raw.from_void<u8>(handle.pointee.mapping()) }
+    return Staging(handle: handle, mapping: mapping, base: 0, dedicated: true)
+}

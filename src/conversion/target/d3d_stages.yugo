@@ -1,0 +1,102 @@
+import conversion.vulkan
+import core
+import raw
+import sync
+import vk
+import rumi
+
+// D3D11 stages laid out for the set machinery (rumi.d3d_layout_stage), cached and published as SPIR-V stages are, so pipelines take them through
+// described_pipeline and compute_pipeline.
+
+@extern("C") unsafe func tezhip_rumi_d3d_layout_stage(_ stage: u32, _ metal: u32, _ policy: *rumi.D3DLayoutPolicy, _ bytes: *u8,
+    _ count: Int, _ fetch: *rumi.SpirvFetch, _ output: *mut rumi.D3DLayoutStage) -> i32
+
+// The shader cache's format for laid-out D3D11 stages; the key is the bytecode followed by the
+// policy's bytes.
+const d3d_layout_format: u32 = 0x200
+// The same for stages with a stream output declaration (d3d_stream_shader), whose key is their SPIR-V.
+const d3d_stream_format: u32 = 0x201
+
+extension Device {
+    // Translates DXBC bytecode of program type `stage` (1 vertex, 2 pixel, 3 compute) with its
+    // registers laid out by `policy`. The handle's resources() give each
+    // resource's set, binding and kind; bindings() give, in the same order, the register class
+    // (rumi.d3d_constants, d3d_resources, d3d_samplers or d3d_uavs) and number it had; summary()
+    // what pipeline creation needs; and a vertex stage's link() its input signature. Returns 0, 1
+    // for invalid input, 2 when Rumi refuses the stage, 3 when it is unsupported, or 5.
+    // `fetch` (sixteen rumi.SpirvFetch, or nil): the attributes a robust vertex stage pulls
+    // (rumi.d3d_layout_stage), which the cache key then ends with.
+    public unsafe func d3d_layout_shader(_ bytes: *u8, _ length: Int, _ stage: u32, _ policy: rumi.D3DLayoutPolicy,
+        _ output: *mut *mut ShaderHandle, _ fetch: *rumi.SpirvFetch) -> i32 {
+        if bytes == nil || length <= 0 || length > 1048576 || stage < 1 { return 1 }
+        // Geometry, hull and domain stages alone: host Vulkan's, whose pipelines take them as they are.
+        if stage > 3 {
+            guard case .vulkan(_) = self.platform.pointee.backend else { return 1 }
+            if stage != rumi.spirv_geometry && stage != rumi.spirv_tess_control && stage != rumi.spirv_tess_evaluation { return 1 }
+        }
+        let policy_bytes = raw.size_of<rumi.D3DLayoutPolicy>()
+        let fetch_bytes = if fetch != nil { 16 * raw.size_of<rumi.SpirvFetch>() } else { 0 }
+        guard var key = core.try_buffer<u8>(capacity: length + policy_bytes + fetch_bytes, allocator: core.system_allocator()),
+            core.try_append_bytes(&key, raw.anchored_read_span(bytes, anchor: bytes, count: length)) else { return 5 }
+        let laid_out = policy
+        let raw_policy = raw.cast_const<rumi.D3DLayoutPolicy, u8>(&laid_out)
+        if !core.try_append_bytes(&key, raw.anchored_read_span(raw_policy, anchor: raw_policy, count: policy_bytes)) { return 5 }
+        if fetch != nil {
+            let raw_fetch = raw.cast_const<rumi.SpirvFetch, u8>(fetch)
+            if !core.try_append_bytes(&key, raw.anchored_read_span(raw_fetch, anchor: raw_fetch, count: fetch_bytes)) { return 5 }
+        }
+        let input = key.span()
+        if let existing = self.cached(d3d_layout_format, stage, 0, 0, input) { return publish_shader(existing, output) }
+
+        var storage = raw.uninit<rumi.D3DLayoutStage>()
+        let metal: u32 = if case .metal(_) = self.platform.pointee.backend { 1 } else { 0 }
+        let translated = tezhip_rumi_d3d_layout_stage(stage, metal, &laid_out, bytes, length, fetch, raw.uninit_pointer(&storage))
+        if translated != 0 { return translated }
+        let _ = compiled_stages.fetch_add(1, ordering: .relaxed)
+        return self.publish_laid(d3d_layout_format, stage, input, raw.assume_init(consume storage), fetch == nil && (stage == 1 || self.defer_d3d11_shaders),
+            output)
+    }
+
+    // A stage of `stage` laid out with a stream output declaration (rumi.d3d_layout_stage's stream_output), for host
+    // Vulkan's pipelines, which capture through it (mark_captures).
+    public unsafe func d3d_stream_shader(_ stage: u32, _ laid: rumi.D3DLayoutStage, _ output: *mut *mut ShaderHandle) -> i32 {
+        guard case .vulkan(_) = self.platform.pointee.backend else { return 1 }
+        guard var key = core.try_buffer<u8>(capacity: laid.stage.code.count(), allocator: core.system_allocator()),
+            core.try_append_bytes(&key, laid.stage.code.span()) else { return 5 }
+        return self.publish_laid(d3d_stream_format, stage, key.span(), consume laid, false, output)
+    }
+
+    // Makes and publishes the module of a translated stage, under the cache key `input` of `format`; on Metal compiled only
+    // once a pipeline takes it where `later`.
+    unsafe func publish_laid(_ format: u32, _ stage: u32, _ input: ReadSpan<u8>, _ laid: rumi.D3DLayoutStage, _ later: Bool,
+        _ output: *mut *mut ShaderHandle) -> i32 {
+        let rumi.D3DLayoutStage(stage: translation, registers: registers, signature: signature) = consume laid
+        let rumi.SpirvStage(code: code, resources: resources, inputs: vertex_inputs, entry: entry, stage: found,
+            push_bytes: push_bytes, direct_sets: sets, dynamic_bindings: dynamic, dynamic_starts: starts,
+            local_size: local_size, varyings: varyings, outputs: outputs) = consume translation
+        let source = code.span()
+        if source.count == 0 { return 2 }
+        var module: *mut Void = nil
+        switch self.platform.pointee.backend {
+            case .metal(let device):
+                // Metal's vertex stages compile again for each pipeline, pulling its attributes (`fetch`): the one
+                // without them gives its layout and inputs, and is compiled only if a pipeline takes it.
+                // Optionally wait for a pipeline to request pixel and compute stages too. Otherwise a first
+                // draw can wait behind thousands of unrelated Metal compiles. A pulled vertex is already in use.
+                let status = if later { tezhip_mtl_host_shader_later(device, &source[0], source.count, &module) }
+                    else { tezhip_mtl_host_shader(device, &source[0], source.count, &module) }
+                if status != 0 { return status }
+            case .vulkan(let device):
+                var handle: vk.VkShaderModule = nil
+                let status = vulkan.shader(device, &source[0], source.count, &handle)
+                if status != 0 { return status }
+                module = raw.erase(handle)
+        }
+        let shader = Shader(platform: self.platform, id: next_shader.fetch_add(1, ordering: .relaxed), module: module,
+            inputs: consume signature, bindings: consume registers, resources: consume resources,
+            vertex_inputs: consume vertex_inputs, entry: consume entry,
+            summary: StageSummary(stage: found, push_bytes: push_bytes, direct_sets: sets, dynamic_bindings: dynamic,
+                dynamic_starts: starts, local_size: local_size, varyings: varyings, outputs: outputs))
+        return self.publish(format, stage, 0, 0, input, consume shader, output)
+    }
+}

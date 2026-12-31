@@ -1,0 +1,321 @@
+import conversion.d3d
+import conversion.neutral
+import conversion.target
+import core
+import d3d12_api as dx
+import raw
+import sync
+
+// How many buffers were given addresses, by any device. Placed buffers over the same memory share addresses, so what a list
+// found at one holds only until another buffer is made (DrawState.known).
+let addressed_buffers: sync.Atomic<u32> = sync.atomic(u32(0))
+let allocation_ids: sync.Atomic<u64> = sync.atomic(u64(1))
+
+struct Allocation {
+    let id: u64
+    let storage: *mut target.ResourceHandle
+    // A buffer's memory, which the host maps; nil for textures.
+    let memory: *mut target.ResourceHandle
+    // Its description, a texture's MipLevels resolved.
+    let desc: dx.D3D12_RESOURCE_DESC
+    let heap: dx.D3D12_HEAP_PROPERTIES
+    let state: sync.Atomic<u32>
+    let address: sync.Atomic<u64>
+    // A texture's image format and shape; 0 and single_image() for buffers.
+    let native: u32
+    let shape: neutral.ImageShape
+    // A texture's views and render targets (views.yugo).
+    let views: Mutex<ViewCache>
+    // A placed resource's heap (heaps.yugo), whose memory it lives in from `placed_offset`; .none
+    // for a committed one, which owns its memory.
+    let placement: sync.Shared<MemoryHeap>?
+    let placed_offset: u64
+    // A reserved resource's tiles and the heaps it has mapped (tiles.yugo); .none for others.
+    let reserved: sync.Shared<ReservedState>?
+    // Shared resources (sharing.yugo): whether it was made with D3D12_HEAP_FLAG_SHARED (or opened), and its registry
+    // entry (a reference it holds), 0 until shared.
+    let shareable: Bool
+    let share: sync.Atomic<u64>
+
+    func buffer() -> Bool { return self.desc.Dimension == dx.D3D12_RESOURCE_DIMENSION_BUFFER }
+
+    deinit {
+        unsafe {
+            // Its views and render targets go before the image they render to.
+            let cache = core.lock_mutex(self.views)
+            for entry in borrow cache.pointee.views { target.drop_box(entry.pointee.1) }
+            cache.pointee.views.clear()
+            drop(cache)
+            target.drop_box(self.storage)
+            target.drop_box(self.memory)
+            let token = self.share.load(ordering: .acquiring)
+            if token != 0 { dxgi_share_release(token, 0) }
+        }
+    }
+}
+
+public struct AllocationHandle {
+    let allocation: sync.Shared<Allocation>
+
+    public unsafe func description() -> *dx.D3D12_RESOURCE_DESC { return &self.allocation.pointee.desc }
+    public unsafe func properties() -> *dx.D3D12_HEAP_PROPERTIES { return &self.allocation.pointee.heap }
+    public func address() -> u64 { return self.allocation.pointee.address.load(ordering: .acquiring) }
+    public func reserved() -> Bool { return if case .some(_) = self.allocation.pointee.reserved { true } else { false } }
+    public unsafe func mapping() -> *mut Void {
+        // A placed buffer maps through its heap's memory, at its offset.
+        if case .some(let heap) = self.allocation.pointee.placement {
+            let base = heap.pointee.memory.pointee.mapping()
+            if base == nil { return nil }
+            return raw.erase(raw.offset(raw.from_void<u8>(base), by: Int(self.allocation.pointee.placed_offset)))
+        }
+        let memory = self.allocation.pointee.memory
+        return if memory != nil { memory.pointee.mapping() } else { self.allocation.pointee.storage.pointee.mapping() }
+    }
+}
+
+// Whether a texture's image renders: with render target or depth-stencil flags, or a UAV of a
+// color format, whose ClearUnorderedAccessView rectangles clear in a pass (host Vulkan's color
+// attachment usage; Metal's images all have render target usage), or one typed resolves write.
+func image_renders(_ desc: borrowing dx.D3D12_RESOURCE_DESC, _ format: u32) -> Bool {
+    if desc.Flags & (dx.D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | dx.D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 { return true }
+    if desc.SampleDesc.Count == 1 && desc.Dimension == dx.D3D12_RESOURCE_DIMENSION_TEXTURE2D && d3d.resolves_typed(desc.Format) { return true }
+    if desc.Flags & dx.D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS == 0 { return false }
+    return if case .some(_) = neutral.color_format(format) { true } else { false }
+}
+
+// A committed buffer, in memory the host maps (Metal's and host Vulkan's unified memory), or a
+// committed texture as `plan` makes it, alone in its memory. Both join the device's residency set.
+unsafe func allocate_resource(_ device: *target.Device, _ heap: *dx.D3D12_HEAP_PROPERTIES,
+    _ input: *dx.D3D12_RESOURCE_DESC, _ state: u32, _ plan: *TexturePlan, shareable: Bool = false) -> AllocationHandle? {
+    var desc = input.pointee
+    var native: *mut target.ResourceHandle = nil
+    var memory: *mut target.ResourceHandle = nil
+    var format: u32 = 0
+    var shape = neutral.single_image()
+    // One other devices will open (sharing.yugo): host Vulkan makes it so from the start, where it can.
+    let exported = shareable && !device.pointee.uses_metal() && device.pointee.shares()
+    if desc.Dimension == dx.D3D12_RESOURCE_DIMENSION_BUFFER && exported {
+        native = device.pointee.shared_buffer(u64(desc.Width))
+    } else if desc.Dimension == dx.D3D12_RESOURCE_DIMENSION_BUFFER {
+        var bytes: u64 = 0
+        var alignment: u64 = 0
+        if !device.pointee.buffer_requirements(u64(desc.Width), &bytes, &alignment) { return .none }
+        let default_heap = heap.pointee.Type == dx.D3D12_HEAP_TYPE_DEFAULT
+        memory = device.pointee.memory(bytes, true, video: default_heap, unseen: default_heap)
+        if memory == nil { return .none }
+        native = device.pointee.placed_buffer(memory.pointee, 0, u64(desc.Width))
+        if native == nil { target.drop_box(memory); return .none }
+    } else {
+        if plan == nil { return .none }
+        desc = plan.pointee.desc
+        format = plan.pointee.native
+        shape = plan.pointee.shape
+        let rendered = image_renders(desc, format)
+        let sampled = desc.Flags & dx.D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE == 0
+        if exported {
+            native = device.pointee.shared_image(u32(desc.Width), desc.Height, format, rendered, sampled, shape)
+        } else {
+            var size: u64 = 0
+            var alignment: u64 = 0
+            if !device.pointee.image_requirements(u32(desc.Width), desc.Height, format, rendered, sampled, shape, &size, &alignment) {
+                return .none
+            }
+            native = device.pointee.whole_image(size, u32(desc.Width), desc.Height, format, rendered, sampled, shape)
+        }
+    }
+    if native == nil { return .none }
+    return finish_allocation(device, native, memory, desc, heap.pointee, state, format, shape, .none, 0, shareable: shareable)
+}
+
+// A resource placed in a heap's memory (CreatePlacedResource) at `offset`, which its allocation
+// keeps alive: a buffer, or a texture as `plan` makes it. The caller checked that it fits.
+unsafe func place_resource(_ device: *target.Device, _ placement: borrowing sync.Shared<MemoryHeap>, _ offset: u64,
+    _ input: *dx.D3D12_RESOURCE_DESC, _ state: u32, _ plan: *TexturePlan) -> AllocationHandle? {
+    var desc = input.pointee
+    let memory = placement.pointee.memory
+    var native: *mut target.ResourceHandle = nil
+    var format: u32 = 0
+    var shape = neutral.single_image()
+    if desc.Dimension == dx.D3D12_RESOURCE_DIMENSION_BUFFER {
+        native = device.pointee.placed_buffer(memory.pointee, offset, u64(desc.Width))
+    } else {
+        if plan == nil { return .none }
+        desc = plan.pointee.desc
+        format = plan.pointee.native
+        shape = plan.pointee.shape
+        let rendered = image_renders(desc, format)
+        let sampled = desc.Flags & dx.D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE == 0
+        native = device.pointee.placed_image(memory.pointee, offset, u32(desc.Width), desc.Height, format, rendered, sampled, shape)
+    }
+    if native == nil { return .none }
+    return finish_allocation(device, native, nil, desc, placement.pointee.desc.Properties, state, format, shape, .some(placement), offset)
+}
+
+// An allocation of `native` (and its own `memory`, or a heap's `placement`), resident in the
+// device's residency set, where shaders reach it through descriptor heaps.
+unsafe func finish_allocation(_ device: *target.Device, _ native: *mut target.ResourceHandle, _ memory: *mut target.ResourceHandle,
+    _ desc: dx.D3D12_RESOURCE_DESC, _ heap: dx.D3D12_HEAP_PROPERTIES, _ state: u32, _ format: u32, _ shape: neutral.ImageShape,
+    _ placement: sync.Shared<MemoryHeap>?, _ offset: u64, reserved: sync.Shared<ReservedState>? = .none, shareable: Bool = false,
+    share: u64 = 0) -> AllocationHandle? {
+    if !device.pointee.make_resident(native.pointee) {
+        target.drop_box(native)
+        target.drop_box(memory)
+        return .none
+    }
+    guard let cache = view_cache(), case .ok(let views) = core.try_mutex(consume cache, allocator: core.system_allocator()) else {
+        target.drop_box(native)
+        target.drop_box(memory)
+        return .none
+    }
+    let entry = Allocation(id: allocation_ids.fetch_add(1, ordering: .relaxed), storage: native, memory: memory, desc: desc,
+        heap: heap, state: sync.atomic(state), address: sync.atomic(u64(0)), native: format, shape: shape, views: consume views,
+        placement: consume placement, placed_offset: offset, reserved: consume reserved, shareable: shareable, share: sync.atomic(share))
+    guard case .ok(let allocation) = sync.try_shared(consume entry, allocator: core.system_allocator()) else { return .none }
+    return .some(AllocationHandle(allocation: allocation))
+}
+
+// The registry lock covers publication, lookup, and removal. Entries are kept in address order,
+// so lookup can binary search: buffers' addresses are their GPU addresses on Metal (which come in
+// any order), reserved ones elsewhere. A removed entry goes at once, so no dead entry lies within
+// a later buffer's range.
+struct AddressEntry<T> {
+    let base: u64
+    // Its owner's identity (an allocation's id, a heap's base): placed buffers aliasing memory share
+    // addresses, and each removes its own entry.
+    let key: u64
+    let owner: sync.Weak<T>
+    let place: *T
+}
+
+struct AddressTable<T> {
+    var entries: core.Buffer<AddressEntry<T>>
+
+    func predecessor(_ address: u64) -> Int {
+        let entries = self.entries.span()
+        var first = 0
+        var end = entries.count
+        while first < end {
+            let mid = first + (end - first) / 2
+            if entries[mid].base <= address { first = mid + 1 } else { end = mid }
+        }
+        return first - 1
+    }
+
+    func find(_ address: u64, _ base: inout u64) -> sync.Shared<T>? {
+        let index = self.predecessor(address)
+        if index < 0 { return .none }
+        let entry = self.entries.at(index)
+        base = entry.pointee.base
+        return sync.upgrade(entry.pointee.owner)
+    }
+
+    // The same without a hold on it: for a table whose owners leave it (`remove`) before they go, and only while the registry lock is held.
+    unsafe func peek(_ address: u64, _ base: inout u64) -> *T {
+        let index = self.predecessor(address)
+        if index < 0 { return nil }
+        let entry = self.entries.at(index)
+        base = entry.pointee.base
+        return entry.pointee.place
+    }
+
+    mutating func insert(_ base: u64, _ key: u64, _ owner: borrowing sync.Shared<T>) -> Bool {
+        let last = self.entries.count()
+        // Appends need no search. The newest entry at an aliased address must stay last.
+        let index = if last == 0 || self.entries.at(last - 1).pointee.base <= base { last } else { self.predecessor(base) + 1 }
+        var place: *T = nil
+        unsafe { place = &owner.pointee }
+        if case .err(_) = self.entries.try_append(AddressEntry<T>(base: base, key: key, owner: sync.downgrade(owner), place: place)) {
+            return false
+        }
+        // Shift only the suffix without retaining and releasing its weak references.
+        var at = last
+        while at > index {
+            core.swap_at(self.entries.mutable_span(), at - 1, at)
+            at -= 1
+        }
+        return true
+    }
+
+    mutating func remove(_ base: u64, _ key: u64) {
+        var index = self.predecessor(base)
+        while index >= 0 && self.entries.at(index).pointee.base == base {
+            if self.entries.at(index).pointee.key == key {
+                // Only the suffix moves. Dropping the last entry releases just this owner.
+                let last = self.entries.count() - 1
+                while index < last {
+                    core.swap_at(self.entries.mutable_span(), index, index + 1)
+                    index += 1
+                }
+                self.entries.truncate(count: last)
+                return
+            }
+            index -= 1
+        }
+    }
+}
+
+func address_table<T>() -> AddressTable<T>? {
+    guard let entries = core.try_buffer<AddressEntry<T>>(capacity: 0, allocator: core.system_allocator()) else { return .none }
+    return .some(AddressTable<T>(entries: consume entries))
+}
+
+public struct ResourceRegistry {
+    var buffers: AddressTable<Allocation>
+    var heaps: AddressTable<DescriptorHeap>
+    var samplers: SamplerCache
+    // The device's static samplers: a sampler heap (set 2) holding each distinct static sampler its
+    // root signatures declare, at the index `static_indices` gives its state.
+    var statics: *mut target.ResourceHandle
+    var static_indices: core.HashMap<SamplerKey, u32>
+    // Occupancy for state-based placement in Vulkan's at most 256 static sampler slots.
+    var static_slots: [u64; 4] = [0; 4]
+    var sampler_hints: SamplerHints = SamplerHints()
+    // 256 bytes of zeros in an upload heap: what a vertex input slot with no buffer (a null view)
+    // reads, at stride 0, as Direct3D reads zeros from one.
+    var zeros: AllocationHandle?
+    // Acceleration structures recorded builds and copies make, by address (rays.yugo).
+    var structures: StructureTable
+
+    deinit { unsafe { target.drop_box(self.statics) } }
+
+    // A buffer's GPU virtual address: its storage's GPU address, which shaders read root
+    // descriptors by; a reserved one where the target has none. Textures have none.
+    public unsafe mutating func gpu_address(_ device: *target.Device, _ handle: borrowing AllocationHandle) -> u64 {
+        let allocation = handle.allocation
+        if !allocation.pointee.buffer() { return 0 }
+        let registered = handle.address()
+        if registered != 0 { return registered }
+        let native = device.pointee.buffer_address(allocation.pointee.storage.pointee)
+        let base = if native != 0 { native } else { reserve_address(u64(allocation.pointee.desc.Width)) }
+        if base == 0 || !self.buffers.insert(base, allocation.pointee.id, allocation) { return 0 }
+        // Publish last. A reader skipping the registry lock must also observe the
+        // epoch change that invalidates cached views of an older placed buffer.
+        let _ = addressed_buffers.fetch_add(1, ordering: .releasing)
+        allocation.pointee.address.store(base, ordering: .releasing)
+        return base
+    }
+
+    public mutating func unpublish_buffer(_ base: u64, _ id: u64) { self.buffers.remove(base, id) }
+    public mutating func unpublish_heap(_ base: u64) { self.heaps.remove(base, base) }
+
+    // The buffer holding GPU address `address`, and the address's offset in it. A view of it may
+    // run past its end, as Direct3D does not check (vertex, index and constant buffer views read
+    // zeros there); callers clamp the view (clamped_size).
+    func buffer(_ address: u64, _ offset: inout u64) -> sync.Shared<Allocation>? {
+        var base: u64 = 0
+        guard let owner = self.buffers.find(address, &base) else { return .none }
+        let start = address - base
+        if start >= u64(owner.pointee.desc.Width) { return .none }
+        offset = start
+        return .some(owner)
+    }
+}
+
+func create_registry() -> ResourceRegistry? {
+    guard let buffers = address_table<Allocation>(), let heaps = address_table<DescriptorHeap>(),
+        let states = core.try_hash_map<SamplerKey, *mut target.ResourceHandle>(capacity: 0, allocator: core.system_allocator()),
+        let indices = core.try_hash_map<SamplerKey, u32>(capacity: 0, allocator: core.system_allocator())
+        else { return .none }
+    return .some(ResourceRegistry(buffers: consume buffers, heaps: consume heaps, samplers: SamplerCache(states: consume states),
+        statics: nil, static_indices: consume indices, zeros: .none, structures: structure_table()))
+}

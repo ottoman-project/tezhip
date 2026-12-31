@@ -1,0 +1,209 @@
+import core
+import rumi.kir
+
+// GLSL ES 3.20's inputs of samples: the parse's checks of interpolateAt*'s interpolant, and the lowering of the
+// inputs those functions read. KIR interpolates a whole input variable, as Metal's interpolants are; so an input array
+// becomes a variable for each element, copied at entry to a private one for its other uses.
+
+// Whether `e` can be interpolateAt*'s interpolant: a fragment input declared `in` or a block's member, or an element of
+// an array of either, not a structure's member or a vector's component. Its symbol (a block's: the block's) is marked.
+func glsl_check_interpolant(_ u: inout GlslUnit, _ g: inout GlslTree, _ t: GlslToken, _ e: i32) -> Bool {
+    var at = e
+    if g.expr(at).kind == glsl_e_index && g.types.is_array(glsl_type_of(g, g.expr(at).a)) { at = g.expr(at).a }
+    if g.expr(at).kind == glsl_e_field && glsl_block_of(g, g.expr(at).a) >= 0 && g.expr(g.expr(at).a).kind == glsl_e_index { at = g.expr(g.expr(at).a).a }
+    if g.expr(at).kind == glsl_e_field && g.expr(g.expr(at).a).kind == glsl_e_symbol && g.symbol(g.expr(g.expr(at).a).a).block { at = g.expr(at).a }
+    let x = g.expr(at)
+    if x.kind != glsl_e_symbol || g.symbol(x.a).qualifier != glsl_q_shader_in || g.symbol(x.a).builtin >= 0 {
+        glsl_error_token(&u, Int(t.line), t, "first argument must be an interpolant, or interpolant-array element")
+        return false
+    }
+    let block = g.symbol(x.a).block_instance
+    g.symbols.mutable_span()[Int(if block >= 0 { block } else { x.a })].interpolated = true
+    return true
+}
+
+// A split input array: its private variable (a KIR variable's index), its first element's in GlslLower.split_vars, and
+// their count and type.
+struct GlslSplit {
+    var variable: Int
+    var first: Int
+    var count: Int
+    var element: i32
+    var output: Bool = false
+}
+
+// Whether an input of type `t` that interpolateAt* reads is split (glsl_split_input).
+func glsl_splits(_ g: borrowing GlslTree, _ t: i32) -> Bool {
+    let x = g.types.get(t)
+    return x.array > 0 && g.types.get(x.element).base == glsl_float && !g.types.is_array(x.element) && !g.types.is_matrix(x.element)
+}
+
+// Whether a varying of type `t` (glsl_member_type's, of an array of blocks) is an array of arrays, which the targets' stages
+// do not pass: split into a variable an instance.
+func glsl_nests(_ g: borrowing GlslTree, _ t: i32) -> Bool { return g.types.is_array(t) && g.types.is_array(g.types.get(t).element) }
+
+// The input array at `location` that interpolateAt* reads, or an array of arrays passed between stages (an output's when
+// `output`): its private variable.
+func glsl_split_input(_ k: inout GlslLower, _ g: borrowing GlslTree, _ t: i32, _ location: Int, _ interpolation: u8, _ centroid: Bool, _ sample: Bool,
+    output: Bool = false) -> Result<kir.KirRef, kir.ShaderError> {
+    let whole = glsl_kir_type(&k, g, t, false)?
+    let split = glsl_global_variable(&k, 6, whole)?
+    let x = g.types.get(t)
+    let element = glsl_kir_type(&k, g, x.element, false)?
+    k.splits.append(GlslSplit(variable: split.index, first: k.split_vars.count(), count: Int(x.array), element: x.element, output: output))
+    let slots = glsl_slots(g, x.element)
+    for e in 0..<Int(x.array) {
+        let v = glsl_global_variable(&k, if output { 3 } else { 1 }, element, location: location + e * slots)?
+        glsl_decorate_input(&k, v, interpolation, centroid, sample)?
+        k.split_vars.append(v)
+    }
+    return .ok(split)
+}
+
+// An input's or output's interpolation; a fragment input's centroid or sample (the link lets the stages differ).
+func glsl_decorate_input(_ k: inout GlslLower, _ v: kir.KirRef, _ interpolation: u8, _ centroid: Bool, _ sample: Bool) -> Result<(), kir.ShaderError> {
+    if interpolation == glsl_i_flat { k.s.variables.mutable_span()[v.index].interpolation = kir.rumi_flat }
+    if interpolation == glsl_i_noperspective { k.s.variables.mutable_span()[v.index].interpolation = kir.rumi_no_perspective }
+    if k.stage != 2 { return .ok(()) }
+    // SPIR-V's Centroid and Sample; Sample asks for SampleRateShading.
+    if centroid { k.s.decorations.append(kir.KirDecoration(target: .variable, index: v.index, member: -1, decoration: 16, value: 0)) }
+    // Sample shading (GlslPolicy.sample_rate) takes every other smooth input at its sample too.
+    if sample || (k.policy.sample_rate && !centroid && interpolation != glsl_i_flat) {
+        k.s.decorations.append(kir.KirDecoration(target: .variable, index: v.index, member: -1, decoration: 17, value: 0))
+        glsl_capability(&k, 35)
+    }
+    return .ok(())
+}
+
+func glsl_capability(_ k: inout GlslLower, _ capability: u32) {
+    for c in k.s.capabilities.span() { if c == capability { return } }
+    k.s.capabilities.append(capability)
+}
+
+// The split inputs' private variables filled, at the entry point's start, or (`outputs`) the split outputs' variables from
+// theirs, where the stage writes its outputs.
+func glsl_copy_splits(_ k: inout GlslLower, _ g: borrowing GlslTree, outputs: Bool) -> Result<(), kir.ShaderError> {
+    for at in 0..<k.splits.count() {
+        let split = k.splits.span()[at]
+        if split.output != outputs { continue }
+        for e in 0..<split.count {
+            let part = k.split_vars.span()[split.first + e]
+            let index = glsl_constant_bits(&k, k.int_type, u32(e))?
+            let whole = kir.kir_make_chain(&k.s, k.block, kir.KirRef(kind: .variable, index: split.variable), core.read_span([index]))?
+            let value = glsl_load(&k, g, if outputs { whole } else { part }, split.element, false)?
+            kir.kir_make_store(&k.s, k.block, if outputs { part } else { whole }, value)?
+        }
+    }
+    return .ok(())
+}
+
+// gl_SampleMaskIn at the stage's start: the invocation's own sample's bit alone when it runs once a sample (GLSL ES 3.20,
+// 7.1.5; MoltenVK gives every covered sample's).
+func glsl_read_mask(_ k: inout GlslLower) -> Result<(), kir.ShaderError> {
+    let masks = k.mask_in
+    if glsl_is_none(masks[0]) { return .ok(()) }
+    glsl_copy_mask(&k, masks)?
+    var each = k.policy.sample_rate
+    for c in k.s.capabilities.span() { if c == 35 { each = true } }
+    if !each { return .ok(()) }
+    let int_type = k.int_type
+    // The shader's own gl_SampleID when it reads it: a built-in is one variable.
+    var id = kir.kir_none()
+    for v in 0..<k.s.variables.count() { if k.s.variables.span()[v].builtin == 18 { id = kir.KirRef(kind: .variable, index: v) } }
+    if glsl_is_none(id) {
+        id = glsl_global_variable(&k, 1, int_type, builtin: 18)?
+        k.s.variables.mutable_span()[id.index].interpolation = kir.rumi_flat
+    }
+    let sample = kir.kir_make_load(&k.s, k.block, k.int_type, id)?
+    let one = glsl_constant_bits(&k, int_type, 1)?
+    let bit = glsl_make(&k, .alu(.shl), int_type, core.read_span([one, sample]))?
+    let zero = glsl_constant_bits(&k, int_type, 0)?
+    let to = kir.kir_make_chain(&k.s, k.block, masks[1], core.read_span([zero]))?
+    let word = kir.kir_make_load(&k.s, k.block, k.int_type, to)?
+    let own = glsl_make(&k, .alu(.iand), int_type, core.read_span([word, bit]))?
+    return kir.kir_make_store(&k.s, k.block, to, own)
+}
+
+// A sample mask's one word copied from the first variable to the second.
+func glsl_copy_mask(_ k: inout GlslLower, _ masks: [kir.KirRef; 2]) -> Result<(), kir.ShaderError> {
+    let zero = glsl_constant_bits(&k, k.int_type, 0)?
+    let from = kir.kir_make_chain(&k.s, k.block, masks[0], core.read_span([zero]))?
+    let word = kir.kir_make_load(&k.s, k.block, k.int_type, from)?
+    let to = kir.kir_make_chain(&k.s, k.block, masks[1], core.read_span([zero]))?
+    return kir.kir_make_store(&k.s, k.block, to, word)
+}
+
+// gl_SampleMask at the stage's end: every sample to a single-sampled destination, which the mask does not touch (GL ES
+// 3.2, 13.8.3) where the targets would drop its fragments.
+func glsl_write_mask(_ k: inout GlslLower) -> Result<(), kir.ShaderError> {
+    let masks = k.mask_out
+    if glsl_is_none(masks[0]) { return .ok(()) }
+    let int_type = k.int_type
+    let zero = glsl_constant_bits(&k, int_type, 0)?
+    let from = kir.kir_make_chain(&k.s, k.block, masks[0], core.read_span([zero]))?
+    let word = kir.kir_make_load(&k.s, k.block, int_type, from)?
+    if k.samples_member < 0 { return .err(glsl_fail(&k, "gl_SampleMask lacks the drawable's samples")) }
+    let member = glsl_constant_bits(&k, int_type, u32(k.samples_member))?
+    let count = kir.kir_make_chain(&k.s, k.block, k.uniform_block, core.read_span([member]))?
+    let samples = kir.kir_make_load(&k.s, k.block, int_type, count)?
+    let one = glsl_constant_bits(&k, int_type, 1)?
+    let single = glsl_make(&k, .alu(.ieq), k.bool_type, core.read_span([samples, one]))?
+    let all = glsl_constant_bits(&k, int_type, 0xffff_ffff)?
+    let kept = glsl_make(&k, .alu(.select), int_type, core.read_span([single, all, word]))?
+    let to = kir.kir_make_chain(&k.s, k.block, masks[1], core.read_span([zero]))?
+    return kir.kir_make_store(&k.s, k.block, to, kept)
+}
+
+// Where an interpolant is: its input's variable, and the array element a constant or a dynamic index (over `count`) names.
+struct GlslInterpolant {
+    var variable: kir.KirRef
+    var element: Int
+    var index: kir.KirRef
+    var count: Int
+}
+
+func glsl_interpolant(_ k: inout GlslLower, _ shader: borrowing GlslShader, _ e: i32) -> Result<GlslInterpolant, kir.ShaderError> {
+    let x = shader.tree.expr(e)
+    if x.kind != glsl_e_index {
+        let (pointer, _) = glsl_lvalue(&k, shader, e)?
+        return .ok(GlslInterpolant(variable: pointer, element: 0, index: kir.kir_none(), count: 0))
+    }
+    let (pointer, _) = glsl_lvalue(&k, shader, x.a)?
+    let value = shader.tree.expr(x.b).value
+    if value >= 0 { return .ok(GlslInterpolant(variable: pointer, element: Int(shader.tree.component(value, 0)), index: kir.kir_none(), count: 0)) }
+    var index = glsl_rvalue(&k, shader, x.b)?
+    if shader.tree.types.get(shader.tree.expr(x.b).type_).base == glsl_uint { index = glsl_make(&k, .alu(.bitcast), k.int_type, core.read_span([index]))? }
+    return .ok(GlslInterpolant(variable: pointer, element: 0, index: index, count: Int(shader.tree.types.get(shader.tree.expr(x.a).type_).array)))
+}
+
+// interpolateAtCentroid, interpolateAtSample and interpolateAtOffset. A dynamic index takes every element's value and
+// selects its own. A flat input, or one no stage writes, has one value.
+func glsl_interpolate(_ k: inout GlslLower, _ shader: borrowing GlslShader, _ e: i32, _ op: kir.KirGlsl, _ t: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    let x = shader.tree.expr(e)
+    let at = glsl_interpolant(&k, shader, shader.tree.arg(x, 0))?
+    let place = if x.count > 1 { glsl_rvalue(&k, shader, shader.tree.arg(x, 1))? } else { kir.kir_none() }
+    // InterpolationFunction.
+    glsl_capability(&k, 52)
+    var first = -1
+    for s in k.splits.span() { if at.variable.kind == .variable && s.variable == at.variable.index { first = s.first } }
+    let lanes = Int(shader.tree.types.get(x.type_).lanes)
+    var result = kir.kir_none()
+    for element in 0..<core.max(at.count, 1) {
+        let v = if first >= 0 { k.split_vars.span()[first + at.element + element] } else { at.variable }
+        if v.kind != .variable { return .err(glsl_fail(&k, "an interpolant that is no input variable")) }
+        let variable = k.s.variables.span()[v.index]
+        var value = kir.kir_none()
+        if variable.storage != 1 || variable.interpolation == kir.rumi_flat { value = kir.kir_make_load(&k.s, k.block, t, v)? }
+        else if x.count > 1 { value = glsl_make(&k, .glsl(op), t, core.read_span([v, place]))? }
+        else { value = glsl_make(&k, .glsl(op), t, core.read_span([v]))? }
+        if element == 0 { result = value; continue }
+        let number = glsl_constant_bits(&k, k.int_type, u32(element))?
+        var chooser = glsl_make(&k, .alu(.ieq), k.bool_type, core.read_span([at.index, number]))?
+        if lanes > 1 {
+            let bvec = glsl_kir_type(&k, shader.tree, glsl_vector_type(glsl_bool, lanes), false)?
+            chooser = glsl_splat(&k, chooser, bvec, lanes)?
+        }
+        result = glsl_make(&k, .alu(.select), t, core.read_span([chooser, value, result]))?
+    }
+    return .ok(result)
+}

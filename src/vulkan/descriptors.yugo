@@ -1,0 +1,1515 @@
+import conversion.neutral
+import conversion.target
+import core
+import raw
+import vk_icd as vk
+
+let set_bindings: Int = 16
+let set_slots: Int = 4
+let stage_vertex: u8 = 1
+let stage_tess_control: u8 = 0x2
+let stage_tess_evaluation: u8 = 0x4
+let stage_geometry: u8 = 0x8
+let stage_fragment: u8 = 0x10
+let stage_compute: u8 = 0x20
+// Task and mesh stages (VK_EXT_mesh_shader), as Vulkan numbers them.
+let stage_task: u8 = 0x40
+let stage_mesh: u8 = 0x80
+// The ray tracing stages (raygen to callable, 0x100 to 0x2000), which run in their pipeline's
+// compute kernel on Metal: layouts take them as the compute stage (ray_stages_as_compute), for
+// the bindings they see and the push constants they read.
+let ray_stages: u32 = 0x3f00
+func ray_stages_as_compute(_ flags: u32) -> u32 { return if flags & ray_stages != 0 { flags | u32(stage_compute) } else { flags } }
+
+// The binding indices a layout's tables hold (Vulkan sets may have up to 128 bindings).
+let layout_bindings: Int = 128
+// The dynamic buffers (descriptors, an array's elements each) one set may hold: Vulkan's 8
+// uniform and 4 storage buffers a pipeline layout, all in one set if it likes (bind packets
+// carry 7 offsets, a dynamic_more packet the rest: recording.Stream.bind_more_offsets).
+let set_dynamic_limit: Int = 12
+let no_ordinal: u8 = 0xff
+
+// A set layout's bindings, by index (numbered as BindingNumbers says), interned per device
+// for its life (intern_summary), so set layouts, pipeline layouts and sets hold one pointer
+// and outlive the VkDescriptorSetLayout. `kinds` holds each binding's VkDescriptorType,
+// `stages` its shader stages (vertex 0x1, fragment 0x10, compute 0x20) and `counts` its
+// descriptors (an array's length, 1 for one). A layout with arrays has `array_id`, the
+// device's number for its shape. Its dynamic uniform and storage buffers are listed in index
+// order, an array's elements in turn (`dynamic`, each descriptor's binding index, in Vulkan's
+// order of a set's offsets), and `ordinals` gives each index's first place there. Geometry
+// stages are 0x8.
+@repr("C") struct LayoutSummary {
+    var bindings: [u64; 2]
+    // One past its highest binding index.
+    var top: u32
+    var kinds: [u8; 128]
+    var stages: [u8; 128]
+    var counts: [u32; 128]
+    var array_id: u32
+    var dynamic_count: u32
+    var dynamic: [u8; 12]
+    var ordinals: [u8; 128]
+    // Its binding numbers when one is 16 or more (BindingNumbers), else nil.
+    var numbers: *mut BindingNumbers
+    // Its inline uniform blocks in index order: binding indices and sizes in bytes
+    // (neutral.SetLayoutDesc's).
+    var inline_count: u32
+    var inline_at: [u8; neutral.set_inline_limit]
+    var inline_bytes: [u16; neutral.set_inline_limit]
+    // Descriptor indexing: 1 for a layout of an update-after-bind pool, its bindings' flags
+    // (VkDescriptorBindingFlags), and its binding with a variable descriptor count (index + 1;
+    // 0 for none), whose count each set gives (DescriptorSet.variable).
+    var pool: u32
+    var binding_flags: [u8; 128]
+    var variable: u32
+
+    // The size in bytes of inline uniform block `binding`, 0 when it is not one.
+    func inline_size(_ binding: u32) -> u32 {
+        for k in 0..<Int(self.inline_count) { if u32(self.inline_at[k]) == binding { return u32(self.inline_bytes[k]) } }
+        return 0
+    }
+
+    // Records inline uniform block `index` of `bytes`, keeping the list in index order; false
+    // past neutral.set_inline_limit.
+    mutating func add_inline(_ index: u32, _ bytes: u32) -> Bool {
+        if Int(self.inline_count) == neutral.set_inline_limit { return false }
+        var k = Int(self.inline_count)
+        while k > 0 && u32(self.inline_at[k - 1]) > index {
+            self.inline_at[k] = self.inline_at[k - 1]
+            self.inline_bytes[k] = self.inline_bytes[k - 1]
+            k -= 1
+        }
+        self.inline_at[k] = u8(index)
+        self.inline_bytes[k] = u16(bytes)
+        self.inline_count += 1
+        return true
+    }
+
+    // The descriptors at `binding`, 0 when the layout lacks it.
+    func elements(_ binding: u32) -> u32 { return if self.has(binding) { core.max(u32(self.counts[Int(binding)]), 1) } else { 0 } }
+
+    // Whether two layouts have the same bindings, types, counts and flags (stages aside).
+    func same(_ other: borrowing LayoutSummary) -> Bool {
+        if self.bindings[0] != other.bindings[0] || self.bindings[1] != other.bindings[1] || self.pool != other.pool ||
+            self.variable != other.variable { return false }
+        for b in 0..<Int(self.top) {
+            if self.has(u32(b)) && (self.kinds[b] != other.kinds[b] || self.counts[b] != other.counts[b] ||
+                self.binding_flags[b] != other.binding_flags[b]) { return false }
+        }
+        if self.inline_count != other.inline_count { return false }
+        for k in 0..<Int(self.inline_count) {
+            if self.inline_at[k] != other.inline_at[k] || self.inline_bytes[k] != other.inline_bytes[k] { return false }
+        }
+        return true
+    }
+
+    // Whether two layouts are one: their shape, stages, numbers and shape number.
+    func identical(_ other: borrowing LayoutSummary) -> Bool {
+        if !self.same(other) || self.array_id != other.array_id || self.numbers != other.numbers { return false }
+        for b in 0..<Int(self.top) { if self.has(u32(b)) && self.stages[b] != other.stages[b] { return false } }
+        return true
+    }
+
+    // The number of bindings it has.
+    func binding_count() -> u32 { return u32(core.count_ones(self.bindings[0]) + core.count_ones(self.bindings[1])) }
+
+    // A set whose only binding is one uniform buffer (not an array of them) is bound
+    // directly, as Rumi's Metal translation reads it.
+    func direct() -> Bool {
+        if self.binding_count() != 1 { return false }
+        let b = Int(self.top) - 1
+        return uniform_kind(u32(self.kinds[b])) && self.counts[b] <= 1
+    }
+
+    func has(_ binding: u32) -> Bool { return binding < 128 && (self.bindings[Int(binding >> 6)] >> u64(binding & 63)) & 1 != 0 }
+
+    // Bit b: binding b, below 16, is a dynamic uniform or storage buffer (Rumi's dynamic
+    // bindings, PipelineLayout.dynamic_bindings).
+    func dynamic_mask() -> u32 {
+        var mask: u32 = 0
+        for j in 0..<Int(self.dynamic_count) { if self.dynamic[j] < 16 { mask |= u32(1) << u32(self.dynamic[j]) } }
+        return mask
+    }
+
+    // Descriptors of `kind` the layout holds; for kind_inline its inline blocks' bytes (what
+    // pools count of them).
+    func count(_ kind: u32) -> u32 {
+        if kind == kind_inline {
+            var bytes: u32 = 0
+            for k in 0..<Int(self.inline_count) { bytes += u32(self.inline_bytes[k]) }
+            return bytes
+        }
+        var total: u32 = 0
+        for b in 0..<Int(self.top) { if self.has(u32(b)) && u32(self.kinds[b]) == kind { total += self.elements(u32(b)) } }
+        return total
+    }
+
+    // Descriptors of `kind` a set holds whose variable-count binding has `variable` (count's,
+    // with that binding's own number; an inline uniform block's in bytes).
+    func count_with(_ kind: u32, _ variable: u32) -> u32 {
+        let total = self.count(kind)
+        if self.variable == 0 || u32(self.kinds[Int(self.variable - 1)]) != kind { return total }
+        return total - self.variable_limit() + variable
+    }
+
+    // The most its variable-count binding may hold in a set: its count in the layout, or an
+    // inline uniform block's bytes.
+    func variable_limit() -> u32 {
+        if self.variable == 0 { return 0 }
+        let b = self.variable - 1
+        return if u32(self.kinds[Int(b)]) == kind_inline { self.inline_size(b) } else { self.elements(b) }
+    }
+
+    // Equal for layouts whose sets can stand in for each other: the same bindings
+    // with the same descriptor types and counts. Binding b's nibble is its type plus 1, or 0
+    // when the layout lacks it; types are below 15, so the key is exact for indices below 16.
+    // A layout with arrays, with indices from 16 or with inline uniform blocks (whose sizes
+    // the key cannot tell) takes its device number under a top nibble of 15, which no type gives.
+    func key() -> u64 {
+        if self.array_id != 0 { return (u64(15) << 60) | u64(self.array_id) }
+        var key: u64 = 0
+        for b in 0..<Int(self.top) {
+            if self.has(u32(b)) { key |= (u64(self.kinds[b]) + 1) << u64(4 * b) }
+        }
+        return key
+    }
+
+    // Whether a binding is an array.
+    func arrays() -> Bool {
+        for b in 0..<Int(self.top) { if self.has(u32(b)) && self.counts[b] > 1 { return true } }
+        return false
+    }
+
+    // Records binding `index`: its type, stages and descriptors.
+    mutating func add(_ index: u32, _ kind: u32, _ stages: u8, _ count: u32) {
+        self.bindings[Int(index >> 6)] |= u64(1) << u64(index & 63)
+        self.kinds[Int(index)] = u8(kind)
+        self.stages[Int(index)] = stages
+        self.counts[Int(index)] = count
+        self.top = core.max(self.top, index + 1)
+    }
+
+    // Lists its dynamic buffers in index order, an array's elements in turn; false past
+    // set_dynamic_limit descriptors.
+    mutating func list_dynamic() -> Bool {
+        self.dynamic_count = 0
+        self.ordinals = [no_ordinal; 128]
+        for b in 0..<Int(self.top) {
+            if !self.has(u32(b)) || !dynamic_kind(u32(self.kinds[b])) { continue }
+            self.ordinals[b] = u8(self.dynamic_count)
+            for _ in 0..<Int(self.elements(u32(b))) {
+                if Int(self.dynamic_count) == set_dynamic_limit { return false }
+                self.dynamic[Int(self.dynamic_count)] = u8(b)
+                self.dynamic_count += 1
+            }
+        }
+        return true
+    }
+}
+
+func empty_summary() -> LayoutSummary {
+    return LayoutSummary(bindings: [0, 0], top: 0, kinds: [0; 128], stages: [0; 128], counts: [0; 128], array_id: 0, dynamic_count: 0,
+        dynamic: [0; 12], ordinals: [no_ordinal; 128], numbers: nil, inline_count: 0, inline_at: [0; neutral.set_inline_limit],
+        inline_bytes: [0; neutral.set_inline_limit], pool: 0, binding_flags: [0; 128], variable: 0)
+}
+
+// The device's number for a layout with arrays: equal layouts share one, so their keys match.
+// The device's copy of a layout: an identical one's, else a new one. A layout with arrays,
+// or with indices from 16, takes the number of its shape (array_id: a same-shaped layout's,
+// else a new one), so same-shaped layouts' keys match. Nil when memory runs out.
+unsafe func intern_summary(_ device: *mut DeviceState, _ input: borrowing LayoutSummary) -> *mut LayoutSummary {
+    var summary = input
+    let table = core.lock_mutex(device.pointee.layouts)
+    if summary.arrays() || summary.top > 16 || summary.inline_count != 0 {
+        var id: u32 = 0
+        for entry in table.pointee.span() {
+            if entry.pointee.array_id != 0 && entry.pointee.same(summary) {
+                id = entry.pointee.array_id
+                break
+            }
+        }
+        // A new shape's number grows with the list, so no other shape has it.
+        summary.array_id = if id != 0 { id } else { u32(table.pointee.count() + 1) }
+    }
+    for entry in table.pointee.span() { if entry.pointee.identical(summary) { return entry } }
+    let made = array<LayoutSummary>(1)
+    if made == nil { return nil }
+    made.pointee = summary
+    if case .err(_) = table.pointee.try_append(made) {
+        free_array(made, 1)
+        return nil
+    }
+    return made
+}
+
+// Frees the device's layouts as it closes.
+unsafe func free_layouts(_ device: *mut DeviceState) {
+    let table = core.lock_mutex(device.pointee.layouts)
+    for entry in table.pointee.span() { free_array(entry, 1) }
+}
+
+// Arrays Tezhip lays out: of samplers, combined image samplers, sampled images, storage images,
+// texel buffers, uniform and storage buffers, dynamic or not, and input attachments (sampled
+// images to the target), Rumi's RumiArray structs on Metal.
+// Whether descriptors of `kind` hold samplers, which Metal's argument buffers take fewer of
+// (neutral.sampler_array_limit).
+func sampler_kind(_ kind: u32) -> Bool {
+    return kind == vk.VK_DESCRIPTOR_TYPE_SAMPLER || kind == vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+}
+
+func array_kind(_ kind: u32) -> Bool {
+    return kind == vk.VK_DESCRIPTOR_TYPE_SAMPLER || kind == vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+        kind == vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || kind == vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+        kind == vk.VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || kind == vk.VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER ||
+        kind == vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || kind == vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || dynamic_kind(kind) ||
+        kind == vk.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT || kind == vk.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
+}
+
+// The neutral description the target lays out; kinds keep Vulkan's numbering.
+func layout_desc(_ summary: borrowing LayoutSummary) -> neutral.SetLayoutDesc {
+    var desc = neutral.empty_set_layout()
+    desc.bindings = summary.bindings
+    desc.top = summary.top
+    for b in 0..<Int(summary.top) {
+        desc.kinds[b] = u8(target_kind(u32(summary.kinds[b])))
+        desc.counts[b] = summary.counts[b]
+    }
+    desc.inline_count = summary.inline_count
+    desc.inline_at = summary.inline_at
+    desc.inline_bytes = summary.inline_bytes
+    var flags: u32 = 0
+    for b in 0..<Int(summary.top) { flags |= u32(summary.binding_flags[b]) }
+    desc.update_after_bind = if summary.pool != 0 { 1 } else if flags != 0 { 2 } else { 0 }
+    desc.variable = summary.variable
+    return desc
+}
+
+@repr("C") struct SetLayout {
+    var header: Header
+    // Its bindings, interned (intern_summary).
+    let summary: *mut LayoutSummary
+    // 1 for a push descriptor layout (VK_KHR_push_descriptor).
+    let push: u32
+    // Its immutable samplers (sampler_table), nil for none.
+    let samplers: *mut SamplerTable
+}
+
+// The dynamic uniform and storage buffers a pipeline layout may hold
+// (maxDescriptorSetUniformBuffersDynamic, maxDescriptorSetStorageBuffersDynamic): Metal stages
+// read the offsets of those outside directly bound sets as sixteen words
+// (rumi.msl.kir_msl_dynamic_limit). Applications may put all of them in one set (the CTS's
+// maintenance3 check does), whose bind packets carry at most set_dynamic_limit (12) offsets, so
+// the two sum to 12.
+let dynamic_buffer_limit: u32 = 8
+let dynamic_storage_limit: u32 = 4
+
+@repr("C") struct PipelineLayout {
+    var header: Header
+    let count: u32
+    // Bit n: set n is bound directly as its one uniform buffer.
+    let direct: u32
+    // The dynamic uniform and storage buffers of the sets not bound directly, bit 16n + b for
+    // binding b of set n, which Metal stages move by offsets they read from a buffer of their own;
+    // and, when one of them is an array, where each one's offsets start among the layout's
+    // (bit k for offset k, and a bit after the last; rumi.spirv_stage), else 0.
+    let dynamic_bindings: u64
+    let dynamic_starts: u32
+    // Its set layouts' bindings, interned; nil past `count`.
+    let sets: [*mut LayoutSummary; 4]
+    // The push-constant bytes, from offset 0, the ranges cover for the vertex, fragment
+    // and compute stages.
+    let push_limits: [u32; 8]   // vertex, fragment, compute, geometry, tessellation control and evaluation, task and mesh stages
+    // The set taking push descriptors, plus 1; 0 for none; and that set's immutable samplers.
+    let push_set: u32
+    let push_samplers: *mut SamplerTable
+}
+
+
+// Set `n` of a pipeline layout as the target describes it, and its key: empty, and 0, past
+// the layout's sets.
+unsafe func set_desc(_ layout: *mut PipelineLayout, _ n: Int) -> neutral.SetLayoutDesc {
+    let summary = layout.pointee.sets[n]
+    return if summary == nil { neutral.empty_set_layout() } else { layout_desc(summary.pointee) }
+}
+unsafe func set_key(_ layout: *mut PipelineLayout, _ n: Int) -> u64 {
+    let summary = layout.pointee.sets[n]
+    return if summary == nil { 0 } else { summary.pointee.key() }
+}
+// Set `n`'s binding numbers when one is 16 or more (BindingNumbers), else nil.
+unsafe func set_numbers(_ layout: *mut PipelineLayout, _ n: Int) -> *mut BindingNumbers {
+    let summary = layout.pointee.sets[n]
+    return if summary == nil { nil } else { summary.pointee.numbers }
+}
+
+// A descriptor set lives in its pool's array. While allocated its header has kind
+// kind_descriptor_set; freeing it moves its generation on, as for cells.
+@repr("C") struct DescriptorSet {
+    var header: Header
+    var pool: *mut DescriptorPool
+    // The set's index in its pool, and the native set packets name.
+    var index: u32
+    var native: *mut Void
+    // Its layout (interned, nil while free) and the layout's key.
+    var layout: *mut LayoutSummary
+    var key: u64
+    // 0 after a write Tezhip refused, so binding the set refuses the command buffer.
+    var valid: u32
+    // The dynamic offsets binding the set takes, one per dynamic uniform buffer, and for a
+    // set whose one binding is a dynamic uniform buffer (bound directly on Metal) the largest
+    // offset that keeps its range inside its buffer. `mixed` is 1 for a set whose dynamic
+    // buffers share it with other bindings; `limits` holds those buffers' largest offsets,
+    // by their place in the layout's list (LayoutSummary.dynamic), and bit j of `storage`
+    // says the j-th is a storage buffer (offsets aligned to 16, else 256).
+    var dynamic: u32
+    var limit: u64
+    var mixed: u32
+    var limits: [u32; 12]
+    var storage: u32
+    // For a set whose one dynamic buffer shares it with other bindings, that buffer's
+    // offset alignment, which binding the set takes without a call checks (its limit is
+    // limits[0]).
+    var single_alignment: u32
+    // The descriptors its layout's variable-count binding holds in this set (set_elements).
+    var variable: u32
+}
+
+// The bytes of `set`'s inline uniform block `binding`: its layout's, or the set's own count
+// when it is the layout's variable-count binding.
+unsafe func set_inline_size(_ set: *mut DescriptorSet, _ binding: u32) -> u32 {
+    let layout = set.pointee.layout
+    if layout.pointee.variable != 0 && binding + 1 == layout.pointee.variable { return set.pointee.variable }
+    return layout.pointee.inline_size(binding)
+}
+
+// The descriptors `set` holds at `binding`: its layout's, or at the layout's variable-count
+// binding the set's own count.
+unsafe func set_elements(_ set: *mut DescriptorSet, _ binding: u32) -> u32 {
+    let layout = set.pointee.layout
+    if layout.pointee.variable != 0 && binding + 1 == layout.pointee.variable { return set.pointee.variable }
+    return layout.pointee.elements(binding)
+}
+
+// A layout's immutable samplers (pImmutableSamplers): each element of every binding that names
+// them, `first[b]` the index of binding b's first (no_samplers for none). A sampler binding
+// holds its own from allocation, and a combined image sampler takes its own with each image.
+// Tables are interned per device and kept for its life, so a layout, a pipeline layout's push
+// set and each set hold one pointer, and allocating a set copies nothing.
+@repr("C") struct SamplerTable {
+    var first: [u16; 128]
+    let items: *mut *mut Sampler
+    let count: Int
+}
+
+let no_samplers: u16 = 0xffff
+
+// A layout's Vulkan binding numbers when one of them is 16 or more: index i, from 0 to
+// count - 1, is numbers[i], in ascending order. From the layout down (the summary, the
+// neutral description, the target's sets, Rumi's stages) such a layout's bindings are
+// those indices, and pipelines whose layout has such a set rewrite their shaders' Binding
+// decorations to them (pipeline.rebind_spirv). A layout whose numbers are all below 16
+// keeps them as its indices and has no map (nil). Maps are interned per device for its life
+// (DeviceState.binding_numbers), so a layout, a pipeline layout and a set hold one pointer.
+@repr("C") struct BindingNumbers {
+    var count: u32
+    var numbers: [u32; 128]
+}
+
+// The index of a binding number the layout lacks: past every index, and far enough below
+// u32's end that stepping to the next binding cannot overflow.
+let absent_binding: u32 = 0xffff
+
+// The index of Vulkan binding `number` in a layout with `numbers` (count 0: the number
+// itself), or absent_binding.
+func numbered_index(_ numbers: borrowing BindingNumbers, _ number: u32) -> u32 {
+    if numbers.count == 0 { return if number < absent_binding { number } else { absent_binding } }
+    for i in 0..<Int(numbers.count) { if numbers.numbers[i] == number { return u32(i) } }
+    return absent_binding
+}
+unsafe func binding_index(_ numbers: *mut BindingNumbers, _ number: u32) -> u32 {
+    if numbers == nil { return if number < absent_binding { number } else { absent_binding } }
+    return numbered_index(numbers.pointee, number)
+}
+
+// A layout's binding numbers from its create info: the numbers of its bindings of one or
+// more descriptors (a binding of none declares nothing), ascending, at most `limit` of them
+// (the target's set_binding_limit). None (count 0), so each number is its own index, when
+// they are all below 16 or run from 0 without a gap: a layout keeps the fewest indices it can
+// (on Metal, sets of up to 16 indices take its fixed argument slot). False for more than
+// `limit` bindings or a repeated number.
+unsafe func layout_numbers(_ info: borrowing vk.VkDescriptorSetLayoutCreateInfo, _ limit: u32, _ output: *mut BindingNumbers) -> Bool {
+    var numbers = BindingNumbers(count: 0, numbers: [0; 128])
+    var high = false
+    for i in 0..<Int(info.bindingCount) {
+        let binding = raw.offset_const(info.pBindings, by: i).pointee
+        if binding.descriptorCount == 0 { continue }
+        for k in 0..<Int(numbers.count) { if numbers.numbers[k] == binding.binding { return false } }
+        if numbers.count == limit { return false }
+        var at = Int(numbers.count)
+        while at > 0 && numbers.numbers[at - 1] > binding.binding {
+            numbers.numbers[at] = numbers.numbers[at - 1]
+            at -= 1
+        }
+        numbers.numbers[at] = binding.binding
+        numbers.count += 1
+        if binding.binding >= 16 { high = true }
+    }
+    var contiguous = true
+    for k in 0..<Int(numbers.count) { if numbers.numbers[k] != u32(k) { contiguous = false } }
+    // Dynamic buffers must take indices below 16 (Rumi's dynamic bindings, Metal's dynamic
+    // table): when one would not, the dynamic buffers are numbered first, in number order
+    // (Vulkan's order of their offsets), then the rest, in number order; consecutive binding
+    // updates never cross between the two kinds, so stepping to the next index still steps to
+    // the next number.
+    var late_dynamic = false
+    for k in 0..<Int(numbers.count) { if k >= 16 && dynamic_number(info, numbers.numbers[k]) { late_dynamic = true } }
+    if late_dynamic {
+        var ordered = numbers
+        var at = 0
+        for pass in 0..<2 {
+            for k in 0..<Int(numbers.count) {
+                if dynamic_number(info, numbers.numbers[k]) == (pass == 0) {
+                    ordered.numbers[at] = numbers.numbers[k]
+                    at += 1
+                }
+            }
+        }
+        output.pointee = ordered
+        return true
+    }
+    if !high || contiguous { numbers.count = 0 }
+    output.pointee = numbers
+    return true
+}
+
+// Whether the layout's binding `number` (of one or more descriptors) is a dynamic buffer.
+unsafe func dynamic_number(_ info: borrowing vk.VkDescriptorSetLayoutCreateInfo, _ number: u32) -> Bool {
+    for i in 0..<Int(info.bindingCount) {
+        let binding = raw.offset_const(info.pBindings, by: i).pointee
+        if binding.descriptorCount != 0 && binding.binding == number { return dynamic_kind(binding.descriptorType) }
+    }
+    return false
+}
+
+// The device's copy of a layout's binding numbers (nil for none, or when memory runs out:
+// `status` says which).
+unsafe func intern_numbers(_ device: *mut DeviceState, _ numbers: borrowing BindingNumbers, _ status: *mut i32) -> *mut BindingNumbers {
+    status.pointee = vk.VK_SUCCESS
+    if numbers.count == 0 { return nil }
+    let maps = core.lock_mutex(device.pointee.binding_numbers)
+    for k in 0..<maps.pointee.count() {
+        let map = maps.pointee.span()[k]
+        if map.pointee.count == numbers.count && map.pointee.numbers == numbers.numbers { return map }
+    }
+    let map = array<BindingNumbers>(1)
+    if map == nil {
+        status.pointee = out_of_host_memory
+        return nil
+    }
+    map.pointee = numbers
+    if case .err(_) = maps.pointee.try_append(map) {
+        free_array(map, 1)
+        status.pointee = out_of_host_memory
+        return nil
+    }
+    return map
+}
+
+// Frees the device's binding number maps as it closes.
+unsafe func free_binding_numbers(_ device: *mut DeviceState) {
+    let maps = core.lock_mutex(device.pointee.binding_numbers)
+    for map in maps.pointee.span() { free_array(map, 1) }
+}
+
+// The immutable sampler of `binding`'s element `element`, nil for none.
+unsafe func table_sampler(_ table: *mut SamplerTable, _ binding: u32, _ element: u32) -> *mut Sampler {
+    if table == nil || binding >= 128 || table.pointee.first[Int(binding)] == no_samplers { return nil }
+    let at = Int(table.pointee.first[Int(binding)]) + Int(element)
+    return if at < table.pointee.count { raw.offset(table.pointee.items, by: at).pointee } else { nil }
+}
+
+// Whether a binding names immutable samplers.
+func immutable_binding(_ binding: borrowing vk.VkDescriptorSetLayoutBinding) -> Bool {
+    return binding.pImmutableSamplers != nil && binding.descriptorCount != 0 &&
+        (binding.descriptorType == vk.VK_DESCRIPTOR_TYPE_SAMPLER || binding.descriptorType == vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+}
+
+// The layout's immutable samplers as the device's interned table (nil for none, or when
+// memory runs out: `status` says which). layout_plan has checked each sampler.
+// `numbers` are the layout's binding numbers (layout_numbers), which index the table.
+unsafe func sampler_table(_ device: *mut DeviceState, _ input: *vk.VkDescriptorSetLayoutCreateInfo, _ numbers: borrowing BindingNumbers,
+    _ status: *mut i32) -> *mut SamplerTable {
+    status.pointee = vk.VK_SUCCESS
+    let info = input.pointee
+    var first: [u16; 128] = [no_samplers; 128]
+    var total = 0
+    for i in 0..<Int(info.bindingCount) {
+        let binding = raw.offset_const(info.pBindings, by: i).pointee
+        if !immutable_binding(binding) { continue }
+        first[Int(numbered_index(numbers, binding.binding))] = u16(total)
+        total += Int(binding.descriptorCount)
+    }
+    if total == 0 { return nil }
+    let items = array<*mut Sampler>(total)
+    if items == nil {
+        status.pointee = out_of_host_memory
+        return nil
+    }
+    for i in 0..<Int(info.bindingCount) {
+        let binding = raw.offset_const(info.pBindings, by: i).pointee
+        if !immutable_binding(binding) { continue }
+        for e in 0..<Int(binding.descriptorCount) {
+            let sampler = live<Sampler, vk.VkSampler_T>(raw.offset_const(binding.pImmutableSamplers, by: e).pointee, kind_sampler)
+            raw.offset(items, by: Int(first[Int(numbered_index(numbers, binding.binding))]) + e).pointee = sampler
+        }
+    }
+    let tables = core.lock_mutex(device.pointee.sampler_tables)
+    for k in 0..<tables.pointee.count() {
+        let table = tables.pointee.span()[k]
+        if table.pointee.count != total || table.pointee.first != first { continue }
+        var same = true
+        for e in 0..<total { if raw.offset(table.pointee.items, by: e).pointee != raw.offset(items, by: e).pointee { same = false } }
+        if same {
+            free_array(items, total)
+            return table
+        }
+    }
+    let table = array<SamplerTable>(1)
+    if table == nil {
+        free_array(items, total)
+        status.pointee = out_of_host_memory
+        return nil
+    }
+    table.pointee = SamplerTable(first: first, items: items, count: total)
+    if case .err(_) = tables.pointee.try_append(table) {
+        free_array(items, total)
+        free_array(table, 1)
+        status.pointee = out_of_host_memory
+        return nil
+    }
+    return table
+}
+
+// Frees the device's sampler tables, as it closes.
+unsafe func free_sampler_tables(_ device: *mut DeviceState) {
+    let tables = core.lock_mutex(device.pointee.sampler_tables)
+    for k in 0..<tables.pointee.count() {
+        let table = tables.pointee.span()[k]
+        free_array(table.pointee.items, table.pointee.count)
+        free_array(table, 1)
+    }
+    tables.pointee.truncate(count: 0)
+}
+
+// Descriptor types a pool accounts for, by VkDescriptorType.
+// Pools count each descriptor type Vulkan 1.0 has and inline uniform blocks' bytes
+// (kind_inline). Not their bindings (VkDescriptorPoolInlineUniformBlockCreateInfo): a set's
+// blocks take its own storage, so their number limits nothing, and applications undercount it
+// (the inlineuniformblocks sample counts one frame's sets of several); Vulkan lets allocations
+// past a pool's sizes succeed.
+let descriptor_type_count: Int = 11
+const accounted_kinds = 13
+
+@repr("C") struct DescriptorPool {
+    var header: Header
+    let native: *mut target.ResourceHandle
+    let capacity: u32
+    // VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT lets sets be freed one by one.
+    let flags: u32
+    let sets: *mut DescriptorSet
+    // Indices of free sets, `available` of them.
+    let free: *mut u32
+    var available: u32
+    // Descriptors of each type the pool sizes allow, and those not yet allocated.
+    let sizes: [u32; accounted_kinds]
+    var remaining: [u32; accounted_kinds]
+    // Each set's immutable samplers (its layout's SamplerTable), nil until a set's layout has any.
+    var samplers: *mut *mut SamplerTable
+    // Whether the device enabled robustBufferAccess: then no set is bound directly
+    // (binds_directly).
+    let robust: u32
+    // Whether the device enabled null descriptors (robustness2's nullDescriptor): writes take
+    // null buffers, views and texel buffer views (write_one).
+    let nulls: Bool
+}
+
+// Whether a set of `summary`'s layout is bound directly as its one uniform buffer: never on a
+// device with robustBufferAccess (`robust`), whose stages bound buffer accesses by ranges
+// they read from argument buffers.
+func binds_directly(_ summary: borrowing LayoutSummary, _ robust: u32) -> Bool { return summary.direct() && robust == 0 }
+
+// Sampler, combined image sampler, sampled and storage images, uniform and storage texel
+// buffers, uniform and storage buffers, dynamic uniform and storage buffers, input
+// attachments, inline uniform blocks, and acceleration structures.
+let descriptor_kinds: u32 = 0x1fff
+
+// Tezhip's kind for a descriptor type: Vulkan 1.0's types keep their numbers, an inline uniform
+// block (VK_EXT_inline_uniform_block) is kind_inline (neutral.kind_inline_uniform), and other
+// types are no_kind.
+let kind_inline: u32 = 11
+// An acceleration structure (VK_KHR_acceleration_structure; neutral.kind_acceleration): its
+// table slot holds the structure's resource id, which shaders read as Metal's.
+let kind_acceleration: u32 = 12
+let no_kind: u32 = 0xff
+func descriptor_kind(_ type_value: u32) -> u32 {
+    return if type_value < u32(descriptor_type_count) { type_value }
+        else if type_value == vk.VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK { kind_inline }
+        else if type_value == vk.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR { kind_acceleration } else { no_kind }
+}
+
+func kind_supported(_ kind: u32) -> Bool { return kind < 13 && (descriptor_kinds >> kind) & 1 != 0 }
+
+// The kind the target lays out and writes: an input attachment is the image its subpass
+// reads at the fragment's position, a sampled image (rumi's kir_subpass), as each
+// subpass renders as a pass of its own.
+func target_kind(_ kind: u32) -> u32 {
+    return if kind == vk.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT { vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE } else { kind }
+}
+
+func dynamic_kind(_ kind: u32) -> Bool {
+    return kind == vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || kind == vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+}
+
+// minStorageBufferOffsetAlignment, as Tezhip reports it; the storage range is the device's
+// (DeviceState.storage_range).
+let storage_alignment: u64 = 16
+
+func uniform_kind(_ kind: u32) -> Bool {
+    return kind == vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || kind == vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+}
+
+// Whether a set layout's pNext chain holds only binding flags
+// (VkDescriptorSetLayoutBindingFlagsCreateInfo), which some applications chain, all zero,
+// whatever they request.
+unsafe func layout_chain_known(_ next: *Void) -> Bool {
+    var node = raw.cast_const<Void, vk.VkBaseInStructure>(next)
+    while node != nil {
+        if node.pointee.sType != vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO { return false }
+        node = node.pointee.pNext
+    }
+    return true
+}
+
+// The binding flags a set layout's chain gives binding `i` (0 without them).
+unsafe func binding_flags_at(_ next: *Void, _ i: Int) -> u32 {
+    let node = raw.cast_const<Void, vk.VkDescriptorSetLayoutBindingFlagsCreateInfo>(next)
+    if node == nil || Int(node.pointee.bindingCount) <= i { return 0 }
+    return raw.offset_const(node.pointee.pBindingFlags, by: i).pointee
+}
+
+// VkDescriptorBindingFlags Tezhip takes, with descriptor indexing: updates after binding (Metal's
+// argument buffers are written in place, and passes declare their residency at submission),
+// updates of unused descriptors while pending, partially bound bindings, and a variable count.
+let binding_update_after_bind: u32 = 1
+let binding_variable_count: u32 = 8
+let binding_flags_known: u32 = 15
+let layout_update_after_bind_pool: u32 = 2
+let pool_update_after_bind: u32 = 2
+
+// `numbers` are the layout's binding numbers (layout_numbers), whose indices the summary holds.
+// With descriptor indexing (`indexing`, VK_EXT_descriptor_indexing enabled) bindings may have
+// flags, and a layout of an update-after-bind pool holds arrays up to
+// neutral.update_after_bind_limit descriptors (samplers neutral.sampler_array_limit a set).
+unsafe func layout_plan(_ input: *vk.VkDescriptorSetLayoutCreateInfo, _ output: *mut LayoutSummary, _ numbers: borrowing BindingNumbers,
+    _ indexing: Bool) -> i32 {
+    let info = input.pointee
+    let chained = raw.cast_const<Void, vk.VkDescriptorSetLayoutBindingFlagsCreateInfo>(info.pNext)
+    if !layout_chain_known(info.pNext) || (chained != nil && chained.pointee.bindingCount != 0 && chained.pointee.bindingCount != info.bindingCount) ||
+        info.flags & ~layout_update_after_bind_pool != 0 || (info.flags != 0 && !indexing) { return unsupported }
+    var summary = empty_summary()
+    let pool = info.flags & layout_update_after_bind_pool != 0
+    summary.pool = flag(pool)
+    var variable_number: u32 = 0
+    var highest: u32 = 0
+    // A binding may name stages Tezhip never creates (VK_SHADER_STAGE_ALL, say); only the
+    // stages it can create are kept.
+    let allowed_stages = u32(stage_vertex) | u32(stage_tess_control) | u32(stage_tess_evaluation) | u32(stage_geometry) | u32(stage_fragment) |
+        u32(stage_compute) | u32(stage_task) | u32(stage_mesh)
+    for i in 0..<Int(info.bindingCount) {
+        let binding = raw.offset_const(info.pBindings, by: i).pointee
+        let flags = binding_flags_at(info.pNext, i)
+        if flags & ~binding_flags_known != 0 || (flags != 0 && !indexing) ||
+            (flags & binding_update_after_bind != 0 && !pool) ||
+            (flags & (binding_update_after_bind | binding_variable_count) != 0 && dynamic_kind(binding.descriptorType)) {
+            return unsupported
+        }
+        // An empty binding declares nothing.
+        if binding.descriptorCount == 0 { continue }
+        highest = core.max(highest, binding.binding)
+        let index = numbered_index(numbers, binding.binding)
+        if index >= u32(layout_bindings) || summary.has(index) { return unsupported }
+        // A binding no stage reads (stageFlags 0) is still written, copied and bound.
+        let kind = descriptor_kind(binding.descriptorType)
+        if !kind_supported(kind) { return unsupported }
+        // An inline uniform block's count is its size in bytes: a multiple of 4, at most
+        // neutral.inline_block_limit; one slot, at most neutral.set_inline_limit a set.
+        if kind == kind_inline {
+            if binding.descriptorCount % 4 != 0 || binding.descriptorCount > neutral.inline_block_limit ||
+                !summary.add_inline(index, binding.descriptorCount) { return unsupported }
+            summary.add(index, kind, u8(ray_stages_as_compute(binding.stageFlags) & allowed_stages), 1)
+            continue
+        }
+        // Arrays of samplers and images, up to neutral.array_limit elements; in a layout of an
+        // update-after-bind pool, up to neutral.update_after_bind_limit (samplers fewer).
+        let limit = if binding.descriptorType == vk.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR && !pool { neutral.acceleration_array_limit }
+            else if !pool { neutral.array_limit } else if sampler_kind(binding.descriptorType) { neutral.sampler_array_limit } else {
+            neutral.update_after_bind_limit
+        }
+        if binding.descriptorCount != 1 && (!array_kind(binding.descriptorType) || binding.descriptorCount > limit) {
+            return unsupported
+        }
+        summary.binding_flags[Int(index)] = u8(flags)
+        if flags & binding_variable_count != 0 {
+            summary.variable = index + 1
+            variable_number = binding.binding
+        }
+        // Sampler and combined image sampler bindings may name their samplers once and for all
+        // (sampler_table).
+        if immutable_binding(binding) {
+            for e in 0..<Int(binding.descriptorCount) {
+                if live<Sampler, vk.VkSampler_T>(raw.offset_const(binding.pImmutableSamplers, by: e).pointee, kind_sampler) == nil {
+                    return unsupported
+                }
+            }
+        }
+        summary.add(index, kind, u8(ray_stages_as_compute(binding.stageFlags) & allowed_stages), binding.descriptorCount)
+    }
+    // A set holds at most set_dynamic_limit dynamic buffers, whose offsets its bind packets carry
+    // (recording.Stream.bind_offsets, bind_more_offsets). How many of each kind a pipeline layout
+    // may hold (dynamic_buffer_limit, dynamic_storage_limit) is checked where pipeline layouts are
+    // made, as Vulkan places those limits: a set layout of more may be made and its sets
+    // allocated (the CTS's out_of_pool_memory allocates sets of six dynamic storage buffers).
+    if !summary.list_dynamic() { return unsupported }
+    // The variable-count binding is the layout's highest numbered one (Vulkan's rule).
+    if summary.variable != 0 && variable_number != highest { return unsupported }
+    // A set's descriptors take at most neutral.set_slot_limit slots; an update-after-bind
+    // pool's set a slot a binding and neutral.update_after_bind_limit descriptors, of which
+    // samplers and combined image samplers neutral.sampler_array_limit.
+    let slot_limit = if pool { u32(layout_bindings) + neutral.update_after_bind_limit } else { neutral.set_slot_limit }
+    if layout_desc(summary).slots() > slot_limit || (pool &&
+        summary.count(vk.VK_DESCRIPTOR_TYPE_SAMPLER) + summary.count(vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) > neutral.sampler_array_limit) {
+        return unsupported
+    }
+    output.pointee = summary
+    return vk.VK_SUCCESS
+}
+
+// Whether a push descriptor layout's bindings fit: at most push_descriptor_limit descriptors,
+// none dynamic.
+func push_layout_fits(_ summary: LayoutSummary) -> Bool {
+    var total: u32 = 0
+    for b in 0..<Int(summary.top) { if summary.has(u32(b)) { total += summary.elements(u32(b)) } }
+    // Pushes track what earlier ones wrote by binding index below 31 (Recorder.pushed_written).
+    // Push layouts take no binding flags (Vulkan's rule).
+    var flags: u32 = 0
+    for b in 0..<Int(summary.top) { flags |= u32(summary.binding_flags[b]) }
+    return total <= push_descriptor_limit && summary.dynamic_count == 0 && summary.top <= 31 && summary.inline_count == 0 &&
+        summary.pool == 0 && flags == 0
+}
+
+unsafe func create_set_layout(_ handle: vk.VkDevice, _ input: *vk.VkDescriptorSetLayoutCreateInfo,
+    _ callbacks: *vk.VkAllocationCallbacks, _ output: *mut vk.VkDescriptorSetLayout) -> i32 {
+    output.pointee = nil
+    let device = device_state(handle)
+    if device == nil { return vk.VK_ERROR_INITIALIZATION_FAILED }
+    var summary = empty_summary()
+    // A push descriptor layout, with VK_KHR_push_descriptor: at most push_descriptor_limit
+    // descriptors, none dynamic.
+    var info = input.pointee
+    let push = info.flags & vk.VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR != 0
+    if push {
+        if !device.pointee.push_descriptors { return unsupported }
+        info.flags &= ~vk.VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR
+    }
+    var numbers = BindingNumbers(count: 0, numbers: [0; 128])
+    if info.flags & ~layout_update_after_bind_pool != 0 || !layout_numbers(info, device.pointee.target.pointee.set_binding_limit(), &numbers) {
+        return unsupported
+    }
+    let status = layout_plan(raw.as_const(&info), &summary, numbers, device.pointee.descriptor_indexing)
+    if status != vk.VK_SUCCESS { return status }
+    if push && !push_layout_fits(summary) { return unsupported }
+    var made = vk.VK_SUCCESS
+    let samplers = sampler_table(device, raw.as_const(&info), numbers, &made)
+    if made != vk.VK_SUCCESS { return made }
+    summary.numbers = intern_numbers(device, numbers, &made)
+    if made != vk.VK_SUCCESS { return made }
+    let interned = intern_summary(device, summary)
+    if interned == nil { return out_of_host_memory }
+    let layout = place(device, SetLayout(header: Header(kind: kind_set_layout, generation: 0), summary: interned,
+        push: flag(push), samplers: samplers))
+    if layout == nil { return out_of_host_memory }
+    output.pointee = raw.cast<SetLayout, vk.VkDescriptorSetLayout_T>(layout)
+    return vk.VK_SUCCESS
+}
+
+unsafe func destroy_set_layout(_ handle: vk.VkDevice, _ value: vk.VkDescriptorSetLayout, _ callbacks: *vk.VkAllocationCallbacks) {
+    let device = device_state(handle)
+    let layout = live<SetLayout, vk.VkDescriptorSetLayout_T>(value, kind_set_layout)
+    if device != nil && layout != nil { remove(device, layout) }
+}
+
+unsafe func create_pipeline_layout(_ handle: vk.VkDevice, _ input: *vk.VkPipelineLayoutCreateInfo,
+    _ callbacks: *vk.VkAllocationCallbacks, _ output: *mut vk.VkPipelineLayout) -> i32 {
+    output.pointee = nil
+    let device = device_state(handle)
+    if device == nil { return vk.VK_ERROR_INITIALIZATION_FAILED }
+    let info = input.pointee
+    // Independent sets (VK_EXT_graphics_pipeline_library): libraries' layouts each naming the sets
+    // their stages read, which a pipeline linking them unites (union_layouts).
+    let independent = info.flags == vk.VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT && device.pointee.graphics_library
+    if info.pNext != nil || (info.flags != 0 && !independent) || info.setLayoutCount > 4 { return unsupported }
+    // Push ranges hold whole words within the device's maxPushConstantsSize (DeviceState.push_bytes). A stage may read its block up to
+    // the end of the furthest range that names it. A range may also name stages Tezhip never
+    // creates (VK_SHADER_STAGE_ALL), as set layouts may; no pipeline reads them.
+    var push_limits: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..<Int(info.pushConstantRangeCount) {
+        let range = raw.offset_const(info.pPushConstantRanges, by: i).pointee
+        let stages = ray_stages_as_compute(range.stageFlags)
+        let push_limit = device.pointee.push_bytes
+        if range.size == 0 || range.offset % 4 != 0 || range.size % 4 != 0 || range.offset > push_limit ||
+            range.size > push_limit - range.offset || stages == 0 {
+            return unsupported
+        }
+        let end = range.offset + range.size
+        if stages & vk.VK_SHADER_STAGE_VERTEX_BIT != 0 { push_limits[0] = core.max(push_limits[0], end) }
+        if stages & vk.VK_SHADER_STAGE_FRAGMENT_BIT != 0 { push_limits[1] = core.max(push_limits[1], end) }
+        if stages & vk.VK_SHADER_STAGE_COMPUTE_BIT != 0 { push_limits[2] = core.max(push_limits[2], end) }
+        if stages & vk.VK_SHADER_STAGE_GEOMETRY_BIT != 0 { push_limits[3] = core.max(push_limits[3], end) }
+        if stages & vk.VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT != 0 { push_limits[4] = core.max(push_limits[4], end) }
+        if stages & vk.VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT != 0 { push_limits[5] = core.max(push_limits[5], end) }
+        if stages & vk.VK_SHADER_STAGE_TASK_BIT_EXT != 0 { push_limits[6] = core.max(push_limits[6], end) }
+        if stages & vk.VK_SHADER_STAGE_MESH_BIT_EXT != 0 { push_limits[7] = core.max(push_limits[7], end) }
+    }
+    var sets: [*mut LayoutSummary; 4] = [nil; 4]
+    var push_set: u32 = 0
+    var push_samplers: *mut SamplerTable = nil
+    for i in 0..<Int(info.setLayoutCount) {
+        let handle = raw.offset_const(info.pSetLayouts, by: i).pointee
+        // With graphics pipeline libraries a set may have no layout (the set is another library's).
+        if handle == nil && device.pointee.graphics_library { continue }
+        let layout = live<SetLayout, vk.VkDescriptorSetLayout_T>(handle, kind_set_layout)
+        if layout == nil { return vk.VK_ERROR_INITIALIZATION_FAILED }
+        // One set at most takes push descriptors.
+        if layout.pointee.push != 0 {
+            if push_set != 0 { return vk.VK_ERROR_INITIALIZATION_FAILED }
+            push_set = u32(i) + 1
+            push_samplers = layout.pointee.samplers
+        }
+        sets[i] = layout.pointee.summary
+    }
+    guard let made = layout_of(device, info.setLayoutCount, sets, push_limits, push_set, push_samplers) else { return unsupported }
+    let layout = place(device, made)
+    if layout == nil { return out_of_host_memory }
+    output.pointee = raw.cast<PipelineLayout, vk.VkPipelineLayout_T>(layout)
+    return vk.VK_SUCCESS
+}
+
+// A pipeline layout of `count` sets (nil for one without a layout, as graphics pipeline libraries
+// allow) and push limits: which sets bind directly, and where the others' dynamic buffers' offsets
+// lie; none past the limits on dynamic buffers.
+unsafe func layout_of(_ device: *mut DeviceState, _ count: u32, _ sets: [*mut LayoutSummary; 4], _ push_limits: [u32; 8], _ push_set: u32,
+    _ push_samplers: *mut SamplerTable) -> PipelineLayout? {
+    var direct: u32 = 0
+    var dynamic_bindings: u64 = 0
+    var starts: u32 = 0
+    var ordinal: u32 = 0
+    var arrays = false
+    var dynamic_total: u32 = 0
+    var storage_total: u32 = 0
+    for i in 0..<Int(count) {
+        let summary = sets[i]
+        if summary == nil { continue }
+        dynamic_total += summary.pointee.count(vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
+        storage_total += summary.pointee.count(vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
+        if binds_directly(summary.pointee, flag(device.pointee.robust)) { direct |= u32(1) << u32(i) }
+        else {
+            let mask = summary.pointee.dynamic_mask()
+            dynamic_bindings |= u64(mask) << u64(16 * i)
+            // Each dynamic binding's offsets, an array's one an element, in the layout's order.
+            for b in 0..<16 {
+                if (mask >> u32(b)) & 1 == 0 { continue }
+                let elements = summary.pointee.elements(u32(b))
+                if elements > 1 { arrays = true }
+                if ordinal < 32 { starts |= u32(1) << ordinal }
+                ordinal += elements
+            }
+        }
+    }
+    if dynamic_total > dynamic_buffer_limit || storage_total > dynamic_storage_limit || ordinal > 16 { return .none }
+    let dynamic_starts = if arrays { starts | (u32(1) << ordinal) } else { u32(0) }
+    return .some(PipelineLayout(header: Header(kind: kind_pipeline_layout, generation: 0),
+        count: count, direct: direct, dynamic_bindings: dynamic_bindings, dynamic_starts: dynamic_starts, sets: sets,
+        push_limits: push_limits, push_set: push_set, push_samplers: push_samplers))
+}
+
+// The layout of a pipeline linking graphics pipeline libraries made with independent sets: each set
+// the first of `a` and `b` that has one gives, push limits the larger.
+unsafe func union_layouts(_ device: *mut DeviceState, _ a: borrowing PipelineLayout, _ b: borrowing PipelineLayout) -> PipelineLayout? {
+    var sets: [*mut LayoutSummary; 4] = [nil; 4]
+    for i in 0..<4 { sets[i] = if a.sets[i] != nil { a.sets[i] } else { b.sets[i] } }
+    var push_limits: [u32; 8] = [0; 8]
+    for i in 0..<8 { push_limits[i] = core.max(a.push_limits[i], b.push_limits[i]) }
+    let push_set = if a.push_set != 0 { a.push_set } else { b.push_set }
+    let push_samplers = if a.push_set != 0 { a.push_samplers } else { b.push_samplers }
+    return layout_of(device, core.max(a.count, b.count), sets, push_limits, push_set, push_samplers)
+}
+
+unsafe func destroy_pipeline_layout(_ handle: vk.VkDevice, _ value: vk.VkPipelineLayout, _ callbacks: *vk.VkAllocationCallbacks) {
+    let device = device_state(handle)
+    let layout = live<PipelineLayout, vk.VkPipelineLayout_T>(value, kind_pipeline_layout)
+    if device != nil && layout != nil { remove(device, layout) }
+}
+
+// A pool's sets are allocated up front: each has its native set and argument slot,
+// and allocation pops a free index.
+unsafe func create_pool(_ handle: vk.VkDevice, _ input: *vk.VkDescriptorPoolCreateInfo,
+    _ callbacks: *vk.VkAllocationCallbacks, _ output: *mut vk.VkDescriptorPool) -> i32 {
+    output.pointee = nil
+    let device = device_state(handle)
+    if device == nil { return vk.VK_ERROR_INITIALIZATION_FAILED }
+    let info = input.pointee
+    // Update-after-bind pools with descriptor indexing: Metal writes a set's argument buffer in
+    // place whenever it is written, so its sets need nothing more.
+    let known = vk.VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT | (if device.pointee.descriptor_indexing { pool_update_after_bind } else { 0 })
+    if info.flags & ~known != 0 { return unsupported }
+    let capacity = info.maxSets
+    if capacity == 0 || capacity > 65536 { return vk.VK_ERROR_OUT_OF_DEVICE_MEMORY }
+    var sizes: [u32; accounted_kinds] = [0; accounted_kinds]
+    // The one structure a pool takes: how many inline uniform block bindings its sets have
+    // (not counted: accounted_kinds).
+    let chained = raw.cast_const<Void, vk.VkDescriptorPoolInlineUniformBlockCreateInfo>(info.pNext)
+    if chained != nil &&
+        (chained.pointee.sType != vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_INLINE_UNIFORM_BLOCK_CREATE_INFO || chained.pointee.pNext != nil) {
+        return unsupported
+    }
+    for i in 0..<Int(info.poolSizeCount) {
+        let size = raw.offset_const(info.pPoolSizes, by: i).pointee
+        if size.descriptorCount == 0 { return vk.VK_ERROR_INITIALIZATION_FAILED }
+        // Types Tezhip cannot lay out never reach an allocation. An inline uniform block's
+        // count is bytes.
+        let kind = descriptor_kind(size.type_c)
+        if kind_supported(kind) {
+            sizes[Int(kind)] = u32(truncating: core.min(u64(sizes[Int(kind)]) + u64(size.descriptorCount), u64(1) << 24))
+        }
+    }
+    var pool: *mut DescriptorPool = nil
+    let status = make_pool(device, capacity, info.flags, sizes, &pool)
+    if status != vk.VK_SUCCESS { return status }
+    output.pointee = raw.cast<DescriptorPool, vk.VkDescriptorPool_T>(pool)
+    return vk.VK_SUCCESS
+}
+
+// A pool of `capacity` sets holding at most `sizes` descriptors of each type.
+unsafe func make_pool(_ device: *mut DeviceState, _ capacity: u32, _ flags: u32, _ sizes: [u32; accounted_kinds],
+    _ output: *mut *mut DescriptorPool) -> i32 {
+    let images = u32(truncating: core.min(u64(sizes[2]) + u64(sizes[10]), u64(1) << 24))
+    let native = device.pointee.target.pointee.set_pool(capacity, [sizes[0], sizes[1], images, sizes[6], sizes[8], sizes[7], sizes[9],
+        sizes[3], sizes[4], sizes[5], sizes[Int(kind_inline)]], structures: sizes[Int(kind_acceleration)],
+        after_bind: flags & pool_update_after_bind != 0)
+    if native == nil { return vk.VK_ERROR_OUT_OF_DEVICE_MEMORY }
+    let sets = array<DescriptorSet>(Int(capacity))
+    let free = array<u32>(Int(capacity))
+    if sets == nil || free == nil {
+        free_array(sets, Int(capacity))
+        free_array(free, Int(capacity))
+        target.drop_box(native)
+        return out_of_host_memory
+    }
+    let pool = place(device, DescriptorPool(header: Header(kind: kind_descriptor_pool, generation: 0), native: native,
+        capacity: capacity, flags: flags, sets: sets, free: free, available: capacity, sizes: sizes, remaining: sizes,
+        samplers: nil, robust: flag(device.pointee.robust), nulls: device.pointee.null_descriptors))
+    if pool == nil {
+        free_array(sets, Int(capacity))
+        free_array(free, Int(capacity))
+        target.drop_box(native)
+        return out_of_host_memory
+    }
+    for i in 0..<Int(capacity) {
+        raw.initialize(raw.offset(sets, by: i), to: DescriptorSet(header: Header(kind: kind_free, generation: 0), pool: pool,
+            index: u32(i), native: native.pointee.pool_set(u32(i)), layout: nil, key: 0, valid: 0, dynamic: 0, limit: 0,
+            mixed: 0, limits: [0; 12], storage: 0, single_alignment: 0, variable: 0))
+        // Allocate from the front of the array first.
+        raw.offset(free, by: i).pointee = capacity - 1 - u32(i)
+    }
+    output.pointee = pool
+    return vk.VK_SUCCESS
+}
+
+// Frees every allocated set. Command buffers note a set's pool, whose generation
+// moves on here, so command buffers that bound any of its sets are refused at
+// submission. (Sets of pools that free them one by one are noted too.) A set's
+// native contents stay until it is allocated again; the application may not reset
+// a pool that submitted work still reads.
+unsafe func free_all_sets(_ device: *mut DeviceState, _ pool: *mut DescriptorPool) {
+    var freed = false
+    for i in 0..<Int(pool.pointee.capacity) {
+        let set = raw.offset(pool.pointee.sets, by: i)
+        let cell = header(set)
+        if load_kind(cell) != kind_descriptor_set { continue }
+        store_header(cell, kind_free, u32(truncating: u64(load_generation(cell)) + 1))
+        freed = true
+    }
+    if freed {
+        let cell = header(pool)
+        store_header(cell, kind_descriptor_pool, u32(truncating: u64(load_generation(cell)) + 1))
+        let _ = device.pointee.destroy_epoch.fetch_add(1, ordering: .sequentially_consistent)
+    }
+    for i in 0..<Int(pool.pointee.capacity) { raw.offset(pool.pointee.free, by: i).pointee = pool.pointee.capacity - 1 - u32(i) }
+    pool.pointee.available = pool.pointee.capacity
+    pool.pointee.remaining = pool.pointee.sizes
+}
+
+// Returns sets to a pool created with VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT.
+// Each freed set's generation moves on, so command buffers that bound it are refused.
+unsafe func free_sets(_ handle: vk.VkDevice, _ value: vk.VkDescriptorPool, _ count: u32, _ sets: *vk.VkDescriptorSet) -> i32 {
+    let device = device_state(handle)
+    let pool = live<DescriptorPool, vk.VkDescriptorPool_T>(value, kind_descriptor_pool)
+    if device == nil || pool == nil || pool.pointee.flags & vk.VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT == 0 {
+        return refused
+    }
+    for i in 0..<Int(count) {
+        let item = raw.offset_const(sets, by: i).pointee
+        if item == nil { continue }
+        let set = descriptor_set(item)
+        if set == nil || set.pointee.pool != pool { return refused }
+    }
+    var freed = false
+    for i in 0..<Int(count) {
+        let item = raw.offset_const(sets, by: i).pointee
+        if item == nil { continue }
+        let set = descriptor_set(item)
+        // A set listed twice is freed once.
+        if set == nil { continue }
+        for kind in 0..<accounted_kinds { pool.pointee.remaining[kind] += set.pointee.layout.pointee.count_with(u32(kind), set.pointee.variable) }
+        store_header(header(set), kind_free, u32(truncating: u64(load_generation(header(set))) + 1))
+        raw.offset(pool.pointee.free, by: Int(pool.pointee.available)).pointee = set.pointee.index
+        pool.pointee.available += 1
+        freed = true
+    }
+    if freed { let _ = device.pointee.destroy_epoch.fetch_add(1, ordering: .sequentially_consistent) }
+    return vk.VK_SUCCESS
+}
+
+unsafe func drop_descriptor_pool(_ device: *mut DeviceState, _ pool: *mut DescriptorPool) {
+    free_all_sets(device, pool)
+    let native = pool.pointee.native
+    let sets = pool.pointee.sets
+    let free = pool.pointee.free
+    let samplers = pool.pointee.samplers
+    let capacity = Int(pool.pointee.capacity)
+    // Command buffers note the pool, not its sets, so the set array can go now.
+    remove(device, pool)
+    free_array(sets, capacity)
+    free_array(free, capacity)
+    free_array(samplers, capacity)
+    retire(device, native)
+}
+
+unsafe func destroy_pool(_ handle: vk.VkDevice, _ value: vk.VkDescriptorPool, _ callbacks: *vk.VkAllocationCallbacks) {
+    let device = device_state(handle)
+    let pool = live<DescriptorPool, vk.VkDescriptorPool_T>(value, kind_descriptor_pool)
+    if device != nil && pool != nil { drop_descriptor_pool(device, pool) }
+}
+
+unsafe func reset_pool(_ handle: vk.VkDevice, _ value: vk.VkDescriptorPool, _ flags: u32) -> i32 {
+    let device = device_state(handle)
+    let pool = live<DescriptorPool, vk.VkDescriptorPool_T>(value, kind_descriptor_pool)
+    if device == nil || pool == nil { return vk.VK_ERROR_INITIALIZATION_FAILED }
+    free_all_sets(device, pool)
+    return vk.VK_SUCCESS
+}
+
+unsafe func allocate_sets(_ handle: vk.VkDevice, _ input: *vk.VkDescriptorSetAllocateInfo, _ output: *mut vk.VkDescriptorSet) -> i32 {
+    let info = input.pointee
+    let count = Int(info.descriptorSetCount)
+    for i in 0..<count { raw.offset(output, by: i).pointee = nil }
+    let device = device_state(handle)
+    let pool = live<DescriptorPool, vk.VkDescriptorPool_T>(info.descriptorPool, kind_descriptor_pool)
+    if device == nil || pool == nil { return vk.VK_ERROR_INITIALIZATION_FAILED }
+    // The one structure allocation takes: each set's variable descriptor count (descriptor
+    // indexing); without it, or for none, the count is 0.
+    let variable = raw.cast_const<Void, vk.VkDescriptorSetVariableDescriptorCountAllocateInfo>(info.pNext)
+    if variable != nil && (variable.pointee.sType != vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO ||
+        variable.pointee.pNext != nil || !device.pointee.descriptor_indexing ||
+        (variable.pointee.descriptorSetCount != 0 && Int(variable.pointee.descriptorSetCount) != count)) {
+        return vk.VK_ERROR_INITIALIZATION_FAILED
+    }
+    if u32(count) > pool.pointee.available { return vk.VK_ERROR_OUT_OF_POOL_MEMORY }
+    // Every set's descriptors must fit what the pool sizes have left.
+    var needed: [u64; accounted_kinds] = [0; accounted_kinds]
+    for i in 0..<count {
+        let layout = live<SetLayout, vk.VkDescriptorSetLayout_T>(raw.offset_const(info.pSetLayouts, by: i).pointee, kind_set_layout)
+        if layout == nil { return vk.VK_ERROR_INITIALIZATION_FAILED }
+        let summary = layout.pointee.summary
+        let own = variable_count(variable, i)
+        // An inline uniform block's count is bytes, a multiple of 4.
+        if summary.pointee.variable != 0 && (own > summary.pointee.variable_limit() ||
+            (u32(summary.pointee.kinds[Int(summary.pointee.variable - 1)]) == kind_inline && own % 4 != 0)) {
+            return vk.VK_ERROR_INITIALIZATION_FAILED
+        }
+        for kind in 0..<accounted_kinds { needed[kind] += u64(summary.pointee.count_with(u32(kind), own)) }
+    }
+    for kind in 0..<accounted_kinds {
+        if needed[kind] > u64(pool.pointee.remaining[kind]) { return vk.VK_ERROR_OUT_OF_POOL_MEMORY }
+    }
+    for i in 0..<count {
+        let layout = live<SetLayout, vk.VkDescriptorSetLayout_T>(raw.offset_const(info.pSetLayouts, by: i).pointee, kind_set_layout)
+        let index = raw.offset(pool.pointee.free, by: Int(pool.pointee.available - 1)).pointee
+        let set = raw.offset(pool.pointee.sets, by: Int(index))
+        let summary = layout.pointee.summary
+        let own = if summary.pointee.variable != 0 { variable_count(variable, i) } else { 0 }
+        let variable_binding = if summary.pointee.variable != 0 { summary.pointee.variable - 1 } else { u32(layout_bindings) }
+        if !pool.pointee.native.pointee.allocate_set(index, layout_desc(summary.pointee), binds_directly(summary.pointee, pool.pointee.robust),
+            variable_binding: variable_binding, variable_count: own) {
+            // Return this call's sets to the pool.
+            for j in 0..<i {
+                let earlier = raw.cast<vk.VkDescriptorSet_T, DescriptorSet>(raw.offset(output, by: j).pointee)
+                store_header(header(earlier), kind_free, u32(truncating: u64(load_generation(header(earlier))) + 1))
+                raw.offset(pool.pointee.free, by: Int(pool.pointee.available)).pointee = earlier.pointee.index
+                pool.pointee.available += 1
+                for kind in 0..<accounted_kinds { pool.pointee.remaining[kind] += earlier.pointee.layout.pointee.count_with(u32(kind), earlier.pointee.variable) }
+                raw.offset(output, by: j).pointee = nil
+            }
+            return vk.VK_ERROR_OUT_OF_DEVICE_MEMORY
+        }
+        pool.pointee.available -= 1
+        for kind in 0..<accounted_kinds { pool.pointee.remaining[kind] -= summary.pointee.count_with(u32(kind), own) }
+        prepare_set(set, summary, pool.pointee.robust)
+        set.pointee.variable = own
+        set_samplers(pool, index, set, layout.pointee.samplers)
+        store_header(header(set), kind_descriptor_set, load_generation(header(set)))
+        raw.offset(output, by: i).pointee = raw.cast<DescriptorSet, vk.VkDescriptorSet_T>(set)
+    }
+    return vk.VK_SUCCESS
+}
+
+// Set `i`'s variable descriptor count from an allocation's chain (0 without one).
+unsafe func variable_count(_ info: *vk.VkDescriptorSetVariableDescriptorCountAllocateInfo, _ i: Int) -> u32 {
+    if info == nil || info.pointee.descriptorSetCount == 0 { return 0 }
+    return raw.offset_const(info.pointee.pDescriptorCounts, by: i).pointee
+}
+
+// A newly allocated set's state for its layout.
+unsafe func prepare_set(_ set: *mut DescriptorSet, _ summary: *mut LayoutSummary, _ robust: u32) {
+    let layout = summary.pointee
+    set.pointee.layout = summary
+    set.pointee.key = layout.key()
+    set.pointee.dynamic = layout.dynamic_count
+    set.pointee.mixed = flag(set.pointee.dynamic != 0 && !binds_directly(layout, robust))
+    var storage: u32 = 0
+    for j in 0..<Int(layout.dynamic_count) {
+        if u32(layout.kinds[Int(layout.dynamic[j])]) == vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC { storage |= u32(1) << u32(j) }
+    }
+    set.pointee.storage = storage
+    set.pointee.single_alignment = if storage & 1 != 0 { u32(storage_alignment) } else { 256 }
+    set.pointee.limit = 0
+    set.pointee.limits = [0; 12]
+    set.pointee.valid = 1
+}
+
+// A newly allocated set keeps its layout's immutable samplers, and its sampler bindings hold
+// theirs from the start. A set the pool cannot record them for is invalid.
+unsafe func set_samplers(_ pool: *mut DescriptorPool, _ index: u32, _ set: *mut DescriptorSet, _ table: *mut SamplerTable) {
+    if !keep_samplers(pool, index, table) {
+        set.pointee.valid = 0
+        return
+    }
+    if table == nil { return }
+    for b in 0..<Int(set.pointee.layout.pointee.top) {
+        if table.pointee.first[b] == no_samplers || u32(set.pointee.layout.pointee.kinds[b]) != vk.VK_DESCRIPTOR_TYPE_SAMPLER { continue }
+        for e in 0..<set_elements(set, u32(b)) {
+            let sampler = table_sampler(table, u32(b), e)
+            if sampler == nil || !pool.pointee.native.pointee.write_image(index, u32(b), e, vk.VK_DESCRIPTOR_TYPE_SAMPLER, nil,
+                raw.as_const(sampler.pointee.native)) { set.pointee.valid = 0 }
+        }
+    }
+}
+
+// Records set `index`'s immutable samplers in its pool, making the pool's array when the
+// first set has any; false when it cannot be made.
+unsafe func keep_samplers(_ pool: *mut DescriptorPool, _ index: u32, _ table: *mut SamplerTable) -> Bool {
+    if pool.pointee.samplers == nil {
+        if table == nil { return true }
+        let made = array<*mut SamplerTable>(Int(pool.pointee.capacity))
+        if made == nil { return false }
+        for k in 0..<Int(pool.pointee.capacity) { raw.offset(made, by: k).pointee = nil }
+        pool.pointee.samplers = made
+    }
+    raw.offset(pool.pointee.samplers, by: Int(index)).pointee = table
+    return true
+}
+
+// The immutable sampler of `set`'s `binding` element `element`, nil for none.
+unsafe func immutable_sampler(_ set: *mut DescriptorSet, _ binding: u32, _ element: u32) -> *mut Sampler {
+    let kept = set.pointee.pool.pointee.samplers
+    if kept == nil { return nil }
+    return table_sampler(raw.offset(kept, by: Int(set.pointee.index)).pointee, binding, element)
+}
+
+unsafe func descriptor_set(_ handle: vk.VkDescriptorSet) -> *mut DescriptorSet {
+    return live<DescriptorSet, vk.VkDescriptorSet_T>(handle, kind_descriptor_set)
+}
+
+// Writes one descriptor at `binding`'s element `element`. False when Tezhip refuses it.
+unsafe func write_one(_ set: *mut DescriptorSet, _ storage_range: u64, _ binding: u32, _ element: u32, _ kind: u32,
+    _ write: borrowing vk.VkWriteDescriptorSet, _ index: Int) -> Bool {
+    if !set.pointee.layout.pointee.has(binding) || u32(set.pointee.layout.pointee.kinds[Int(binding)]) != kind ||
+        element >= set_elements(set, binding) { return false }
+    if uniform_kind(kind) || kind == vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || kind == vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC {
+        if write.pBufferInfo == nil { return false }
+        let value = raw.offset_const(write.pBufferInfo, by: index).pointee
+        if value.buffer == nil { return write_null_buffer(set, binding, element, kind, value) }
+        let buffer = live<Buffer, vk.VkBuffer_T>(value.buffer, kind_buffer)
+        let storage = kind == vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || kind == vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+        let usage = if storage { vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT } else { vk.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT }
+        if buffer == nil || buffer.pointee.native == nil || buffer.pointee.usage & usage == 0 { return false }
+        let length = buffer.pointee.size
+        let offset = u64(value.offset)
+        if offset >= length { return false }
+        let range = if value.range == vk.VK_WHOLE_SIZE { length - offset } else { u64(value.range) }
+        // The ranges and storage offset alignment Tezhip reports.
+        if range > (if storage { storage_range } else { 65536 }) || range > length - offset ||
+            (storage && offset % storage_alignment != 0) { return false }
+        if !set.pointee.pool.pointee.native.pointee.write_buffer(set.pointee.index, binding, element, buffer.pointee.native.pointee,
+            offset, range, kind) { return false }
+        set.pointee.limit = length - offset - range
+        // A dynamic buffer's largest offset, by its place among the set's (buffers are at most
+        // 4 GiB, so it fits in 32 bits).
+        let ordinal = set.pointee.layout.pointee.ordinals[Int(binding)]
+        if ordinal != no_ordinal { set.pointee.limits[Int(ordinal) + Int(element)] = u32(truncating: length - offset - range) }
+        return true
+    }
+    // A texel buffer's view, of a buffer with the matching texel usage.
+    if kind == vk.VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || kind == vk.VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER {
+        if write.pTexelBufferView == nil { return false }
+        let texels = raw.offset_const(write.pTexelBufferView, by: index).pointee
+        if texels == nil {
+            return set.pointee.pool.pointee.nulls && set.pointee.pool.pointee.native.pointee.write_null(set.pointee.index, binding, element, kind, nil)
+        }
+        let view = live<BufferView, vk.VkBufferView_T>(texels, kind_buffer_view)
+        let usage = if kind == vk.VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER { vk.VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT }
+            else { vk.VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT }
+        if view == nil || view.pointee.usage & usage == 0 { return false }
+        return set.pointee.pool.pointee.native.pointee.write_image(set.pointee.index, binding, element, kind, raw.as_const(view.pointee.native),
+            nil, alpha_one: view.pointee.alpha_one, triple: view.pointee.triple)
+    }
+    // A sampler binding with an immutable sampler keeps it; writes leave it alone.
+    let immutable = immutable_sampler(set, binding, element)
+    if immutable != nil && kind == vk.VK_DESCRIPTOR_TYPE_SAMPLER { return true }
+    if write.pImageInfo == nil { return false }
+    let value = raw.offset_const(write.pImageInfo, by: index).pointee
+    var image: *target.ResourceHandle = nil
+    var sampler: *target.ResourceHandle = nil
+    // A null view (robustness2's nullDescriptor) of a sampled, storage or combined image: none.
+    let null_image = kind != vk.VK_DESCRIPTOR_TYPE_SAMPLER && kind != vk.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT && value.imageView == nil &&
+        set.pointee.pool.pointee.nulls
+    if kind != vk.VK_DESCRIPTOR_TYPE_SAMPLER && !null_image {
+        let source = view_image(value.imageView)
+        let usage = if kind == vk.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT { vk.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT }
+            else if kind == vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE { vk.VK_IMAGE_USAGE_STORAGE_BIT } else { vk.VK_IMAGE_USAGE_SAMPLED_BIT }
+        if source == nil || source.pointee.usage & usage == 0 { return false }
+        image = view_native(value.imageView)
+        if image == nil { return false }
+    }
+    if kind == vk.VK_DESCRIPTOR_TYPE_SAMPLER || kind == vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER {
+        let state = if immutable != nil { immutable } else { live<Sampler, vk.VkSampler_T>(value.sampler, kind_sampler) }
+        if state == nil { return false }
+        sampler = raw.as_const(state.pointee.native)
+    }
+    if null_image { return set.pointee.pool.pointee.native.pointee.write_null(set.pointee.index, binding, element, kind, sampler) }
+    return set.pointee.pool.pointee.native.pointee.write_image(set.pointee.index, binding, element, target_kind(kind), image, sampler)
+}
+
+// A null uniform or storage buffer (robustness2's nullDescriptor, on devices enabling it): at
+// offset 0 over the whole size, with no bytes, so robust stages read zeros and drop writes; as
+// any whole-size range, a dynamic one binds at offset 0 alone.
+unsafe func write_null_buffer(_ set: *mut DescriptorSet, _ binding: u32, _ element: u32, _ kind: u32,
+    _ value: vk.VkDescriptorBufferInfo) -> Bool {
+    if !set.pointee.pool.pointee.nulls || value.offset != 0 || value.range != vk.VK_WHOLE_SIZE { return false }
+    if !set.pointee.pool.pointee.native.pointee.write_null(set.pointee.index, binding, element, kind, nil) { return false }
+    set.pointee.limit = 0
+    let ordinal = set.pointee.layout.pointee.ordinals[Int(binding)]
+    if ordinal != no_ordinal { set.pointee.limits[Int(ordinal) + Int(element)] = 0 }
+    return true
+}
+
+// Applies one VkWriteDescriptorSet to `set`: bit 31 and the bindings below 31 it wrote (bit b
+// for binding index b; push layouts have no others), or 0 when Tezhip refused it. Descriptors fill a binding's elements from dstArrayElement
+// on, then continue at the next binding's first (Vulkan's consecutive binding updates; the
+// next binding number the layout has is its next index).
+unsafe func write_descriptors(_ set: *mut DescriptorSet, _ storage_range: u64, _ write: borrowing vk.VkWriteDescriptorSet) -> u32 {
+    if write.descriptorType == vk.VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK { return write_inline(set, write) }
+    if write.descriptorType == vk.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR { return write_accelerations(set, write) }
+    if write.pNext != nil { return 0 }
+    var written: u32 = 0
+    var binding = binding_index(set.pointee.layout.pointee.numbers, write.dstBinding)
+    var element = write.dstArrayElement
+    for k in 0..<Int(write.descriptorCount) {
+        while element >= set_elements(set, binding) {
+            if binding + 1 >= set.pointee.layout.pointee.top { return 0 }
+            element -= set_elements(set, binding)
+            binding += 1
+        }
+        if !write_one(set, storage_range, binding, element, write.descriptorType, write, k) { return 0 }
+        if binding < 31 { written |= u32(1) << binding }
+        element += 1
+    }
+    // Bit 31 says the write was taken (a write of no descriptors changes nothing).
+    return written | (u32(1) << 31)
+}
+
+// Acceleration structures from the chained VkWriteDescriptorSetAccelerationStructureKHR, at
+// bindings of a single structure, as write_descriptors reports.
+unsafe func write_accelerations(_ set: *mut DescriptorSet, _ write: borrowing vk.VkWriteDescriptorSet) -> u32 {
+    let chained = raw.cast_const<Void, vk.VkWriteDescriptorSetAccelerationStructureKHR>(write.pNext)
+    if chained == nil || chained.pointee.sType != vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR ||
+        chained.pointee.pNext != nil || chained.pointee.accelerationStructureCount != write.descriptorCount ||
+        chained.pointee.pAccelerationStructures == nil { return 0 }
+    var written: u32 = 0
+    var binding = binding_index(set.pointee.layout.pointee.numbers, write.dstBinding)
+    var element = write.dstArrayElement
+    for k in 0..<Int(write.descriptorCount) {
+        while element >= set_elements(set, binding) {
+            if binding + 1 >= set.pointee.layout.pointee.top { return 0 }
+            element -= set_elements(set, binding)
+            binding += 1
+        }
+        let handle = raw.offset_const(chained.pointee.pAccelerationStructures, by: k).pointee
+        let structure = acceleration_of(handle)
+        if !set.pointee.layout.pointee.has(binding) || u32(set.pointee.layout.pointee.kinds[Int(binding)]) != kind_acceleration { return 0 }
+        // A null structure (robustness2's nullDescriptor): one queries find nothing in.
+        if handle == nil {
+            if !set.pointee.pool.pointee.nulls ||
+                !set.pointee.pool.pointee.native.pointee.write_null(set.pointee.index, binding, element, kind_acceleration, nil) { return 0 }
+        // Its address (its buffer bound), which the descriptor holds beside its resource id.
+        } else if structure == nil || structure_address(structure) == 0 ||
+            !set.pointee.pool.pointee.native.pointee.write_acceleration(set.pointee.index, binding, element, structure.pointee.native.pointee) { return 0 }
+        if binding < 31 { written |= u32(1) << binding }
+        element += 1
+    }
+    return written | (u32(1) << 31)
+}
+
+// An inline uniform block write: its bytes from the chained VkWriteDescriptorSetInlineUniformBlock,
+// as write_descriptors reports.
+unsafe func write_inline(_ set: *mut DescriptorSet, _ write: borrowing vk.VkWriteDescriptorSet) -> u32 {
+    let block = raw.cast_const<Void, vk.VkWriteDescriptorSetInlineUniformBlock>(write.pNext)
+    if block == nil || block.pointee.sType != vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK || block.pointee.pNext != nil ||
+        block.pointee.dataSize != write.descriptorCount || block.pointee.pData == nil { return 0 }
+    return write_inline_bytes(set, write.dstBinding, write.dstArrayElement, write.descriptorCount, block.pointee.pData)
+}
+
+// Moves a byte position in a layout's inline uniform blocks past the blocks it has passed:
+// `at` bytes into block `binding` (an index) becomes a place inside a block, consecutive
+// bindings continuing one another as Vulkan's consecutive binding updates do. False when it
+// meets a binding of another type or runs past the layout.
+unsafe func inline_place(_ set: *mut DescriptorSet, _ binding: inout u32, _ at: inout u32) -> Bool {
+    let layout = set.pointee.layout
+    while at >= set_inline_size(set, binding) {
+        if layout.pointee.has(binding) && u32(layout.pointee.kinds[Int(binding)]) != kind_inline { return false }
+        if binding + 1 >= layout.pointee.top { return false }
+        at -= set_inline_size(set, binding)
+        binding += 1
+    }
+    return true
+}
+
+// Writes `count` bytes of `data` into `set`'s inline uniform blocks from byte `offset` of binding
+// `number`'s on, as write_descriptors reports. Offsets and counts are multiples of 4.
+unsafe func write_inline_bytes(_ set: *mut DescriptorSet, _ number: u32, _ offset: u32, _ count: u32, _ data: *Void) -> u32 {
+    if offset % 4 != 0 || count % 4 != 0 { return 0 }
+    let layout = set.pointee.layout
+    var binding = binding_index(layout.pointee.numbers, number)
+    var at = offset
+    var done: u32 = 0
+    var written: u32 = 0
+    while done < count {
+        if !inline_place(set, &binding, &at) { return 0 }
+        let bytes = core.min(count - done, set_inline_size(set, binding) - at)
+        if !set.pointee.pool.pointee.native.pointee.write_inline(set.pointee.index, binding, at,
+            raw.cast_const<u8, Void>(raw.offset_const(raw.cast_const<Void, u8>(data), by: Int(done))), bytes) { return 0 }
+        if binding < 31 { written |= u32(1) << binding }
+        done += bytes
+        at += bytes
+    }
+    return written | (u32(1) << 31)
+}
+
+// Copies `count` bytes between inline uniform blocks: from byte `from_at` of `source`'s binding
+// index `from` and on, to byte `to_at` of `target_set`'s `to` and on.
+unsafe func copy_inline_bytes(_ source: *mut DescriptorSet, _ from: u32, _ from_at: u32, _ target_set: *mut DescriptorSet, _ to: u32,
+    _ to_at: u32, _ count: u32) -> Bool {
+    if from_at % 4 != 0 || to_at % 4 != 0 || count % 4 != 0 { return false }
+    var source_binding = from
+    var source_at = from_at
+    var target_binding = to
+    var target_at = to_at
+    var done: u32 = 0
+    while done < count {
+        if !inline_place(source, &source_binding, &source_at) || !inline_place(target_set, &target_binding, &target_at) { return false }
+        let bytes = core.min(count - done, core.min(set_inline_size(source, source_binding) - source_at,
+            set_inline_size(target_set, target_binding) - target_at))
+        if !target_set.pointee.pool.pointee.native.pointee.copy_inline(target_set.pointee.index, target_binding, target_at,
+            source.pointee.pool.pointee.native.pointee, source.pointee.index, source_binding, source_at, bytes) { return false }
+        done += bytes
+        source_at += bytes
+        target_at += bytes
+    }
+    return true
+}
+
+// A refused write marks its set invalid; binding that set refuses the command buffer.
+unsafe func update_sets(_ handle: vk.VkDevice, _ count: u32, _ writes: *vk.VkWriteDescriptorSet,
+    _ copies: u32, _ sources: *vk.VkCopyDescriptorSet) {
+    let device = device_state(handle)
+    let storage_range = if device == nil { minimum_storage_range } else { device.pointee.storage_range }
+    for i in 0..<Int(count) {
+        let write = raw.offset_const(writes, by: i).pointee
+        let set = descriptor_set(write.dstSet)
+        if set == nil { continue }
+        if write_descriptors(set, storage_range, write) == 0 { set.pointee.valid = 0 }
+    }
+    for i in 0..<Int(copies) {
+        let copy = raw.offset_const(sources, by: i).pointee
+        let source = descriptor_set(copy.srcSet)
+        let target_set = descriptor_set(copy.dstSet)
+        if target_set == nil { continue }
+        var ok = source != nil && copy.pNext == nil && source.pointee.valid != 0
+        // Both sides advance through elements and on into the next bindings, as writes do, by
+        // binding index.
+        var from = if source != nil { binding_index(source.pointee.layout.pointee.numbers, copy.srcBinding) } else { absent_binding }
+        var from_element = copy.srcArrayElement
+        var to = binding_index(target_set.pointee.layout.pointee.numbers, copy.dstBinding)
+        var to_element = copy.dstArrayElement
+        // Inline uniform blocks copy bytes: the elements are byte offsets and the count bytes.
+        if ok && source.pointee.layout.pointee.has(from) && u32(source.pointee.layout.pointee.kinds[Int(from)]) == kind_inline {
+            if !copy_inline_bytes(source, from, from_element, target_set, to, to_element, copy.descriptorCount) { target_set.pointee.valid = 0 }
+            continue
+        }
+        for _ in 0..<Int(copy.descriptorCount) {
+            if !ok { break }
+            while ok && from_element >= set_elements(source, from) {
+                if from + 1 >= source.pointee.layout.pointee.top { ok = false } else { from_element -= set_elements(source, from); from += 1 }
+            }
+            while ok && to_element >= set_elements(target_set, to) {
+                if to + 1 >= target_set.pointee.layout.pointee.top { ok = false } else { to_element -= set_elements(target_set, to); to += 1 }
+            }
+            if !ok { break }
+            ok = source.pointee.layout.pointee.kinds[Int(from)] == target_set.pointee.layout.pointee.kinds[Int(to)] &&
+                target_set.pointee.pool.pointee.native.pointee.copy_binding(target_set.pointee.index, to, to_element,
+                    source.pointee.pool.pointee.native.pointee, source.pointee.index, from, from_element)
+            // A dynamic buffer's largest offset comes with it.
+            if ok {
+                let source_ordinal = source.pointee.layout.pointee.ordinals[Int(from)]
+                let target_ordinal = target_set.pointee.layout.pointee.ordinals[Int(to)]
+                if source_ordinal != no_ordinal && target_ordinal != no_ordinal {
+                    let limit = source.pointee.limits[Int(source_ordinal) + Int(from_element)]
+                    target_set.pointee.limits[Int(target_ordinal) + Int(to_element)] = limit
+                    target_set.pointee.limit = u64(limit)
+                }
+            }
+            from_element += 1
+            to_element += 1
+        }
+        if !ok { target_set.pointee.valid = 0 }
+    }
+}

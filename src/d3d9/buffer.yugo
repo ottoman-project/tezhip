@@ -1,0 +1,454 @@
+import conversion.d3d
+import conversion.target
+import core
+import d3d9_api as dx
+import raw
+import sync
+
+// Vertex and index buffers (IDirect3DVertexBuffer9, IDirect3DIndexBuffer9). Every pool's
+// buffer is a host-visible target buffer (an Apple GPU's memory is the system's): a lock returns its memory
+// and an unlock leaves it as written. A lock may not touch storage the GPU still reads, so:
+// - D3DLOCK_DISCARD (a DYNAMIC buffer's) gives the buffer new storage while the old is in flight: a spare
+//   one that retired, or a new one, while the submissions in flight keep the old;
+// - D3DLOCK_NOOVERWRITE promises not to touch what the GPU reads, and writes in place;
+// - a lock of the whole buffer without either renames as DISCARD does, and of a part of it waits for the GPU;
+// - D3DLOCK_READONLY reads in place (the GPU never writes buffers).
+// Where a discrete GPU has memory of its own, storage beneath pinned memory is there, and DEFAULT buffers that are not DYNAMIC are pinned
+// as MANAGED ones are.
+// Draws bind the buffer's current storage (`version` counts its changes, so bindings know to rebind).
+
+const vertex_buffer_iid = dx.GUID(Data1: 0xb64bb1b5, Data2: 0xfd70, Data3: 0x4df6, Data4: [0xbf, 0x91, 0x19, 0xd0, 0xa1, 0x24, 0x55, 0xe3])
+const index_buffer_iid = dx.GUID(Data1: 0x7c9dd65e, Data2: 0xd3f7, Data3: 0x4529, Data4: [0xac, 0xee, 0x78, 0x58, 0x30, 0xac, 0xde, 0x35])
+// The storage a buffer keeps for its next discards once 4 are spare: at most 256, of at most 16 MiB. Programs discard
+// one buffer many times a frame, and each storage in flight past these is made anew.
+let spare_storages: Int = 256
+let spare_bytes: Int = 16 * 1024 * 1024
+// How far past its lock on either side a write into a pinned DYNAMIC buffer is copied (pinned_range).
+let lock_slack: u32 = 65536
+
+@repr(ordered) struct BufferObject {
+    // The resource header (resource.yugo); `interface` is an IDirect3DVertexBuffer9 or IDirect3DIndexBuffer9,
+    // whose vtables share their layout.
+    let interface: dx.IDirect3DVertexBuffer9
+    let count: sync.Atomic<u64>
+    let device: *mut DeviceObject
+    let destroy: unsafe (*mut Void) -> Void
+    let index: Bool
+    let length: u32
+    let usage: u32
+    let pool: u32
+    // A vertex buffer's FVF, an index buffer's format.
+    let format: u32
+    var storage: *mut target.ResourceHandle
+    // Whether a 16-bit index buffer holds 0xFFFF (note_restart), beside `storage` for the draws that read it.
+    var restart: Bool
+    // Oldest first: the first to retire.
+    var spares: core.Deque<*mut target.ResourceHandle>
+    var version: u32
+    var locks: u32
+    var private_data: *mut d3d.PrivateData
+    // A MANAGED or SYSTEMMEM buffer's, or a software-vertex-processing device's, locked memory (`pinned_low`'s comment).
+    var pinned: *mut target.ResourceHandle
+    // A 16-bit index buffer's written range while locked (bytes), scanned for 0xFFFF as the last lock ends: Metal
+    // restarts strips there, which Direct3D 9 never does, so draws from it widen their indices (draw.yugo's
+    // draw_widened). `restart` is kept until a whole-buffer write holds none.
+    var written_low: u32 = 0
+    var written_high: u32 = 0
+    // SetPriority's value, which MANAGED buffers keep (others answer 0).
+    var priority: u32 = 0
+    // `pinned`, a MANAGED or SYSTEMMEM buffer's, or a software-vertex-processing device's, memory the program locks: its pointer
+    // never moves and its contents stay (programs keep the pointer, and a DISCARD keeps them: device.c's
+    // test_pinned_buffers), copied into `storage` as its last lock ends (the written range, `pinned_low` to
+    // `pinned_high`; the whole when `storage` is renamed for the GPU still reading it).
+    var pinned_low: u32 = 0
+    var pinned_high: u32 = 0
+    // Every lock since the last copy promised (NOOVERWRITE) to leave what the GPU reads: the copy needs no new storage.
+    var pinned_in_place: Bool = false
+
+    deinit {
+        unsafe {
+            d3d.drop_private(self.private_data)
+            target.drop_box(self.pinned)
+            target.drop_box(self.storage)
+            for spare in borrow self.spares { target.drop_box(spare.pointee) }
+        }
+    }
+
+    unsafe func memory() -> *mut u8 { return raw.from_void<u8>((if self.pinned != nil { self.pinned } else { self.storage }).pointee.mapping()) }
+}
+
+unsafe func buffer_of<I>(_ interface: *mut I) -> *mut BufferObject { return raw.cast<I, BufferObject>(interface) }
+
+// Priorities: kept by MANAGED buffers (the old value answered), 0 for the others.
+unsafe func buffer_set_priority<I>(_ this: *mut I, _ priority: u32) -> u32 {
+    let buffer = buffer_of(this)
+    if buffer.pointee.pool != dx.D3DPOOL_MANAGED { return 0 }
+    let old = buffer.pointee.priority
+    buffer.pointee.priority = priority
+    return old
+}
+unsafe func buffer_priority<I>(_ this: *mut I) -> u32 { return buffer_of(this).pointee.priority }
+unsafe func destroy_buffer(_ object: *mut Void) { target.drop_object(raw.from_void<BufferObject>(object)) }
+
+// `interface` as one of `device`'s vertex (or index) buffers; nil otherwise.
+// Known by the header's destroy function, not the vtable (a Direct3D 8 device's buffers have Direct3D 8's).
+unsafe func local_vertex_buffer(_ interface: *mut dx.IDirect3DVertexBuffer9, _ device: *mut DeviceObject) -> *mut BufferObject {
+    if interface == nil || raw.cast<dx.IDirect3DVertexBuffer9, ResourceHeader>(interface).pointee.destroy != destroy_buffer { return nil }
+    let buffer = buffer_of(interface)
+    return if buffer.pointee.device == device && !buffer.pointee.index { buffer } else { nil }
+}
+unsafe func local_index_buffer(_ interface: *mut dx.IDirect3DIndexBuffer9, _ device: *mut DeviceObject) -> *mut BufferObject {
+    if interface == nil || raw.cast<dx.IDirect3DIndexBuffer9, ResourceHeader>(interface).pointee.destroy != destroy_buffer { return nil }
+    let buffer = raw.cast<dx.IDirect3DIndexBuffer9, BufferObject>(interface)
+    return if buffer.pointee.device == device && buffer.pointee.index { buffer } else { nil }
+}
+
+// CreateVertexBuffer and CreateIndexBuffer: `length` bytes (an index buffer in INDEX16 or INDEX32), zeroed; not in
+// the SCRATCH pool (refused on Windows).
+unsafe func create_buffer_object(_ device: *mut DeviceObject, _ index: Bool, _ length: u32, _ usage: u32, _ format: u32, _ pool: u32,
+    _ shared: *mut *mut Void, _ output: *mut *mut Void) -> i32 {
+    if output == nil { return invalid_call }
+    output.pointee = nil
+    // 9Ex's program memory is for SYSTEMMEM textures and surfaces, not buffers (D3DERR_NOTAVAILABLE).
+    // A Direct3D 9 (not 9Ex) device answers E_NOTIMPL to any shared handle, as Windows 10 does (device.c's
+    // test_shared_handle).
+    if shared != nil {
+        if !device.pointee.extended { return not_implemented }
+        return if pool == dx.D3DPOOL_SYSTEMMEM { not_available } else { invalid_call }
+    }
+    if length == 0 || pool >= dx.D3DPOOL_SCRATCH { return invalid_call }
+    if pool == dx.D3DPOOL_MANAGED && device.pointee.extended { return invalid_call }
+    let allowed: u32 = dx.D3DUSAGE_DYNAMIC | dx.D3DUSAGE_WRITEONLY | dx.D3DUSAGE_DONOTCLIP | dx.D3DUSAGE_POINTS | dx.D3DUSAGE_RTPATCHES |
+        dx.D3DUSAGE_NPATCHES | dx.D3DUSAGE_SOFTWAREPROCESSING | dx.D3DUSAGE_TEXTAPI
+    if usage & ~allowed != 0 || (usage & dx.D3DUSAGE_DYNAMIC != 0 && pool == dx.D3DPOOL_MANAGED) { return invalid_call }
+    if index && format != dx.D3DFMT_INDEX16 && format != dx.D3DFMT_INDEX32 { return invalid_call }
+    let pins = pool == dx.D3DPOOL_MANAGED || pool == dx.D3DPOOL_SYSTEMMEM || device.pointee.creation.BehaviorFlags & dx.D3DCREATE_SOFTWARE_VERTEXPROCESSING != 0 ||
+        (usage & dx.D3DUSAGE_DYNAMIC == 0 && device.pointee.platform.pointee.has_video_room(0))
+    // Beneath pinned memory, all of which is copied at first, it may be video memory the CPU does not see; not beneath a DYNAMIC buffer's,
+    // copied many times a frame.
+    let storage = if pins && usage & dx.D3DUSAGE_DYNAMIC == 0 { device.pointee.platform.pointee.filled_buffer(length) } else { device.pointee.platform.pointee.reachable_buffer(length) }
+    if storage == nil { return out_of_memory }
+    if storage.pointee.mapping() != nil { raw.fill_bytes(raw.from_void<u8>(storage.pointee.mapping()), with: 0, count: Int(length)) }
+    let vtable = buffer_vtable(device, index)
+    let buffer = target.box_object(BufferObject(interface: dx.IDirect3DVertexBuffer9(lpVtbl: vtable), count: sync.atomic(u64(1)), device: device,
+        destroy: destroy_buffer, index: index, length: length, usage: usage, pool: pool, format: format, storage: storage, restart: false, spares: core.deque<*mut target.ResourceHandle>(capacity: 0),
+        version: 0, locks: 0, private_data: nil, pinned: nil))
+    if buffer == nil {
+        target.drop_box(storage)
+        return out_of_memory
+    }
+    if pins {
+        let pinned = device.pointee.platform.pointee.reachable_buffer(length)
+        if pinned == nil {
+            target.drop_object(buffer)
+            return out_of_memory
+        }
+        raw.fill_bytes(raw.from_void<u8>(pinned.pointee.mapping()), with: 0, count: Int(length))
+        buffer.pointee.pinned = pinned
+        // Never copied yet: its first copy is whole, whatever its locks named (programs write past the range they
+        // locked; visual.c's test_max_index16).
+        buffer.pointee.pinned_low = 0
+        buffer.pointee.pinned_high = length
+    }
+    let _ = device_add_ref(device)
+    note_created(raw.erase(buffer))
+    output.pointee = raw.erase(buffer)
+    return ok
+}
+
+unsafe func buffer_add_ref<I>(_ this: *mut I) -> u32 { return resource_add_ref(raw.erase(buffer_of(this))) }
+unsafe func buffer_release<I>(_ this: *mut I) -> u32 { return resource_release(raw.erase(buffer_of(this))) }
+
+unsafe func buffer_query<I>(_ this: *mut I, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if output == nil { return bad_pointer }
+    output.pointee = nil
+    if id == nil { return invalid_call }
+    let guid = id.pointee
+    let own = if buffer_of(this).pointee.index { index_buffer_iid } else { vertex_buffer_iid }
+    if !same_iid(guid, own) && !same_iid(guid, resource_iid) && !same_iid(guid, unknown_iid) { return no_interface }
+    let _ = buffer_add_ref(this)
+    output.pointee = raw.erase(this)
+    return ok
+}
+
+unsafe func buffer_device<I>(_ this: *mut I, _ output: *mut *mut dx.IDirect3DDevice9) -> i32 {
+    if output == nil { return invalid_call }
+    let device = buffer_of(this).pointee.device
+    let _ = device_add_ref(device)
+    output.pointee = raw.cast<DeviceObject, dx.IDirect3DDevice9>(device)
+    return ok
+}
+unsafe func buffer_set_private<I>(_ this: *mut I, _ guid: *dx.GUID, _ data: *Void, _ size: u32, _ flags: u32) -> i32 {
+    return set_private(&buffer_of(this).pointee.private_data, guid, data, size, flags)
+}
+unsafe func buffer_get_private<I>(_ this: *mut I, _ guid: *dx.GUID, _ data: *mut Void, _ size: *mut u32) -> i32 {
+    return get_private(&buffer_of(this).pointee.private_data, guid, data, size)
+}
+unsafe func buffer_free_private<I>(_ this: *mut I, _ guid: *dx.GUID) -> i32 { return free_private(&buffer_of(this).pointee.private_data, guid) }
+unsafe func buffer_type<I>(_ this: *mut I) -> u32 {
+    return if buffer_of(this).pointee.index { dx.D3DRTYPE_INDEXBUFFER } else { dx.D3DRTYPE_VERTEXBUFFER }
+}
+
+// The bytes a lock of a pinned buffer has copied, from and to. Programs write past what they lock (FTEQW locks half its indices, Pure
+// Pinball four bytes of a buffer), and Windows uploads the whole of every buffer but a MANAGED one, whose lock's range alone it takes
+// (visual.c's test_map_partial_range). A DYNAMIC DEFAULT buffer, pinned on a software-vertex-processing device alone, is often a large ring
+// locked for each draw: its copy reaches `lock_slack` past the lock instead.
+unsafe func pinned_range(_ buffer: *mut BufferObject, _ offset: u32, _ size: u32) -> [u32; 2] {
+    let length = buffer.pointee.length
+    let end = if size == 0 { length } else { offset + size }
+    if buffer.pointee.pool == dx.D3DPOOL_MANAGED { return [offset, end] }
+    if buffer.pointee.pool != dx.D3DPOOL_DEFAULT || buffer.pointee.usage & dx.D3DUSAGE_DYNAMIC == 0 { return [0, length] }
+    return [offset - core.min(offset, lock_slack), end + core.min(length - end, lock_slack)]
+}
+
+// Lock: `size` bytes from `offset` (the whole buffer when both are 0, the rest of it when `size` is 0), as
+// the comment at the top says. Locks nest; a lock beyond the buffer is refused.
+unsafe func buffer_lock<I>(_ this: *mut I, _ offset: u32, _ size: u32, _ output: *mut *mut Void, _ flags: u32) -> i32 {
+    if output == nil { return invalid_call }
+    output.pointee = nil
+    let buffer = buffer_of(this)
+    let length = buffer.pointee.length
+    if offset > length || (size != 0 && u64(offset) + u64(size) > u64(length)) { return invalid_call }
+    let whole = offset == 0 && (size == 0 || size == length)
+    // A pinned buffer's memory is the program's alone: no rename, no wait; the range written is copied at the unlock.
+    if buffer.pointee.pinned != nil {
+        if flags & dx.D3DLOCK_READONLY == 0 {
+            let range = pinned_range(buffer, offset, size)
+            let in_place = flags & dx.D3DLOCK_NOOVERWRITE != 0 && buffer.pointee.pool == dx.D3DPOOL_DEFAULT && buffer.pointee.usage & dx.D3DUSAGE_DYNAMIC != 0
+            if buffer.pointee.pinned_high == 0 {
+                buffer.pointee.pinned_low = range[0]
+                buffer.pointee.pinned_in_place = in_place
+            }
+            buffer.pointee.pinned_in_place = buffer.pointee.pinned_in_place && in_place
+            buffer.pointee.pinned_low = core.min(buffer.pointee.pinned_low, range[0])
+            buffer.pointee.pinned_high = core.max(buffer.pointee.pinned_high, range[1])
+            // A draw before the unlock copies what was written so far (prepare's binding, draw.yugo).
+            let state = enter_device(buffer.pointee.device)
+            state.pointee.renamed(buffer)
+            leave_device(buffer.pointee.device)
+        }
+        return locked_at(buffer, offset, size, flags, output)
+    }
+    let device = buffer.pointee.device
+    let state = enter_device(device)
+    var status = ok
+    let discard = flags & dx.D3DLOCK_DISCARD != 0 && buffer.pointee.usage & dx.D3DUSAGE_DYNAMIC != 0
+    if flags & (dx.D3DLOCK_NOOVERWRITE | dx.D3DLOCK_READONLY) == 0 && buffer.pointee.locks == 0 {
+        if state.pointee.in_flight(buffer.pointee.storage) {
+            if discard || whole { status = state.pointee.rename(buffer, !discard) }
+            else { status = state.pointee.wait_for(buffer.pointee.storage) }
+        }
+    }
+    leave_device(device)
+    if status != ok { return status }
+    return locked_at(buffer, offset, size, flags, output)
+}
+
+// A lock's end: the written range of a 16-bit index buffer noted (note_restart), the lock counted, the pointer given.
+unsafe func locked_at(_ buffer: *mut BufferObject, _ offset: u32, _ size: u32, _ flags: u32, _ output: *mut *mut Void) -> i32 {
+    let length = buffer.pointee.length
+    if buffer.pointee.index && buffer.pointee.format == dx.D3DFMT_INDEX16 && flags & dx.D3DLOCK_READONLY == 0 {
+        if buffer.pointee.locks == 0 {
+            buffer.pointee.written_low = u32.max_value
+            buffer.pointee.written_high = 0
+        }
+        buffer.pointee.written_low = core.min(buffer.pointee.written_low, offset)
+        buffer.pointee.written_high = core.max(buffer.pointee.written_high, if size == 0 { length } else { offset + size })
+    }
+    buffer.pointee.locks += 1
+    output.pointee = raw.erase(raw.offset(buffer.pointee.memory(), by: Int(offset)))
+    return ok
+}
+
+// Whether a 16-bit index buffer's written range holds 0xFFFF (BufferObject's `restart`), found as its last lock
+// ends.
+unsafe func note_restart(_ buffer: *mut BufferObject) {
+    let low = buffer.pointee.written_low / 2
+    let high = buffer.pointee.written_high / 2
+    if low >= high { return }
+    let indices = raw.cast_const<u8, u16>(raw.as_const(buffer.pointee.memory()))
+    var found = false
+    for k in Int(low)..<Int(high) {
+        if raw.offset_const(indices, by: k).pointee == 0xffff {
+            found = true
+            break
+        }
+    }
+    if found { buffer.pointee.restart = true }
+    else if low == 0 && high == buffer.pointee.length / 2 { buffer.pointee.restart = false }
+    buffer.pointee.written_high = 0
+}
+
+unsafe func buffer_unlock<I>(_ this: *mut I) -> i32 {
+    let buffer = buffer_of(this)
+    if buffer.pointee.locks == 0 { return invalid_call }
+    buffer.pointee.locks -= 1
+    if buffer.pointee.locks == 0 && buffer.pointee.written_high != 0 { note_restart(buffer) }
+    if buffer.pointee.locks == 0 && buffer.pointee.pinned != nil && buffer.pointee.pinned_high != 0 { return sync_pinned(buffer) }
+    return ok
+}
+
+// A pinned buffer's written range copied into its storage at its last unlock.
+unsafe func sync_pinned(_ buffer: *mut BufferObject) -> i32 {
+    let device = buffer.pointee.device
+    let state = enter_device(device)
+    let status = state.pointee.sync_pinned(buffer)
+    leave_device(device)
+    return status
+}
+
+unsafe func vertex_buffer_desc<I>(_ this: *mut I, _ output: *mut dx.D3DVERTEXBUFFER_DESC) -> i32 {
+    if output == nil { return invalid_call }
+    let b = buffer_of(this)
+    output.pointee = dx.D3DVERTEXBUFFER_DESC(Format: dx.D3DFMT_VERTEXDATA, Type: dx.D3DRTYPE_VERTEXBUFFER, Usage: b.pointee.usage,
+        Pool: b.pointee.pool, Size: b.pointee.length, FVF: b.pointee.format)
+    return ok
+}
+unsafe func index_buffer_desc<I>(_ this: *mut I, _ output: *mut dx.D3DINDEXBUFFER_DESC) -> i32 {
+    if output == nil { return invalid_call }
+    let b = buffer_of(this)
+    output.pointee = dx.D3DINDEXBUFFER_DESC(Format: b.pointee.format, Type: dx.D3DRTYPE_INDEXBUFFER, Usage: b.pointee.usage,
+        Pool: b.pointee.pool, Size: b.pointee.length)
+    return ok
+}
+
+extension DeviceState {
+    // A pinned buffer's written range copied into its storage, renamed first (and then filled whole) while the GPU
+    // may still read it; at the last unlock, or at a draw while it is locked (the range kept for the unlock then).
+    // Storage the CPU does not see is filled by a copy of what was written, in the stream's order; where a draw asks, whose pass it would
+    // part, the buffer moves to memory the CPU sees.
+    unsafe mutating func sync_pinned(_ buffer: *mut BufferObject, drawing: Bool = false) -> i32 {
+        var low = buffer.pointee.pinned_low
+        var high = buffer.pointee.pinned_high
+        if high == 0 { return ok }
+        if buffer.pointee.locks == 0 { buffer.pointee.pinned_high = 0 }
+        if buffer.pointee.storage.pointee.mapping() == nil {
+            if !drawing { return self.copy_pinned(buffer, low, high) }
+            let seen = self.platform.pointee.reachable_buffer(buffer.pointee.length)
+            if seen == nil { return out_of_memory }
+            target.drop_box(buffer.pointee.storage)
+            buffer.pointee.storage = seen
+            buffer.pointee.version &+= 1
+            low = 0
+            high = buffer.pointee.length
+        } else if !buffer.pointee.pinned_in_place && self.in_flight(buffer.pointee.storage) {
+            let status = self.rename(buffer, false)
+            if status != ok { return status }
+            low = 0
+            high = buffer.pointee.length
+        }
+        raw.copy_bytes(raw.offset(raw.from_void<u8>(buffer.pointee.storage.pointee.mapping()), by: Int(low)),
+            from: raw.as_const(raw.offset(raw.from_void<u8>(buffer.pointee.pinned.pointee.mapping()), by: Int(low))), count: Int(high - low))
+        return ok
+    }
+
+    @inline(.never)
+    unsafe mutating func copy_pinned(_ buffer: *mut BufferObject, _ low: u32, _ high: u32) -> i32 {
+        let bytes = u64(high - low)
+        self.end_pass()
+        var from: *mut target.ResourceHandle = nil
+        var mapping: *mut u8 = nil
+        var base: u64 = 0
+        // The ring, or past what it holds (a program loading) a buffer the submission lets go.
+        var dedicated = false
+        if let slice = self.draw_slice(bytes) {
+            from = slice.storage
+            mapping = slice.mapping
+            base = slice.base
+        } else {
+            from = self.platform.pointee.buffer(u32(bytes))
+            if from == nil { return out_of_memory }
+            mapping = raw.from_void<u8>(from.pointee.mapping())
+            dedicated = true
+        }
+        raw.copy_bytes(mapping, from: raw.as_const(raw.offset(raw.from_void<u8>(buffer.pointee.pinned.pointee.mapping()), by: Int(low))), count: Int(bytes))
+        let storage = buffer.pointee.storage
+        let copied = self.queue.pointee.keep(from) && self.queue.pointee.keep(storage) &&
+            self.stream.pointee.copy_buffer(storage.pointee.packet(), from.pointee.packet(), u64(low), base, bytes) == 0
+        if dedicated { target.drop_box(from) }
+        return if copied { ok } else { out_of_memory }
+    }
+
+    // Whether the GPU may still read `storage`: a submission not yet retired holds it, or the stream does.
+    unsafe mutating func in_flight(_ storage: *mut target.ResourceHandle) -> Bool {
+        let used = storage.pointee.last_use
+        if used == 0 { return false }
+        if used == self.queue.pointee.serial { return true }
+        if used <= self.queue.pointee.retired_serial() { return false }
+        let _ = self.queue.pointee.retire(used, false)
+        return used > self.queue.pointee.retired_serial()
+    }
+
+    // Waits for the submissions reading `storage`, submitting the stream first when it reads it.
+    unsafe mutating func wait_for(_ storage: *mut target.ResourceHandle) -> i32 {
+        let used = storage.pointee.last_use
+        if used == self.queue.pointee.serial {
+            let flushed = self.flush()
+            if flushed != 0 { return flushed }
+        }
+        return self.queue.pointee.retire(used, true)
+    }
+
+    // New storage for `buffer`: a retired spare, or a new buffer; the old storage becomes a spare (the
+    // submissions in flight hold it meanwhile).
+    // `keeping`: the new storage starts with the old one's bytes (a lock that does not discard keeps the contents, as
+    // Windows does; device.c's test_vertex_buffer_read_write), copied on the CPU rather than waiting for the GPU.
+    unsafe mutating func rename(_ buffer: *mut BufferObject, _ keeping: Bool) -> i32 {
+        var next: *mut target.ResourceHandle = nil
+        if let spare = buffer.pointee.spares.front() {
+            if !self.in_flight(spare.pointee) {
+                next = spare.pointee
+                let _ = buffer.pointee.spares.pop_front()
+            }
+        }
+        if next == nil {
+            next = self.platform.pointee.reachable_buffer(buffer.pointee.length, video: buffer.pointee.pinned != nil)
+            if next == nil { return out_of_memory }
+        }
+        let old = buffer.pointee.storage
+        if keeping {
+            raw.copy_bytes(raw.from_void<u8>(next.pointee.mapping()), from: raw.as_const(raw.from_void<u8>(old.pointee.mapping())),
+                count: Int(buffer.pointee.length))
+        }
+        let kept = buffer.pointee.spares.count()
+        if (kept >= 4 && (kept >= spare_storages || (kept + 1) * Int(buffer.pointee.length) > spare_bytes)) {
+            target.drop_box(old)
+        } else if case .err(let refused) = buffer.pointee.spares.try_push_back(old) { target.drop_box(refused) }
+        buffer.pointee.storage = next
+        buffer.pointee.version &+= 1
+        self.renamed(buffer)
+        return ok
+    }
+}
+
+static let vertex_buffer_methods: dx.IDirect3DVertexBuffer9Vtbl = dx.IDirect3DVertexBuffer9Vtbl(
+    QueryInterface: buffer_query<dx.IDirect3DVertexBuffer9>,
+    AddRef: buffer_add_ref<dx.IDirect3DVertexBuffer9>,
+    Release: buffer_release<dx.IDirect3DVertexBuffer9>,
+    GetDevice: buffer_device<dx.IDirect3DVertexBuffer9>,
+    SetPrivateData: buffer_set_private<dx.IDirect3DVertexBuffer9>,
+    GetPrivateData: buffer_get_private<dx.IDirect3DVertexBuffer9>,
+    FreePrivateData: buffer_free_private<dx.IDirect3DVertexBuffer9>,
+    SetPriority: buffer_set_priority<dx.IDirect3DVertexBuffer9>,
+    GetPriority: buffer_priority<dx.IDirect3DVertexBuffer9>,
+    PreLoad: ignore0<dx.IDirect3DVertexBuffer9>,
+    GetType: buffer_type<dx.IDirect3DVertexBuffer9>,
+    Lock: buffer_lock<dx.IDirect3DVertexBuffer9>,
+    Unlock: buffer_unlock<dx.IDirect3DVertexBuffer9>,
+    GetDesc: vertex_buffer_desc<dx.IDirect3DVertexBuffer9>)
+
+static let index_buffer_methods: dx.IDirect3DIndexBuffer9Vtbl = dx.IDirect3DIndexBuffer9Vtbl(
+    QueryInterface: buffer_query<dx.IDirect3DIndexBuffer9>,
+    AddRef: buffer_add_ref<dx.IDirect3DIndexBuffer9>,
+    Release: buffer_release<dx.IDirect3DIndexBuffer9>,
+    GetDevice: buffer_device<dx.IDirect3DIndexBuffer9>,
+    SetPrivateData: buffer_set_private<dx.IDirect3DIndexBuffer9>,
+    GetPrivateData: buffer_get_private<dx.IDirect3DIndexBuffer9>,
+    FreePrivateData: buffer_free_private<dx.IDirect3DIndexBuffer9>,
+    SetPriority: buffer_set_priority<dx.IDirect3DIndexBuffer9>,
+    GetPriority: buffer_priority<dx.IDirect3DIndexBuffer9>,
+    PreLoad: ignore0<dx.IDirect3DIndexBuffer9>,
+    GetType: buffer_type<dx.IDirect3DIndexBuffer9>,
+    Lock: buffer_lock<dx.IDirect3DIndexBuffer9>,
+    Unlock: buffer_unlock<dx.IDirect3DIndexBuffer9>,
+    GetDesc: index_buffer_desc<dx.IDirect3DIndexBuffer9>)

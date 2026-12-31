@@ -1,0 +1,2602 @@
+import core
+import system
+import rumi.d3d
+import rumi.kir
+
+// DXBC goes through KIR and SPIR-V so D3D11 shaders use the same validation and rewrites as Vulkan modules.
+//
+// D3D11's registers hold untyped 32-bit words, and each instruction reads them as its opcode
+// table's types say (dxbc_isa.yugo). Temporaries are function variables of four 32-bit
+// unsigned words, initialized to zero; a source is read as the instruction's type, bitcast
+// where the register holds another; a result is stored back as bits under the destination's
+// mask. Only the lanes a destination writes are computed. Inputs and outputs are typed as
+// their signatures say, one variable per register, at the register's number as its location.
+//
+// Bindings: constant buffers b# in set 0, shader resources t# in set 1, samplers
+// s# in set 2 and UAVs u# in set 3, each at its register's number. The translation preserves denormals and
+// applies D3D11 numeric rules where KIR differs. Unsupported operations report their DXBC word offset.
+let dxbc_kir_cbuffer_set: Int = 0
+
+let dxbc_kir_registers: Int = 32          // inputs and outputs: D3D11's 32 registers
+
+let dxbc_kir_cbuffers: Int = 15           // b0 to b13 and the immediate constant buffer's slot
+
+let dxbc_kir_max_cbuffer: Int = 4096      // D3D11's constant buffer size, in vectors
+
+// One input or output register: its variable, its kind (rumi_kind_*) and lanes (0 when
+// undeclared), and the builtin it is (-1 for none).
+struct DxbcKirRegister {
+    var variable: kir.KirRef; var kind: Int; var lanes: Int; var builtin: Int
+    var declared: u32 = 0   // the components its declarations name, packed elements disjoint
+}
+
+func dxbc_kir_no_register() -> DxbcKirRegister { return DxbcKirRegister(variable: kir.kir_none(), kind: 0, lanes: 0, builtin: -1) }
+
+struct DxbcKir {
+    var s: kir.KirShader
+    var scalars: [Int; 3]          // by rumi_kind_*
+    var vectors: [Int; 15]         // kind * 5 + lanes; lanes 1 is the scalar
+    var bools: [Int; 5]            // by lanes
+    var function: Int
+    var block: Int
+    // Whether the program lets float operations be fused (refactoringAllowed, in a compute or pixel program), and whether the
+    // instruction being translated does (none of its results precise, and the program writes no depth): kir_flag_fuse.
+    var refactoring: Bool = false
+    var fuse: Bool = false
+    // For host Vulkan: mad's and the dot products' multiplies and adds are always one operation (dxbc_kir_multiply_add).
+    var fused: Bool = false
+    var temps: core.Buffer<kir.KirRef>
+    var inputs: [DxbcKirRegister; 32]
+    // A pixel program's system values packed on plain input registers, as fxc packs them
+    // (SV_IsFrontFace beside a TEXCOORD): each register component's builtin (17 FrontFacing, 7
+    // PrimitiveId, 18 SampleId) or -1, and its interface variable when the declaration made one.
+    var packed: [[Int; 4]; 32]
+    var packed_variables: [[kir.KirRef; 4]; 32]
+    var outputs: [DxbcKirRegister; 32]
+    var cbuffers: [kir.KirRef; 15]
+    var cbuffer_vectors: [Int; 15]
+    var cbuffer_scratch: kir.KirRef = kir.KirRef(kind: .none, index: -1)
+    var depth: DxbcKirRegister     // a pixel program's oDepth
+    var stencil: DxbcKirRegister   // its oStencilRef
+    // Control flow (dxbc_kir_flow.yugo) and indexing.
+    var void_type: Int
+    var relatives: core.Buffer<DxbcOperand>   // the program's relative-index operands
+    var frames: core.Buffer<DxbcKirFrame>     // open constructs
+    var pending: core.Buffer<u32>             // open switches' case literals
+    var parent: Int; var list: Int            // the list holding the current block
+    var dead: Bool; var skip: Int             // after an unconditional jump; skipped constructs' depth
+    var labels: core.Buffer<Int>              // pairs: a label's number, its function
+    var temp_storage: Int                     // Function (7), or Private (6) when subroutines share them
+    var indexables: core.Buffer<Int>          // triples: an x# register, its variable, its elements
+    // Index ranges over inputs and outputs (1-D registers), triples: the register type, the
+    // first register, the count; relative reads and writes select among them.
+    var ranges: core.Buffer<Int>
+    var icb: kir.KirRef; var icb_vectors: Int     // the immediate constant buffer
+    // Textures (dxbc_kir_texture.yugo).
+    var resources: core.Buffer<DxbcKirResource>
+    var samplers: core.Buffer<Int>            // triples: an s# register, its variable, its mode (1 comparison)
+    var buffers: core.Buffer<DxbcKirBuffer>   // raw and structured t#, u# and g#
+    var uavs: core.Buffer<DxbcKirUav>         // typed u# (dxbc_kir_typed.yugo)
+    var ids: [kir.KirRef; 4]                      // vThreadID, vThreadGroupID, vThreadIDInGroup, vThreadIDInGroupFlattened
+    // Shader model 5.1: declarations name ranges of registers in spaces, and
+    // uses a range's ID and a register in it; `arrays` the ranges of more than one register.
+    var sm51: Bool = false
+    var arrays: core.Buffer<DxbcKirArray>
+    // Negate each value a vertex program writes to
+    // SV_Position's y, from D3D11's y-up clip space to Tezhip's y-down one.
+    var flip_y: Bool
+    // Added to every resource binding (binding is the register). D3D11's
+    // slots are per stage while Tezhip's draws bind one namespace for both programs, so the
+    // typed module gives pixel programs 128, past D3D11's highest register (t127).
+    var binding_base: Int
+    // SV_VertexID and SV_InstanceID exclude the draw's base vertex (or first vertex)
+    // and first instance, which Tezhip's VertexIndex and InstanceIndex include, as Vulkan's do.
+    // The typed module pushes the two bases, { uint base_vertex; uint base_instance; } at push
+    // offset 0 (DXBC programs declare no push constants), and each ID is read less its base.
+    var id_bases: Bool
+    var bases: kir.KirRef
+    // With `id_bases`, the bases as DrawParameters' BaseVertex and BaseInstance (a draw's
+    // base vertex or first vertex, and first instance, indirect draws' among them) rather than
+    // pushed words.
+    var id_builtins: Bool = false
+    // A pixel program's rasterizer sample count: the typed module pushes it as a third
+    // word, { uint base_vertex; uint base_instance; uint raster_samples; }, after the vertex
+    // program's bases; the block, made at the first read.
+    var raster: kir.KirRef
+    // D3D11's depth bias on a 24-bit target held as float depth, a pixel program's
+    // (kir_depth_bias.yugo): its biased depth and the FragDepth it is stored to before returns.
+    var depth_bias: Bool
+    // The pipeline's sample count where the layout knows it (D3D12's), read in place of the pushed
+    // word; 0 for D3D11's layout, which pushes it.
+    var raster_samples: u32 = 0
+    // Tezhip's D3D11 on Metal: texture2dms resources are declared as multisampled arrays, read at
+    // layer 0 and measured without their layers, as their views are multisampled arrays (an 8x texture's two layers of 4x).
+    var ms_arrays: Bool = false
+    // Metal's robust modules: loads and stores of raw and structured buffers as windows (kir_flag_window).
+    var windows: Bool = false
+    // Whether the GPU bounds raw and structured buffers itself: reads past the end are zero, writes dropped.
+    var bounded: Bool = false
+    // A tiled-resource form's (DxbcInstruction.status, clamp): the sample's
+    // clamp for its texture operation (MinLod), whether its status is read (the operation then
+    // flagged kir_flag_residency), and the flagged operation.
+    var pending_clamp: kir.KirRef = kir.KirRef(kind: .none, index: -1)
+    var wants_residency: Bool = false
+    var residency_texel: kir.KirRef = kir.KirRef(kind: .none, index: -1)
+    var bias: kir.KirDepthBias
+    // Geometry programs: the vertices of an input primitive (inputs are arrays of them,
+    // read as v[vertex][register]); the position input every register declared SV_Position
+    // shares; primID and vGSInstanceID.
+    var geometry_vertices: Int
+    // Whether a geometry program's declarations were searched for its input primitive (at
+    // the first, dxbc_kir_input_primitive_first), and whether it was taken that way, its own
+    // declaration not yet met in order.
+    var primitive_scanned: Bool
+    var primitive_taken: Bool
+    var position_input: kir.KirRef
+    var primitive_id: kir.KirRef
+    var gs_instance: kir.KirRef
+    var mask_in: kir.KirRef; var mask_out: kir.KirRef   // vCoverage and oMask, SampleMask in and out
+    // Hull and domain programs (dxbc_kir_tess.yugo): the phases, the patch constants and
+    // the factors. A hull program's InvocationId is gs_instance; its control points' registers
+    // are inputs and outputs, arrays of them; geometry_vertices is a hull or domain program's
+    // input control points.
+    var hull: DxbcKirHull
+    // A geometry program's SV_RenderTargetArrayIndex and SV_ViewportArrayIndex (Layer and
+    // ViewportIndex): each component's register is a private staging register of the system
+    // values on it, copied to the built-in output before each emit (dxbc_kir_emit).
+    var system_outputs: [DxbcKirSystemOutput; 3]   // 0 the layer, 1 the viewport, 2 the primitive id
+    // SV_ClipDistance: the ClipDistance array, each element's staging register and component;
+    // SV_CullDistance's CullDistance array alike.
+    var clip: DxbcKirClip
+    var cull: DxbcKirClip
+    // A pixel or geometry program's SV_ClipDistance and SV_CullDistance inputs (dxbc_kir_declare_distance_input): the
+    // ClipDistance and CullDistance input arrays (a geometry program's an array of them, one a vertex), each element's
+    // register and component, which main fills from them first (dxbc_kir_distance_copy).
+    var clip_in: DxbcKirClip
+    var cull_in: DxbcKirClip
+    // A pixel program's SV_Position declared with sample interpolation (`sample` in HLSL), which reads the sample's
+    // position; otherwise a program running once a sample reads the pixel's centre (dxbc_kir_input_copies).
+    var position_sample: Bool = false
+    // Stream output's capture outputs (dxbc_kir_declare_captures).
+    var captures: core.Buffer<DxbcKirCapture>
+    var streams: DxbcKirStreams
+}
+
+// A geometry program's streams, from its output signature (OSG5's streams): with outputs on
+// a stream past 0, every output register is staged (dxbc_kir_stage, the registers shared by the
+// streams as DXBC's are), each stream's declared outputs are variables of their own (decorated
+// with the stream), and an emit on a stream copies its outputs from the staging registers. Their
+// locations are dxbc_stream_locations'; the rasterized stream's SV_Position is the Position (SPIR-V
+// lets one entry point carry one), another stream's a location.
+struct DxbcKirStreamOutput { let stream: Int; let register: Int; let variable: kir.KirRef; let kind: Int; let lanes: Int; let position: Bool; var declared: u32 }
+
+struct DxbcKirStreams { var multiple: Bool; var current: Int; let rasterized: Int; let table: DxbcStreamLocations; var outputs: core.Buffer<DxbcKirStreamOutput>
+    // A host rasterizes its stream 0 alone (DxbcStreamOutput.native's): the rasterized stream trades numbers with it.
+    let swaps: Bool = false
+}
+
+// Stream `stream`'s number in the module.
+func dxbc_kir_stream_number(_ k: borrowing DxbcKir, _ stream: Int) -> u32 {
+    if !k.streams.swaps { return u32(stream) }
+    return dxbc_host_stream(u32(stream), u32(k.streams.rasterized))
+}
+
+// The number stream `stream` has where stream `rasterized` trades numbers with stream 0 (its own inverse).
+public func dxbc_host_stream(_ stream: u32, _ rasterized: u32) -> u32 {
+    return if stream == rasterized { 0 } else if stream == 0 { rasterized } else { stream }
+}
+
+// Direct3D's stream output, resolved to registers by the frontend (D3D10/D3D11's declaration entries, D3D12's): entry
+// k captures `count` components of output register `register` from `start` (of stream `stream`, a geometry program's)
+// into buffer `slot` at byte `offset` of each record, the buffer's records `strides[slot]` bytes apart. Up to 64 entries
+// (gaps, which capture nothing, are left out by the frontend).
+public struct DxbcStreamEntry {
+    public let stream: u32
+    public let register: u32
+    public let start: u32
+    public let count: u32
+    public let slot: u32
+    public let offset: u32
+}
+public struct DxbcStreamOutput {
+    public let entries: [DxbcStreamEntry; 64]
+    public let count: Int
+    public let strides: [u32; 4]
+    // Nonzero for host Vulkan, whose driver takes the capture outputs as the stage's own: their locations are those the
+    // program's outputs leave free below 32 (unsupported past them; Metal's kernels read the decorations alone), and only a program of
+    // several streams names streams. A word, as cache keys take the structure's bytes.
+    public let native: u64 = 0
+}
+public let dxbc_stream_entries: Int = 64
+
+// A capture output (DxbcStreamOutput's entry): its variable, decorated XfbBuffer, XfbStride, Offset and Stream at a
+// location of its own (dxbc_kir_capture_location + k), which each return (a vertex program) or emit of its stream (a
+// geometry program) fills from the register.
+struct DxbcKirCapture { var variable: kir.KirRef; var entry: DxbcStreamEntry; var kind: Int }
+let dxbc_kir_capture_location: Int = 32
+
+// The location of each stream's output register (-1 for none, and for the Position),
+// shared by the translator and frontends (stream output's words): with outputs on one stream, its
+// register (stream 0's); past one, the rasterized stream's (0 to 3, or -1 for none) at its register,
+// its SV_Position the Position, and every other stream's registers, in stream then register order,
+// at the lowest locations free; past 16 locations, unsupported.
+public struct DxbcStreamLocations { public let multiple: Bool; public let rasterized: Int; public let locations: [[Int; 32]; 4] }
+
+public func dxbc_stream_locations(_ outputs: borrowing DxbcSignature, rasterized: Int) -> Result<DxbcStreamLocations, kir.ShaderError> {
+    var locations: [[Int; 32]; 4] = [[-1; 32]; 4]
+    var multiple = false
+    for e in outputs.elements.span() { if e.stream > 0 { multiple = true } }
+    for e in outputs.elements.span() { if e.stream > 3 { return .err(kir.spv_error(.malformed, .interface)) } }
+    if !multiple {
+        // (Elements on no output register, oDepth's, have no location.)
+        for e in outputs.elements.span() { if e.register < 32 && e.system_value != dxbc_sb_name_position { locations[0][Int(e.register)] = Int(e.register) } }
+        return .ok(DxbcStreamLocations(multiple: false, rasterized: 0, locations: locations))
+    }
+    var taken: [Bool; 16] = [false; 16]
+    for e in outputs.elements.span() {
+        if Int(e.stream) != rasterized || e.system_value == dxbc_sb_name_position { continue }
+        if e.register >= 16 { return .err(kir.spv_error(.unsupported, .interface)) }
+        locations[Int(e.stream)][Int(e.register)] = Int(e.register); taken[Int(e.register)] = true
+    }
+    for s in 0..<4 {
+        if s == rasterized { continue }
+        for r in 0..<32 {
+            var declared = false
+            for e in outputs.elements.span() { if Int(e.stream) == s && Int(e.register) == r { declared = true } }
+            if !declared || locations[s][r] >= 0 { continue }
+            var free = -1
+            for l in 0..<16 { if free < 0 && !taken[l] { free = l } }
+            if free < 0 { return .err(kir.spv_error(.unsupported, .interface)) }
+            locations[s][r] = free; taken[free] = true
+        }
+    }
+    return .ok(DxbcStreamLocations(multiple: true, rasterized: rasterized, locations: locations))
+}
+
+// A register's kind and lanes among one stream's elements.
+func dxbc_kir_stream_register(_ signature: borrowing DxbcSignature, _ register: u32, _ stream: Int, _ word: Int) -> Result<(Int, Int), kir.ShaderError> {
+    var mask: u32 = 0; var kind = -1
+    for e in signature.elements.span() {
+        if e.register != register || Int(e.stream) != stream { continue }
+        let element_kind = if e.component_type == dxbc_component_float32 { kir.rumi_kind_float } else if e.component_type == dxbc_component_uint32 {
+            kir.rumi_kind_unsigned } else if e.component_type == dxbc_component_sint32 { kir.rumi_kind_signed } else { -1 }
+        if element_kind < 0 || (kind >= 0 && element_kind != kind) { return .err(kir.spv_error(.unsupported, .interface, word)) }
+        kind = element_kind; mask |= e.mask
+    }
+    if kind < 0 || mask == 0 { return .err(kir.spv_error(.malformed, .interface, word)) }
+    var lanes = 0
+    for c in 0..<4 { if (mask & (u32(1) << u32(c))) != 0 { lanes = c + 1 } }
+    return .ok((kind, lanes))
+}
+
+// An output register's declaration in a geometry program on several streams: the register
+// staged once as unsigned bits over every stream's components on it (DXBC's registers are typeless,
+// and streams may declare one register with other types, as accra_gs's o1 is a float2 on stream 0
+// and a uint on stream 1), and the current stream's output variable for it made once (its packed
+// elements' components disjoint), at the stream's location for it or, the rasterized stream's
+// SV_Position, the Position.
+func dxbc_kir_declare_stream_output(_ k: inout DxbcKir, _ c: borrowing DxbcContainer, _ operand: DxbcOperand, _ register: Int, _ name: u32, _ word: Int)
+    -> Result<Bool, kir.ShaderError> {
+    if name != 0 && name != dxbc_sb_name_position { return .err(dxbc_kir_unsupported(word)) }   // other system values on several streams
+    let mask = dxbc_kir_declared_mask(operand)
+    // The declaration's stream: the current one (after its dcl_stream, as fxc orders them) when the
+    // signature has an element of it on these components not yet declared, else the lowest such
+    // stream (vkd3d declares every stream first, then each stream's outputs in turn).
+    var candidates: [Bool; 4] = [false; 4]
+    // An element of its kind: one stream's position may be on another's plain register.
+    for e in c.outputs.elements.span() {
+        if e.register == u32(register) && (e.mask & mask) != 0 && e.stream < 4 && (e.system_value == dxbc_sb_name_position) == (name == dxbc_sb_name_position) {
+            candidates[Int(e.stream)] = true
+        }
+    }
+    for o in k.streams.outputs.span() { if o.register == register && (o.declared & mask) != 0 { candidates[o.stream] = false } }
+    var stream = -1
+    if candidates[k.streams.current] { stream = k.streams.current } else { for st in 0..<4 { if stream < 0 && candidates[st] { stream = st } } }
+    if stream < 0 { return .err(dxbc_kir_malformed(word)) }
+    var every: u32 = 0
+    for e in c.outputs.elements.span() { if e.register == u32(register) { every |= e.mask } }
+    var lanes = 0
+    for b in 0..<4 { if (every & (u32(1) << u32(b))) != 0 { lanes = b + 1 } }
+    if lanes == 0 { return .err(dxbc_kir_malformed(word)) }
+    if k.outputs[register].lanes == 0 {
+        dxbc_kir_stage(&k, register, kir.rumi_kind_unsigned, lanes, every, word)?
+    } else if k.outputs[register].builtin != dxbc_kir_staged || k.outputs[register].kind != kir.rumi_kind_unsigned { return .err(dxbc_kir_malformed(word)) }
+    for n in 0..<k.streams.outputs.count() {
+        let o = k.streams.outputs.span()[n]
+        if o.stream != stream || o.register != register { continue }
+        if (o.declared & mask) != 0 { return .err(dxbc_kir_malformed(word)) }
+        k.streams.outputs.mutable_span()[n].declared = o.declared | mask
+        return .ok(true)
+    }
+    let position = name == dxbc_sb_name_position && stream == k.streams.rasterized
+    let (stream_kind, stream_lanes) = if position { (kir.rumi_kind_float, 4) } else { dxbc_kir_stream_register(c.outputs, u32(register), stream, word)? }
+    let location = k.streams.table.locations[stream][register]
+    if !position && location < 0 { return .err(dxbc_kir_malformed(word)) }
+    let variable = dxbc_kir_interface(&k, kir.kir_output, stream_kind, stream_lanes, if position { -1 } else { location }, if position { 0 } else { -1 }, kir.rumi_smooth)?
+    k.s.decorations.append(kir.KirDecoration(target: .variable, index: variable.index, member: -1, decoration: 29, value: dxbc_kir_stream_number(k, stream)))   // Stream
+    dxbc_kir_capability(&k, 54)   // GeometryStreams
+    k.streams.outputs.append(DxbcKirStreamOutput(stream: stream, register: register, variable: variable, kind: stream_kind, lanes: stream_lanes,
+        position: position, declared: mask))
+    return .ok(true)
+}
+
+// An emit on stream `stream` of a program on several streams: its outputs from their staging
+// registers (the Position's y negated with flip_y, as an unstaged one's is as it is written).
+func dxbc_kir_copy_stream(_ k: inout DxbcKir, _ stream: Int, _ word: Int) -> Result<(), kir.ShaderError> {
+    for n in 0..<k.streams.outputs.count() {
+        let o = k.streams.outputs.span()[n]
+        if o.stream != stream { continue }
+        let staged = k.outputs[o.register]
+        var value = kir.kir_make_load(&k.s, k.block, k.vectors[staged.kind * 5 + staged.lanes], staged.variable)?
+        if staged.lanes != o.lanes {
+            var parts: [kir.KirRef; 4] = [kir.kir_none(); 4]
+            for c in 0..<o.lanes {
+                parts[c] = if c < staged.lanes { dxbc_kir_make(&k, .alu(.extract), k.scalars[staged.kind], core.read_span([value, kir.kir_literal(u32(c))]))? }
+                    else { kir.kir_constant_ref(kir.kir_scalar_constant(&k.s, k.scalars[staged.kind], 0)?) }
+            }
+            guard let used = core.slice_read(core.read_span(parts), start: 0, count: o.lanes) else { return .err(dxbc_kir_malformed(word)) }
+            value = if o.lanes == 1 { parts[0] } else { dxbc_kir_make(&k, .alu(.construct), k.vectors[staged.kind * 5 + o.lanes], used)? }
+        }
+        // The stream's type, from the staged bits.
+        if o.kind != staged.kind { value = dxbc_kir_make(&k, .alu(.bitcast), k.vectors[o.kind * 5 + o.lanes], core.read_span([value]))? }
+        if o.position && k.flip_y {
+            let y = dxbc_kir_make(&k, .alu(.extract), k.scalars[kir.rumi_kind_float], core.read_span([value, kir.kir_literal(1)]))?
+            let negated = dxbc_kir_make(&k, .alu(.fneg), k.scalars[kir.rumi_kind_float], core.read_span([y]))?
+            value = dxbc_kir_make(&k, .alu(.insert), k.vectors[kir.rumi_kind_float * 5 + 4], core.read_span([negated, value, kir.kir_literal(1)]))?
+        }
+        kir.kir_make_store(&k.s, k.block, o.variable, value)?
+    }
+    return .ok(())
+}
+
+// A vertex or geometry program's clip distances: the ClipDistance output array of `count`
+// floats (at most 8, D3D11's), element i copied from component components[i] of staging register
+// registers[i] before each return (a vertex program) or emit (a geometry program).
+struct DxbcKirClip { var variable: kir.KirRef; var count: Int; var registers: [Int; 8]; var components: [Int; 8] }
+
+func dxbc_kir_no_clip() -> DxbcKirClip { return DxbcKirClip(variable: kir.kir_none(), count: 0, registers: [-1; 8], components: [-1; 8]) }
+
+// A system-valued output component: the built-in output variable, and the staging
+// register and component it is copied from.
+struct DxbcKirSystemOutput { var variable: kir.KirRef; var register: Int; var component: Int }
+
+func dxbc_kir_no_system_output() -> DxbcKirSystemOutput { return DxbcKirSystemOutput(variable: kir.kir_none(), register: -1, component: -1) }
+
+// A staging register's builtin marker (DxbcKirRegister.builtin): its components are system values.
+let dxbc_kir_staged: Int = -2
+// An input register of clip and cull distances (dxbc_kir_declare_distance_input), until main's copy replaces it.
+let dxbc_kir_distance_input: Int = -3
+
+// A pixel or geometry program's SV_ClipDistance or SV_CullDistance input on `register`: the register's components
+// come from the ClipDistance or CullDistance input array, which the first such
+// declaration makes of every such element of the input signature, in the order the stage before writes its own
+// (dxbc_kir_declare_clip: semantic index 0, then 1, each element's components in order; an index 1 without an index 0
+// would take index 0's places, and is refused). Every element on the register is a clip or cull distance, as on outputs.
+// A geometry program's array is one a vertex, as SPIR-V's ClipDistance inputs of geometry stages are.
+func dxbc_kir_declare_distance_input(_ k: inout DxbcKir, _ c: borrowing DxbcContainer, _ operand: DxbcOperand, _ register: Int, _ name: u32,
+    _ word: Int) -> Result<Bool, kir.ShaderError> {
+    let stage = k.s.entry.stage
+    if stage != .fragment && stage != .geometry { return .err(dxbc_kir_unsupported(word)) }
+    for e in c.inputs.elements.span() {
+        if e.register == u32(register) && e.system_value != dxbc_sb_name_clip_distance && e.system_value != dxbc_sb_name_cull_distance {
+            return .err(dxbc_kir_unsupported(word))
+        }
+    }
+    let mask = dxbc_kir_declared_mask(operand)
+    let r = k.inputs[register]
+    if r.lanes != 0 {
+        if r.builtin != dxbc_kir_distance_input || (r.declared & mask) != 0 { return .err(dxbc_kir_malformed(word)) }
+        k.inputs[register].declared = r.declared | mask
+    } else {
+        k.inputs[register] = DxbcKirRegister(variable: kir.kir_none(), kind: kir.rumi_kind_float, lanes: 4, builtin: dxbc_kir_distance_input,
+            declared: mask)
+    }
+    let culling = name == dxbc_sb_name_cull_distance
+    if (if culling { k.cull_in.count } else { k.clip_in.count }) > 0 { return .ok(true) }
+    var clip = dxbc_kir_no_clip()
+    var first = false
+    for index in 0..<2 {
+        for e in c.inputs.elements.span() {
+            if e.system_value != name || e.semantic_index != u32(index) { continue }
+            if index == 0 { first = true }
+            if index == 1 && !first { return .err(dxbc_kir_unsupported(word)) }
+            for b in 0..<4 {
+                if (e.mask & (u32(1) << u32(b))) == 0 { continue }
+                if clip.count == 8 { return .err(dxbc_kir_malformed(word)) }
+                clip.registers[clip.count] = Int(e.register); clip.components[clip.count] = b; clip.count += 1
+            }
+        }
+    }
+    for e in c.inputs.elements.span() {
+        if e.system_value == name && e.semantic_index > 1 { return .err(dxbc_kir_malformed(word)) }
+    }
+    if clip.count == 0 { return .err(dxbc_kir_malformed(word)) }
+    let float_ = k.scalars[kir.rumi_kind_float]
+    let length = kir.kir_scalar_constant(&k.s, k.scalars[kir.rumi_kind_unsigned], u32(clip.count))?
+    var array = kir.kir_empty_type(.array); array.element = float_; array.count = clip.count; array.length = length
+    var type_ = kir.kir_add_type(&k.s, array)?
+    if stage == .geometry {
+        let vertices = kir.kir_scalar_constant(&k.s, k.scalars[kir.rumi_kind_unsigned], u32(k.geometry_vertices))?
+        var outer = kir.kir_empty_type(.array); outer.element = type_; outer.count = k.geometry_vertices; outer.length = vertices
+        type_ = kir.kir_add_type(&k.s, outer)?
+    }
+    let pointer = kir.kir_pointer_type(&k.s, kir.kir_input, type_)?
+    let index = kir.kir_add_variable(&k.s, kir.KirVar(type_: pointer, storage: kir.kir_input, initializer: -1, function: -1, set: -1, binding: -1,
+        location: -1, builtin: if culling { 4 } else { 3 }, interpolation: kir.rumi_smooth))?
+    clip.variable = kir.KirRef(kind: .variable, index: index)
+    dxbc_kir_capability(&k, if culling { 33 } else { 32 })   // CullDistance, ClipDistance
+    if culling { k.cull_in = clip } else { k.clip_in = clip }
+    return .ok(true)
+}
+
+// A register of clip and cull distance inputs (dxbc_kir_declare_distance_input), built at the start of main from their
+// arrays' elements, 0 in a component of neither: a pixel program's one vector, a geometry program's one a vertex.
+func dxbc_kir_distance_copy(_ k: inout DxbcKir, _ r: Int) -> Result<(), kir.ShaderError> {
+    let float_ = k.scalars[kir.rumi_kind_float]; let vec4 = k.vectors[kir.rumi_kind_float * 5 + 4]
+    let geometry = k.s.entry.stage == .geometry
+    let vertices = if geometry { k.geometry_vertices } else { 1 }
+    var copy_type = vec4
+    if geometry {
+        let length = kir.kir_scalar_constant(&k.s, k.scalars[kir.rumi_kind_unsigned], u32(vertices))?
+        var array = kir.kir_empty_type(.array); array.element = vec4; array.count = vertices; array.length = length
+        copy_type = kir.kir_add_type(&k.s, array)?
+    }
+    let copy_pointer = kir.kir_pointer_type(&k.s, 7, copy_type)?
+    let copy_index = kir.kir_add_variable(&k.s, kir.KirVar(type_: copy_pointer, storage: 7, initializer: -1, function: k.function, set: -1,
+        binding: -1, location: -1, builtin: -1, interpolation: kir.rumi_smooth))?
+    let copy = kir.KirRef(kind: .variable, index: copy_index)
+    let zero = dxbc_kir_constant(&k, kir.rumi_kind_float, 0)?
+    for v in 0..<vertices {
+        var value = dxbc_kir_make(&k, .alu(.construct), vec4, core.read_span([zero, zero, zero, zero]))?
+        let vertex = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, u32(v))?
+        for c in 0..<4 {
+            for culling in 0..<2 {
+                let distances = if culling == 1 { k.cull_in } else { k.clip_in }
+                for i in 0..<distances.count {
+                    if distances.registers[i] != r || distances.components[i] != c { continue }
+                    let element = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, u32(i))?
+                    var pointer = kir.kir_none()
+                    if geometry { pointer = kir.kir_make_chain(&k.s, k.block, distances.variable, core.read_span([vertex, element]))? }
+                    else { pointer = kir.kir_make_chain(&k.s, k.block, distances.variable, core.read_span([element]))? }
+                    let distance = kir.kir_make_load(&k.s, k.block, float_, pointer)?
+                    value = dxbc_kir_make(&k, .alu(.insert), vec4, core.read_span([distance, value, kir.kir_literal(u32(c))]))?
+                }
+            }
+        }
+        var target = copy
+        if geometry { target = kir.kir_make_chain(&k.s, k.block, copy, core.read_span([vertex]))? }
+        kir.kir_make_store(&k.s, k.block, target, value)?
+    }
+    k.inputs[r] = DxbcKirRegister(variable: copy, kind: kir.rumi_kind_float, lanes: 4, builtin: -1, declared: k.inputs[r].declared)
+    return .ok(())
+}
+
+func dxbc_kir_unsupported(_ word: Int) -> kir.ShaderError { return kir.spv_error(.unsupported, .instruction, word) }
+
+// A thread ID register's slot in DxbcKir.ids, or -1.
+func dxbc_kir_id_slot(_ register_type: u32) -> Int {
+    return if register_type == dxbc_operand_thread_id { 0 } else if register_type == dxbc_operand_thread_group_id { 1 }
+        else if register_type == dxbc_operand_thread_id_in_group { 2 } else if register_type == dxbc_operand_thread_index { 3 } else { -1 }
+}
+
+func dxbc_kir_malformed(_ word: Int) -> kir.ShaderError { return kir.spv_error(.malformed, .instruction, word) }
+
+// A scalar constant of `kind`, and one of `lanes` copies of it.
+func dxbc_kir_constant(_ k: inout DxbcKir, _ kind: Int, _ bits: u32) -> Result<kir.KirRef, kir.ShaderError> {
+    return kir.kir_make_constant(&k.s, k.scalars[kind], bits)
+}
+
+func dxbc_kir_splat_constant(_ k: inout DxbcKir, _ kind: Int, _ lanes: Int, _ bits: u32) -> Result<kir.KirRef, kir.ShaderError> {
+    let scalar = kir.kir_scalar_constant(&k.s, k.scalars[kind], bits)?
+    if lanes == 1 { return .ok(kir.kir_constant_ref(scalar)) }
+    let parts: [Int; 4] = [scalar; 4]
+    guard let used = core.slice_read(core.read_span(parts), start: 0, count: lanes) else { return .err(dxbc_kir_malformed(0)) }
+    return .ok(kir.kir_constant_ref(kir.kir_composite_constant(&k.s, k.vectors[kind * 5 + lanes], used, false)?))
+}
+
+// Where rumi.d3d's numeric operations emit for `n` lanes.
+func dxbc_kir_lanes(_ k: borrowing DxbcKir, _ n: Int) -> d3d.D3dLanes {
+    return d3d.D3dLanes(block: k.block, lanes: n, uint_: k.vectors[kir.rumi_kind_unsigned * 5 + n], int_: k.vectors[kir.rumi_kind_signed * 5 + n],
+        float_: k.vectors[kir.rumi_kind_float * 5 + n], bool_: k.bools[n], uint_scalar: k.scalars[kir.rumi_kind_unsigned],
+        float_scalar: k.scalars[kir.rumi_kind_float])
+}
+
+func dxbc_kir_make(_ k: inout DxbcKir, _ op: kir.KirOp, _ type_: Int, _ operands: ReadSpan<kir.KirRef>) -> Result<kir.KirRef, kir.ShaderError> {
+    return kir.kir_make(&k.s, k.block, op, type_, operands)
+}
+
+// A float operation with one rounding (NoContraction), as D3D11's fused and
+// unfused operations both allow.
+func dxbc_kir_exact(_ k: inout DxbcKir, _ op: kir.KirOp, _ type_: Int, _ operands: ReadSpan<kir.KirRef>) -> Result<kir.KirRef, kir.ShaderError> {
+    return kir.kir_make_exact(&k.s, k.block, op, type_, operands)
+}
+
+// A multiply, add or subtract of the program's own: exact, and fused on Metal where the program allows it.
+func dxbc_kir_arithmetic(_ k: inout DxbcKir, _ op: kir.KirOp, _ type_: Int, _ operands: ReadSpan<kir.KirRef>) -> Result<kir.KirRef, kir.ShaderError> {
+    let made = dxbc_kir_exact(&k, op, type_, operands)?
+    if k.fuse { kir.kir_mark_fuse(&k.s, made) }
+    return .ok(made)
+}
+
+// a * b + c of one instruction, mad's or a dot product's. Direct3D lets a target round it once or twice, as long as every program gets
+// the same: host Vulkan's programs of every stage round once, whatever their flags say, so that two of them that compute a position alike
+// still agree, and its drivers have one instruction for it. (Marked exact, as GLSL.std.450's Fma may round twice otherwise.)
+func dxbc_kir_multiply_add(_ k: inout DxbcKir, _ type_: Int, _ a: kir.KirRef, _ b: kir.KirRef, _ c: kir.KirRef) -> Result<kir.KirRef, kir.ShaderError> {
+    if k.fused { return dxbc_kir_exact(&k, .glsl(.fma), type_, core.read_span([a, b, c])) }
+    let product = dxbc_kir_arithmetic(&k, .alu(.fmul), type_, core.read_span([a, b]))?
+    return dxbc_kir_arithmetic(&k, .alu(.fadd), type_, core.read_span([c, product]))   // Metal joins the add with its last operand first
+}
+
+// The destination lanes of an operand: the components its mask writes, in order.
+struct DxbcKirLanes { var at: [Int; 4]; var count: Int }
+
+func dxbc_kir_destination_lanes(_ o: DxbcOperand, _ word: Int) -> Result<DxbcKirLanes, kir.ShaderError> {
+    var lanes = DxbcKirLanes(at: [0; 4], count: 0)
+    if o.components == 1 { lanes.count = 1; return .ok(lanes) }
+    if o.components != 4 || o.selection != dxbc_selection_mask_mode || o.selector == 0 { return .err(dxbc_kir_malformed(word)) }
+    for c in 0..<4 { if (o.selector & (u32(1) << u32(c))) != 0 { lanes.at[lanes.count] = c; lanes.count += 1 } }
+    return .ok(lanes)
+}
+
+// The register component a source reads for destination component `c`.
+func dxbc_kir_source_component(_ o: DxbcOperand, _ c: Int) -> Int {
+    if o.components != 4 { return 0 }
+    if o.selection == dxbc_selection_swizzle_mode { return Int((o.selector >> u32(2 * c)) & 3) }
+    if o.selection == dxbc_selection_select_1_mode { return Int(o.selector & 3) }
+    return c   // a mask on a source reads its components in place
+}
+
+// An operand reading an Input array of vertices or control points: a geometry
+// program's v[vertex][register], a hull program's v[point][register] and vicp, and a domain
+// program's vicp.
+func dxbc_kir_points_operand(_ k: borrowing DxbcKir, _ o: DxbcOperand) -> Bool {
+    let stage = k.s.entry.stage
+    if o.register_type == dxbc_operand_input { return stage == .geometry || stage == .tessellation_control }
+    if o.register_type == dxbc_operand_input_control_point { return stage == .tessellation_control || stage == .tessellation_evaluation }
+    return false
+}
+
+// Components `components` of `value` (a `width`-lane value of `kind`), as one value.
+func dxbc_kir_pick(_ k: inout DxbcKir, _ value: kir.KirRef, _ kind: Int, _ width: Int, _ components: ReadSpan<Int>) -> Result<kir.KirRef, kir.ShaderError> {
+    let n = components.count
+    var identity = n == width
+    for j in 0..<n { if components[j] != j { identity = false } }
+    if identity { return .ok(value) }
+    if width == 1 {
+        if n == 1 { return .ok(value) }
+        var parts = core.buffer<kir.KirRef>(capacity: n)
+        for _ in 0..<n { parts.append(value) }
+        return dxbc_kir_make(&k, .alu(.construct), k.vectors[kind * 5 + n], parts.span())
+    }
+    if n == 1 { return kir.kir_make_extract(&k.s, k.block, k.scalars[kind], value, components[0]) }
+    var operands = core.buffer<kir.KirRef>(capacity: n + 2)
+    operands.append(value); operands.append(value)
+    for j in 0..<n { operands.append(kir.kir_literal(u32(components[j]))) }
+    return dxbc_kir_make(&k, .alu(.shuffle), k.vectors[kind * 5 + n], operands.span())
+}
+
+func dxbc_kir_bitcast(_ k: inout DxbcKir, _ value: kir.KirRef, _ from: Int, _ to: Int, _ lanes: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    if from == to { return .ok(value) }
+    return dxbc_kir_make(&k, .alu(.bitcast), k.vectors[to * 5 + lanes], core.read_span([value]))
+}
+
+// An index's value: its immediate, plus its relative operand's first selected component. 64-bit immediates are unsupported.
+// A function-local uvec4 scratch slot for guarded dynamic constant-buffer row loads.
+func dxbc_kir_cbuffer_scratch(_ k: inout DxbcKir, _ type_: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    if k.cbuffer_scratch.kind == .variable && k.s.variables.span()[k.cbuffer_scratch.index].function == k.function {
+        return .ok(k.cbuffer_scratch)
+    }
+    let pointer = kir.kir_pointer_type(&k.s, 7, type_)?
+    let index = kir.kir_add_variable(&k.s, kir.KirVar(type_: pointer, storage: 7, initializer: -1, function: k.function, set: -1, binding: -1,
+        location: -1, builtin: -1, interpolation: kir.rumi_smooth))?
+    let slot = kir.KirRef(kind: .variable, index: index)
+    k.cbuffer_scratch = slot
+    return .ok(slot)
+}
+
+func dxbc_kir_index(_ k: inout DxbcKir, _ index: DxbcIndex, _ word: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    if index.immediate > 0xffffffff { return .err(dxbc_kir_unsupported(word)) }
+    let base = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, u32(index.immediate))?
+    if index.relative < 0 { return .ok(base) }
+    let relative = k.relatives.span()[index.relative]
+    let one = DxbcKirLanes(at: [0, 0, 0, 0], count: 1)
+    let offset = dxbc_kir_source(&k, relative, kir.rumi_kind_unsigned, one, word)?
+    if index.immediate == 0 { return .ok(offset) }
+    return dxbc_kir_make(&k, .alu(.iadd), k.scalars[kir.rumi_kind_unsigned], core.read_span([offset, base]))
+}
+
+// An index range's key: its register type, and in a hull program the phase declaring it (phases redeclare ranges).
+func dxbc_kir_range_key(_ k: borrowing DxbcKir, _ t: u32) -> Int { return Int(t) + 65536 * (k.hull.current + 1) }
+
+// The index range of register type `t` holding register `base`: its first register and
+// count. A relative index outside every declared range is malformed.
+func dxbc_kir_range_of(_ k: borrowing DxbcKir, _ t: u32, _ base: u64, _ word: Int) -> Result<(Int, Int), kir.ShaderError> {
+    for r in 0..<(k.ranges.count() / 3) {
+        let first = k.ranges.span()[3 * r + 1]; let n = k.ranges.span()[3 * r + 2]
+        if k.ranges.span()[3 * r] == dxbc_kir_range_key(k, t) && base >= u64(first) && base < u64(first + n) { return .ok((first, n)) }
+    }
+    return .err(dxbc_kir_malformed(word))
+}
+
+// V[r + i]: each register of its index range read as four unsigned lanes (lanes it lacks
+// zero), the one the index names selected; past the range, which D3D11 leaves undefined, the
+// range's first. Likewise v[p][r + i], vicp and vocp of vertex or control point p, and vpc[r + i].
+func dxbc_kir_relative_input(_ k: inout DxbcKir, _ o: DxbcOperand, _ word: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    let points = o.dimension == 2
+    let outputs = o.register_type == dxbc_operand_output_control_point
+    let register = o.indices[if points { 1 } else { 0 }]
+    let (first, n) = dxbc_kir_range_of(k, o.register_type, register.immediate, word)?
+    let index = dxbc_kir_index(&k, register, word)?
+    var point = kir.kir_none()
+    if points {
+        let count = if outputs { k.hull.output_points } else { k.geometry_vertices }
+        if o.indices[0].relative < 0 && o.indices[0].immediate >= u64(count) { return .err(dxbc_kir_malformed(word)) }
+        point = dxbc_kir_index(&k, o.indices[0], word)?
+    }
+    let uvec4 = k.vectors[kir.rumi_kind_unsigned * 5 + 4]
+    var picked = kir.kir_none()
+    for j in 0..<n {
+        let r = if outputs { k.outputs[first + j] } else if o.register_type == dxbc_operand_input_patch_constant { k.hull.patch[first + j] } else { k.inputs[first + j] }
+        if r.lanes == 0 || r.variable.kind == .none { return .err(dxbc_kir_malformed(word)) }
+        let from = if points { kir.kir_make_chain(&k.s, k.block, r.variable, core.read_span([point]))? } else { r.variable }
+        let loaded = kir.kir_make_load(&k.s, k.block, k.vectors[r.kind * 5 + r.lanes], from)?
+        let bits = dxbc_kir_bitcast(&k, loaded, r.kind, kir.rumi_kind_unsigned, r.lanes)?
+        var wide = bits
+        if r.lanes < 4 {
+            let zero = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 0)?
+            var parts: [kir.KirRef; 4] = [zero; 4]
+            for c in 0..<r.lanes { parts[c] = if r.lanes == 1 { bits } else { kir.kir_make_extract(&k.s, k.block, k.scalars[kir.rumi_kind_unsigned], bits, c)? } }
+            wide = dxbc_kir_make(&k, .alu(.construct), uvec4, core.read_span(parts))?
+        }
+        if j == 0 { picked = wide; continue }
+        let at = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, u32(first + j))?
+        let hit = dxbc_kir_make(&k, .alu(.ieq), k.bools[1], core.read_span([index, at]))?
+        let hits = dxbc_kir_make(&k, .alu(.construct), k.bools[4], core.read_span([hit, hit, hit, hit]))?
+        picked = dxbc_kir_make(&k, .alu(.select), uvec4, core.read_span([hits, wide, picked]))?
+    }
+    return .ok(picked)
+}
+
+// O[r + i] = value: the write each register of the index range takes, inside a test that
+// the index names it; past the range none.
+func dxbc_kir_relative_output(_ k: inout DxbcKir, _ o: DxbcOperand, _ value: kir.KirRef, _ kind: Int, _ lanes: DxbcKirLanes, _ saturate: Bool,
+    _ word: Int) -> Result<(), kir.ShaderError> {
+    let (first, n) = dxbc_kir_range_of(k, dxbc_operand_output, o.indices[0].immediate, word)?
+    let index = dxbc_kir_index(&k, o.indices[0], word)?
+    for j in 0..<n {
+        let at = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, u32(first + j))?
+        let hit = dxbc_kir_make(&k, .alu(.ieq), k.bools[1], core.read_span([index, at]))?
+        let parent = k.parent; let list = k.list
+        let node = dxbc_kir_open_if(&k, hit, word)?
+        let fixed = DxbcOperand(register_type: o.register_type, components: o.components, selection: o.selection, selector: o.selector, dimension: 1,
+            indices: [DxbcIndex(representation: 0, immediate: u64(first + j), relative: -1), o.indices[1], o.indices[2]], extended_kind: o.extended_kind,
+            modifier: o.modifier, min_precision: o.min_precision, immediates: o.immediates, immediate_words: o.immediate_words)
+        dxbc_kir_destination(&k, fixed, value, kind, lanes, saturate, word)?
+        _ = kir.kir_list_block(&k.s, node, 1, word)?
+        dxbc_kir_after(&k, parent, list, word)?
+    }
+    return .ok(())
+}
+
+// A pointer to an indexable temporary's element, x#[index].
+func dxbc_kir_indexable(_ k: inout DxbcKir, _ o: DxbcOperand, _ word: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    if o.dimension != 2 || o.indices[0].relative >= 0 { return .err(dxbc_kir_malformed(word)) }
+    var variable = kir.kir_none()
+    for t in 0..<(k.indexables.count() / 3) {
+        if u64(k.indexables.span()[3 * t]) == o.indices[0].immediate { variable = kir.KirRef(kind: .variable, index: k.indexables.span()[3 * t + 1]) }
+    }
+    if variable.kind == .none { return .err(dxbc_kir_malformed(word)) }
+    let element = dxbc_kir_index(&k, o.indices[1], word)?
+    return kir.kir_make_chain(&k.s, k.block, variable, core.read_span([element]))
+}
+
+// A source operand read as `kind` for the destination components `lanes`.
+func dxbc_kir_source(_ k: inout DxbcKir, _ o: DxbcOperand, _ kind: Int, _ lanes: DxbcKirLanes, _ word: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    let n = lanes.count
+    var components: [Int; 4] = [0; 4]
+    for j in 0..<n { components[j] = dxbc_kir_source_component(o, lanes.at[j]) }
+    guard let picked = core.slice_read(core.read_span(components), start: 0, count: n) else { return .err(dxbc_kir_malformed(word)) }
+    var value = kir.kir_none()
+    if o.register_type == dxbc_operand_immediate32 {
+        // A literal is typed as its instruction reads it.
+        if o.components != 1 && o.components != 4 { return .err(dxbc_kir_malformed(word)) }
+        var parts = core.buffer<Int>(capacity: n)
+        for j in 0..<n { parts.append(kir.kir_scalar_constant(&k.s, k.scalars[kind], o.immediates[if o.components == 1 { 0 } else { picked[j] }])?) }
+        value = if n == 1 { kir.kir_constant_ref(parts.span()[0]) } else { kir.kir_constant_ref(kir.kir_composite_constant(&k.s, k.vectors[kind * 5 + n], parts.span(), false)?) }
+    } else {
+        var register = kir.kir_none(); var register_kind = kir.rumi_kind_unsigned; var width = 4
+        if o.register_type == dxbc_operand_temp {
+            if o.dimension != 1 || o.indices[0].relative >= 0 || o.indices[0].immediate >= u64(k.temps.count()) { return .err(dxbc_kir_malformed(word)) }
+            register = kir.kir_make_load(&k.s, k.block, k.vectors[kir.rumi_kind_unsigned * 5 + 4], k.temps.span()[Int(o.indices[0].immediate)])?
+        } else if dxbc_kir_points_operand(k, o) {
+            // V[vertex][register], the vertex immediate or relative (the robustness
+            // rewrite clamps it), the register immediate; a hull or domain program's
+            // control points likewise (v[point][register], vicp).
+            if o.dimension != 2 || o.indices[1].immediate >= u64(dxbc_kir_registers) { return .err(dxbc_kir_unsupported(word)) }
+            if o.indices[1].relative < 0 {
+                let r = k.inputs[Int(o.indices[1].immediate)]
+                if r.lanes == 0 { return .err(dxbc_kir_malformed(word)) }
+                if o.indices[0].relative < 0 && o.indices[0].immediate >= u64(k.geometry_vertices) { return .err(dxbc_kir_malformed(word)) }
+                register_kind = r.kind; width = r.lanes
+                let vertex = dxbc_kir_index(&k, o.indices[0], word)?
+                let pointer = kir.kir_make_chain(&k.s, k.block, r.variable, core.read_span([vertex]))?
+                register = kir.kir_make_load(&k.s, k.block, k.vectors[r.kind * 5 + r.lanes], pointer)?
+            } else { register = dxbc_kir_relative_input(&k, o, word)? }
+        } else if o.register_type == dxbc_operand_output_control_point {
+            // A hull program's output control points, vocp[point][register], in its fork
+            // and join phases.
+            if k.s.entry.stage != .tessellation_control || k.hull.phase < 2 { return .err(dxbc_kir_malformed(word)) }
+            if o.dimension != 2 || o.indices[1].immediate >= u64(dxbc_kir_registers) { return .err(dxbc_kir_unsupported(word)) }
+            if o.indices[1].relative < 0 {
+                let r = k.outputs[Int(o.indices[1].immediate)]
+                if r.lanes == 0 { return .err(dxbc_kir_malformed(word)) }
+                if o.indices[0].relative < 0 && o.indices[0].immediate >= u64(k.hull.output_points) { return .err(dxbc_kir_malformed(word)) }
+                register_kind = r.kind; width = r.lanes
+                let point = dxbc_kir_index(&k, o.indices[0], word)?
+                let pointer = kir.kir_make_chain(&k.s, k.block, r.variable, core.read_span([point]))?
+                register = kir.kir_make_load(&k.s, k.block, k.vectors[r.kind * 5 + r.lanes], pointer)?
+            } else { register = dxbc_kir_relative_input(&k, o, word)? }
+        } else if o.register_type == dxbc_operand_input_patch_constant {
+            // The patch constants, vpc[register], in a hull program's join phases and a
+            // domain program.
+            let domain = k.s.entry.stage == .tessellation_evaluation
+            if !domain && (k.s.entry.stage != .tessellation_control || k.hull.phase != 3) { return .err(dxbc_kir_malformed(word)) }
+            if o.dimension != 1 { return .err(dxbc_kir_unsupported(word)) }
+            if o.indices[0].immediate >= u64(dxbc_kir_registers) { return .err(dxbc_kir_malformed(word)) }
+            if o.indices[0].relative < 0 {
+                let r = k.hull.patch[Int(o.indices[0].immediate)]
+                if r.lanes == 0 { return .err(dxbc_kir_malformed(word)) }
+                register_kind = r.kind; width = r.lanes
+                register = kir.kir_make_load(&k.s, k.block, k.vectors[r.kind * 5 + r.lanes], r.variable)?
+            } else { register = dxbc_kir_relative_input(&k, o, word)? }
+        } else if o.register_type == dxbc_operand_output_control_point_id || o.register_type == dxbc_operand_fork_instance_id ||
+            o.register_type == dxbc_operand_join_instance_id {
+            // vOutputControlPointID (InvocationId) in the control-point phase,
+            // vForkInstanceID and vJoinInstanceID in fork and join phases, one unsigned lane.
+            let phase = if o.register_type == dxbc_operand_output_control_point_id { 1 } else if o.register_type == dxbc_operand_fork_instance_id { 2 } else { 3 }
+            let variable = if phase == 1 { k.gs_instance } else { k.hull.instance }
+            if k.s.entry.stage != .tessellation_control || k.hull.phase != phase || variable.kind == .none { return .err(dxbc_kir_malformed(word)) }
+            width = 1
+            register = kir.kir_make_load(&k.s, k.block, k.scalars[kir.rumi_kind_unsigned], variable)?
+        } else if o.register_type == dxbc_operand_domain_point {
+            // vDomain, TessCoord's three float lanes.
+            if k.hull.domain_point.kind == .none { return .err(dxbc_kir_malformed(word)) }
+            register_kind = kir.rumi_kind_float; width = 3
+            register = kir.kir_make_load(&k.s, k.block, k.vectors[kir.rumi_kind_float * 5 + 3], k.hull.domain_point)?
+        } else if o.register_type == dxbc_operand_input_coverage_mask {
+            // vCoverage, SampleMask's input word.
+            if k.mask_in.kind == .none { return .err(dxbc_kir_malformed(word)) }
+            width = 1
+            let element = dxbc_kir_mask_word(&k, k.mask_in)?
+            register = kir.kir_make_load(&k.s, k.block, k.scalars[kir.rumi_kind_unsigned], element)?
+        } else if o.register_type == dxbc_operand_input_primitive_id || o.register_type == dxbc_operand_gs_instance_id {
+            // primID and vGSInstanceID, one unsigned lane.
+            let variable = if o.register_type == dxbc_operand_input_primitive_id { k.primitive_id } else { k.gs_instance }
+            if variable.kind == .none { return .err(dxbc_kir_malformed(word)) }
+            width = 1
+            register = kir.kir_make_load(&k.s, k.block, k.scalars[kir.rumi_kind_unsigned], variable)?
+        } else if o.register_type == dxbc_operand_input && o.dimension == 1 && o.indices[0].relative >= 0 {
+            register = dxbc_kir_relative_input(&k, o, word)?
+        } else if o.register_type == dxbc_operand_input {
+            if o.dimension != 1 || o.indices[0].relative >= 0 || o.indices[0].immediate >= u64(dxbc_kir_registers) { return .err(dxbc_kir_unsupported(word)) }
+            let r = k.inputs[Int(o.indices[0].immediate)]
+            if r.lanes == 0 { return .err(dxbc_kir_malformed(word)) }
+            register_kind = r.kind; width = r.lanes
+            register = kir.kir_make_load(&k.s, k.block, k.vectors[r.kind * 5 + r.lanes], r.variable)?
+        } else if o.register_type == dxbc_operand_constant_buffer {
+            // cb#[i], i immediate or relative. Dynamic row indices are guarded against
+            // the declared row count so out-of-bounds indices return zero without dereferencing
+            // past a root CBV's range or wrapping a 32-bit byte offset on table CBVs.
+            // Shader model 5.1's: cb#[register][i], an array range's element by its register.
+            guard let key = dxbc_kir_used(k, o, 1) else { return .err(dxbc_kir_unsupported(word)) }
+            if key >= u64(dxbc_kir_cbuffers) { return .err(dxbc_kir_malformed(word)) }
+            let slot = Int(key)
+            let rows = k.cbuffer_vectors[slot]
+            if rows == 0 { return .err(dxbc_kir_malformed(word)) }
+            let vector = o.indices[if k.sm51 { 2 } else { 1 }]
+            let uvec4 = k.vectors[kir.rumi_kind_unsigned * 5 + 4]
+            let zero_word = kir.kir_scalar_constant(&k.s, k.scalars[kir.rumi_kind_unsigned], 0)?
+            let zero_vec = kir.kir_constant_ref(kir.kir_composite_constant(&k.s, uvec4, core.read_span([zero_word, zero_word, zero_word, zero_word]), false)?)
+            if vector.relative < 0 {
+                if vector.immediate >= u64(rows) {
+                    register = zero_vec
+                } else {
+                    let zero = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 0)?
+                    let element = dxbc_kir_index(&k, vector, word)?
+                    let cbuffer = k.cbuffers[slot].index
+                    let array_element = dxbc_kir_element(&k, cbuffer, o, word)?
+                    let pointer = dxbc_kir_resource_chain(&k, cbuffer, array_element, o.non_uniform, core.read_span([zero, element]))?
+                    register = kir.kir_make_load(&k.s, k.block, uvec4, pointer)?
+                }
+            } else {
+                let zero = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 0)?
+                let element = dxbc_kir_index(&k, vector, word)?
+                let limit = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, u32(rows))?
+                let inside = dxbc_kir_make(&k, .alu(.ult), k.bools[1], core.read_span([element, limit]))?
+                let cbuffer = k.cbuffers[slot].index
+                let array_element = dxbc_kir_element(&k, cbuffer, o, word)?
+                let scratch = dxbc_kir_cbuffer_scratch(&k, uvec4)?
+                kir.kir_make_store(&k.s, k.block, scratch, zero_vec)?
+                let parent = k.parent; let list = k.list; let dead = k.dead
+                let node = dxbc_kir_open_if(&k, inside, word)?
+                let pointer = dxbc_kir_resource_chain(&k, cbuffer, array_element, o.non_uniform, core.read_span([zero, element]))?
+                let loaded = kir.kir_make_load(&k.s, k.block, uvec4, pointer)?
+                kir.kir_make_store(&k.s, k.block, scratch, loaded)?
+                _ = kir.kir_list_block(&k.s, node, 1, word)?
+                dxbc_kir_after(&k, parent, list, word)?
+                k.dead = dead
+                register = kir.kir_make_load(&k.s, k.block, uvec4, scratch)?
+            }
+        } else if o.register_type == dxbc_operand_indexable_temp {
+            let pointer = dxbc_kir_indexable(&k, o, word)?
+            register = kir.kir_make_load(&k.s, k.block, k.vectors[kir.rumi_kind_unsigned * 5 + 4], pointer)?
+        } else if dxbc_kir_id_slot(o.register_type) >= 0 {   // a thread ID, its w zero
+            let slot = dxbc_kir_id_slot(o.register_type)
+            if k.ids[slot].kind == .none { return .err(dxbc_kir_malformed(word)) }
+            let lanes = if slot == 3 { 1 } else { 3 }
+            let loaded = kir.kir_make_load(&k.s, k.block, k.vectors[kir.rumi_kind_unsigned * 5 + lanes], k.ids[slot])?
+            let zero = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 0)?
+            var parts: [kir.KirRef; 4] = [zero; 4]
+            if lanes == 1 { parts[0] = loaded } else { for c in 0..<3 { parts[c] = kir.kir_make_extract(&k.s, k.block, k.scalars[kir.rumi_kind_unsigned], loaded, c)? } }
+            register = dxbc_kir_make(&k, .alu(.construct), k.vectors[kir.rumi_kind_unsigned * 5 + 4], core.read_span(parts))?
+        } else if o.register_type == dxbc_operand_icb {   // read as a constant buffer is
+            if o.dimension != 1 || k.icb_vectors == 0 { return .err(dxbc_kir_malformed(word)) }
+            let element = dxbc_kir_index(&k, o.indices[0], word)?
+            let pointer = kir.kir_make_chain(&k.s, k.block, k.icb, core.read_span([element]))?
+            register = kir.kir_make_load(&k.s, k.block, k.vectors[kir.rumi_kind_unsigned * 5 + 4], pointer)?
+        } else {
+            return .err(dxbc_kir_unsupported(word))
+        }
+        // A component past the register's declared lanes (an input's, say) is malformed (for example, reading v1.z from v1.xy).
+        for j in 0..<n { if picked[j] >= width { return .err(dxbc_kir_malformed(word)) } }
+        let selected = dxbc_kir_pick(&k, register, register_kind, width, picked)?
+        value = dxbc_kir_bitcast(&k, selected, register_kind, kind, n)?
+    }
+    // Modifiers: neg, abs and both, on floats; neg on integers.
+    let type_ = k.vectors[kind * 5 + n]
+    if o.modifier == 2 || o.modifier == 3 {
+        if kind != kir.rumi_kind_float { return .err(dxbc_kir_unsupported(word)) }
+        value = dxbc_kir_make(&k, .glsl(.fabs), type_, core.read_span([value]))?
+    }
+    if o.modifier == 1 || o.modifier == 3 {
+        value = dxbc_kir_make(&k, if kind == kir.rumi_kind_float { .alu(.fneg) } else { .alu(.ineg) }, type_, core.read_span([value]))?
+    }
+    return .ok(value)
+}
+
+// A result of `kind` stored to a destination's `lanes`, saturated to [0, 1] first when the
+// instruction says (NaN becomes 0, as NClamp gives).
+func dxbc_kir_destination(_ k: inout DxbcKir, _ o: DxbcOperand, _ result: kir.KirRef, _ kind: Int, _ lanes: DxbcKirLanes, _ saturate: Bool,
+    _ word: Int) -> Result<(), kir.ShaderError> {
+    // O[r + i] within a declared index range, outside a hull program (whose patch
+    // constants take theirs below).
+    if o.register_type == dxbc_operand_output && k.s.entry.stage != .tessellation_control && o.dimension == 1 && o.indices[0].relative >= 0 {
+        return dxbc_kir_relative_output(&k, o, result, kind, lanes, saturate, word)
+    }
+    let n = lanes.count
+    var value = result
+    if o.modifier != 0 { return .err(dxbc_kir_malformed(word)) }
+    if saturate {
+        if kind != kir.rumi_kind_float { return .err(dxbc_kir_malformed(word)) }
+        let zero = dxbc_kir_splat_constant(&k, kir.rumi_kind_float, n, 0)?
+        let one = dxbc_kir_splat_constant(&k, kir.rumi_kind_float, n, 0x3f800000)?
+        value = dxbc_kir_make(&k, .glsl(.nclamp), k.vectors[kir.rumi_kind_float * 5 + n], core.read_span([value, zero, one]))?
+    }
+    var variable = kir.kir_none(); var register_kind = kir.rumi_kind_unsigned; var width = 4
+    if o.register_type == dxbc_operand_temp {
+        if o.dimension != 1 || o.indices[0].relative >= 0 || o.indices[0].immediate >= u64(k.temps.count()) { return .err(dxbc_kir_malformed(word)) }
+        variable = k.temps.span()[Int(o.indices[0].immediate)]
+    } else if o.register_type == dxbc_operand_indexable_temp {
+        variable = dxbc_kir_indexable(&k, o, word)?
+    } else if o.register_type == dxbc_operand_output && k.s.entry.stage == .tessellation_control {
+        // A hull program's control point register, at the invocation's point, or its
+        // patch constant, at a relative register too.
+        if o.dimension != 1 { return .err(dxbc_kir_malformed(word)) }
+        if k.hull.phase >= 2 && o.indices[0].relative >= 0 { return dxbc_kir_relative_patch(&k, o, value, kind, lanes, word) }
+        if o.indices[0].relative >= 0 { return .err(dxbc_kir_unsupported(word)) }
+        if o.indices[0].immediate >= u64(dxbc_kir_registers) { return .err(dxbc_kir_malformed(word)) }
+        let register = Int(o.indices[0].immediate)
+        if k.hull.phase == 1 {
+            let r = k.outputs[register]
+            if r.lanes == 0 { return .err(dxbc_kir_malformed(word)) }
+            let invocation = dxbc_kir_invocation(&k)?
+            let point = kir.kir_make_load(&k.s, k.block, k.scalars[kir.rumi_kind_unsigned], invocation)?
+            variable = kir.kir_make_chain(&k.s, k.block, r.variable, core.read_span([point]))?
+            register_kind = r.kind; width = r.lanes
+        } else {
+            let r = k.hull.patch[register]
+            if k.hull.phase < 2 || r.lanes == 0 { return .err(dxbc_kir_malformed(word)) }
+            variable = r.variable; register_kind = r.kind; width = r.lanes
+        }
+    } else if o.register_type == dxbc_operand_output {
+        if o.dimension != 1 || o.indices[0].relative >= 0 || o.indices[0].immediate >= u64(dxbc_kir_registers) { return .err(dxbc_kir_unsupported(word)) }
+        let r = k.outputs[Int(o.indices[0].immediate)]
+        if r.lanes == 0 { return .err(dxbc_kir_malformed(word)) }
+        variable = r.variable; register_kind = r.kind; width = r.lanes
+    } else if o.register_type == dxbc_operand_output_depth || o.register_type == dxbc_operand_output_depth_ge ||
+        o.register_type == dxbc_operand_output_depth_le {
+        if k.depth.lanes == 0 { return .err(dxbc_kir_malformed(word)) }
+        variable = k.depth.variable; register_kind = kir.rumi_kind_float; width = 1
+    } else if o.register_type == dxbc_operand_output_stencil_ref {
+        // oStencilRef, the stencil reference the pixel replaces the pipeline's with.
+        if k.stencil.lanes == 0 { return .err(dxbc_kir_malformed(word)) }
+        variable = k.stencil.variable; register_kind = kir.rumi_kind_unsigned; width = 1
+    } else if o.register_type == dxbc_operand_output_coverage_mask {
+        // oMask, SampleMask's word.
+        if k.mask_out.kind == .none { return .err(dxbc_kir_malformed(word)) }
+        variable = dxbc_kir_mask_word(&k, k.mask_out)?; register_kind = kir.rumi_kind_unsigned; width = 1
+    } else {
+        return .err(dxbc_kir_unsupported(word))
+    }
+    let flip = k.flip_y && k.s.entry.stage != .tessellation_control && o.register_type == dxbc_operand_output &&
+        k.outputs[Int(o.indices[0].immediate)].builtin == 0
+    return dxbc_kir_store_lanes(&k, variable, register_kind, width, value, kind, lanes, flip, word)
+}
+
+// A result of `kind` stored to `lanes` of `variable`, a `width`-lane register of `register_kind`,
+// its other lanes kept; with `flip`, SV_Position's y negated.
+func dxbc_kir_store_lanes(_ k: inout DxbcKir, _ variable: kir.KirRef, _ register_kind: Int, _ width: Int, _ result: kir.KirRef, _ kind: Int,
+    _ lanes: DxbcKirLanes, _ flip: Bool, _ word: Int) -> Result<(), kir.ShaderError> {
+    let n = lanes.count
+    for j in 0..<n { if lanes.at[j] >= width { return .err(dxbc_kir_malformed(word)) } }
+    var value = dxbc_kir_bitcast(&k, result, kind, register_kind, n)?
+    // SV_Position's y negated as it is written (outputs are written, never read, so
+    // only the newly written lane changes), exactly: the lane is replaced by its negation.
+    if flip {
+        for j in 0..<n {
+            if lanes.at[j] != 1 { continue }
+            let negated = dxbc_kir_make(&k, .alu(.fneg), k.vectors[kir.rumi_kind_float * 5 + n], core.read_span([value]))?
+            if n == 1 { value = negated } else {
+                var operands = core.buffer<kir.KirRef>(capacity: n + 2)
+                operands.append(value); operands.append(negated)
+                for c in 0..<n { operands.append(kir.kir_literal(u32(if c == j { n + c } else { c }))) }
+                value = dxbc_kir_make(&k, .alu(.shuffle), k.vectors[kir.rumi_kind_float * 5 + n], operands.span())?
+            }
+        }
+    }
+    var whole = n == width
+    for j in 0..<n { if lanes.at[j] != j { whole = false } }
+    if !whole {
+        let old = kir.kir_make_load(&k.s, k.block, k.vectors[register_kind * 5 + width], variable)?
+        if n == 1 {
+            value = dxbc_kir_make(&k, .alu(.insert), k.vectors[register_kind * 5 + width], core.read_span([value, old, kir.kir_literal(u32(lanes.at[0]))]))?
+        } else {
+            var operands = core.buffer<kir.KirRef>(capacity: width + 2)
+            operands.append(old); operands.append(value)
+            for c in 0..<width {
+                var from = c
+                for j in 0..<n { if lanes.at[j] == c { from = width + j } }
+                operands.append(kir.kir_literal(u32(from)))
+            }
+            value = dxbc_kir_make(&k, .alu(.shuffle), k.vectors[register_kind * 5 + width], operands.span())?
+        }
+    }
+    kir.kir_make_store(&k.s, k.block, variable, value)?
+    return .ok(())
+}
+
+// Signatures: a register's kind and width, from every element on it.
+// `plain`, a pixel program's inputs: the system values fxc packs on plain registers
+// (dxbc_kir_packable) are not the plain variable's.
+// Wine's test_shader_interstage_interface: with `mixed` (a varying, not a vertex program's attributes or a pixel program's
+// targets), elements of different types packed on one register make it unsigned lanes, each element's bits kept
+// (stores and reads cast); D3D packs them only where none interpolates (a pixel input's then is flat). Both stages
+// declare it so where both see the same elements on it.
+func dxbc_kir_signature_register(_ signature: borrowing DxbcSignature, _ register: u32, _ word: Int, plain: Bool = false,
+    mixed: Bool = false) -> Result<(Int, Int), kir.ShaderError> {
+    var mask: u32 = 0; var kind = -1; var differs = false
+    for e in signature.elements.span() {
+        if e.register != register { continue }
+        if plain && dxbc_kir_packable(e.system_value) >= 0 { continue }
+        let element_kind = if e.component_type == dxbc_component_float32 { kir.rumi_kind_float } else if e.component_type == dxbc_component_uint32 {
+            kir.rumi_kind_unsigned } else if e.component_type == dxbc_component_sint32 { kir.rumi_kind_signed } else { -1 }
+        if element_kind < 0 { return .err(kir.spv_error(.unsupported, .interface, word)) }
+        if kind >= 0 && element_kind != kind {
+            // One type per register, unless `mixed`.
+            if !mixed { return .err(kir.spv_error(.unsupported, .interface, word)) }
+            differs = true
+        }
+        kind = element_kind; mask |= e.mask
+    }
+    if differs { kind = kir.rumi_kind_unsigned }
+    if kind < 0 || mask == 0 { return .err(kir.spv_error(.malformed, .interface, word)) }
+    var lanes = 0
+    for c in 0..<4 { if (mask & (u32(1) << u32(c))) != 0 { lanes = c + 1 } }
+    return .ok((kind, lanes))
+}
+
+// An interface variable of `lanes` of `kind`.
+func dxbc_kir_interface(_ k: inout DxbcKir, _ storage: Int, _ kind: Int, _ lanes: Int, _ location: Int, _ builtin: Int, _ interpolation: Int)
+    -> Result<kir.KirRef, kir.ShaderError> {
+    let pointer = kir.kir_pointer_type(&k.s, storage, k.vectors[kind * 5 + lanes])?
+    let index = kir.kir_add_variable(&k.s, kir.KirVar(type_: pointer, storage: storage, initializer: -1, function: -1, set: -1, binding: -1,
+        location: location, builtin: builtin, interpolation: interpolation))?
+    return .ok(kir.KirRef(kind: .variable, index: index))
+}
+
+// A pixel program's SampleMask (builtin 20) in `storage`: an array of one unsigned word, as
+// SPIR-V gives it and Tezhip's MSL writes it (through its element), for SV_Coverage.
+func dxbc_kir_sample_mask(_ k: inout DxbcKir, _ storage: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    let count = kir.kir_scalar_constant(&k.s, k.scalars[kir.rumi_kind_unsigned], 1)?
+    var array = kir.kir_empty_type(.array); array.element = k.scalars[kir.rumi_kind_unsigned]; array.count = 1; array.length = count
+    let array_type = kir.kir_add_type(&k.s, array)?
+    let pointer = kir.kir_pointer_type(&k.s, storage, array_type)?
+    return kir.kir_make_variable(&k.s, pointer, builtin: 20)
+}
+
+// SampleMask's word in `mask`, a pointer through its element 0.
+func dxbc_kir_mask_word(_ k: inout DxbcKir, _ mask: kir.KirRef) -> Result<kir.KirRef, kir.ShaderError> {
+    let zero = kir.kir_constant_ref(kir.kir_scalar_constant(&k.s, k.scalars[kir.rumi_kind_unsigned], 0)?)
+    return kir.kir_make_chain(&k.s, k.block, mask, core.read_span([zero]))
+}
+
+// Declarations, before any instruction: inputs, outputs and constant buffers become global
+// variables. Temporaries follow once main exists.
+func dxbc_kir_declare(_ k: inout DxbcKir, _ c: borrowing DxbcContainer, _ p: borrowing DxbcProgram, _ i: DxbcInstruction, _ word: Int,
+    _ temps: inout Int) -> Result<Bool, kir.ShaderError> {
+    // A geometry program's input primitive, taken before its first other declaration.
+    if k.s.entry.stage == .geometry && !k.primitive_scanned {
+        k.primitive_scanned = true
+        dxbc_kir_input_primitive_first(&k, c, p, &temps)?
+    }
+    let o = i.opcode
+    let pixel = p.program_type == 0
+    let tessellation = k.s.entry.stage == .tessellation_control || k.s.entry.stage == .tessellation_evaluation
+    if tessellation && dxbc_kir_declare_tessellation(&k, c, p, i, word)? { return .ok(true) }
+    if o == dxbc_op_dcl_temps { temps = Int(i.trailing[0]); return .ok(true) }
+    if o == dxbc_op_dcl_index_range {
+        // A range of 1-D input or output registers that relative indices address, or of the registers of a
+        // geometry, hull or domain program's vertices and control points, or of patch constants read; a hull program's
+        // patch constants written are taken above.
+        if i.operand_count != 1 { return .err(dxbc_kir_malformed(word)) }
+        let operand = p.operands.span()[i.first_operand]
+        let t = operand.register_type
+        let points = t == dxbc_operand_input_control_point || t == dxbc_operand_output_control_point ||
+            (t == dxbc_operand_input && (k.s.entry.stage == .geometry || k.s.entry.stage == .tessellation_control))
+        if !points && t != dxbc_operand_input && t != dxbc_operand_output && t != dxbc_operand_input_patch_constant { return .err(dxbc_kir_unsupported(word)) }
+        if operand.dimension != (if points { 2 } else { 1 }) { return .err(dxbc_kir_unsupported(word)) }
+        let register = operand.indices[if points { 1 } else { 0 }]
+        if register.relative >= 0 { return .err(dxbc_kir_malformed(word)) }
+        let first = register.immediate; let n = u64(i.trailing[0])
+        let key = dxbc_kir_range_key(k, t)
+        if n < 1 || first + n > u64(dxbc_kir_registers) { return .err(dxbc_kir_malformed(word)) }
+        for r in 0..<(k.ranges.count() / 3) {
+            let other_first = u64(k.ranges.span()[3 * r + 1]); let other_n = u64(k.ranges.span()[3 * r + 2])
+            if k.ranges.span()[3 * r] == key && first < other_first + other_n && other_first < first + n { return .err(dxbc_kir_malformed(word)) }
+        }
+        k.ranges.append(key); k.ranges.append(Int(first)); k.ranges.append(Int(n))
+        return .ok(true)
+    }
+    if dxbc_kir_declare_geometry(&k, p, i, word)? { return .ok(true) }
+    if dxbc_kir_declare_texture(&k, p, i, word)? { return .ok(true) }
+    if dxbc_kir_declare_buffer(&k, p, i, word)? { return .ok(true) }
+    if o == dxbc_op_dcl_indexable_temp {   // x#[n], made once main exists
+        if i.trailing[1] < 1 || i.trailing[1] > 4096 { return .err(dxbc_kir_malformed(word)) }
+        k.indexables.append(Int(i.trailing[0])); k.indexables.append(-1); k.indexables.append(Int(i.trailing[1]))
+        return .ok(true)
+    }
+    if o == dxbc_op_dcl_global_flags {
+        // refactoringAllowed (bit 0), enableRawAndStructuredBuffers (bit 3) and
+        // what fxc writes for feature level 11.0: skipOptimization (bit 4, its /Od), which changes
+        // nothing a program computes; enableMinimumPrecision (bit 5), its operands' minimum
+        // precision a floor that 32 bits meet (as D3D11 allows); forceEarlyDepthStencil (bit 2), a
+        // pixel program's [earlydepthstencil], the depth and stencil tests before it runs (KIR's
+        // early fragment tests), malformed in another stage. Doubles (bits 1 and 6), the 11.1
+        // shader extensions (bit 7) and D3D12's (bit 8 on) are refused.
+        if (i.controls & ~u32(0x1 | 0x4 | 0x8 | 0x10 | 0x20)) != 0 { return .err(dxbc_kir_unsupported(word)) }
+        k.refactoring = (i.controls & 1) != 0 && (pixel || k.s.entry.stage == .compute)
+        if (i.controls & 0x4) != 0 {
+            if !pixel { return .err(dxbc_kir_malformed(word)) }
+            k.s.entry.early_fragment_tests = true
+        }
+        return .ok(true)
+    }
+    if o == dxbc_op_dcl_constant_buffer {
+        if i.operand_count < 1 { return .err(dxbc_kir_malformed(word)) }
+        let operand = p.operands.span()[i.first_operand]
+        // Shader model 5.1: cb#[lower:upper], its size in vectors and its space trailing.
+        if k.sm51 {
+            let (slot, count) = dxbc_kir_declared(k, operand, 13, word)?
+            if i.trailing_count != 2 { return .err(dxbc_kir_malformed(word)) }
+            let vectors = Int(i.trailing[0])
+            if vectors < 1 || vectors > dxbc_kir_max_cbuffer || k.cbuffer_vectors[slot] != 0 { return .err(dxbc_kir_malformed(word)) }
+            let u = k.scalars[kir.rumi_kind_unsigned]
+            let length = kir.kir_scalar_constant(&k.s, u, u32(vectors))?
+            var rows = kir.kir_empty_type(.array)
+            rows.element = k.vectors[kir.rumi_kind_unsigned * 5 + 4]; rows.count = vectors; rows.length = length; rows.stride = 16
+            let data = kir.kir_add_type(&k.s, rows)?
+            let block = kir.kir_make_struct(&k.s, core.read_span([data]), core.read_span([0]), block: true, buffer_block: false)?
+            let pointer = dxbc_kir_range_pointer(&k, kir.kir_uniform, block, count)?
+            let variable = kir.kir_make_variable(&k.s, pointer, set: dxbc_kir_cbuffer_set, binding: k.binding_base + slot)?
+            dxbc_kir_record_range(&k, variable.index, 0, operand, i, count, word)?
+            k.cbuffers[slot] = variable
+            k.cbuffer_vectors[slot] = vectors
+            return .ok(true)
+        }
+        if operand.dimension != 2 || operand.indices[0].immediate >= 14 { return .err(dxbc_kir_unsupported(word)) }
+        let slot = Int(operand.indices[0].immediate)
+        let vectors = Int(operand.indices[1].immediate)
+        if vectors < 1 || vectors > dxbc_kir_max_cbuffer || k.cbuffer_vectors[slot] != 0 { return .err(dxbc_kir_malformed(word)) }
+        // { uvec4 data[vectors]; } with a 16-byte stride, as a uniform block.
+        let uvec4 = k.vectors[kir.rumi_kind_unsigned * 5 + 4]
+        k.cbuffers[slot] = d3d_constant_buffer(&k.s,uvec4,k.scalars[kir.rumi_kind_unsigned],vectors,k.binding_base+slot)?
+        k.cbuffer_vectors[slot] = vectors
+        return .ok(true)
+    }
+    if o == dxbc_op_dcl_thread_group {
+        // X, y and z, each at least 1, x and y at most 1024 and z at most 64, 1024 in all
+        // (D3D11's limits; Tezhip's pipelines take fewer and refuse more).
+        if k.s.entry.stage != .compute || i.trailing_count != 3 || k.s.entry.local_size[0] != 0 { return .err(dxbc_kir_malformed(word)) }
+        let x = u64(i.trailing[0]); let y = u64(i.trailing[1]); let z = u64(i.trailing[2])
+        if x < 1 || y < 1 || z < 1 || x > 1024 || y > 1024 || z > 64 || x * y * z > 1024 { return .err(dxbc_kir_malformed(word)) }
+        k.s.entry.local_size = [Int(x), Int(y), Int(z)]
+        return .ok(true)
+    }
+    if o == dxbc_op_dcl_input && i.operand_count >= 1 {
+        let id = p.operands.span()[i.first_operand]
+        let slot = dxbc_kir_id_slot(id.register_type)
+        if slot >= 0 {
+            // The compute builtins GlobalInvocationId (28), WorkgroupId (26),
+            // LocalInvocationId (27) and LocalInvocationIndex (29).
+            if k.s.entry.stage != .compute || k.ids[slot].kind != .none { return .err(dxbc_kir_malformed(word)) }
+            let builtins: [Int; 4] = [28, 26, 27, 29]
+            k.ids[slot] = dxbc_kir_interface(&k, kir.kir_input, kir.rumi_kind_unsigned, if slot == 3 { 1 } else { 3 }, -1, builtins[slot], kir.rumi_smooth)?
+            return .ok(true)
+        }
+    }
+    let input = o == dxbc_op_dcl_input || o == dxbc_op_dcl_input_sgv || o == dxbc_op_dcl_input_siv || o == dxbc_op_dcl_input_ps ||
+        o == dxbc_op_dcl_input_ps_sgv || o == dxbc_op_dcl_input_ps_siv
+    let output = o == dxbc_op_dcl_output || o == dxbc_op_dcl_output_sgv || o == dxbc_op_dcl_output_siv
+    if !input && !output { return .ok(false) }
+    if i.operand_count < 1 { return .err(dxbc_kir_malformed(word)) }
+    let operand = p.operands.span()[i.first_operand]
+    let depth = operand.register_type == dxbc_operand_output_depth || operand.register_type == dxbc_operand_output_depth_ge ||
+        operand.register_type == dxbc_operand_output_depth_le
+    if output && depth {
+        // oDepth: FragDepth, replacing the depth; SM5's conservative forms promise
+        // greater-or-equal or less-or-equal depth too.
+        if !pixel || k.depth.lanes != 0 { return .err(dxbc_kir_malformed(word)) }
+        let variable = dxbc_kir_interface(&k, kir.kir_output, kir.rumi_kind_float, 1, -1, 22, kir.rumi_smooth)?   // FragDepth
+        k.depth = DxbcKirRegister(variable: variable, kind: kir.rumi_kind_float, lanes: 1, builtin: 22)
+        k.s.entry.depth_replacing = true
+        k.s.entry.depth_greater = operand.register_type == dxbc_operand_output_depth_ge
+        k.s.entry.depth_less = operand.register_type == dxbc_operand_output_depth_le
+        return .ok(true)
+    }
+    // SV_StencilRef, a pixel program's oStencilRef (FragStencilRefEXT, StencilExportEXT), declared once.
+    if output && operand.register_type == dxbc_operand_output_stencil_ref {
+        if !pixel || k.stencil.lanes != 0 { return .err(dxbc_kir_malformed(word)) }
+        let variable = dxbc_kir_interface(&k, kir.kir_output, kir.rumi_kind_unsigned, 1, -1, 5014, kir.rumi_smooth)?
+        k.stencil = DxbcKirRegister(variable: variable, kind: kir.rumi_kind_unsigned, lanes: 1, builtin: 5014)
+        dxbc_kir_capability(&k, 5013)
+        k.s.stencil_export = true
+        k.s.entry.stencil_replacing = true
+        return .ok(true)
+    }
+    // SV_Coverage, a pixel program's oMask (SampleMask out) and vCoverage (SampleMask in),
+    // each declared once.
+    if output && operand.register_type == dxbc_operand_output_coverage_mask {
+        if !pixel || k.mask_out.kind != .none { return .err(dxbc_kir_malformed(word)) }
+        k.mask_out = dxbc_kir_sample_mask(&k, kir.kir_output)?
+        return .ok(true)
+    }
+    if input && operand.register_type == dxbc_operand_input_coverage_mask {
+        if !pixel || k.mask_in.kind != .none { return .err(dxbc_kir_malformed(word)) }
+        k.mask_in = dxbc_kir_sample_mask(&k, kir.kir_input)?
+        return .ok(true)
+    }
+    if input && k.s.entry.stage == .geometry { return dxbc_kir_declare_geometry_input(&k, c, i, operand, word) }
+    if operand.dimension != 1 || operand.indices[0].relative >= 0 { return .err(dxbc_kir_unsupported(word)) }
+    if (input && operand.register_type != dxbc_operand_input) || (output && operand.register_type != dxbc_operand_output) {
+        return .err(dxbc_kir_unsupported(word))   // oDepth, vPrim and the other special registers
+    }
+    if operand.indices[0].immediate >= u64(dxbc_kir_registers) { return .err(dxbc_kir_malformed(word)) }
+    let register = Int(operand.indices[0].immediate)
+    let name: u32 = if o == dxbc_op_dcl_input_sgv || o == dxbc_op_dcl_input_siv || o == dxbc_op_dcl_input_ps_sgv || o == dxbc_op_dcl_input_ps_siv ||
+        o == dxbc_op_dcl_output_sgv || o == dxbc_op_dcl_output_siv { i.trailing[0] } else { 0 }
+    if input {
+        if pixel && dxbc_kir_pack_input(&k, operand, register, name, word)? { return .ok(true) }
+        if pixel && (name == dxbc_sb_name_clip_distance || name == dxbc_sb_name_cull_distance) {
+            return dxbc_kir_declare_distance_input(&k, c, operand, register, name, word)
+        }
+        if k.inputs[register].lanes != 0 && name != 0 { return .err(dxbc_kir_malformed(word)) }   // plain packed elements below
+        if name == dxbc_sb_name_position && pixel {
+            // SV_Position: FragCoord with w as D3D11 gives it, 1/w of FragCoord's (vkd3d's
+            // reading too), through a copy main makes first.
+            k.inputs[register] = DxbcKirRegister(variable: kir.kir_none(), kind: kir.rumi_kind_float, lanes: 4, builtin: 15)
+            let mode = i.controls & 0xf
+            k.position_sample = mode == dxbc_interpolation_linear_sample || mode == dxbc_interpolation_noperspective_sample
+            return .ok(true)
+        }
+        // SV_VertexID and SV_InstanceID as VertexIndex and InstanceIndex, less the
+        // draw's bases with `id_bases`; SV_IsFrontFace through a copy main makes
+        // first, all ones for the front face.
+        if !pixel && (name == dxbc_sb_name_vertex_id || name == dxbc_sb_name_instance_id) {
+            let builtin = if name == dxbc_sb_name_vertex_id { 42 } else { 43 }
+            let variable = dxbc_kir_interface(&k, kir.kir_input, kir.rumi_kind_unsigned, 1, -1, builtin, kir.rumi_smooth)?
+            k.inputs[register] = DxbcKirRegister(variable: variable, kind: kir.rumi_kind_unsigned, lanes: 1, builtin: builtin)
+            return .ok(true)
+        }
+        if pixel && name == dxbc_sb_name_is_front_face {
+            k.inputs[register] = DxbcKirRegister(variable: kir.kir_none(), kind: kir.rumi_kind_unsigned, lanes: 1, builtin: 17, declared: dxbc_kir_declared_mask(operand))
+            return .ok(true)
+        }
+        // SV_SampleIndex, SampleId (SampleRateShading): the pixel program runs once a
+        // sample, as D3D11 runs a pixel shader reading it.
+        if pixel && name == dxbc_sb_name_sample_index {
+            let variable = dxbc_kir_interface(&k, kir.kir_input, kir.rumi_kind_unsigned, 1, -1, 18, kir.rumi_flat)?
+            k.inputs[register] = DxbcKirRegister(variable: variable, kind: kir.rumi_kind_unsigned, lanes: 1, builtin: 18, declared: dxbc_kir_declared_mask(operand))
+            dxbc_kir_capability(&k, 35)
+            return .ok(true)
+        }
+        // A pixel program's SV_PrimitiveID, PrimitiveId (Geometry), the rasterizer's.
+        if pixel && name == dxbc_sb_name_primitive_id {
+            let variable = dxbc_kir_interface(&k, kir.kir_input, kir.rumi_kind_unsigned, 1, -1, 7, kir.rumi_flat)?
+            k.inputs[register] = DxbcKirRegister(variable: variable, kind: kir.rumi_kind_unsigned, lanes: 1, builtin: 7, declared: dxbc_kir_declared_mask(operand))
+            dxbc_kir_capability(&k, 2)
+            return .ok(true)
+        }
+        // A pixel program's SV_RenderTargetArrayIndex and SV_ViewportArrayIndex, Layer and
+        // ViewportIndex, as its geometry stage wrote them (0 without one).
+        if pixel && (name == dxbc_sb_name_render_target_array_index || name == dxbc_sb_name_viewport_array_index) {
+            let builtin = if name == dxbc_sb_name_render_target_array_index { 9 } else { 10 }
+            let variable = dxbc_kir_interface(&k, kir.kir_input, kir.rumi_kind_unsigned, 1, -1, builtin, kir.rumi_flat)?
+            k.inputs[register] = DxbcKirRegister(variable: variable, kind: kir.rumi_kind_unsigned, lanes: 1, builtin: builtin,
+                declared: dxbc_kir_declared_mask(operand))
+            dxbc_kir_capability(&k, if builtin == 9 { 2 } else { 57 })   // Geometry, MultiViewport
+            return .ok(true)
+        }
+        if name != 0 { return .err(dxbc_kir_unsupported(word)) }   // clip and cull distances and the rest
+        let (kind, lanes) = dxbc_kir_signature_register(c.inputs, u32(register), word, plain: pixel, mixed: k.s.entry.stage != .vertex)?
+        var interpolation = kir.rumi_smooth
+        if pixel {
+            let mode = i.controls & 0xf
+            if mode == dxbc_interpolation_constant { interpolation = kir.rumi_flat }
+            else if mode == dxbc_interpolation_noperspective || mode == dxbc_interpolation_noperspective_centroid ||
+                mode == dxbc_interpolation_noperspective_sample { interpolation = kir.rumi_no_perspective }
+            else if mode != dxbc_interpolation_linear && mode != dxbc_interpolation_linear_centroid && mode != dxbc_interpolation_linear_sample {
+                return .err(dxbc_kir_malformed(word))
+            }
+            if kind != kir.rumi_kind_float && interpolation != kir.rumi_flat { return .err(dxbc_kir_malformed(word)) }
+        }
+        let mode = i.controls & 0xf
+        let centroid = pixel && (mode == dxbc_interpolation_linear_centroid || mode == dxbc_interpolation_noperspective_centroid)
+        // Per-sample interpolation (KIR's Sample, SampleRateShading): the pixel program runs
+        // once a sample, as D3D11 runs one with such an input, on Metal alone.
+        let per_sample = pixel && (mode == dxbc_interpolation_linear_sample || mode == dxbc_interpolation_noperspective_sample)
+        let mask = dxbc_kir_declared_mask(operand)
+        if k.inputs[register].lanes != 0 {
+            // Another element packed on a declared register, as fxc and vkd3d pack two
+            // float2s into one (v1.xy and v1.zw): plain attributes alone, their components
+            // disjoint, and in a pixel program one interpolation for the register (D3D11's rule).
+            // Its width and type are the signature's, every element on it (the first declaration's).
+            let r = k.inputs[register]
+            if r.builtin >= 0 || r.variable.kind != .variable || (r.declared & mask) != 0 { return .err(dxbc_kir_malformed(word)) }
+            let v = k.s.variables.span()[r.variable.index]
+            if pixel && (v.interpolation != interpolation || kir.kir_variable_decorated(k.s, r.variable.index, 16) != centroid ||
+                kir.kir_variable_decorated(k.s, r.variable.index, 17) != per_sample) { return .err(dxbc_kir_malformed(word)) }
+            k.inputs[register].declared = r.declared | mask
+            return .ok(true)
+        }
+        let variable = dxbc_kir_interface(&k, kir.kir_input, kind, lanes, register, -1, interpolation)?
+        if centroid {
+            k.s.decorations.append(kir.KirDecoration(target: .variable, index: variable.index, member: -1, decoration: 16, value: 0))   // Centroid
+        }
+        if per_sample {
+            k.s.decorations.append(kir.KirDecoration(target: .variable, index: variable.index, member: -1, decoration: 17, value: 0))   // Sample
+            dxbc_kir_capability(&k, 35)
+        }
+        k.inputs[register] = DxbcKirRegister(variable: variable, kind: kind, lanes: lanes, builtin: -1, declared: mask)
+        return .ok(true)
+    }
+    // A geometry program's outputs on several streams.
+    if k.streams.multiple { return dxbc_kir_declare_stream_output(&k, c, operand, register, name, word) }
+    // A geometry program's SV_PrimitiveID output too, the primitive's id the pixel stage reads.
+    if name == dxbc_sb_name_render_target_array_index || name == dxbc_sb_name_viewport_array_index ||
+        (name == dxbc_sb_name_primitive_id && k.s.entry.stage == .geometry) {
+        return dxbc_kir_declare_system_output(&k, c, operand, register, name, word)
+    }
+    if name == dxbc_sb_name_clip_distance || name == dxbc_sb_name_cull_distance { return dxbc_kir_declare_clip(&k, c, operand, register, name, word) }
+    if k.outputs[register].lanes != 0 {
+        // Another element packed on a declared output register: plain ones alone, their
+        // components disjoint.
+        let r = k.outputs[register]
+        let mask = dxbc_kir_declared_mask(operand)
+        if name != 0 || r.builtin >= 0 || (r.declared & mask) != 0 { return .err(dxbc_kir_malformed(word)) }
+        k.outputs[register].declared = r.declared | mask
+        return .ok(true)
+    }
+    if name == dxbc_sb_name_position && !pixel {
+        let variable = dxbc_kir_interface(&k, kir.kir_output, kir.rumi_kind_float, 4, -1, 0, kir.rumi_smooth)?   // Position
+        k.outputs[register] = DxbcKirRegister(variable: variable, kind: kir.rumi_kind_float, lanes: 4, builtin: 0)
+        return .ok(true)
+    }
+    if name != 0 { return .err(dxbc_kir_unsupported(word)) }   // clip and cull distances, and the rest
+    // A pixel program's outputs are its render targets, SV_Target n at location n; Tezhip
+    // writes eight.
+    if pixel && register >= 8 { return .err(dxbc_kir_unsupported(word)) }   // SV_Target0 to SV_Target7
+    if !pixel && register >= 16 { return .err(dxbc_kir_unsupported(word)) }
+    let (kind, lanes) = dxbc_kir_signature_register(c.outputs, u32(register), word, mixed: !pixel)?
+    let variable = dxbc_kir_interface(&k, kir.kir_output, kind, lanes, register, -1, kir.rumi_smooth)?
+    k.outputs[register] = DxbcKirRegister(variable: variable, kind: kind, lanes: lanes, builtin: -1, declared: dxbc_kir_declared_mask(operand))
+    return .ok(true)
+}
+
+// A geometry program's SV_RenderTargetArrayIndex and SV_ViewportArrayIndex (D3D11 lets the
+// geometry shader alone write them, its functional specification's 24.4 and 24.5; a vertex or
+// domain shader's are D3D11.3's optional feature). Its register stages the system values packed
+// on it, unsigned (every element on the register a system value: one shared with plain elements
+// is unsupported); each component's built-in output takes it at each emit.
+func dxbc_kir_declare_system_output(_ k: inout DxbcKir, _ c: borrowing DxbcContainer, _ operand: DxbcOperand, _ register: Int, _ name: u32,
+    _ word: Int) -> Result<Bool, kir.ShaderError> {
+    let which = if name == dxbc_sb_name_render_target_array_index { 0 } else if name == dxbc_sb_name_viewport_array_index { 1 } else { 2 }
+    // A vertex or domain program's layer and viewport too (D3D11.3's
+    // VPAndRTArrayIndexFromAnyShaderFeedingRasterizer), copied to their built-ins at each return
+    // (dxbc_kir_return_copies).
+    let stage = k.s.entry.stage
+    if stage != .geometry && !(which < 2 && (stage == .vertex || stage == .tessellation_evaluation)) { return .err(dxbc_kir_unsupported(word)) }
+    if k.system_outputs[which].register >= 0 { return .err(dxbc_kir_malformed(word)) }   // declared once
+    let mask = dxbc_kir_declared_mask(operand)
+    var component = -1
+    for b in 0..<4 { if mask == (u32(1) << u32(b)) { component = b } }
+    if component < 0 { return .err(dxbc_kir_malformed(word)) }   // a scalar
+    for e in c.outputs.elements.span() {
+        if e.register != u32(register) { continue }
+        if e.system_value != dxbc_sb_name_render_target_array_index && e.system_value != dxbc_sb_name_viewport_array_index &&
+            e.system_value != dxbc_sb_name_primitive_id {
+            return .err(dxbc_kir_unsupported(word))   // packed with a plain element
+        }
+    }
+    let (kind, lanes) = dxbc_kir_signature_register(c.outputs, u32(register), word)?
+    if kind != kir.rumi_kind_unsigned || component >= lanes { return .err(dxbc_kir_malformed(word)) }
+    dxbc_kir_stage(&k, register, kind, lanes, mask, word)?
+    let builtin = if which == 0 { 9 } else if which == 1 { 10 } else { 7 }   // Layer, ViewportIndex, PrimitiveId
+    let variable = dxbc_kir_interface(&k, kir.kir_output, kir.rumi_kind_unsigned, 1, -1, builtin, kir.rumi_smooth)?
+    // A vertex or domain program's take ShaderViewportIndexLayerEXT; a geometry program's viewport MultiViewport.
+    if stage != .geometry {
+        dxbc_kir_capability(&k, 5254)
+        k.s.viewport_layer = true
+    } else if which == 1 { dxbc_kir_capability(&k, 57) }
+    k.system_outputs[which] = DxbcKirSystemOutput(variable: variable, register: register, component: component)
+    return .ok(true)
+}
+
+// Output register `register` as a private staging register of `lanes` of `kind`, zero, or
+// (packed system values) another declaration's components on one already staged.
+func dxbc_kir_stage(_ k: inout DxbcKir, _ register: Int, _ kind: Int, _ lanes: Int, _ mask: u32, _ word: Int) -> Result<(), kir.ShaderError> {
+    if k.outputs[register].lanes != 0 {
+        let r = k.outputs[register]
+        if r.builtin != dxbc_kir_staged || r.kind != kind || (r.declared & mask) != 0 { return .err(dxbc_kir_malformed(word)) }
+        k.outputs[register].declared = r.declared | mask
+        return .ok(())
+    }
+    let zero = kir.kir_scalar_constant(&k.s, k.scalars[kind], 0)?
+    var initializer = zero
+    if lanes > 1 {
+        let parts: [Int; 4] = [zero; 4]
+        guard let used = core.slice_read(core.read_span(parts), start: 0, count: lanes) else { return .err(dxbc_kir_malformed(word)) }
+        initializer = kir.kir_composite_constant(&k.s, k.vectors[kind * 5 + lanes], used, false)?
+    }
+    let pointer = kir.kir_pointer_type(&k.s, 6, k.vectors[kind * 5 + lanes])?   // Private
+    let index = kir.kir_add_variable(&k.s, kir.KirVar(type_: pointer, storage: 6, initializer: initializer, function: -1, set: -1, binding: -1,
+        location: -1, builtin: -1, interpolation: kir.rumi_smooth))?
+    k.outputs[register] = DxbcKirRegister(variable: kir.KirRef(kind: .variable, index: index), kind: kind, lanes: lanes, builtin: dxbc_kir_staged,
+        declared: mask)
+    return .ok(())
+}
+
+// A vertex, geometry or domain program's SV_ClipDistance (Metal's
+// [[clip_distance]]), and its SV_CullDistance (Tezhip's culling of each primitive in the
+// geometry kernel). Its register stages the distances on it, floats (every element on it a clip or
+// cull distance). The first declaration of each makes its array of every such element's
+// components, index 0's first, each component in order (D3D11's numbering of them), at most 8.
+func dxbc_kir_declare_clip(_ k: inout DxbcKir, _ c: borrowing DxbcContainer, _ operand: DxbcOperand, _ register: Int, _ name: u32, _ word: Int)
+    -> Result<Bool, kir.ShaderError> {
+    let stage = k.s.entry.stage
+    if stage != .vertex && stage != .geometry && stage != .tessellation_evaluation { return .err(dxbc_kir_unsupported(word)) }
+    for e in c.outputs.elements.span() {
+        if e.register == u32(register) && e.system_value != dxbc_sb_name_clip_distance && e.system_value != dxbc_sb_name_cull_distance {
+            return .err(dxbc_kir_unsupported(word))
+        }
+    }
+    let (kind, lanes) = dxbc_kir_signature_register(c.outputs, u32(register), word)?
+    if kind != kir.rumi_kind_float { return .err(dxbc_kir_malformed(word)) }
+    dxbc_kir_stage(&k, register, kind, lanes, dxbc_kir_declared_mask(operand), word)?
+    let culling = name == dxbc_sb_name_cull_distance
+    if (if culling { k.cull.count } else { k.clip.count }) > 0 { return .ok(true) }
+    var clip = dxbc_kir_no_clip()
+    for index in 0..<2 {
+        for e in c.outputs.elements.span() {
+            if e.system_value != name || e.semantic_index != u32(index) { continue }
+            for b in 0..<4 {
+                if (e.mask & (u32(1) << u32(b))) == 0 { continue }
+                if clip.count == 8 { return .err(dxbc_kir_malformed(word)) }
+                clip.registers[clip.count] = Int(e.register); clip.components[clip.count] = b; clip.count += 1
+            }
+        }
+    }
+    for e in c.outputs.elements.span() {
+        if e.system_value == name && e.semantic_index > 1 { return .err(dxbc_kir_malformed(word)) }
+    }
+    if clip.count == 0 { return .err(dxbc_kir_malformed(word)) }
+    let float_ = k.scalars[kir.rumi_kind_float]
+    let length = kir.kir_scalar_constant(&k.s, k.scalars[kir.rumi_kind_unsigned], u32(clip.count))?
+    var array = kir.kir_empty_type(.array); array.element = float_; array.count = clip.count; array.length = length
+    let array_type = kir.kir_add_type(&k.s, array)?
+    let pointer = kir.kir_pointer_type(&k.s, kir.kir_output, array_type)?
+    let index = kir.kir_add_variable(&k.s, kir.KirVar(type_: pointer, storage: kir.kir_output, initializer: -1, function: -1, set: -1, binding: -1,
+        location: -1, builtin: if culling { 4 } else { 3 }, interpolation: kir.rumi_smooth))?
+    clip.variable = kir.KirRef(kind: .variable, index: index)
+    dxbc_kir_capability(&k, if culling { 33 } else { 32 })   // CullDistance, ClipDistance
+    if culling { k.cull = clip } else { k.clip = clip }
+    return .ok(true)
+}
+
+// Stream output's capture outputs, after the declarations: for each entry, an output of its `count` components of
+// its register's kind at its own location, decorated as SPIR-V's transform feedback has it (the capture kernel reads
+// those), and the Xfb mode and its capabilities. An entry naming a register the program does not write, components
+// past its register's, or a stream a vertex program has not, is malformed.
+// (An output register's location is its number, or its stream's: dxbc_stream_locations.)
+func dxbc_kir_location_taken(_ k: borrowing DxbcKir, _ location: Int) -> Bool {
+    if !k.streams.multiple { return location < dxbc_kir_registers && k.outputs[location].lanes != 0 }
+    for s in 0..<4 { for r in 0..<32 { if k.streams.table.locations[s][r] == location { return true } } }
+    return false
+}
+
+func dxbc_kir_declare_captures(_ k: inout DxbcKir, _ declared: DxbcStreamOutput) -> Result<(), kir.ShaderError> {
+    let stage = k.s.entry.stage
+    if declared.count < 0 || declared.count > dxbc_stream_entries { return .err(dxbc_kir_unsupported(0)) }
+    if declared.count == 0 { return .ok(()) }
+    if stage != .vertex && stage != .geometry && stage != .tessellation_evaluation { return .err(dxbc_kir_malformed(0)) }
+    var streams = false
+    var free = 0
+    for n in 0..<declared.count {
+        let e = declared.entries[n]
+        if e.register >= u32(dxbc_kir_registers) || e.count == 0 || e.start + e.count > 4 || e.slot > 3 || e.stream > 3 || e.offset % 4 != 0 ||
+            declared.strides[Int(e.slot)] == 0 || (e.stream != 0 && stage != .geometry) { return .err(dxbc_kir_malformed(0)) }
+        let r = k.outputs[Int(e.register)]
+        if r.lanes == 0 { return .err(dxbc_kir_malformed(0)) }
+        let kind = if r.kind == kir.rumi_kind_signed || r.kind == kir.rumi_kind_unsigned { r.kind } else { kir.rumi_kind_float }
+        var location = dxbc_kir_capture_location + n
+        if declared.native != 0 {
+            while free < dxbc_kir_capture_location && dxbc_kir_location_taken(k, free) { free += 1 }
+            if free >= dxbc_kir_capture_location { return .err(dxbc_kir_unsupported(0)) }
+            location = free
+            free += 1
+        }
+        let variable = dxbc_kir_interface(&k, kir.kir_output, kind, Int(e.count), location, -1, kir.rumi_smooth)?
+        let decorations: [[u32; 2]; 4] = [[36, e.slot], [37, declared.strides[Int(e.slot)]], [35, e.offset], [29, dxbc_kir_stream_number(k, Int(e.stream))]]
+        for d in decorations {
+            if d[0] == 29 && (stage != .geometry || (declared.native != 0 && !k.streams.multiple)) { continue }
+            k.s.decorations.append(kir.KirDecoration(target: .variable, index: variable.index, member: -1, decoration: d[0], value: d[1]))
+        }
+        if e.stream != 0 { streams = true }
+        k.captures.append(DxbcKirCapture(variable: variable, entry: e, kind: kind))
+    }
+    k.s.entry.xfb = true
+    dxbc_kir_capability(&k, 53)   // TransformFeedback
+    if streams { dxbc_kir_capability(&k, 54) }   // GeometryStreams
+    return .ok(())
+}
+
+// Stream `stream`'s capture outputs from their registers, before instruction `before` of `block` (-1: at its end).
+// A register written straight to the Position built-in holds its y negated (flip_y), which the capture takes back.
+// A vertex or domain program's staged layer and viewport (DxbcKir.system_outputs) into their built-ins, before
+// instruction `before` of `block` (a return).
+func dxbc_kir_copy_system_outputs(_ k: inout DxbcKir, _ block: Int, _ before: Int) -> Result<(), kir.ShaderError> {
+    for which in 0..<2 {
+        let sv = k.system_outputs[which]
+        if sv.register < 0 { continue }
+        let r = k.outputs[sv.register]
+        var value = kir.kir_emit(&k.s, block, before, .intrinsic(.load), k.vectors[kir.rumi_kind_unsigned * 5 + r.lanes], core.read_span([r.variable]), 0)?
+        if r.lanes > 1 {
+            value = kir.kir_emit(&k.s, block, before, .alu(.extract), k.scalars[kir.rumi_kind_unsigned], core.read_span([value, kir.kir_literal(u32(sv.component))]), 0)?
+        }
+        _ = kir.kir_emit(&k.s, block, before, .intrinsic(.store), -1, core.read_span([sv.variable, value]), 0)?
+    }
+    return .ok(())
+}
+
+func dxbc_kir_copy_captures(_ k: inout DxbcKir, _ stream: Int, _ block: Int, _ before: Int) -> Result<(), kir.ShaderError> {
+    for n in 0..<k.captures.count() {
+        let c = k.captures.span()[n]
+        if Int(c.entry.stream) != stream { continue }
+        let r = k.outputs[Int(c.entry.register)]
+        var value = kir.kir_emit(&k.s, block, before, .intrinsic(.load), k.vectors[r.kind * 5 + r.lanes], core.read_span([r.variable]), 0)?
+        if r.builtin == 0 && k.flip_y && r.lanes > 1 {
+            let y = kir.kir_emit(&k.s, block, before, .alu(.extract), k.scalars[kir.rumi_kind_float], core.read_span([value, kir.kir_literal(1)]), 0)?
+            let negated = kir.kir_emit(&k.s, block, before, .alu(.fneg), k.scalars[kir.rumi_kind_float], core.read_span([y]), 0)?
+            value = kir.kir_emit(&k.s, block, before, .alu(.insert), k.vectors[r.kind * 5 + r.lanes], core.read_span([negated, value, kir.kir_literal(1)]), 0)?
+        }
+        // Its components, zero past the register's, as bits of the capture's kind.
+        var parts: [kir.KirRef; 4] = [kir.kir_none(); 4]
+        let count = Int(c.entry.count)
+        for i in 0..<count {
+            let at = Int(c.entry.start) + i
+            var lane = kir.kir_constant_ref(kir.kir_scalar_constant(&k.s, k.scalars[r.kind], 0)?)
+            if at < r.lanes {
+                lane = if r.lanes == 1 { value } else { kir.kir_emit(&k.s, block, before, .alu(.extract), k.scalars[r.kind], core.read_span([value, kir.kir_literal(u32(at))]), 0)? }
+            }
+            if r.kind != c.kind { lane = kir.kir_emit(&k.s, block, before, .alu(.bitcast), k.scalars[c.kind], core.read_span([lane]), 0)? }
+            parts[i] = lane
+        }
+        guard let used = core.slice_read(core.read_span(parts), start: 0, count: count) else { return .err(dxbc_kir_malformed(0)) }
+        let captured = if count == 1 { parts[0] } else { kir.kir_emit(&k.s, block, before, .alu(.construct), k.vectors[c.kind * 5 + count], used, 0)? }
+        _ = kir.kir_emit(&k.s, block, before, .intrinsic(.store), -1, core.read_span([c.variable, captured]), 0)?
+    }
+    return .ok(())
+}
+
+// The staged clip distances into the ClipDistance array, before instruction `before` of
+// `block` (-1: at its end). A clip element of the signature on a register its program never
+// declared (or past the registers) is malformed.
+// Before each return of the entry function (`function`): a vertex or domain
+// program's clip distances, copied there (where the capture pass, or the domain lowering's call,
+// then takes them); a pixel program's biased depth (kir_depth_bias.yugo). A function of its
+// own, which keeps kir_from_dxbc within the borrow analysis's budget (TEZHIP-YUGO-008).
+func dxbc_kir_return_copies(_ k: inout DxbcKir, _ stage: kir.KirStage, _ function: Int) -> Result<(), kir.ShaderError> {
+    let clips = (stage == .vertex || stage == .tessellation_evaluation) && (k.clip.count > 0 || k.cull.count > 0)
+    let biased = k.depth_bias && k.bias.depth.kind != .none
+    let captures = (stage == .vertex || stage == .tessellation_evaluation) && k.captures.count() > 0
+    let systems = (stage == .vertex || stage == .tessellation_evaluation) && (k.system_outputs[0].register >= 0 || k.system_outputs[1].register >= 0)
+    if !clips && !biased && !captures && !systems { return .ok(()) }
+    let n = k.s.instructions.count()
+    for at in 0..<n {
+        let j = k.s.instructions.span()[at]
+        if j.block < 0 { continue }
+        guard case .jump(let jump) = j.op else { continue }
+        if jump != .return_ || k.s.nodes.span()[j.block].function != function { continue }
+        if clips { dxbc_kir_copy_clip(&k, j.block, at)? }
+        if systems { dxbc_kir_copy_system_outputs(&k, j.block, at)? }
+        if captures { dxbc_kir_copy_captures(&k, 0, j.block, at)? }
+        if biased { kir.kir_depth_bias_store(&k.s, j.block, at, k.bias)? }
+    }
+    return .ok(())
+}
+
+// A pixel program's biased depth (kir_depth_bias.yugo), computed at the start of main from
+// FragCoord (the program's own input when it reads SV_Position) and the push block, which then
+// holds the bias's three words after the sample count. A program writing its depth keeps it, as
+// D3D11 biases the rasterized depth; one with early depth and stencil tests cannot write depth:
+// both are refused, the typed module asking for neither.
+func dxbc_kir_bias_prologue(_ k: inout DxbcKir) -> Result<(), kir.ShaderError> {
+    if k.s.entry.stage != .fragment || k.depth.lanes != 0 || k.s.entry.early_fragment_tests { return .err(kir.spv_error(.unsupported, .entry_point)) }
+    if k.raster.kind == .none { k.raster = kir.kir_depth_bias_block(&k.s)? }
+    var coord = kir.kir_none()
+    for v in 0..<k.s.variables.count() {
+        let x = k.s.variables.span()[v]
+        if x.builtin == 15 && x.storage == kir.kir_input { coord = kir.KirRef(kind: .variable, index: v) }
+    }
+    if coord.kind == .none { coord = dxbc_kir_interface(&k, kir.kir_input, kir.rumi_kind_float, 4, -1, 15, kir.rumi_smooth)? }
+    k.bias = kir.kir_depth_bias_prologue(&k.s, k.block, k.raster, coord)?
+    return .ok(())
+}
+
+func dxbc_kir_copy_clip(_ k: inout DxbcKir, _ block: Int, _ before: Int) -> Result<(), kir.ShaderError> {
+    dxbc_kir_copy_distances(&k, k.clip, block, before)?
+    return dxbc_kir_copy_distances(&k, k.cull, block, before)
+}
+
+func dxbc_kir_copy_distances(_ k: inout DxbcKir, _ clip: DxbcKirClip, _ block: Int, _ before: Int) -> Result<(), kir.ShaderError> {
+    let float_ = k.scalars[kir.rumi_kind_float]
+    let output_float = kir.kir_pointer_type(&k.s, kir.kir_output, float_)?
+    for i in 0..<clip.count {
+        let register = clip.registers[i]
+        if register < 0 || register >= dxbc_kir_registers { return .err(dxbc_kir_malformed(0)) }
+        let r = k.outputs[register]
+        if r.builtin != dxbc_kir_staged || clip.components[i] >= r.lanes { return .err(dxbc_kir_malformed(0)) }
+        var value = kir.kir_emit(&k.s, block, before, .intrinsic(.load), k.vectors[kir.rumi_kind_float * 5 + r.lanes], core.read_span([r.variable]), 0)?
+        if r.lanes > 1 {
+            value = kir.kir_emit(&k.s, block, before, .alu(.extract), float_, core.read_span([value, kir.kir_literal(u32(clip.components[i]))]), 0)?
+        }
+        let index = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, u32(i))?
+        let element = kir.kir_emit(&k.s, block, before, .deref(.array), output_float, core.read_span([clip.variable, index]), 0)?
+        _ = kir.kir_emit(&k.s, block, before, .intrinsic(.store), -1, core.read_span([element, value]), 0)?
+    }
+    return .ok(())
+}
+
+// The components a register's declaration names: its mask, every component otherwise.
+func dxbc_kir_declared_mask(_ operand: DxbcOperand) -> u32 {
+    if operand.components == 4 && operand.selection == dxbc_selection_mask_mode { return operand.selector & 0xf }
+    return 0xf
+}
+
+// A geometry program's declarations. The input primitive (D3D10_SB_PRIMITIVE: point,
+// line, triangle, and lines and triangles with adjacency; patches are a hull stage's), the output
+// topology (point lists, line strips and triangle strips alone, as D3D11 allows), the vertices
+// written at most (1 to 1,024), the instances (1 to 32), and stream 0. Other streams feed only stream output. primID and
+// vGSInstanceID are PrimitiveId and InvocationId. Returns whether `i` was one of them.
+func dxbc_kir_declare_geometry(_ k: inout DxbcKir, _ p: borrowing DxbcProgram, _ i: DxbcInstruction, _ word: Int) -> Result<Bool, kir.ShaderError> {
+    let o = i.opcode
+    var special = false
+    if o == dxbc_op_dcl_input && i.operand_count >= 1 {
+        let t = p.operands.span()[i.first_operand].register_type
+        special = t == dxbc_operand_input_primitive_id || t == dxbc_operand_gs_instance_id
+    }
+    if !special && o != dxbc_op_dcl_gs_input_primitive && o != dxbc_op_dcl_gs_output_topology && o != dxbc_op_dcl_max_output_vertex_count &&
+        o != dxbc_op_dcl_gs_instance_count && o != dxbc_op_dcl_stream { return .ok(false) }
+    if k.s.entry.stage != .geometry {
+        // primID elsewhere (a pixel program's, say) is a system value Tezhip lacks; the rest
+        // belongs to geometry programs alone.
+        if special { return .err(dxbc_kir_unsupported(word)) }
+        return .err(dxbc_kir_malformed(word))
+    }
+    if special {
+        let t = p.operands.span()[i.first_operand].register_type
+        let slot = if t == dxbc_operand_input_primitive_id { k.primitive_id } else { k.gs_instance }
+        if slot.kind != .none { return .err(dxbc_kir_malformed(word)) }
+        let variable = dxbc_kir_interface(&k, kir.kir_input, kir.rumi_kind_unsigned, 1, -1, if t == dxbc_operand_input_primitive_id { 7 } else { 8 }, kir.rumi_smooth)?
+        if t == dxbc_operand_input_primitive_id { k.primitive_id = variable } else { k.gs_instance = variable }
+        return .ok(true)
+    }
+    if o == dxbc_op_dcl_gs_input_primitive {
+        // Declared first already (dxbc_kir_input_primitive_first); a second declaration is malformed.
+        if k.primitive_taken { k.primitive_taken = false; return .ok(true) }
+        if k.s.entry.geometry_input != 0 { return .err(dxbc_kir_malformed(word)) }
+        let primitive = i.controls & 63
+        var mode: u32 = 0; var vertices = 0
+        switch primitive {
+            case 1: mode = 19; vertices = 1   // points
+            case 2: mode = 20; vertices = 2   // lines
+            case 3: mode = 22; vertices = 3   // triangles
+            case 6: mode = 21; vertices = 4   // lines with adjacency
+            case 7: mode = 23; vertices = 6   // triangles with adjacency
+            default:
+                if primitive >= 8 && primitive <= 39 { return .err(dxbc_kir_unsupported(word)) }   // control point patches
+                return .err(dxbc_kir_malformed(word))
+        }
+        k.s.entry.geometry_input = mode; k.geometry_vertices = vertices
+        return .ok(true)
+    }
+    if o == dxbc_op_dcl_gs_output_topology {
+        let topology = i.controls & 63
+        let mode = if topology == 1 { u32(27) } else if topology == 3 { u32(28) } else if topology == 5 { u32(29) } else { u32(0) }
+        if mode == 0 { return .err(dxbc_kir_malformed(word)) }
+        // On several streams each stream's declarations repeat it, every one a point list.
+        if k.s.entry.geometry_output != 0 {
+            if !k.streams.multiple || k.s.entry.geometry_output != mode { return .err(dxbc_kir_malformed(word)) }
+            return .ok(true)
+        }
+        k.s.entry.geometry_output = mode
+        return .ok(true)
+    }
+    if o == dxbc_op_dcl_max_output_vertex_count {
+        let n = i.trailing[0]
+        if k.s.entry.output_vertices != 0 || n < 1 || n > 1024 { return .err(dxbc_kir_malformed(word)) }
+        k.s.entry.output_vertices = Int(n)
+        return .ok(true)
+    }
+    if o == dxbc_op_dcl_gs_instance_count {
+        let n = i.trailing[0]
+        if k.s.entry.invocations != 0 || n < 1 || n > 32 { return .err(dxbc_kir_malformed(word)) }
+        k.s.entry.invocations = Int(n)
+        return .ok(true)
+    }
+    // dcl_stream m#.
+    if i.operand_count != 1 { return .err(dxbc_kir_malformed(word)) }
+    let stream = p.operands.span()[i.first_operand]
+    if stream.register_type != dxbc_operand_stream || stream.dimension != 1 || stream.indices[0].relative >= 0 || stream.indices[0].immediate > 3 {
+        return .err(dxbc_kir_malformed(word))
+    }
+    // A stream past 0 is a program's whose signature has outputs on several streams; the
+    // declarations after it are its. One with no outputs past stream 0 is unsupported.
+    if stream.indices[0].immediate != 0 && !k.streams.multiple { return .err(dxbc_kir_unsupported(word)) }
+    k.streams.current = Int(stream.indices[0].immediate)
+    return .ok(true)
+}
+
+// Emit, cut and emit_then_cut, and their stream forms on stream 0, as KIR's emit and cut. Returns whether `i` was one.
+func dxbc_kir_emit(_ k: inout DxbcKir, _ p: borrowing DxbcProgram, _ i: DxbcInstruction, _ word: Int) -> Result<Bool, kir.ShaderError> {
+    let o = i.opcode
+    let streamed = o == dxbc_op_emit_stream || o == dxbc_op_cut_stream || o == dxbc_op_emit_then_cut_stream
+    if !streamed && o != dxbc_op_emit && o != dxbc_op_cut && o != dxbc_op_emit_then_cut { return .ok(false) }
+    if k.s.entry.stage != .geometry || i.extended != 0 { return .err(dxbc_kir_malformed(word)) }
+    if i.operand_count != (if streamed { 1 } else { 0 }) { return .err(dxbc_kir_malformed(word)) }
+    var on = 0
+    if streamed {
+        let stream = p.operands.span()[i.first_operand]
+        if stream.register_type != dxbc_operand_stream || stream.dimension != 1 || stream.indices[0].relative >= 0 { return .err(dxbc_kir_malformed(word)) }
+        if stream.indices[0].immediate > 3 || (stream.indices[0].immediate != 0 && !k.streams.multiple) { return .err(dxbc_kir_malformed(word)) }   // an undeclared stream
+        on = Int(stream.indices[0].immediate)
+    }
+    let none: [kir.KirRef; 0] = []
+    let emits = o == dxbc_op_emit || o == dxbc_op_emit_stream || o == dxbc_op_emit_then_cut || o == dxbc_op_emit_then_cut_stream
+    let cuts = o == dxbc_op_cut || o == dxbc_op_cut_stream || o == dxbc_op_emit_then_cut || o == dxbc_op_emit_then_cut_stream
+    // On several streams, the stream's outputs copied in, and KIR's stream forms.
+    if k.streams.multiple {
+        let which = kir.kir_constant_ref(kir.kir_scalar_constant(&k.s, k.scalars[kir.rumi_kind_signed], dxbc_kir_stream_number(k, on))?)
+        if emits {
+            dxbc_kir_copy_stream(&k, on, word)?
+            dxbc_kir_copy_captures(&k, on, k.block, -1)?
+            _ = dxbc_kir_make(&k, .intrinsic(.emit_stream), -1, core.read_span([which]))?
+        }
+        if cuts { _ = dxbc_kir_make(&k, .intrinsic(.cut_stream), -1, core.read_span([which]))? }
+        return .ok(true)
+    }
+    if emits {
+        // The staged system values into their built-in outputs, the vertex's own.
+        for which in 0..<3 {
+            let sv = k.system_outputs[which]
+            if sv.register < 0 { continue }
+            let r = k.outputs[sv.register]
+            var value = kir.kir_make_load(&k.s, k.block, k.vectors[kir.rumi_kind_unsigned * 5 + r.lanes], r.variable)?
+            if r.lanes > 1 { value = dxbc_kir_make(&k, .alu(.extract), k.scalars[kir.rumi_kind_unsigned], core.read_span([value, kir.kir_literal(u32(sv.component))]))? }
+            kir.kir_make_store(&k.s, k.block, sv.variable, value)?
+        }
+        if k.clip.count > 0 || k.cull.count > 0 { dxbc_kir_copy_clip(&k, k.block, -1)? }
+        dxbc_kir_copy_captures(&k, 0, k.block, -1)?
+        _ = dxbc_kir_make(&k, .intrinsic(.emit), -1, core.read_span(none))?
+    }
+    if cuts { _ = dxbc_kir_make(&k, .intrinsic(.cut), -1, core.read_span(none))? }
+    return .ok(true)
+}
+
+// A geometry program's input primitive declared before its other declarations, wherever it is
+// (fxc's shader model 4.0 programs declare it after their inputs); the declaration, met again in
+// order, is then taken as done (primitive_taken). A function of its own, which keeps
+// kir_from_dxbc within the borrow analysis's per-function budget (TEZHIP-YUGO-008).
+func dxbc_kir_input_primitive_first(_ k: inout DxbcKir, _ c: borrowing DxbcContainer, _ p: borrowing DxbcProgram, _ temps: inout Int)
+    -> Result<(), kir.ShaderError> {
+    var word = 2
+    for at in 0..<p.instructions.count() {
+        let i = p.instructions.span()[at]
+        if i.opcode == dxbc_op_dcl_gs_input_primitive {
+            _ = dxbc_kir_declare(&k, c, p, i, word, &temps)?
+            k.primitive_taken = true
+            return .ok(())
+        }
+        word += i.words
+    }
+    return .ok(())
+}
+
+// A geometry program's input register, v[n][r] for the n vertices of its input primitive:
+// an Input array of them at location r, or SV_Position's, which every register declared
+// position shares (vkd3d declares several). Other system values are unsupported.
+func dxbc_kir_declare_geometry_input(_ k: inout DxbcKir, _ c: borrowing DxbcContainer, _ i: DxbcInstruction, _ operand: DxbcOperand, _ word: Int)
+    -> Result<Bool, kir.ShaderError> {
+    let o = i.opcode
+    if o != dxbc_op_dcl_input && o != dxbc_op_dcl_input_siv && o != dxbc_op_dcl_input_sgv { return .err(dxbc_kir_malformed(word)) }
+    // A hull or domain program's control points, v[point][register] and vicp, likewise.
+    let tessellation = k.s.entry.stage == .tessellation_control || k.s.entry.stage == .tessellation_evaluation
+    let points = operand.register_type == dxbc_operand_input || (tessellation && operand.register_type == dxbc_operand_input_control_point)
+    if !points || operand.dimension != 2 || operand.indices[0].relative >= 0 || operand.indices[1].relative >= 0 {
+        return .err(dxbc_kir_unsupported(word))
+    }
+    // The input primitive comes first, and the array is its vertices.
+    if k.geometry_vertices == 0 || operand.indices[0].immediate != u64(k.geometry_vertices) { return .err(dxbc_kir_malformed(word)) }
+    if operand.indices[1].immediate >= u64(dxbc_kir_registers) { return .err(dxbc_kir_malformed(word)) }
+    let register = Int(operand.indices[1].immediate)
+    var name: u32 = if o == dxbc_op_dcl_input { 0 } else { i.trailing[0] }
+    // A register the input signature gives SV_Position is the position however it is
+    // declared (vkd3d declares a hull program's with dcl_input).
+    if name == 0 && dxbc_kir_signature_position(c.inputs, u32(register)) { name = dxbc_sb_name_position }
+    if !tessellation && (name == dxbc_sb_name_clip_distance || name == dxbc_sb_name_cull_distance) {
+        return dxbc_kir_declare_distance_input(&k, c, operand, register, name, word)
+    }
+    if k.inputs[register].lanes != 0 {
+        // A hull program's phases each declare the input control points they read; a
+        // geometry program's packed elements share a plain register, as vertex programs' do.
+        if tessellation && (k.inputs[register].builtin == 0) == (name == dxbc_sb_name_position) { return .ok(true) }
+        if !tessellation && name == 0 && k.inputs[register].builtin < 0 { return .ok(true) }
+        return .err(dxbc_kir_malformed(word))
+    }
+    var kind = kir.rumi_kind_float; var lanes = 4; var location = register; var builtin = -1
+    if name == dxbc_sb_name_position {
+        location = -1; builtin = 0
+        if k.position_input.kind != .none {
+            k.inputs[register] = DxbcKirRegister(variable: k.position_input, kind: kind, lanes: lanes, builtin: builtin)
+            return .ok(true)
+        }
+    } else if name != 0 {
+        return .err(dxbc_kir_unsupported(word))   // clip and cull distances, and the rest
+    } else {
+        if register >= 16 { return .err(dxbc_kir_unsupported(word)) }
+        let (signed_kind, width) = dxbc_kir_signature_register(c.inputs, u32(register), word, mixed: true)?
+        kind = signed_kind; lanes = width
+    }
+    let length = kir.kir_scalar_constant(&k.s, k.scalars[kir.rumi_kind_unsigned], u32(k.geometry_vertices))?
+    var array = kir.kir_empty_type(.array); array.element = k.vectors[kind * 5 + lanes]; array.count = k.geometry_vertices; array.length = length
+    let array_type = kir.kir_add_type(&k.s, array)?
+    let pointer = kir.kir_pointer_type(&k.s, kir.kir_input, array_type)?
+    let index = kir.kir_add_variable(&k.s, kir.KirVar(type_: pointer, storage: kir.kir_input, initializer: -1, function: -1, set: -1, binding: -1,
+        location: location, builtin: builtin, interpolation: kir.rumi_smooth))?
+    let variable = kir.KirRef(kind: .variable, index: index)
+    if builtin == 0 { k.position_input = variable }
+    k.inputs[register] = DxbcKirRegister(variable: variable, kind: kind, lanes: lanes, builtin: builtin)
+    return .ok(true)
+}
+
+// Component-wise float operations of one KIR operation.
+func dxbc_kir_float_op(_ opcode: u32) -> Optional<kir.KirOp> {
+    switch opcode {
+        case 0: return .some(.alu(.fadd))      // add
+        case 14: return .some(.alu(.fdiv))     // div
+        case 56: return .some(.alu(.fmul))     // mul
+        case 51: return .some(.glsl(.nmin))    // min: the other operand when one is NaN (D3D11.3 3.1.3.2)
+        case 52: return .some(.glsl(.nmax))    // max
+        default: return .none
+    }
+}
+
+// Float comparisons: eq is ordered, ne unordered, lt and ge ordered.
+func dxbc_kir_compare_op(_ opcode: u32) -> Optional<kir.KirOp> {
+    switch opcode {
+        case 24: return .some(.alu(.foeq))     // eq
+        case 57: return .some(.alu(.fune))     // ne
+        case 49: return .some(.alu(.folt))     // lt
+        case 29: return .some(.alu(.foge))     // ge
+        default: return .none
+    }
+}
+
+func dxbc_kir_bit_op(_ opcode: u32) -> Optional<kir.KirOp> {
+    switch opcode {
+        case 1: return .some(.alu(.iand))      // and
+        case 60: return .some(.alu(.ior))      // or
+        case 87: return .some(.alu(.ixor))     // xor
+        default: return .none
+    }
+}
+
+// Pull-model interpolation (22.11): eval_sample_index (204) at a sample, eval_centroid
+// (205) at the centroid, eval_snapped (203) at an offset from the pixel's centre in sixteenths of
+// a pixel, each of the offset register's .xy the signed value of its low four bits, in [-8, 7].
+// SPIR-V's InterpolateAtSample, AtCentroid and AtOffset (InterpolationFunction), Metal's alone.
+// The source is a pixel program's input attribute, read through its swizzle and modifiers: a
+// function variable holding the interpolated value stands in for the register while it is read.
+// A constant-interpolated attribute reads its one value. A system value is malformed; a relative
+// index unsupported.
+func dxbc_kir_eval(_ k: inout DxbcKir, _ p: borrowing DxbcProgram, _ i: DxbcInstruction, _ word: Int) -> Result<Bool, kir.ShaderError> {
+    let o = i.opcode
+    if o != 203 && o != 204 && o != 205 { return .ok(false) }
+    let operands = p.operands.span()
+    if k.s.entry.stage != .fragment || i.operand_count != (if o == 205 { 2 } else { 3 }) || i.extended != 0 { return .err(dxbc_kir_malformed(word)) }
+    let source = operands[i.first_operand + 1]
+    if source.register_type != dxbc_operand_input || source.dimension != 1 { return .err(dxbc_kir_malformed(word)) }
+    if source.indices[0].relative >= 0 { return .err(dxbc_kir_unsupported(word)) }
+    if source.indices[0].immediate >= u64(dxbc_kir_registers) { return .err(dxbc_kir_malformed(word)) }
+    let r = Int(source.indices[0].immediate)
+    let register = k.inputs[r]
+    if register.lanes == 0 || register.variable.kind != .variable { return .err(dxbc_kir_malformed(word)) }
+    let attribute = k.s.variables.span()[register.variable.index]
+    if attribute.storage != kir.kir_input || attribute.location < 0 || attribute.builtin >= 0 { return .err(dxbc_kir_malformed(word)) }
+    let destination = operands[i.first_operand]
+    let lanes = dxbc_kir_destination_lanes(destination, word)?
+    let saturate = (i.controls & 4) != 0
+    if attribute.interpolation == kir.rumi_flat {
+        let value = dxbc_kir_source(&k, source, register.kind, lanes, word)?
+        _ = dxbc_kir_destination(&k, destination, value, register.kind, lanes, saturate, word)?
+        return .ok(true)
+    }
+    let vector = k.vectors[kir.rumi_kind_float * 5 + register.lanes]
+    var arguments: [kir.KirRef; 2] = [register.variable, kir.kir_none()]
+    var n = 1
+    var glsl: kir.KirGlsl = .interpolate_centroid
+    if o == 204 {
+        arguments[1] = dxbc_kir_source(&k, operands[i.first_operand + 2], kir.rumi_kind_unsigned, DxbcKirLanes(at: [0, 0, 0, 0], count: 1), word)?
+        n = 2; glsl = .interpolate_sample
+    } else if o == 203 {
+        let raw = dxbc_kir_first(&k, operands[i.first_operand + 2], kir.rumi_kind_unsigned, 2, word)?
+        let high = dxbc_kir_shift(&k, .alu(.shl), 2, raw, 28)?; let by = dxbc_kir_uint(&k, 2, 28)?
+        let low = dxbc_kir_sar(&k, 2, high, by)?
+        let signed = dxbc_kir_bitcast(&k, low, kir.rumi_kind_unsigned, kir.rumi_kind_signed, 2)?
+        let vec2 = k.vectors[kir.rumi_kind_float * 5 + 2]
+        let sixteenths = dxbc_kir_make(&k, .alu(.s2f), vec2, core.read_span([signed]))?
+        let scale = dxbc_kir_splat_constant(&k, kir.rumi_kind_float, 2, core.bit_pattern32(0.0625))?
+        arguments[1] = dxbc_kir_make(&k, .alu(.fmul), vec2, core.read_span([sixteenths, scale]))?
+        n = 2; glsl = .interpolate_offset
+    }
+    dxbc_kir_capability(&k, 52)   // InterpolationFunction
+    let all = core.read_span(arguments)
+    let value = dxbc_kir_make(&k, .glsl(glsl), vector, all[0..<n])?
+    let copy_pointer = kir.kir_pointer_type(&k.s, 7, vector)?
+    let copy = kir.kir_add_variable(&k.s, kir.KirVar(type_: copy_pointer, storage: 7, initializer: -1, function: k.s.entry.function, set: -1, binding: -1,
+        location: -1, builtin: -1, interpolation: kir.rumi_smooth))?
+    kir.kir_make_store(&k.s, k.block, kir.KirRef(kind: .variable, index: copy), value)?
+    let saved = k.inputs[r].variable
+    k.inputs[r].variable = kir.KirRef(kind: .variable, index: copy)
+    let read = dxbc_kir_source(&k, source, kir.rumi_kind_float, lanes, word)
+    k.inputs[r].variable = saved
+    _ = dxbc_kir_destination(&k, destination, read?, kir.rumi_kind_float, lanes, saturate, word)?
+    return .ok(true)
+}
+
+// A tiled-resource form (DxbcInstruction.status, clamp): its plain instruction, its sample clamped
+// (MinLod) and its operation flagged for residency (dxbc_kir_tex); then its status: 0xffffffff
+// where every texel it read was resident, else 0, as Direct3D 11's tiled resources report it
+// (vkd3d's tiled-status). Buffers' and storage images' reads are resident.
+func dxbc_kir_feedback(_ k: inout DxbcKir, _ p: borrowing DxbcProgram, _ i: DxbcInstruction, _ word: Int) -> Result<(), kir.ShaderError> {
+    let operands = p.operands.span()
+    var plain = i
+    plain.status = -1
+    plain.clamp = -1
+    let one = DxbcKirLanes(at: [0; 4], count: 1)
+    if i.clamp >= 0 { k.pending_clamp = dxbc_kir_source(&k, operands[i.clamp], kir.rumi_kind_float, one, word)? }
+    let status_operand = if i.status >= 0 { operands[i.status] } else { operands[i.first_operand] }
+    let wanted = i.status >= 0 && status_operand.register_type != dxbc_operand_null
+    k.wants_residency = wanted
+    k.residency_texel = kir.kir_none()
+    let done = dxbc_kir_instruction(&k, p, plain, word)
+    k.pending_clamp = kir.kir_none()
+    k.wants_residency = false
+    let texel = k.residency_texel
+    k.residency_texel = kir.kir_none()
+    done?
+    if !wanted { return .ok(()) }
+    let lanes = dxbc_kir_destination_lanes(status_operand, word)?
+    let mapped = dxbc_kir_uint(&k, 1, 0xffff_ffff)?
+    var status = mapped
+    if texel.kind != .none {
+        let zero = dxbc_kir_uint(&k, 1, 0)?
+        let residency = dxbc_kir_make(&k, .tex(.residency), k.scalars[kir.rumi_kind_unsigned], core.read_span([texel, zero]))?
+        let resident = dxbc_kir_test(&k, .alu(.ieq), 1, residency, zero)?
+        status = dxbc_kir_select(&k, kir.rumi_kind_unsigned, 1, resident, mapped, zero)?
+    }
+    if lanes.count > 1 {
+        let parts: [kir.KirRef; 4] = [status, status, status, status]
+        let all = core.read_span(parts)
+        status = dxbc_kir_make(&k, .alu(.construct), k.vectors[kir.rumi_kind_unsigned * 5 + lanes.count], all[0..<lanes.count])?
+    }
+    return dxbc_kir_destination(&k, status_operand, status, kir.rumi_kind_unsigned, lanes, false, word)
+}
+
+// check_access_fully_mapped: 0xffffffff in each lane whose status (dxbc_kir_feedback's) says
+// resident, else 0.
+func dxbc_kir_fully_mapped(_ k: inout DxbcKir, _ p: borrowing DxbcProgram, _ i: DxbcInstruction, _ word: Int) -> Result<(), kir.ShaderError> {
+    if i.operand_count != 2 { return .err(dxbc_kir_malformed(word)) }
+    let operands = p.operands.span()
+    let destination = operands[i.first_operand]
+    let lanes = dxbc_kir_destination_lanes(destination, word)?
+    let n = lanes.count
+    let status = dxbc_kir_source(&k, operands[i.first_operand + 1], kir.rumi_kind_unsigned, lanes, word)?
+    let mapped = dxbc_kir_uint(&k, n, 0xffff_ffff)?
+    let zero = dxbc_kir_uint(&k, n, 0)?
+    let resident = dxbc_kir_test(&k, .alu(.ieq), n, status, mapped)?
+    let result = dxbc_kir_select(&k, kir.rumi_kind_unsigned, n, resident, mapped, zero)?
+    return dxbc_kir_destination(&k, destination, result, kir.rumi_kind_unsigned, lanes, false, word)
+}
+
+// One instruction of main's body.
+func dxbc_kir_instruction(_ k: inout DxbcKir, _ p: borrowing DxbcProgram, _ i: DxbcInstruction, _ word: Int) -> Result<(), kir.ShaderError> {
+    if i.status >= 0 || i.clamp >= 0 { return dxbc_kir_feedback(&k, p, i, word) }
+    if i.opcode == 234 { return dxbc_kir_fully_mapped(&k, p, i, word) }
+    let o = i.opcode
+    let operands = p.operands.span()
+    let saturate = (i.controls & 4) != 0
+    k.fuse = k.refactoring && k.depth.lanes == 0 && (i.controls >> 8) & 0xf == 0   // the precise mask, a bit a component
+    if dxbc_kir_flow(&k, p, i, word)? { return .ok(()) }   // control flow, and code after a jump
+    if i.opcode == 58 { return .ok(()) }   // nop
+    if dxbc_kir_buffer(&k, p, i, word)? { return .ok(()) }    // buffers
+    if dxbc_kir_texture(&k, p, i, word)? { return .ok(()) }   // textures
+    if dxbc_kir_emit(&k, p, i, word)? { return .ok(()) }      // emits and cuts
+    if dxbc_kir_eval(&k, p, i, word)? { return .ok(()) }      // pull-model interpolation
+    if i.extended != 0 || i.operand_count < 2 { return .err(dxbc_kir_unsupported(word)) }
+    if dxbc_kir_two_results(&k, p, i, word)? { return .ok(()) }
+    let destination = operands[i.first_operand]
+    let lanes = dxbc_kir_destination_lanes(destination, word)?
+    let n = lanes.count
+    let floats = k.vectors[kir.rumi_kind_float * 5 + n]
+    if case .some(let op) = dxbc_kir_float_op(o) {
+        if i.operand_count != 3 { return .err(dxbc_kir_malformed(word)) }
+        let a = dxbc_kir_source(&k, operands[i.first_operand + 1], kir.rumi_kind_float, lanes, word)?
+        let b = dxbc_kir_source(&k, operands[i.first_operand + 2], kir.rumi_kind_float, lanes, word)?
+        let result = dxbc_kir_arithmetic(&k, op, floats, core.read_span([a, b]))?
+        return dxbc_kir_destination(&k, destination, result, kir.rumi_kind_float, lanes, saturate, word)
+    }
+    if o == 50 {   // mad: a multiply and an add, each rounded once or fused
+        if i.operand_count != 4 { return .err(dxbc_kir_malformed(word)) }
+        let a = dxbc_kir_source(&k, operands[i.first_operand + 1], kir.rumi_kind_float, lanes, word)?
+        let b = dxbc_kir_source(&k, operands[i.first_operand + 2], kir.rumi_kind_float, lanes, word)?
+        let c = dxbc_kir_source(&k, operands[i.first_operand + 3], kir.rumi_kind_float, lanes, word)?
+        let result = dxbc_kir_multiply_add(&k, floats, a, b, c)?
+        return dxbc_kir_destination(&k, destination, result, kir.rumi_kind_float, lanes, saturate, word)
+    }
+    if o == 15 || o == 16 || o == 17 {   // dp2, dp3, dp4: products summed in component order
+        if i.operand_count != 3 { return .err(dxbc_kir_malformed(word)) }
+        let width = Int(o) - 13
+        let all = DxbcKirLanes(at: [0, 1, 2, 3], count: width)
+        let a = dxbc_kir_source(&k, operands[i.first_operand + 1], kir.rumi_kind_float, all, word)?
+        let b = dxbc_kir_source(&k, operands[i.first_operand + 2], kir.rumi_kind_float, all, word)?
+        let float = k.scalars[kir.rumi_kind_float]
+        var sum = kir.kir_none()
+        for c in 0..<width {
+            let x = kir.kir_make_extract(&k.s, k.block, float, a, c)?
+            let y = kir.kir_make_extract(&k.s, k.block, float, b, c)?
+            sum = if c == 0 { dxbc_kir_arithmetic(&k, .alu(.fmul), float, core.read_span([x, y]))? } else { dxbc_kir_multiply_add(&k, float, x, y, sum)? }
+        }
+        let copies: [Int; 4] = [0; 4]
+        guard let broadcast = core.slice_read(core.read_span(copies), start: 0, count: n) else { return .err(dxbc_kir_malformed(word)) }
+        let result = dxbc_kir_pick(&k, sum, kir.rumi_kind_float, 1, broadcast)?
+        return dxbc_kir_destination(&k, destination, result, kir.rumi_kind_float, lanes, saturate, word)
+    }
+    if case .some(let op) = dxbc_kir_compare_op(o) {
+        if i.operand_count != 3 || saturate { return .err(dxbc_kir_malformed(word)) }
+        let a = dxbc_kir_source(&k, operands[i.first_operand + 1], kir.rumi_kind_float, lanes, word)?
+        let b = dxbc_kir_source(&k, operands[i.first_operand + 2], kir.rumi_kind_float, lanes, word)?
+        let test = dxbc_kir_make(&k, op, k.bools[n], core.read_span([a, b]))?
+        let ones = dxbc_kir_splat_constant(&k, kir.rumi_kind_unsigned, n, 0xffffffff)?
+        let zeros = dxbc_kir_splat_constant(&k, kir.rumi_kind_unsigned, n, 0)?
+        let result = dxbc_kir_make(&k, .alu(.select), k.vectors[kir.rumi_kind_unsigned * 5 + n], core.read_span([test, ones, zeros]))?
+        return dxbc_kir_destination(&k, destination, result, kir.rumi_kind_unsigned, lanes, false, word)
+    }
+    if case .some(let op) = dxbc_kir_bit_op(o) {
+        if i.operand_count != 3 || saturate { return .err(dxbc_kir_malformed(word)) }
+        let a = dxbc_kir_source(&k, operands[i.first_operand + 1], kir.rumi_kind_unsigned, lanes, word)?
+        let b = dxbc_kir_source(&k, operands[i.first_operand + 2], kir.rumi_kind_unsigned, lanes, word)?
+        let result = dxbc_kir_make(&k, op, k.vectors[kir.rumi_kind_unsigned * 5 + n], core.read_span([a, b]))?
+        return dxbc_kir_destination(&k, destination, result, kir.rumi_kind_unsigned, lanes, false, word)
+    }
+    if o == 59 {   // not
+        if i.operand_count != 2 || saturate { return .err(dxbc_kir_malformed(word)) }
+        let a = dxbc_kir_source(&k, operands[i.first_operand + 1], kir.rumi_kind_unsigned, lanes, word)?
+        let result = dxbc_kir_make(&k, .alu(.inot), k.vectors[kir.rumi_kind_unsigned * 5 + n], core.read_span([a]))?
+        return dxbc_kir_destination(&k, destination, result, kir.rumi_kind_unsigned, lanes, false, word)
+    }
+    if o == 54 {   // mov: bits as they are, unless a modifier or saturation reads them as floats
+        if i.operand_count != 2 { return .err(dxbc_kir_malformed(word)) }
+        let source = operands[i.first_operand + 1]
+        let kind = if saturate || source.modifier != 0 { kir.rumi_kind_float } else { kir.rumi_kind_unsigned }
+        let value = dxbc_kir_source(&k, source, kind, lanes, word)?
+        return dxbc_kir_destination(&k, destination, value, kind, lanes, saturate, word)
+    }
+    if o == 55 {   // movc: the second source where the first's lane is not zero, else the third
+        if i.operand_count != 4 { return .err(dxbc_kir_malformed(word)) }
+        let kind = if saturate || operands[i.first_operand + 2].modifier != 0 || operands[i.first_operand + 3].modifier != 0 { kir.rumi_kind_float } else { kir.rumi_kind_unsigned }
+        let condition = dxbc_kir_source(&k, operands[i.first_operand + 1], kir.rumi_kind_unsigned, lanes, word)?
+        let a = dxbc_kir_source(&k, operands[i.first_operand + 2], kind, lanes, word)?
+        let b = dxbc_kir_source(&k, operands[i.first_operand + 3], kind, lanes, word)?
+        let zeros = dxbc_kir_splat_constant(&k, kir.rumi_kind_unsigned, n, 0)?
+        let test = dxbc_kir_make(&k, .alu(.ine), k.bools[n], core.read_span([condition, zeros]))?
+        let result = dxbc_kir_make(&k, .alu(.select), k.vectors[kind * 5 + n], core.read_span([test, a, b]))?
+        return dxbc_kir_destination(&k, destination, result, kind, lanes, saturate, word)
+    }
+    if dxbc_kir_is_float(o) || o == 131 {
+        if i.operand_count != 2 { return .err(dxbc_kir_malformed(word)) }
+        let x = dxbc_kir_source(&k, operands[i.first_operand + 1], if o == 131 { kir.rumi_kind_unsigned } else { kir.rumi_kind_float }, lanes, word)?
+        if o == 131 {   // f16tof32
+            let l = dxbc_kir_lanes(k, n)
+            let value = d3d.d3d_f16tof32(&k.s, l, x)?
+            return dxbc_kir_destination(&k, destination, value, kir.rumi_kind_float, lanes, saturate, word)
+        }
+        guard let computed = dxbc_kir_float_result(&k, o, n, x)? else { return .err(dxbc_kir_unsupported(word)) }
+        if saturate && computed.1 != kir.rumi_kind_float { return .err(dxbc_kir_malformed(word)) }
+        return dxbc_kir_destination(&k, destination, computed.0, computed.1, lanes, saturate, word)
+    }
+    if dxbc_kir_is_integer(o) {
+        let sources = dxbc_kir_typed_sources(&k, p, i, 1, core.string_bytes(dxbc_opcode_info(o).sources), lanes, word)?
+        guard let computed = dxbc_kir_integer_result(&k, o, n, sources.span())? else { return .err(dxbc_kir_unsupported(word)) }
+        if saturate && computed.1 != kir.rumi_kind_float { return .err(dxbc_kir_malformed(word)) }
+        return dxbc_kir_destination(&k, destination, computed.0, computed.1, lanes, saturate, word)
+    }
+    return .err(dxbc_kir_unsupported(word))
+}
+
+// A decoded program as a KIR module, validated. `flip_y` negates the y a vertex program
+// writes to SV_Position (D3D11's clip space is y-up, Tezhip's y-down; the typed D3D11 module
+// asks for it); Standalone translations keep D3D11's values. `binding_base` is added to every
+// resource binding; `id_bases` reads SV_VertexID and SV_InstanceID less the bases a push
+// block gives (DxbcKir).
+// The builtin a system value fxc packs on a plain pixel input register takes (17 FrontFacing,
+// 7 PrimitiveId, 18 SampleId), or -1.
+func dxbc_kir_packable(_ name: u32) -> Int {
+    if name == dxbc_sb_name_is_front_face { return 17 }
+    if name == dxbc_sb_name_primitive_id { return 7 }
+    if name == dxbc_sb_name_sample_index { return 18 }
+    if name == dxbc_sb_name_render_target_array_index { return 9 }
+    if name == dxbc_sb_name_viewport_array_index { return 10 }
+    return -1
+}
+
+// The lowest component of a mask, or -1.
+func dxbc_kir_lowest(_ mask: u32) -> Int {
+    for c in 0..<4 { if (mask & (u32(1) << u32(c))) != 0 { return c } }
+    return -1
+}
+
+// A pixel program's input declaration that packs a system value and plain components on one
+// register, whichever comes first (fxc's order is by component): the system value is kept at its
+// component (packed), and main builds the register from both (dxbc_kir_input_copies). Returns
+// whether the declaration was taken here; a plain one after a packed system value is not, so its
+// variable is made as any plain one's (of the plain components alone, dxbc_kir_signature_register).
+func dxbc_kir_pack_input(_ k: inout DxbcKir, _ operand: DxbcOperand, _ register: Int, _ name: u32, _ word: Int) -> Result<Bool, kir.ShaderError> {
+    let mask = dxbc_kir_declared_mask(operand)
+    let r = k.inputs[register]
+    let builtin = dxbc_kir_packable(name)
+    if builtin >= 0 && r.lanes != 0 && r.builtin < 0 {
+        // A system value on a register of plain components: one component, not theirs.
+        let c = dxbc_kir_lowest(mask)
+        if c < 0 || (mask & ~(u32(1) << u32(c))) != 0 || (r.declared & mask) != 0 || k.packed[register][c] >= 0 { return .err(dxbc_kir_malformed(word)) }
+        k.packed[register][c] = builtin
+        k.inputs[register].declared = r.declared | mask
+        dxbc_kir_packed_capability(&k, builtin)
+        return .ok(true)
+    }
+    if builtin >= 0 && r.lanes != 0 && (r.builtin == 17 || r.builtin == 7 || r.builtin == 18 || r.builtin == 9 || r.builtin == 10) {
+        // A system value on a register of another (SV_ViewportArrayIndex and
+        // SV_RenderTargetArrayIndex in one): each moves to its own component.
+        let first = dxbc_kir_lowest(r.declared)
+        let c = dxbc_kir_lowest(mask)
+        if first < 0 || c < 0 || (mask & ~(u32(1) << u32(c))) != 0 || (r.declared & mask) != 0 { return .err(dxbc_kir_malformed(word)) }
+        k.packed[register][first] = r.builtin
+        k.packed_variables[register][first] = r.variable
+        k.packed[register][c] = builtin
+        k.inputs[register] = dxbc_kir_no_register()
+        dxbc_kir_packed_capability(&k, builtin)
+        return .ok(true)
+    }
+    if name == 0 && r.lanes != 0 && (r.builtin == 17 || r.builtin == 7 || r.builtin == 18 || r.builtin == 9 || r.builtin == 10) {
+        // Plain components on a register of a system value declared first: the system value moves
+        // to its component, and the plain declaration goes on as the register's first.
+        let c = dxbc_kir_lowest(r.declared)
+        if c < 0 || (r.declared & mask) != 0 { return .err(dxbc_kir_malformed(word)) }
+        k.packed[register][c] = r.builtin
+        k.packed_variables[register][c] = r.variable
+        k.inputs[register] = dxbc_kir_no_register()
+        return .ok(false)
+    }
+    return .ok(false)
+}
+
+// The capability a packed system value's built-in needs: Geometry for PrimitiveId and Layer,
+// SampleRateShading for SampleId, MultiViewport for ViewportIndex.
+func dxbc_kir_packed_capability(_ k: inout DxbcKir, _ builtin: Int) {
+    if builtin == 7 || builtin == 9 { dxbc_kir_capability(&k, 2) }
+    if builtin == 18 { dxbc_kir_capability(&k, 35) }
+    if builtin == 10 { dxbc_kir_capability(&k, 57) }
+}
+
+// A register packing system values and plain components (k.packed), built at the start of main
+// as an unsigned vector: the plain components' bits, then each system value's word at its own
+// (FrontFacing as D3D11's mask, all ones for the front face).
+func dxbc_kir_packed_copy(_ k: inout DxbcKir, _ r: Int) -> Result<(), kir.ShaderError> {
+    let u = k.scalars[kir.rumi_kind_unsigned]; let uvec4 = k.vectors[kir.rumi_kind_unsigned * 5 + 4]
+    let zero = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 0)?
+    var value = dxbc_kir_make(&k, .alu(.construct), uvec4, core.read_span([zero, zero, zero, zero]))?
+    let plain = k.inputs[r]
+    if plain.lanes != 0 && plain.variable.kind == .variable {
+        let loaded = kir.kir_make_load(&k.s, k.block, k.vectors[plain.kind * 5 + plain.lanes], plain.variable)?
+        let bits = dxbc_kir_bitcast(&k, loaded, plain.kind, kir.rumi_kind_unsigned, plain.lanes)?
+        for c in 0..<plain.lanes {
+            let lane = if plain.lanes == 1 { bits } else { kir.kir_make_extract(&k.s, k.block, u, bits, c)? }
+            value = dxbc_kir_make(&k, .alu(.insert), uvec4, core.read_span([lane, value, kir.kir_literal(u32(c))]))?
+        }
+    }
+    for c in 0..<4 {
+        let builtin = k.packed[r][c]
+        if builtin < 0 { continue }
+        var word = kir.kir_none()
+        if builtin == 17 {
+            let bool_pointer = kir.kir_pointer_type(&k.s, kir.kir_input, k.bools[1])?
+            let facing = kir.kir_make_variable(&k.s, bool_pointer, builtin: 17)?
+            let front = kir.kir_make_load(&k.s, k.block, k.bools[1], facing)?
+            let ones = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 0xffffffff)?
+            word = dxbc_kir_make(&k, .alu(.select), u, core.read_span([front, ones, zero]))?
+        } else {
+            var variable = k.packed_variables[r][c]
+            if variable.kind != .variable { variable = dxbc_kir_interface(&k, kir.kir_input, kir.rumi_kind_unsigned, 1, -1, builtin, kir.rumi_flat)? }
+            word = kir.kir_make_load(&k.s, k.block, u, variable)?
+        }
+        value = dxbc_kir_make(&k, .alu(.insert), uvec4, core.read_span([word, value, kir.kir_literal(u32(c))]))?
+    }
+    let copy_pointer = kir.kir_pointer_type(&k.s, 7, uvec4)?
+    let copy = kir.kir_add_variable(&k.s, kir.KirVar(type_: copy_pointer, storage: 7, initializer: -1, function: k.function, set: -1, binding: -1,
+        location: -1, builtin: -1, interpolation: kir.rumi_smooth))?
+    kir.kir_make_store(&k.s, k.block, kir.KirRef(kind: .variable, index: copy), value)?
+    var declared = plain.declared
+    for c in 0..<4 { if k.packed[r][c] >= 0 { declared |= u32(1) << u32(c) } }
+    k.inputs[r] = DxbcKirRegister(variable: kir.KirRef(kind: .variable, index: copy), kind: kir.rumi_kind_unsigned, lanes: 4, builtin: -1,
+        declared: declared)
+    return .ok(())
+}
+
+// Whether a pixel program runs once a sample: it reads SampleId, or an input interpolated at its sample (as Rumi's MSL
+// decides, msl's kir_msl_runs_per_sample).
+func dxbc_kir_runs_per_sample(_ k: borrowing DxbcKir) -> Bool {
+    for v in 0..<k.s.variables.count() {
+        let variable = k.s.variables.span()[v]
+        if variable.function >= 0 || variable.storage != kir.kir_input { continue }
+        if variable.builtin == 18 || variable.builtin == 19 || kir.kir_variable_decorated(k.s, v, 17) { return true }
+    }
+    return false
+}
+
+// System values read through copies: a pixel program's position, its w made 1/w, and, with
+// `id_bases`, a vertex program's IDs less their bases, at the start of main (k.function). A function
+// of its own, which keeps kir_from_dxbc within the borrow analysis's per-function budget
+// (TEZHIP-YUGO-008).
+func dxbc_kir_input_copies(_ k: inout DxbcKir) -> Result<(), kir.ShaderError> {
+    for r in 0..<dxbc_kir_registers {
+        if k.inputs[r].builtin == dxbc_kir_distance_input { dxbc_kir_distance_copy(&k, r)?; continue }
+        // A register packing system values and plain components.
+        var packs = false
+        for c in 0..<4 { if k.packed[r][c] >= 0 { packs = true } }
+        if packs { dxbc_kir_packed_copy(&k, r)?; continue }
+        let id = k.inputs[r].builtin
+        if k.id_bases && (id == 42 || id == 43) {
+            let uint_type = k.scalars[kir.rumi_kind_unsigned]
+            if !k.id_builtins && k.bases.kind == .none {
+                let block = kir.kir_make_struct(&k.s, core.read_span([uint_type, uint_type]), core.read_span([0, 4]), block: true, buffer_block: false)?
+                let block_pointer = kir.kir_pointer_type(&k.s, kir.kir_push_constant, block)?
+                k.bases = kir.kir_make_variable(&k.s, block_pointer)?
+            }
+            let copy_pointer = kir.kir_pointer_type(&k.s, 7, uint_type)?
+            let copy = kir.kir_add_variable(&k.s, kir.KirVar(type_: copy_pointer, storage: 7, initializer: -1, function: k.function, set: -1, binding: -1,
+                location: -1, builtin: -1, interpolation: kir.rumi_smooth))?
+            let index = kir.kir_make_load(&k.s, k.block, uint_type, k.inputs[r].variable)?
+            var base = kir.kir_none()
+            if k.id_builtins {
+                let input_pointer = kir.kir_pointer_type(&k.s, kir.kir_input, uint_type)?
+                let builtin = kir.kir_make_variable(&k.s, input_pointer, builtin: if id == 42 { 4424 } else { 4425 })?
+                dxbc_kir_capability(&k, 4427)   // DrawParameters
+                k.s.draw_parameters = true
+                base = kir.kir_make_load(&k.s, k.block, uint_type, builtin)?
+            } else {
+                let member = dxbc_kir_constant(&k, kir.rumi_kind_signed, if id == 42 { 0 } else { 1 })?
+                let base_pointer = kir.kir_make_chain(&k.s, k.block, k.bases, core.read_span([member]))?
+                base = kir.kir_make_load(&k.s, k.block, uint_type, base_pointer)?
+            }
+            let value = dxbc_kir_make(&k, .alu(.isub), uint_type, core.read_span([index, base]))?
+            kir.kir_make_store(&k.s, k.block, kir.KirRef(kind: .variable, index: copy), value)?
+            k.inputs[r].variable = kir.KirRef(kind: .variable, index: copy)
+            continue
+        }
+        if k.inputs[r].builtin == 17 {   // FrontFacing as D3D11's mask
+            let uint_type = k.scalars[kir.rumi_kind_unsigned]
+            let bool_pointer = kir.kir_pointer_type(&k.s, kir.kir_input, k.bools[1])?
+            let facing = kir.kir_make_variable(&k.s, bool_pointer, builtin: 17)?
+            let face_pointer = kir.kir_pointer_type(&k.s, 7, uint_type)?
+            let face = kir.kir_add_variable(&k.s, kir.KirVar(type_: face_pointer, storage: 7, initializer: -1, function: k.function, set: -1, binding: -1,
+                location: -1, builtin: -1, interpolation: kir.rumi_smooth))?
+            let front = kir.kir_make_load(&k.s, k.block, k.bools[1], facing)?
+            let ones = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 0xffffffff)?
+            let zero_word = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 0)?
+            let mask = dxbc_kir_make(&k, .alu(.select), uint_type, core.read_span([front, ones, zero_word]))?
+            kir.kir_make_store(&k.s, k.block, kir.KirRef(kind: .variable, index: face), mask)?
+            k.inputs[r].variable = kir.KirRef(kind: .variable, index: face)
+            continue
+        }
+        if k.inputs[r].builtin != 15 { continue }
+        let vec4 = k.vectors[kir.rumi_kind_float * 5 + 4]
+        let frag_coord = dxbc_kir_interface(&k, kir.kir_input, kir.rumi_kind_float, 4, -1, 15, kir.rumi_smooth)?
+        let copy_pointer = kir.kir_pointer_type(&k.s, 7, vec4)?
+        let copy = kir.kir_add_variable(&k.s, kir.KirVar(type_: copy_pointer, storage: 7, initializer: -1, function: k.function, set: -1, binding: -1,
+            location: -1, builtin: -1, interpolation: kir.rumi_smooth))?
+        let value = kir.kir_make_load(&k.s, k.block, vec4, frag_coord)?
+        let w = kir.kir_make_extract(&k.s, k.block, k.scalars[kir.rumi_kind_float], value, 3)?
+        let one = dxbc_kir_constant(&k, kir.rumi_kind_float, 0x3f800000)?
+        let reciprocal = dxbc_kir_exact(&k, .alu(.fdiv), k.scalars[kir.rumi_kind_float], core.read_span([one, w]))?
+        var fixed = dxbc_kir_make(&k, .alu(.insert), vec4, core.read_span([reciprocal, value, kir.kir_literal(3)]))?
+        // A program running once a sample (SampleId, or an input interpolated at its sample) reads the pixel's centre
+        // as Direct3D gives it, unless its position is sample-interpolated: Metal's position is the sample's then (vkd3d's
+        // eval-attrib). A centroid position reads the centre too, which is Direct3D's for a pixel all of whose samples
+        // are covered.
+        if !k.position_sample && dxbc_kir_runs_per_sample(k) {
+            let float_ = k.scalars[kir.rumi_kind_float]
+            let half = dxbc_kir_constant(&k, kir.rumi_kind_float, 0x3f000000)?
+            for lane in 0..<2 {
+                let at = kir.kir_make_extract(&k.s, k.block, float_, fixed, lane)?
+                let whole = dxbc_kir_make(&k, .glsl(.floor), float_, core.read_span([at]))?
+                let centre = dxbc_kir_exact(&k, .alu(.fadd), float_, core.read_span([whole, half]))?
+                fixed = dxbc_kir_make(&k, .alu(.insert), vec4, core.read_span([centre, fixed, kir.kir_literal(u32(lane))]))?
+            }
+        }
+        kir.kir_make_store(&k.s, k.block, kir.KirRef(kind: .variable, index: copy), fixed)?
+        k.inputs[r].variable = kir.KirRef(kind: .variable, index: copy)
+    }
+    // A pixel program's D3D11 depth bias on a 24-bit target held as float depth.
+    if k.depth_bias { dxbc_kir_bias_prologue(&k)? }
+    return .ok(())
+}
+
+public func kir_from_dxbc(_ c: borrowing DxbcContainer, _ p: borrowing DxbcProgram, flip_y: Bool = false, binding_base: Int = 0,
+    id_bases: Bool = false, rasterized_stream: Int = 0, depth_bias: Bool = false, id_builtins: Bool = false, raster_samples: u32 = 0,
+    stream_output: DxbcStreamOutput? = .none, ms_arrays: Bool = false, windows: Bool = false, bounded: Bool = false,
+    fused: Bool = false, allocator: Allocator) -> Result<kir.KirShader, kir.ShaderError> {
+    if binding_base < 0 || binding_base > 1024 { return .err(kir.spv_error(.budget, .interface, 0)) }
+    if rasterized_stream < -1 || rasterized_stream > 3 { return .err(kir.spv_error(.malformed, .interface, 0)) }
+    // A geometry program's streams.
+    let stream_table = if p.program_type == 2 { dxbc_stream_locations(c.outputs, rasterized: rasterized_stream)? }
+        else { DxbcStreamLocations(multiple: false, rasterized: 0, locations: [[-1; 32]; 4]) }
+    var swaps = false
+    if let so = stream_output { swaps = so.native != 0 && stream_table.multiple && rasterized_stream > 0 }
+    // Program kinds are pixel (0), vertex (1), geometry (2), hull (3), domain (4) and compute (5).
+    if p.program_type > 5 { return .err(kir.spv_error(.unsupported, .entry_point, 0)) }
+    let stage = if p.program_type == 1 { kir.KirStage.vertex } else if p.program_type == 5 { kir.KirStage.compute } else if p.program_type == 2 { kir.KirStage.geometry }
+        else if p.program_type == 3 { kir.KirStage.tessellation_control } else if p.program_type == 4 { kir.KirStage.tessellation_evaluation }
+        else { kir.KirStage.fragment }
+    let hull = stage == .tessellation_control
+    let capability = if stage == .geometry { u32(2) } else if hull || stage == .tessellation_evaluation { u32(3) } else { u32(1) }
+    var s = kir.kir_make_module(stage, core.read_span([capability]), allocator)?   // Geometry, Tessellation, or Shader
+    let void_type = kir.kir_make_void(&s)?
+    let none: [Int; 0] = []
+    _ = kir.kir_function_type(&s, void_type, core.read_span(none))?
+    var k = DxbcKir(s: consume s, scalars: [0; 3], vectors: [0; 15], bools: [0; 5], function: -1, block: -1,
+        temps: core.buffer<kir.KirRef>(capacity: 16), inputs: [dxbc_kir_no_register(); 32], packed: [[-1; 4]; 32], packed_variables: [[kir.kir_none(); 4]; 32], outputs: [dxbc_kir_no_register(); 32],
+        cbuffers: [kir.kir_none(); 15], cbuffer_vectors: [0; 15], depth: dxbc_kir_no_register(), stencil: dxbc_kir_no_register(), void_type: void_type,
+        relatives: core.buffer<DxbcOperand>(capacity: p.relatives.count()), frames: core.buffer<DxbcKirFrame>(capacity: 8),
+        pending: core.buffer<u32>(capacity: 8), parent: -1, list: 0, dead: false, skip: 0, labels: core.buffer<Int>(capacity: 4), temp_storage: 7,
+        indexables: core.buffer<Int>(capacity: 4), ranges: core.buffer<Int>(capacity: 3), icb: kir.kir_none(), icb_vectors: 0, resources: core.buffer<DxbcKirResource>(capacity: 4),
+        samplers: core.buffer<Int>(capacity: 4), buffers: core.buffer<DxbcKirBuffer>(capacity: 4), uavs: core.buffer<DxbcKirUav>(capacity: 4), ids: [kir.kir_none(); 4], arrays: core.buffer<DxbcKirArray>(capacity: 0), flip_y: flip_y, binding_base: binding_base,
+        id_bases: id_bases, bases: kir.kir_none(), raster: kir.kir_none(), depth_bias: depth_bias, bias: kir.KirDepthBias(depth: kir.kir_none(), value: kir.kir_none()), geometry_vertices: 0, primitive_scanned: false, primitive_taken: false, position_input: kir.kir_none(), primitive_id: kir.kir_none(), gs_instance: kir.kir_none(),
+        mask_in: kir.kir_none(), mask_out: kir.kir_none(), hull: dxbc_kir_no_hull(), system_outputs: [dxbc_kir_no_system_output(); 3], clip: dxbc_kir_no_clip(),
+        cull: dxbc_kir_no_clip(), clip_in: dxbc_kir_no_clip(), cull_in: dxbc_kir_no_clip(), captures: core.buffer<DxbcKirCapture>(capacity: 0),
+        streams: DxbcKirStreams(multiple: stream_table.multiple && p.program_type == 2, current: 0, rasterized: rasterized_stream,
+            table: stream_table, outputs: core.buffer<DxbcKirStreamOutput>(capacity: 8), swaps: swaps))
+    k.id_builtins = id_builtins
+    k.raster_samples = raster_samples
+    k.ms_arrays = ms_arrays
+    k.windows = windows
+    k.bounded = bounded
+    k.fused = fused
+    k.sm51 = c.major == 5 && c.minor == 1
+    for r in p.relatives.span() { k.relatives.append(r) }
+    k.scalars[kir.rumi_kind_float] = kir.kir_scalar_type(&k.s, .float_, false)?
+    k.scalars[kir.rumi_kind_signed] = kir.kir_scalar_type(&k.s, .int_, true)?
+    k.scalars[kir.rumi_kind_unsigned] = kir.kir_scalar_type(&k.s, .int_, false)?
+    let bool_type = kir.kir_make_bool(&k.s)?
+    k.bools[1] = bool_type
+    for kind in 0..<3 {
+        k.vectors[kind * 5 + 1] = k.scalars[kind]
+        for lanes in 2..<5 { k.vectors[kind * 5 + lanes] = kir.kir_vector_type(&k.s, k.scalars[kind], lanes)? }
+    }
+    for lanes in 2..<5 { k.bools[lanes] = kir.kir_vector_type(&k.s, bool_type, lanes)? }
+    // Declarations first: they precede the instructions in every program fxc and vkd3d write.
+    var temps = 0
+    var word = 2
+    var body = core.buffer<Int>(capacity: p.instructions.count())   // the instructions after the declarations, with their words
+    var words = core.buffer<Int>(capacity: p.instructions.count())
+    // A hull program's hs_decls comes first, and each phase's start begins its declarations.
+    if hull && (p.instructions.count() == 0 || p.instructions.span()[0].opcode != dxbc_op_hs_decls) { return .err(dxbc_kir_malformed(word)) }
+    // A geometry program's input primitive sizes its input arrays, so it is taken first wherever it
+    // is declared: fxc's shader model 4.0 programs declare it after their inputs (Wine's d3d11
+    // tests' bytecode), as D3D11 allows.
+    for at in 0..<p.instructions.count() {
+        let i = p.instructions.span()[at]
+        if hull && i.opcode >= dxbc_op_hs_decls && i.opcode <= dxbc_op_hs_join_phase {
+            if i.opcode == dxbc_op_hs_decls {
+                if at != 0 { return .err(dxbc_kir_malformed(word)) }
+            } else {
+                dxbc_kir_begin_phase(&k, c, Int(i.opcode - dxbc_op_hs_decls), word)?
+                body.append(at); words.append(word)
+            }
+            word += i.words
+            continue
+        }
+        if hull && i.opcode == 44 { return .err(dxbc_kir_unsupported(word)) }   // subroutines in a hull program
+        if i.opcode == dxbc_op_customdata {
+            // The immediate constant buffer: a Private array of the vectors it holds,
+            // initialized to them. Other custom data is unsupported.
+            if i.data_class != dxbc_customdata_icb || k.icb_vectors != 0 || i.data_words % 4 != 0 || i.data_words == 0 || i.data_words > 4 * 4096 {
+                return .err(dxbc_kir_unsupported(word))
+            }
+            let vectors = i.data_words / 4
+            let uvec4 = k.vectors[kir.rumi_kind_unsigned * 5 + 4]
+            var elements = core.buffer<Int>(capacity: vectors)
+            for v in 0..<vectors {
+                var parts: [Int; 4] = [0; 4]
+                for c in 0..<4 { parts[c] = kir.kir_scalar_constant(&k.s, k.scalars[kir.rumi_kind_unsigned], p.words.span()[i.data_start + 4 * v + c])? }
+                elements.append(kir.kir_composite_constant(&k.s, uvec4, core.read_span(parts), false)?)
+            }
+            let length = kir.kir_scalar_constant(&k.s, k.scalars[kir.rumi_kind_unsigned], u32(vectors))?
+            var array = kir.kir_empty_type(.array); array.element = uvec4; array.count = vectors; array.length = length
+            let array_type = kir.kir_add_type(&k.s, array)?
+            let initializer = kir.kir_composite_constant(&k.s, array_type, elements.span(), false)?
+            let pointer = kir.kir_pointer_type(&k.s, 6, array_type)?   // Private
+            let index = kir.kir_add_variable(&k.s, kir.KirVar(type_: pointer, storage: 6, initializer: initializer, function: -1, set: -1, binding: -1,
+                location: -1, builtin: -1, interpolation: kir.rumi_smooth))?
+            k.icb = kir.KirRef(kind: .variable, index: index); k.icb_vectors = vectors
+            word += i.words
+            continue
+        }
+        let declared = dxbc_kir_declare(&k, c, p, i, word, &temps)?
+        if !declared { body.append(at); words.append(word) }
+        word += i.words
+    }
+    // A compute program declares its thread group.
+    if stage == .compute && k.s.entry.local_size[0] == 0 { return .err(kir.spv_error(.malformed, .entry_point, 0)) }
+    // A geometry program declares its input primitive, its output topology and its vertices.
+    if stage == .geometry {
+        let e = k.s.entry
+        if e.geometry_input == 0 || e.geometry_output == 0 || e.output_vertices == 0 { return .err(kir.spv_error(.malformed, .entry_point, 0)) }
+    }
+    // A domain program declares its domain and its input control points, none among them.
+    if stage == .tessellation_evaluation && (k.s.entry.tess_domain == 0 || !k.hull.counted) { return .err(kir.spv_error(.malformed, .entry_point, 0)) }
+    // A vertex program without SV_Position feeds a geometry stage, a hull stage or stream output
+    // in D3D11. Rasterization requires a later stage to supply the position. Tezhip's geometry
+    // programs write Position: one without feeds stream output alone; so do its
+    // domain programs, which Tezhip rasterizes.
+    // one on several streams writes its rasterized stream's (none rasterized: stream
+    // output's alone).
+    if stage == .geometry || stage == .tessellation_evaluation {
+        var position = false
+        for r in k.outputs { if r.lanes != 0 && r.builtin == 0 { position = true } }
+        for o in k.streams.outputs.span() { if o.position { position = true } }
+        if k.streams.multiple && k.streams.rasterized < 0 { position = true }
+        // One rasterizing no stream, or whose outputs stream output captures, needs none.
+        if k.streams.rasterized < 0 { position = true }
+        if let so = stream_output { if so.count > 0 { position = true } }
+        if !position { return .err(kir.spv_error(.unsupported, .interface, 0)) }
+    }
+    // Subroutines: a function per label, and the temporaries then Private.
+    for i in p.instructions.span() { if i.opcode == 44 { k.temp_storage = 6 } }
+    let main = kir.kir_make_main(&k.s, void_type)?
+    k.function = main.function; k.block = main.block; k.parent = main.root; k.list = 0
+    if hull { dxbc_kir_make_phases(&k, word)?; k.hull.current = -1; k.hull.phase = 0 }
+    // A vertex program's points are one pixel, as D3D11's always are: it writes PointSize
+    // 1, so its import builds the point raster pass too and a point list draws
+    // without a geometry stage; other topologies ignore it.
+    if k.s.entry.stage == .vertex {
+        let float_type = k.scalars[kir.rumi_kind_float]
+        let size_pointer = kir.kir_pointer_type(&k.s, kir.kir_output, float_type)?
+        let point_size = kir.kir_make_variable(&k.s, size_pointer, builtin: 1)?
+        let one = dxbc_kir_constant(&k, kir.rumi_kind_float, core.bit_pattern32(1.0))?
+        kir.kir_make_store(&k.s, k.block, point_size, one)?
+    }
+    var label_word = 2
+    for i in p.instructions.span() {
+        if i.opcode == 44 {
+            if i.operand_count != 1 { return .err(dxbc_kir_malformed(label_word)) }   // a corrupted label
+            let label = p.operands.span()[i.first_operand]
+            if label.register_type != dxbc_operand_label || label.dimension != 1 || label.indices[0].immediate > 0xffff { return .err(dxbc_kir_malformed(label_word)) }
+            let none_parameters: [Int; 0] = []
+            let (function, _) = kir.kir_new_function(&k.s, void_type, core.read_span(none_parameters), label_word)?
+            k.labels.append(Int(label.indices[0].immediate)); k.labels.append(function)
+        }
+        label_word += i.words
+    }
+    // Temporaries, initialized to zero.
+    let uvec4 = k.vectors[kir.rumi_kind_unsigned * 5 + 4]
+    let storage = k.temp_storage
+    let owner = if storage == 7 { main.function } else { -1 }
+    let pointer = kir.kir_pointer_type(&k.s, storage, uvec4)?   // Function, or Private with subroutines
+    let zero = kir.kir_simple_constant(&k.s, .null, uvec4)?
+    if temps > 4096 { return .err(kir.spv_error(.budget, .definition, 2)) }
+    for _ in 0..<temps {
+        let index = kir.kir_add_variable(&k.s, kir.KirVar(type_: pointer, storage: storage, initializer: zero, function: owner, set: -1, binding: -1,
+            location: -1, builtin: -1, interpolation: kir.rumi_smooth))?
+        k.temps.append(kir.KirRef(kind: .variable, index: index))
+    }
+    // Indexable temporaries x#[n], initialized to zero as the temporaries are.
+    for t in 0..<(k.indexables.count() / 3) {
+        let elements = k.indexables.span()[3 * t + 2]
+        let length = kir.kir_scalar_constant(&k.s, k.scalars[kir.rumi_kind_unsigned], u32(elements))?
+        var array = kir.kir_empty_type(.array); array.element = uvec4; array.count = elements; array.length = length
+        let array_type = kir.kir_add_type(&k.s, array)?
+        let array_pointer = kir.kir_pointer_type(&k.s, storage, array_type)?
+        let null_array = kir.kir_simple_constant(&k.s, .null, array_type)?
+        let index = kir.kir_add_variable(&k.s, kir.KirVar(type_: array_pointer, storage: storage, initializer: null_array, function: owner, set: -1, binding: -1,
+            location: -1, builtin: -1, interpolation: kir.rumi_smooth))?
+        k.indexables.mutable_span()[3 * t + 1] = index
+    }
+    dxbc_kir_input_copies(&k)?
+    if let declared = stream_output { dxbc_kir_declare_captures(&k, declared)? }
+    if body.count() == 0 || p.instructions.span()[body.span()[body.count() - 1]].opcode != 62 { return .err(dxbc_kir_malformed(word)) }
+    for b in 0..<body.count() {
+        let i = p.instructions.span()[body.span()[b]]
+        if hull && i.opcode >= dxbc_op_hs_control_point_phase && i.opcode <= dxbc_op_hs_join_phase {
+            dxbc_kir_enter_phase(&k, words.span()[b])?
+            continue
+        }
+        if hull && k.hull.current < 0 { return .err(dxbc_kir_malformed(words.span()[b])) }   // code in hs_decls
+        dxbc_kir_instruction(&k, p, i, words.span()[b])?
+    }
+    // Every construct closed, and the last function returned.
+    if k.frames.count() != 0 || !k.dead { return .err(dxbc_kir_malformed(word)) }
+    if hull { dxbc_kir_hull_main(&k, main)? }
+    dxbc_kir_return_copies(&k, stage, main.function)?
+    kir.kir_validate(k.s, allocator: allocator)?
+    let empty = kir.kir_shader(allocator, 0)?
+    return .ok(core.replace(&k.s, consume empty))
+}
+
+// D3D constant-buffer registers are 16-byte rows, shared by DXBC and DXIL.
+// Shader model 5.1. A declaration's operand names a range of registers,
+// [ID][lower:upper], and its last trailing word the range's register space; a use names [ID]
+// [register] (a constant buffer's [ID][register][vector]), the register an immediate, a relative
+// index, or both. The range's variable is its registers' descriptor, or an array of them (a
+// runtime array when unbounded), element i register lower + i; KirShader.d3d_ranges records each
+// range. The program's tables of resources key them by ID where shader model 5.0's take the
+// register.
+struct DxbcKirArray { let variable: Int; let lower: u32 }
+
+// Registers in one range at most: Direct3D 12's largest descriptor heap.
+let dxbc_kir_max_range: u64 = 1_000_000
+
+// A declaration's key, its register (at most `limit`) or 5.1's range ID; and its count of
+// registers: 1, or a 5.1 range's (0 when unbounded).
+func dxbc_kir_declared(_ k: borrowing DxbcKir, _ o: DxbcOperand, _ limit: u64, _ word: Int) -> Result<(Int, Int), kir.ShaderError> {
+    if !k.sm51 {
+        if o.dimension != 1 || o.indices[0].relative >= 0 || o.indices[0].immediate > limit { return .err(dxbc_kir_unsupported(word)) }
+        return .ok((Int(o.indices[0].immediate), 1))
+    }
+    if o.dimension != 3 || o.indices[0].relative >= 0 || o.indices[1].relative >= 0 || o.indices[2].relative >= 0 { return .err(dxbc_kir_malformed(word)) }
+    let id = o.indices[0].immediate; let lower = o.indices[1].immediate; let upper = o.indices[2].immediate
+    if id > limit || lower > 0xffff_ffff || upper > 0xffff_ffff || upper < lower { return .err(dxbc_kir_malformed(word)) }
+    if upper == 0xffff_ffff { return .ok((Int(id), 0)) }
+    if upper - lower >= dxbc_kir_max_range { return .err(dxbc_kir_unsupported(word)) }
+    return .ok((Int(id), Int(upper - lower + 1)))
+}
+
+// The pointer type of a declaration's variable in `storage`: to `element`, or to an array of
+// `count` of them (a runtime array for 0).
+func dxbc_kir_range_pointer(_ k: inout DxbcKir, _ storage: Int, _ element: Int, _ count: Int) -> Result<Int, kir.ShaderError> {
+    if count == 1 { return kir.kir_pointer_type(&k.s, storage, element) }
+    var array = kir.kir_empty_type(if count == 0 { .runtime_array } else { .array })
+    array.element = element
+    if count != 0 { array.count = count; array.length = kir.kir_scalar_constant(&k.s, k.scalars[kir.rumi_kind_unsigned], u32(count))? }
+    let array_type = kir.kir_add_type(&k.s, array)?
+    return kir.kir_pointer_type(&k.s, storage, array_type)
+}
+
+// Records a 5.1 declaration's range (class 0 constant buffers to 3 UAVs, as the D3D layouts
+// number them): its space, the declaration's last trailing word, and its registers.
+func dxbc_kir_record_range(_ k: inout DxbcKir, _ variable: Int, _ class_: u32, _ o: DxbcOperand, _ i: DxbcInstruction, _ count: Int,
+    _ word: Int) -> Result<(), kir.ShaderError> {
+    if !k.sm51 { return .ok(()) }
+    if i.trailing_count < 1 { return .err(dxbc_kir_malformed(word)) }
+    let lower = u32(o.indices[1].immediate)
+    k.s.d3d_ranges.append(kir.KirD3DRange(variable: variable, class_: class_, space: i.trailing[i.trailing_count - 1], lower: lower,
+        upper: u32(o.indices[2].immediate)))
+    if count != 1 { k.arrays.append(DxbcKirArray(variable: variable, lower: lower)) }
+    return .ok(())
+}
+
+// A use's key in its class's table (its register, or 5.1's range ID), with `extra` more indices
+// than a resource's own (a constant buffer's vector); none for any other form.
+func dxbc_kir_used(_ k: borrowing DxbcKir, _ o: DxbcOperand, _ extra: Int) -> Optional<u64> {
+    let dimension = (if k.sm51 { 2 } else { 1 }) + extra
+    if o.dimension != dimension || o.indices[0].relative >= 0 { return .none }
+    return .some(o.indices[0].immediate)
+}
+
+// The index into a 5.1 array range's variable a use takes: its register less the range's lower;
+// kir_none for a variable of one register.
+func dxbc_kir_element(_ k: inout DxbcKir, _ variable: Int, _ o: DxbcOperand, _ word: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    if !k.sm51 { return .ok(kir.kir_none()) }
+    var lower: i64 = -1
+    for a in k.arrays.span() { if a.variable == variable { lower = i64(a.lower) } }
+    if lower < 0 { return .ok(kir.kir_none()) }
+    let register = dxbc_kir_index(&k, o.indices[1], word)?
+    let base = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, u32(lower))?
+    return dxbc_kir_make(&k, .alu(.isub), k.scalars[kir.rumi_kind_unsigned], core.read_span([register, base]))
+}
+
+// A chain from `variable` through `indices`, after a 5.1 array's element where `element` names
+// one; NonUniform where the use's operand says so. The variable itself for no indices and no
+// element.
+func dxbc_kir_resource_chain(_ k: inout DxbcKir, _ variable: Int, _ element: kir.KirRef, _ non_uniform: Bool,
+    _ indices: ReadSpan<kir.KirRef>) -> Result<kir.KirRef, kir.ShaderError> {
+    let base = kir.KirRef(kind: .variable, index: variable)
+    if element.kind == .none {
+        if indices.count == 0 { return .ok(base) }
+        return kir.kir_make_chain(&k.s, k.block, base, indices)
+    }
+    // The layout pass looks at the step that selects the descriptor, before
+    // any member or row access inside a buffer.
+    let chain = kir.kir_make_chain(&k.s, k.block, base, core.read_span([element]))?
+    if non_uniform && chain.kind == .instruction {
+        k.s.instructions.mutable_span()[chain.index].flags |= kir.kir_flag_nonuniform
+    }
+    if indices.count == 0 { return .ok(chain) }
+    return kir.kir_make_chain(&k.s, k.block, chain, indices)
+}
+
+// The pointer a use loads its descriptor (an image or sampler) through.
+func dxbc_kir_descriptor(_ k: inout DxbcKir, _ variable: Int, _ o: DxbcOperand, _ word: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    let element = dxbc_kir_element(&k, variable, o, word)?
+    let none: [kir.KirRef; 0] = []
+    return dxbc_kir_resource_chain(&k, variable, element, o.non_uniform, core.read_span(none))
+}
+
+package func d3d_constant_buffer(_ s: inout kir.KirShader, _ vector_type: Int, _ uint_type: Int, _ rows: Int,
+                         _ binding: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    let length = kir.kir_scalar_constant(&s,uint_type,u32(rows))?
+    var array = kir.kir_empty_type(.array)
+    array.element = vector_type; array.count = rows; array.length = length; array.stride = 16
+    let data = kir.kir_add_type(&s,array)?
+    let block = kir.kir_make_struct(&s,core.read_span([data]),core.read_span([0]),block:true,buffer_block:false)?
+    let pointer = kir.kir_pointer_type(&s,kir.kir_uniform,block)?
+    return kir.kir_make_variable(&s,pointer,set:dxbc_kir_cbuffer_set,binding:binding)
+}

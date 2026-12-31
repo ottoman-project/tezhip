@@ -1,0 +1,246 @@
+import conversion.target
+import core
+import raw
+import sync
+import target as platform
+
+// Fence events. ID3D12Fence::SetEventOnCompletion with an event signals the
+// event once the fence reaches the value. Events belong to the program's Win32 layer, so Tezhip
+// signals them through the function its embedder registers (tezhip_d3d12_set_event_signal), as
+// vkd3d's signal_event_pfn does; without one, fences take only NULL events (blocking waits). On Windows
+// events are the system's, and need no such function.
+//
+// A device's waiter thread, started by the first event that cannot be signaled at once, signals
+// them. Every execution signals the device timeline with its serial when it completes
+// (QueueTimeline.execute), so the waiter sleeps on the timeline until the serial of the first
+// queued Signal that reaches an event's value, and on the device's condition variable for CPU
+// signals, both outside the device lock. It ends when no event is pending; the device's release
+// stops and joins it.
+
+typealias SignalEvent = unsafe (*mut Void) -> i32
+
+static let event_signal: sync.Atomic<UInt> = zeroed
+// A waiter blocks on the timeline or the condition variable for at most this long (nanoseconds)
+// before it looks again.
+let event_slice: u64 = 2_000_000
+let event_slice_signed: i64 = 2_000_000
+
+public unsafe func set_event_signal(_ signal: *mut Void) {
+    event_signal.store(UInt(raw.distance(raw.as_const(raw.cast<Void, u8>(signal)), from: nil)), ordering: .releasing)
+}
+
+// Windows' own events: set by its SetEvent unless the program gave another function.
+const if platform.is_windows {
+    const own_events: Bool = true
+    @extern("C") unsafe func SetEvent(_ event: *mut Void) -> i32
+    unsafe func set_own_event(_ event: *mut Void) { SetEvent(event) }
+} else {
+    const own_events: Bool = false
+    unsafe func set_own_event(_ event: *mut Void) {}
+}
+
+func signals_events() -> Bool { return own_events || event_signal.load(ordering: .acquiring) != 0 }
+
+unsafe func signal_event(_ event: *mut Void) {
+    var bits = event_signal.load(ordering: .acquiring)
+    if bits == 0 { set_own_event(event); return }
+    let function = raw.read_copy<SignalEvent>(raw.cast_const<UInt, SignalEvent>(raw.as_const(&bits)))
+    let _ = function(event)
+}
+
+struct PendingEvent {
+    let fence: sync.Shared<FenceValue>
+    let value: u64
+    let event: *mut Void
+}
+
+// The waiter thread's start: its device, which joins it before going.
+struct WaiterStart {
+    let device: *mut DeviceObject
+}
+
+unsafe extension WaiterStart: Send {}
+
+// SetEventOnMultipleFenceCompletion's event: set once every fence (`all`) or any has its value.
+struct PendingGroup {
+    var fences: core.Buffer<sync.Shared<FenceValue>>
+    var values: core.Buffer<u64>
+    let all: Bool
+    let event: *mut Void
+
+    unsafe func reached() -> Bool {
+        var count = 0
+        for k in 0..<self.fences.count() {
+            if self.fences.at(k).pointee.pointee.current() >= self.values.span()[k] { count += 1 }
+        }
+        return if self.all { count == self.fences.count() } else { count != 0 }
+    }
+}
+
+struct EventState {
+    var pending: core.Buffer<PendingEvent>
+    var groups: core.Buffer<PendingGroup>
+    // The waiter thread, while it runs or until it is joined.
+    var waiter: Optional<Thread<u32>>
+    var running: Bool = false
+    var stop: Bool = false
+}
+
+func create_events() -> EventState? {
+    guard let pending = core.try_buffer<PendingEvent>(capacity: 0, allocator: core.system_allocator()),
+        let groups = core.try_buffer<PendingGroup>(capacity: 0, allocator: core.system_allocator()) else { return .none }
+    return .some(EventState(pending: consume pending, groups: consume groups, waiter: .none))
+}
+
+// Queues `event` for `fence` reaching `value` and starts the waiter if it is not running. Call
+// with the device lock held; false when out of memory.
+unsafe func queue_event(_ object: *mut DeviceObject, _ state: inout DeviceState, _ fence: borrowing FenceHandle, _ value: u64,
+    _ event: *mut Void) -> Bool {
+    if case .err(_) = state.events.pending.try_append(PendingEvent(fence: fence.state, value: value, event: event)) { return false }
+    if start_waiter(object, &state) { return true }
+    let _ = state.events.pending.pop()
+    return false
+}
+
+// Queues a group's event (as queue_event does an event); false when out of memory.
+unsafe func queue_group(_ object: *mut DeviceObject, _ state: inout DeviceState, _ group: PendingGroup) -> Bool {
+    if case .err(_) = state.events.groups.try_append(consume group) { return false }
+    if start_waiter(object, &state) { return true }
+    let _ = state.events.groups.pop()
+    return false
+}
+
+// Starts the waiter unless it runs; false when it cannot be started.
+unsafe func start_waiter(_ object: *mut DeviceObject, _ state: inout DeviceState) -> Bool {
+    state.timeline.signal_serials = true
+    if state.events.running { return true }
+    // A waiter that found nothing pending has ended, or is ending without the lock.
+    switch core.replace(&state.events.waiter, .none) { case .some(let finished): let _ = core.join(consume finished); case .none: {} }
+    switch core.try_spawn(event_waiter, WaiterStart(device: object)) {
+        case .ok(let thread):
+            state.events.waiter = .some(consume thread)
+            state.events.running = true
+            return true
+        case .err(_): return false
+    }
+}
+
+// Stops the waiter and waits for it to end; the device is going. Call without the device lock.
+unsafe func stop_events(_ object: *mut DeviceObject) {
+    let held = core.lock_mutex(object.pointee.state)
+    held.pointee.events.stop = true
+    let thread = core.replace(&held.pointee.events.waiter, .none)
+    drop(held)
+    object.pointee.changed.notify_all()
+    switch consume thread { case .some(let running): let _ = core.join(consume running); case .none: {} }
+}
+
+// Sets the pending events whose fences reached their values (all, once the device is lost), as
+// the thread that sees them reach does: Direct3D sets an event a CPU Signal completes before Signal
+// returns, and one a queue's Signal completes by the time a wait for that work returns. Call with
+// the device lock held.
+unsafe func signal_reached_events(_ state: inout DeviceState) {
+    var g = 0
+    while g < state.events.groups.count() {
+        if !state.timeline.lost && !state.events.groups.at(g).pointee.reached() {
+            g += 1
+            continue
+        }
+        signal_event(state.events.groups.at(g).pointee.event)
+        guard let tail = state.events.groups.pop() else { break }
+        if g < state.events.groups.count() { state.events.groups.mutable_span()[g] = consume tail }
+    }
+    if state.events.pending.count() == 0 { return }
+    let lost = state.timeline.lost
+    var k = 0
+    while k < state.events.pending.count() {
+        let entry = state.events.pending.at(k)
+        if !lost && entry.pointee.fence.pointee.current() < entry.pointee.value {
+            k += 1
+            continue
+        }
+        signal_event(entry.pointee.event)
+        // The last entry takes this one's place.
+        guard let tail = state.events.pending.pop() else { break }
+        if k < state.events.pending.count() { state.events.pending.mutable_span()[k] = consume tail }
+    }
+}
+
+// Whether pending event `k` has its value (or the device is lost), its event, and otherwise the
+// serial of the first queued Signal that will give it.
+unsafe func pending_status(_ state: borrowing DeviceState, _ k: Int, _ lost: Bool) -> (Bool, *mut Void, u64) {
+    let entry = state.events.pending.span()[k]
+    let reached = lost || entry.fence.pointee.current() >= entry.value
+    return (reached, entry.event, if reached { 0 } else { state.timeline.serial_reaching(entry.fence, entry.value) })
+}
+
+func event_waiter(_ start: WaiterStart) -> u32 {
+    unsafe {
+        let object = start.device
+        guard var ready = core.try_buffer<*mut Void>(capacity: 4, allocator: core.system_allocator()) else {
+            let held = core.lock_mutex(object.pointee.state)
+            held.pointee.events.running = false
+            return 1
+        }
+        while true {
+            var serial: u64 = 0
+            let held = core.lock_mutex(object.pointee.state)
+            if held.pointee.events.stop { return 0 }
+            object.pointee.collect(&held.pointee)
+            // Shared fences (fences.yugo) change with other devices' signals: held Waits on them and groups are looked
+            // at again each pass, and the waiter waits on a core when nothing of this device's will change them.
+            if held.pointee.timeline.held.count() != 0 {
+                held.pointee.timeline.release_held(object.pointee.backend.device())
+                object.pointee.changed.notify_all()
+            }
+            if held.pointee.events.groups.count() != 0 { signal_reached_events(&held.pointee) }
+            var shared_value: u64 = 0
+            var shared = held.pointee.timeline.held_shared(&shared_value)
+            // A held Wait's core (on Metal, admitted once a signal is submitted: fences.yugo's wait_held), or a fence event's.
+            let held_wait = shared != nil
+            let events_mode = held.pointee.timeline.events
+            let lost = held.pointee.timeline.lost
+            var k = 0
+            while k < held.pointee.events.pending.count() {
+                let (reached, event, first) = pending_status(held.pointee, k, lost)
+                if !reached && shared == nil && held.pointee.events.pending.span()[k].fence.pointee.core != nil {
+                    shared = held.pointee.events.pending.span()[k].fence.pointee.core
+                    retain_core(shared)
+                    shared_value = held.pointee.events.pending.span()[k].value
+                }
+                if reached {
+                    if case .err(_) = ready.try_append(event) { break }
+                    // The last entry takes this one's place.
+                    guard let tail = held.pointee.events.pending.pop() else { break }
+                    if k < held.pointee.events.pending.count() { held.pointee.events.pending.mutable_span()[k] = consume tail }
+                } else {
+                    if first != 0 && (serial == 0 || first < serial) { serial = first }
+                    k += 1
+                }
+            }
+            if ready.count() == 0 {
+                // Groups are set as their fences change (signal_reached_events); the waiter keeps
+                // collecting while any is pending.
+                if held.pointee.events.pending.count() == 0 && held.pointee.events.groups.count() == 0 && shared == nil {
+                    held.pointee.events.running = false
+                    return 0
+                }
+                if serial == 0 && shared == nil {
+                    // Only the CPU or a later Signal can reach these values: wait for a change.
+                    let (next, _) = object.pointee.changed.wait_timeout(consume held, object.pointee.state, nanoseconds: event_slice_signed)
+                    drop(next)
+                    continue
+                }
+            }
+            drop(held)
+            for event in ready.span() { signal_event(event) }
+            ready.truncate(count: 0)
+            if serial != 0 {
+                let _ = object.pointee.backend.device().pointee.wait_timeline(serial, event_slice)
+            } else if shared != nil {
+                if held_wait { wait_held(shared, shared_value, events_mode) } else { wait_core(shared, shared_value) }
+            }
+            if shared != nil { release_core(shared) }
+        }
+    }
+}

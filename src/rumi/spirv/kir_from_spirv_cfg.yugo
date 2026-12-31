@@ -1,0 +1,436 @@
+import core
+import rumi.kir
+
+// SPIR-V structured control flow → KIR's tree, as Mesa's vtn_cfg.
+// Each list is built by walking blocks from its start until the walk leaves the
+// construct that owns the list:
+// - the merge of the innermost selection or case ends its list (fall through);
+// - the next case's target ends a case list with a fallthrough;
+// - the loop header ends a continue list (the back-edge);
+// - an enclosing loop's merge is a `break`, its continue target a `continue`; an
+//   enclosing switch's merge is a `break` out of the switch.
+// A header starts an if, loop or switch node; a conditional branch without a merge must
+// have a construct exit as a target, and becomes an if holding the jump. Anything else
+// is not structured and is refused. Edges are recorded with the KIR block that stands
+// for their source, so phis can name KIR predecessors.
+let kir_exit_none: Int = 0
+
+let kir_exit_end: Int = 1
+
+let kir_exit_break: Int = 2
+
+let kir_exit_continue: Int = 3
+
+let kir_exit_fallthrough: Int = 4
+
+let kir_exit_invalid: Int = 5
+
+struct KirSpvExit { let kind: Int; let node: Int }
+
+func kir_spv_classify(_ fe: borrowing KirSpv, _ label: Int) -> KirSpvExit {
+    let n = fe.constructs.count()
+    if n == 0 { return KirSpvExit(kind: kir_exit_none, node: -1) }
+    let top = fe.constructs.span()[n - 1]
+    if (top.kind == 1 || top.kind == 4) && label == top.merge { return KirSpvExit(kind: kir_exit_end, node: top.node) }
+    if top.kind == 4 && label == top.next_case { return KirSpvExit(kind: kir_exit_fallthrough, node: top.case_node) }
+    if top.kind == 3 && label == top.header { return KirSpvExit(kind: kir_exit_end, node: top.node) }
+    var c = n - 1
+    while c >= 0 {
+        let k = fe.constructs.span()[c]
+        if k.kind == 2 || k.kind == 3 {
+            if label == k.merge { return KirSpvExit(kind: kir_exit_break, node: k.node) }
+            if k.kind == 2 && label == k.continue_ { return KirSpvExit(kind: kir_exit_continue, node: k.node) }
+            if label == k.header { return KirSpvExit(kind: kir_exit_invalid, node: -1) }
+        } else if k.kind == 4 {
+            if label == k.merge { return KirSpvExit(kind: kir_exit_break, node: k.node) }
+            if label == k.next_case { return KirSpvExit(kind: kir_exit_invalid, node: -1) }
+        } else if label == k.merge { return KirSpvExit(kind: kir_exit_invalid, node: -1) }
+        c -= 1
+    }
+    return KirSpvExit(kind: kir_exit_none, node: -1)
+}
+
+func kir_spv_edge(_ fe: inout KirSpv, _ from: Int, _ to: Int, _ block: Int) {
+    if from > 0 && block >= 0 { fe.edges.append(KirSpvEdge(from: from, to: to, block: block)) }
+}
+
+// Ends `block`'s list at a construct exit.
+func kir_spv_exit(_ fe: inout KirSpv, _ s: inout kir.KirShader, _ block: Int, _ exit: KirSpvExit, _ from: Int, _ label: Int, _ word: Int) -> Result<(), kir.ShaderError> {
+    if exit.kind == kir_exit_invalid { return .err(kir.spv_error(.unsupported, .control_flow, word, label)) }
+    if exit.kind == kir_exit_fallthrough { s.nodes.mutable_span()[exit.node].fallthrough = true }
+    if exit.kind == kir_exit_break || exit.kind == kir_exit_continue {
+        let jump = kir.kir_append(&s, block, .jump(if exit.kind == kir_exit_break { kir.KirJump.break_ } else { kir.KirJump.continue_ }), -1,
+            core.read_span(kir_no_operands()), word, 0)?
+        s.instructions.mutable_span()[jump].aux = exit.node
+    }
+    kir_spv_edge(&fe, from, label, block)
+    return .ok(())
+}
+
+func kir_no_operands() -> [kir.KirRef; 0] { return [] }
+
+// Pass 2 for one function: its body from its first block, then its phis.
+func kir_spv_function(_ fe: inout KirSpv, _ s: inout kir.KirShader, _ f: Int) -> Result<(), kir.ShaderError> {
+    fe.function = f
+    fe.edges.clear(); fe.constructs.clear(); fe.depth = 0
+    var first = -1
+    for b in 0..<fe.blocks.count() { if first < 0 && fe.blocks.span()[b].function == f { first = b } }
+    if first < 0 { return .err(kir.spv_error(.malformed, .control_flow)) }
+    let root = s.functions.span()[f].root
+    let label = fe.blocks.span()[first].label
+    kir_spv_list(&fe, &s, root, 0, label, -1, -1, false)?
+    return kir_spv_resolve_phis(&fe, &s)
+}
+
+// Builds list `list` of `parent` from `start`. `start_from` is the block whose edge
+// enters the list and `entry` the KIR block standing for it; `header` translates
+// `start`, a loop header, as the first block of the loop's body.
+func kir_spv_list(_ fe: inout KirSpv, _ s: inout kir.KirShader, _ parent: Int, _ list: Int, _ start: Int, _ start_from: Int, _ entry: Int,
+    _ header: Bool) -> Result<(), kir.ShaderError> {
+    fe.depth += 1
+    if fe.depth > kir.kir_max_depth { return .err(kir.spv_error(.budget, .control_flow, 0, start)) }
+    let word = fe.ids.span()[start].word
+    var block = kir.kir_list_block(&s, parent, list, word)?
+    var fresh = true            // `block` holds no SPIR-V block yet
+    var label = start; var from = start_from; var pred = entry
+    var direct = header         // translate `label` without classifying it
+    var after_construct = false
+    var done = false
+    while !done {
+        if !direct {
+            let exit = kir_spv_classify(fe, label)
+            if exit.kind != kir_exit_none {
+                // A construct's merge that is also an exit of the enclosing construct would be
+                // shared, which structured SPIR-V does not allow.
+                if after_construct { return .err(kir.spv_error(.unsupported, .control_flow, word, label)) }
+                kir_spv_exit(&fe, &s, block, exit, from, label, word)?
+                done = true
+                continue
+            }
+        }
+        let b = kir_spv_block_of(fe, label)
+        let k = fe.blocks.span()[b]
+        if k.visited { return .err(kir.spv_error(.unsupported, .control_flow, k.start, label)) }
+        if k.loop && !direct {
+            // A loop node; its entry edge comes from the block before it.
+            kir_spv_edge(&fe, from, label, block)
+            kir_spv_loop(&fe, &s, parent, list, b)?
+            block = kir.kir_list_block(&s, parent, list, k.start)?
+            fresh = true; label = k.merge; from = -1; pred = -1; after_construct = true
+            continue
+        }
+        // A block continuing the current one has no other predecessor.
+        if !fresh && k.predecessors != 1 { return .err(kir.spv_error(.unsupported, .control_flow, k.start, label)) }
+        direct = false; after_construct = false
+        if fresh { kir_spv_edge(&fe, from, label, pred) }
+        kir_spv_translate_block(&fe, &s, b, block, fresh)?
+        fresh = false
+        let at = k.terminator
+        let op = Int(fe.words[at] & 0xffff)
+        if k.merge != 0 && !k.loop {
+            if op == 250 { kir_spv_selection(&fe, &s, parent, list, block, b)? }
+            else if op == 251 { kir_spv_switch(&fe, &s, parent, list, block, b)? }
+            else { return .err(kir.spv_error(.malformed, .control_flow, at)) }
+            block = kir.kir_list_block(&s, parent, list, at)?
+            fresh = true; label = k.merge; from = -1; pred = -1; after_construct = true
+        } else if op == 249 {
+            from = label; label = kir_spv_label_of(fe, at + 1)?; pred = block
+        } else if op == 250 {
+            let next = kir_spv_branch(&fe, &s, parent, list, label, at)?
+            block = s.nodes.span()[parent].last[list]
+            if next == 0 { done = true }
+            else {
+                // The other target continues the list in the block after the if, entered from
+                // the if's empty list on that side.
+                let node = s.nodes.span()[block].prev
+                let side = if next == kir_spv_label_of(fe, at + 2)? { 0 } else { 1 }
+                pred = s.nodes.span()[node].first[side]
+                from = label; label = next; fresh = true
+            }
+        } else if op == 251 { return .err(kir.spv_error(.unsupported, .control_flow, at))
+        } else if op == 5294 {
+            // OpEmitMeshTasksEXT (a task stage's) x, y, z and its optional payload, which is the
+            // stage's payload variable: the mesh workgroups emitted, then the invocation's end.
+            if s.entry.stage != .task || fe.depth < 0 || (Int(fe.words[at] >> 16) != 4 && Int(fe.words[at] >> 16) != 5) {
+                return .err(kir.spv_error(.malformed, .control_flow, at))
+            }
+            let groups: [kir.KirRef; 3] = [kir_spv_value_of(fe, at + 1)?, kir_spv_value_of(fe, at + 2)?, kir_spv_value_of(fe, at + 3)?]
+            _ = kir.kir_append(&s, block, .intrinsic(.emit_tasks), -1, core.read_span(groups), at, 0)?
+            let none: [kir.KirRef; 1] = [kir.kir_none()]
+            let all = core.read_span(none)
+            _ = kir.kir_append(&s, block, .jump(.return_), -1, all[0..<0], at, 0)?
+            done = true
+        } else {
+            var operands: [kir.KirRef; 1] = [kir.kir_none()]
+            var n = 0
+            if op == 254 { operands[0] = kir_spv_value_of(fe, at + 1)?; n = 1 }
+            // OpTerminateInvocation (4416) ends the invocation as OpKill does; OpIgnoreIntersectionKHR
+            // and OpTerminateRayKHR (an any-hit stage's) end it too, the hit's fate recorded first.
+            if op == 4448 || op == 4449 {
+                let none: [kir.KirRef; 1] = [kir.kir_none()]
+                let all = core.read_span(none)
+                _ = kir.kir_append(&s, block, .ray(if op == 4448 { .ignore_hit } else { .terminate_ray }), -1, all[0..<0], at, 0)?
+            }
+            let jump: kir.KirJump = if op == 252 || op == 4416 || op == 4448 || op == 4449 { .kill } else if op == 255 { .unreachable } else { .return_ }
+            let all = core.read_span(operands)
+            _ = kir.kir_append(&s, block, .jump(jump), -1, all[0..<n], at, 0)?
+            done = true
+        }
+    }
+    fe.depth -= 1
+    return .ok(())
+}
+
+// A conditional branch without a merge: one or both targets leave the construct. It
+// becomes an if holding the jumps, followed by a new block. Returns the target that
+// continues the list there, or 0 when both leave (the list then ends).
+func kir_spv_branch(_ fe: inout KirSpv, _ s: inout kir.KirShader, _ parent: Int, _ list: Int, _ label: Int, _ at: Int) -> Result<Int, kir.ShaderError> {
+    let condition = kir_spv_value_of(fe, at + 1)?
+    let t = kir_spv_label_of(fe, at + 2)?; let f = kir_spv_label_of(fe, at + 3)?
+    let et = kir_spv_classify(fe, t); let ef = kir_spv_classify(fe, f)
+    if t == f || (et.kind == kir_exit_none && ef.kind == kir_exit_none) { return .err(kir.spv_error(.unsupported, .control_flow, at)) }
+    let node = kir.kir_add_node(&s, .if_, fe.function, at)?
+    s.nodes.mutable_span()[node].condition = condition
+    kir.kir_list_append(&s, parent, list, node)
+    let then_block = kir.kir_list_block(&s, node, 0, at)?
+    let else_block = kir.kir_list_block(&s, node, 1, at)?
+    let after = kir.kir_list_block(&s, parent, list, at)?
+    var ends = false
+    for side in 0..<2 {
+        let exit = if side == 0 { et } else { ef }
+        let target = if side == 0 { t } else { f }
+        let holder = if side == 0 { then_block } else { else_block }
+        if exit.kind == kir_exit_end || exit.kind == kir_exit_fallthrough {
+            // Falls out of the if into `after`, which ends the list.
+            if exit.kind == kir_exit_fallthrough { s.nodes.mutable_span()[exit.node].fallthrough = true }
+            kir_spv_edge(&fe, label, target, after)
+            ends = true
+        } else if exit.kind != kir_exit_none { kir_spv_exit(&fe, &s, holder, exit, label, target, at)? }
+    }
+    if et.kind != kir_exit_none && ef.kind != kir_exit_none { return .ok(0) }
+    if ends { return .err(kir.spv_error(.unsupported, .control_flow, at)) }
+    let next = if et.kind == kir_exit_none { t } else { f }
+    if fe.blocks.span()[kir_spv_block_of(fe, next)].predecessors != 1 { return .err(kir.spv_error(.unsupported, .control_flow, at, next)) }
+    return .ok(next)
+}
+
+// A loop: the body from the header, then the continue construct unless the header is
+// its own continue target.
+func kir_spv_loop(_ fe: inout KirSpv, _ s: inout kir.KirShader, _ parent: Int, _ list: Int, _ b: Int) -> Result<(), kir.ShaderError> {
+    let k = fe.blocks.span()[b]
+    let node = kir.kir_add_node(&s, .loop, fe.function, k.start)?
+    s.nodes.mutable_span()[node].limit = k.terminator
+    kir.kir_list_append(&s, parent, list, node)
+    fe.constructs.append(KirSpvConstruct(kind: 2, node: node, merge: k.merge, continue_: k.continue_, header: k.label, next_case: 0, case_node: -1))
+    kir_spv_list(&fe, &s, node, 0, k.label, -1, -1, true)?
+    _ = fe.constructs.pop()
+    if k.continue_ != k.label {
+        fe.constructs.append(KirSpvConstruct(kind: 3, node: node, merge: k.merge, continue_: k.continue_, header: k.label, next_case: 0, case_node: -1))
+        kir_spv_list(&fe, &s, node, 1, k.continue_, -1, -1, false)?
+        _ = fe.constructs.pop()
+    }
+    return .ok(())
+}
+
+// A selection header: an if node whose lists start at the two targets.
+func kir_spv_selection(_ fe: inout KirSpv, _ s: inout kir.KirShader, _ parent: Int, _ list: Int, _ block: Int, _ b: Int) -> Result<(), kir.ShaderError> {
+    let k = fe.blocks.span()[b]
+    let at = k.terminator
+    var condition = kir_spv_value_of(fe, at + 1)?
+    let t = kir_spv_label_of(fe, at + 2)?; var f = kir_spv_label_of(fe, at + 3)?
+    // Both sides one block (SPIR-V allows it): that block whatever the condition, as an if
+    // on true whose other side is the merge.
+    if t == f {
+        if t == k.merge { return .err(kir.spv_error(.unsupported, .control_flow, at)) }
+        let bool_type = kir.kir_make_bool(&s)?
+        let always = kir.kir_add_constant(&s, kir.KirConst(kind: .true_, type_: bool_type, first: 0, count: 0, spec: false))?
+        condition = kir.KirRef(kind: .constant, index: always)
+        f = k.merge
+    }
+    let node = kir.kir_add_node(&s, .if_, fe.function, at)?
+    s.nodes.mutable_span()[node].condition = condition
+    kir.kir_list_append(&s, parent, list, node)
+    fe.constructs.append(KirSpvConstruct(kind: 1, node: node, merge: k.merge, continue_: 0, header: k.label, next_case: 0, case_node: -1))
+    kir_spv_list(&fe, &s, node, 0, t, k.label, block, false)?
+    kir_spv_list(&fe, &s, node, 1, f, k.label, block, false)?
+    _ = fe.constructs.pop()
+    return .ok(())
+}
+
+// A switch header: one case node per distinct target other than the merge, in module
+// order (so a case falls through only to the next), then an empty case for literals
+// that go straight to the merge.
+func kir_spv_switch(_ fe: inout KirSpv, _ s: inout kir.KirShader, _ parent: Int, _ list: Int, _ block: Int, _ b: Int) -> Result<(), kir.ShaderError> {
+    let k = fe.blocks.span()[b]
+    let at = k.terminator
+    let count = Int(fe.words[at] >> 16)
+    let selector = kir_spv_value_of(fe, at + 1)?
+    // A 64-bit selector's case literals take two words each (low, then high), which its
+    // cases keep (KirNode.literals, two words a literal); an 8- or 16-bit one's take one, as 32-bit
+    // ones' do (kir_msl_switch reads their low bits). Each (literal, label) entry is `stride`
+    // words from word 3, its label last.
+    let selector_type = kir.kir_ref_type(s, selector)
+    let wide = kir_spv_selector_bits(s, selector_type) == 64
+    let stride = if wide { 3 } else { 2 }
+    if count < 3 || (count - 3) % stride != 0 { return .err(kir.spv_error(.malformed, .control_flow, at)) }
+    let fallback = kir_spv_label_of(fe, at + 2)?
+    let node = kir.kir_add_node(&s, .switch_, fe.function, at)?
+    s.nodes.mutable_span()[node].condition = selector
+    kir.kir_list_append(&s, parent, list, node)
+    // Distinct targets other than the merge, sorted by block (module) order.
+    // The default's label at word 2, then each entry's.
+    var label_words = core.buffer<Int>(capacity: 1 + (count - 3) / stride)
+    label_words.append(at + 2)
+    var c = 3
+    while c < count { label_words.append(at + c + stride - 1); c += stride }
+    var targets = core.buffer<Int>(capacity: label_words.count())
+    for word in label_words.span() {
+        let target = kir_spv_label_of(fe, word)?
+        var known = target == k.merge
+        for t in targets.span() { if t == target { known = true } }
+        if !known { targets.append(target) }
+    }
+    // A switch target that is a back-edge (a loop header that is its own continue target).
+    for word in label_words.span() {
+        let exit = kir_spv_classify(fe, kir_spv_label_of(fe, word)?)
+        if exit.kind == kir_exit_continue && kir_spv_header_continues(fe, exit.node) { s.switch_back_edge = true }
+    }
+    let n = targets.count()
+    for i in 0..<n {
+        for j in 0..<(n - 1 - i) {
+            let x = targets.span()[j]; let y = targets.span()[j + 1]
+            if kir_spv_block_of(fe, y) < kir_spv_block_of(fe, x) { targets.mutable_span()[j] = y; targets.mutable_span()[j + 1] = x }
+        }
+    }
+    kir_spv_fall_through_order(fe, &targets, k.merge, at)?
+    for i in 0..<(n + 1) {
+        let target = if i < n { targets.span()[i] } else { k.merge }
+        var literal_count = 0
+        c = 3
+        while c < count { if Int(fe.words[at + c + stride - 1]) == target { literal_count += 1 }; c += stride }
+        if i == n && literal_count == 0 { continue }   // no literal goes straight to the merge
+        let case_node = kir.kir_add_node(&s, .case_, fe.function, at)?
+        s.nodes.mutable_span()[case_node].literals = s.words.count()
+        c = 3
+        while c < count {
+            if Int(fe.words[at + c + stride - 1]) == target {
+                s.words.append(fe.words[at + c])
+                if wide { s.words.append(fe.words[at + c + 1]) }
+            }
+            c += stride
+        }
+        s.nodes.mutable_span()[case_node].literal_count = literal_count
+        s.nodes.mutable_span()[case_node].default_ = i < n && fallback == target
+        kir.kir_list_append(&s, node, 0, case_node)
+        if i == n {
+            // Literals that go straight to the merge: an empty case leaving the switch.
+            let empty = kir.kir_list_block(&s, case_node, 0, at)?
+            kir_spv_edge(&fe, k.label, k.merge, empty)
+            continue
+        }
+        let next = if i + 1 < n { targets.span()[i + 1] } else { 0 }
+        fe.constructs.append(KirSpvConstruct(kind: 4, node: node, merge: k.merge, continue_: 0, header: k.label, next_case: next, case_node: case_node))
+        kir_spv_list(&fe, &s, case_node, 0, target, k.label, block, false)?
+        _ = fe.constructs.pop()
+    }
+    // Without a default, unmatched selectors go straight to the merge.
+    if fallback == k.merge { kir_spv_edge(&fe, k.label, k.merge, block) }
+    return .ok(())
+}
+
+// A switch's targets (module order) reordered so a case falling through to another precedes it
+// (a case node falls through only to the next): SPIR-V asks the cases' order of the OpSwitch's
+// operands, not of the module, and glslang puts a default that a case falls into first in the
+// module (`case 2: ...; default: ...`). A case's blocks are its target's up to the next target's
+// or the merge's, in module order; a branch from one of them to another target falls through to
+// it. MSL's cases match by their labels in any order, so moving one changes nothing else.
+func kir_spv_fall_through_order(_ fe: borrowing KirSpv, _ targets: inout core.Buffer<Int>, _ merge: Int, _ at: Int) -> Result<(), kir.ShaderError> {
+    let n = targets.count()
+    if n < 2 { return .ok(()) }
+    // falls[i]: the target case i falls through to, or -1; fallen[j]: whether one falls into j.
+    var falls = core.buffer<Int>(capacity: n)
+    var fallen = core.buffer<Bool>(capacity: n)
+    for _ in 0..<n { falls.append(-1); fallen.append(false) }
+    let merge_block = kir_spv_block_of(fe, merge)
+    var moved = false
+    for i in 0..<n {
+        let first = kir_spv_block_of(fe, targets.span()[i])
+        var end = if merge_block > first { merge_block } else { fe.blocks.count() }
+        for j in 0..<n {
+            let other = kir_spv_block_of(fe, targets.span()[j])
+            if other > first && other < end { end = other }
+        }
+        for b in first..<end {
+            let terminator = fe.blocks.span()[b].terminator
+            let op = Int(fe.words[terminator] & 0xffff)
+            let count = Int(fe.words[terminator] >> 16)
+            if op != 249 && op != 250 { continue }
+            for w in (if op == 249 { 1 } else { 2 })..<(if op == 249 { 2 } else { 4 }) {
+                if w >= count { continue }
+                let label = Int(fe.words[terminator + w])
+                for j in 0..<n {
+                    if j == i || targets.span()[j] != label { continue }
+                    if (falls.span()[i] >= 0 && falls.span()[i] != j) || (fallen.span()[j] && falls.span()[i] != j) {
+                        return .err(kir.spv_error(.unsupported, .control_flow, at))
+                    }
+                    falls.mutable_span()[i] = j
+                    fallen.mutable_span()[j] = true
+                    if j != i + 1 { moved = true }
+                }
+            }
+        }
+    }
+    if !moved { return .ok(()) }
+    // Each chain from a target nothing falls into, in module order.
+    var ordered = core.buffer<Int>(capacity: n)
+    for i in 0..<n {
+        if fallen.span()[i] { continue }
+        var c = i
+        while c >= 0 && ordered.count() < n {
+            ordered.append(targets.span()[c])
+            c = falls.span()[c]
+        }
+    }
+    // A cycle leaves targets out.
+    if ordered.count() != n { return .err(kir.spv_error(.unsupported, .control_flow, at)) }
+    for i in 0..<n { targets.mutable_span()[i] = ordered.span()[i] }
+    return .ok(())
+}
+
+// Whether the loop `node`'s header is its own continue target.
+func kir_spv_header_continues(_ fe: borrowing KirSpv, _ node: Int) -> Bool {
+    for k in fe.constructs.span() { if k.node == node && (k.kind == 2 || k.kind == 3) { return k.continue_ == k.header } }
+    return false
+}
+
+// Phi sources, once every edge of the function is known: each edge from a parent to the
+// phi's block gives a (value, KIR predecessor) pair. Edges from unreachable parents were
+// never structured and give none.
+func kir_spv_resolve_phis(_ fe: inout KirSpv, _ s: inout kir.KirShader) -> Result<(), kir.ShaderError> {
+    var at = 0
+    while at < fe.phis.count() {
+        let instruction = fe.phis.span()[at].instruction
+        let first = s.operands.count()
+        while at < fe.phis.count() && fe.phis.span()[at].instruction == instruction {
+            let p = fe.phis.span()[at]
+            for e in fe.edges.span() {
+                if e.from != p.parent || e.to != p.target { continue }
+                let value = kir_spv_value_of(fe, p.value)?
+                s.operands.append(value); s.operands.append(kir.kir_literal(u32(e.block)))
+            }
+            at += 1
+        }
+        if s.operands.count() > kir.kir_max_operands { return .err(kir.spv_error(.budget, .instruction)) }
+        s.instructions.mutable_span()[instruction].first = first
+        s.instructions.mutable_span()[instruction].count = s.operands.count() - first
+    }
+    fe.phis.clear()
+    return .ok(())
+}
+
+// A switch selector's integer width.
+func kir_spv_selector_bits(_ s: borrowing kir.KirShader, _ type_: Int) -> Int {
+    if type_ < 0 { return 32 }
+    let t = s.types.span()[type_]
+    return if t.kind == .int_ { t.bits } else { 32 }
+}

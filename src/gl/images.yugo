@@ -1,0 +1,432 @@
+import conversion.neutral
+import conversion.target
+import core
+import raw
+import recording
+import rumi
+
+// Image units (GL ES 3.1, 8.22): glBindImageTexture, and what a program's images read and write.
+//
+// - A texture's image takes storage usage when a unit first binds the texture (remake_image, its levels copied across), so
+//   textures no unit binds keep what the usage may cost (Metal's lossless compression). Desktop GL's mutable textures may
+//   change after: theirs are made ready at each draw or dispatch that uses them (ready_mutable).
+// - A program's images are set 3's last bindings (compute.yugo's resolve_storage): each a view of its unit's level, whole or
+//   one layer, in the unit's format; the texture's allocation keeps it among its views.
+// - Metal has no 2D view of a 3D texture's slice, so one bound alone (`layered` false) is stood in for by a 2D image: the
+//   slice is copied in before the draw or dispatch, and back when the pass ends or the dispatch is recorded, on both
+//   targets. Such a draw begins a pass of its own.
+// - A unit whose access GL leaves undefined or without effect (no texture, a level or layer it lacks, a format of another
+//   size or class than the program's) gives a 1x1 image of the context's.
+
+// GL_MAX_IMAGE_UNITS (rumi's glsl limits' image_units), also a program's images at most.
+// GL asks 8; KHR-GL46's SPIR-V cases take 10.
+let image_unit_count: Int = 16
+
+struct ImageUnit {
+    var texture: *mut GlTexture      // a reference held; nil for none
+    var level: i32
+    var layered: Bool
+    var layer: i32
+    var access: GLenum
+    var format: GLenum
+}
+
+// A unit's initial state (ES 3.1, table 20.32).
+// GL 4.2's format when nothing is bound is GL_R8 (table 6.42), ES 3.1's GL_R32UI.
+func no_image_unit(_ core: u32) -> ImageUnit { return ImageUnit(texture: nil, level: 0, layered: false, layer: 0, access: GL_READ_ONLY, format: if core != 0 { GL_R8 } else { GL_R32UI }) }
+
+// A slice stood in for: `image` holds level `mip`'s slice `layer` of `from`, written back when `writes`.
+struct SliceStand {
+    var from: *mut Allocation        // kept for the submission that copies it back
+    var image: *mut Allocation       // the stand-in, made again when its size or format changes
+    var width: u32
+    var height: u32
+    var format: u32
+    var mip: u32
+    var layer: u32
+    var writes: Bool
+}
+
+func no_slice_stand() -> SliceStand { return SliceStand(from: nil, image: nil, width: 0, height: 0, format: 0, mip: 0, layer: 0, writes: false) }
+
+// Eight shapes and three scalar classes, with a separate view for R32 images.
+const blank_views = 48
+public struct ImageState {
+    var units: [ImageUnit; 16]
+    var blank: [*mut target.ResourceHandle; blank_views]      // views of 1x1 images and one-texel buffers, by blank_index
+    var blank_ids: [u64; blank_views]
+    var blank_texels: *mut Allocation                // the buffers' memory, a blank of 16 bytes each
+    var slices: [SliceStand; 16]
+    var open: Int                    // the slices to copy back when the pass ends
+}
+
+func open_images(_ core: u32) -> ImageState {
+    return ImageState(units: [no_image_unit(core); 16], blank: [nil; blank_views], blank_ids: [0; blank_views], blank_texels: nil, slices: [no_slice_stand(); 16], open: 0)
+}
+
+unsafe func close_images(_ s: *mut ImageState) {
+    for k in 0..<blank_views { target.drop_box(s.pointee.blank[k]) }
+    s.pointee.blank = [nil; blank_views]
+    storage_release(s.pointee.blank_texels)
+    s.pointee.blank_texels = nil
+    for k in 0..<image_unit_count { storage_release(s.pointee.slices[k].image) }
+    s.pointee.slices = [no_slice_stand(); 16]
+}
+
+// The units let go of their textures, or of `t` alone (deleted by this context). Share lock held.
+unsafe func release_image_units(_ c: *mut Context, _ t: *mut GlTexture) {
+    let s = &c.pointee.images
+    for k in 0..<image_unit_count {
+        let held = s.pointee.units[k].texture
+        if held == nil || (t != nil && held != t) { continue }
+        s.pointee.units[k] = no_image_unit(c.pointee.core)
+        release_texture(held)
+    }
+}
+
+// An image uniform's kind (GlCode.image_kinds): the texture kind its whole view is of (bits 0-3) and its class (bits 4-5);
+// `words`: a float image worked on as uints (Rumi's image_words; bit 6).
+func image_kind(_ t: GLenum, words: Bool) -> u8 {
+    if words { return (image_kind(t, words: false) & 15) | u8(class_uint << 4) | image_kind_words }
+    switch t {
+        case GL_IMAGE_2D: return u8(texture_kind_2d)
+        case GL_IMAGE_3D: return u8(texture_kind_3d)
+        case GL_IMAGE_CUBE: return u8(texture_kind_cube)
+        case GL_IMAGE_2D_ARRAY: return u8(texture_kind_2d_array)
+        case GL_INT_IMAGE_2D: return u8(texture_kind_2d | (class_int << 4))
+        case GL_INT_IMAGE_3D: return u8(texture_kind_3d | (class_int << 4))
+        case GL_INT_IMAGE_CUBE: return u8(texture_kind_cube | (class_int << 4))
+        case GL_INT_IMAGE_2D_ARRAY: return u8(texture_kind_2d_array | (class_int << 4))
+        case GL_UNSIGNED_INT_IMAGE_2D: return u8(texture_kind_2d | (class_uint << 4))
+        case GL_UNSIGNED_INT_IMAGE_3D: return u8(texture_kind_3d | (class_uint << 4))
+        case GL_UNSIGNED_INT_IMAGE_CUBE: return u8(texture_kind_cube | (class_uint << 4))
+        case GL_UNSIGNED_INT_IMAGE_2D_ARRAY: return u8(texture_kind_2d_array | (class_uint << 4))
+        case GL_IMAGE_CUBE_MAP_ARRAY: return u8(texture_kind_cube_array)
+        case GL_INT_IMAGE_CUBE_MAP_ARRAY: return u8(texture_kind_cube_array | (class_int << 4))
+        case GL_UNSIGNED_INT_IMAGE_CUBE_MAP_ARRAY: return u8(texture_kind_cube_array | (class_uint << 4))
+        case GL_IMAGE_BUFFER: return u8(texture_kind_buffer)
+        case GL_INT_IMAGE_BUFFER: return u8(texture_kind_buffer | (class_int << 4))
+        case GL_UNSIGNED_INT_IMAGE_BUFFER: return u8(texture_kind_buffer | (class_uint << 4))
+        // Desktop GLSL 4.20's. A multisample image is never a texture's (Rumi reads it as zeros): any kind, for its blank.
+        case GL_IMAGE_1D: return u8(texture_kind_1d)
+        case GL_INT_IMAGE_1D: return u8(texture_kind_1d | (class_int << 4))
+        case GL_UNSIGNED_INT_IMAGE_1D: return u8(texture_kind_1d | (class_uint << 4))
+        case GL_IMAGE_1D_ARRAY: return u8(texture_kind_1d_array)
+        case GL_INT_IMAGE_1D_ARRAY: return u8(texture_kind_1d_array | (class_int << 4))
+        case GL_UNSIGNED_INT_IMAGE_1D_ARRAY: return u8(texture_kind_1d_array | (class_uint << 4))
+        case GL_IMAGE_2D_RECT, GL_IMAGE_2D_MULTISAMPLE, GL_IMAGE_2D_MULTISAMPLE_ARRAY: return u8(texture_kind_rectangle)
+        case GL_INT_IMAGE_2D_RECT, GL_INT_IMAGE_2D_MULTISAMPLE, GL_INT_IMAGE_2D_MULTISAMPLE_ARRAY: return u8(texture_kind_rectangle | (class_int << 4))
+        case GL_UNSIGNED_INT_IMAGE_2D_RECT, GL_UNSIGNED_INT_IMAGE_2D_MULTISAMPLE, GL_UNSIGNED_INT_IMAGE_2D_MULTISAMPLE_ARRAY:
+            return u8(texture_kind_rectangle | (class_uint << 4))
+        default: return 0            // a type no context's shaders reach yet (refused at link)
+    }
+}
+
+let image_kind_words: u8 = 64
+let image_kind_r32: u8 = 128
+
+// The format an image uniform of `kind` takes its unit's as: r32f as its words when the program works on them.
+func unit_format(_ kind: u8, _ format: GLenum) -> GLenum { return if kind & image_kind_words != 0 && format == GL_R32F { GL_R32UI } else { format } }
+
+// Whether glBindImageTexture takes `format`: GLSL ES 3.10's image formats (ES 3.1, table 8.27), and `core`'s others (GL 4.2,
+// table 3.22).
+func image_format_taken(_ format: GLenum, core: Bool) -> Bool {
+    switch format {
+        case GL_RGBA32F, GL_RGBA16F, GL_R32F, GL_RGBA8, GL_RGBA8_SNORM, GL_RGBA32I, GL_RGBA16I, GL_RGBA8I, GL_R32I, GL_RGBA32UI, GL_RGBA16UI,
+            GL_RGBA8UI, GL_R32UI: return true
+        case GL_RG32F, GL_RG16F, GL_R11F_G11F_B10F, GL_R16F, GL_RGBA16, GL_RGB10_A2, GL_RG16, GL_RG8, GL_R16, GL_R8, GL_RGBA16_SNORM, GL_RG16_SNORM,
+            GL_RG8_SNORM, GL_R16_SNORM, GL_R8_SNORM, GL_RG32I, GL_RG16I, GL_RG8I, GL_R16I, GL_R8I, GL_RGB10_A2UI, GL_RG32UI, GL_RG16UI, GL_RG8UI,
+            GL_R16UI, GL_R8UI: return core
+        default: return false
+    }
+}
+
+// Whether images of internal format `ifmt` may be a unit's: its texels are its storage's as they are (not RGB kept with an
+// alpha), and shaders write them (not sRGB, depth or compressed).
+func image_texture_format(_ ifmt: GLenum) -> Bool {
+    let x = level_format(ifmt)
+    return neutral.is_color(x.storage) && !is_compressed(ifmt) && linear_twin(x.storage) == 0 && (x.base != GL_RGB || ifmt == GL_R11F_G11F_B10F)
+}
+
+public unsafe func bind_image_texture(_ c: *mut Context, _ unit: GLuint, _ texture: GLuint, _ level: GLint, _ layered: GLboolean, _ layer: GLint,
+    _ access: GLenum, _ format: GLenum) {
+    if !es31_api(c, 42) { return }
+    if Int(unit) >= image_unit_count || level < 0 || layer < 0 { record_error(c, GL_INVALID_VALUE); return }
+    if access != GL_READ_ONLY && access != GL_WRITE_ONLY && access != GL_READ_WRITE { record_error(c, GL_INVALID_ENUM); return }
+    if !image_format_taken(format, core: c.pointee.core != 0) { record_error(c, GL_INVALID_VALUE); return }
+    let g = c.pointee.share
+    lock_share(g)
+    defer { unlock_share(g) }
+    if texture == 0 { leave_image_unit(c, Int(unit)); return }
+    let t = g.pointee.textures.object(texture)
+    if t == nil { record_locked_error(c, GL_INVALID_VALUE); return }
+    // (ES's rule; desktop takes any texture.)
+    if c.pointee.core == 0 && t.pointee.immutable_levels == 0 && t.pointee.kind != texture_kind_buffer { record_locked_error(c, GL_INVALID_OPERATION); return }
+    let error = take_image_unit(c, Int(unit), t, level, layered != 0, layer, access, format)
+    if error != 0 { record_locked_error(c, error) }
+}
+
+// Image unit `unit` left without a texture. Share lock held.
+unsafe func leave_image_unit(_ c: *mut Context, _ unit: Int) {
+    let u = &c.pointee.images.units[unit]
+    let held = u.pointee.texture
+    u.pointee = no_image_unit(c.pointee.core)
+    if held != nil { release_texture(held) }
+}
+
+// Texture `t` on image unit `unit`: 0, or the GL error (without memory for an image that takes stores). Share lock held.
+unsafe func take_image_unit(_ c: *mut Context, _ unit: Int, _ t: *mut GlTexture, _ level: GLint, _ layered: Bool, _ layer: GLint, _ access: GLenum,
+    _ format: GLenum) -> GLenum {
+    if !t.pointee.stores && t.pointee.immutable_levels != 0 && t.pointee.kind != texture_kind_buffer && !multisample_kind(t.pointee.kind) && image_texture_format(t.pointee.image_format) {
+        t.pointee.stores = true
+        let error = remake_image(c, t, t.pointee.image_format, 0, t.pointee.image_width, t.pointee.image_height, t.pointee.image_depth, t.pointee.image_mips)
+        if error != 0 { t.pointee.stores = false; return error }
+    }
+    let u = &c.pointee.images.units[unit]
+    let held = u.pointee.texture
+    t.pointee.refs += 1
+    u.pointee = ImageUnit(texture: t, level: level, layered: layered, layer: layer, access: access, format: format)
+    if held != nil { release_texture(held) }
+    return 0
+}
+
+// Whether a unit's `level` is in `t`'s image: an immutable texture's always are.
+unsafe func holds_level(_ t: *mut GlTexture, _ level: i32) -> Bool {
+    if t.pointee.immutable_levels != 0 { return level < GLint(t.pointee.immutable_levels) }
+    return level < GLint(max_levels) && u32(level) >= t.pointee.image_base && faces_in_image(t, Int(level))
+}
+
+// The kinds of one layer, bound whole whatever a unit's `layered` says.
+func flat_kind(_ kind: u32) -> Bool { return kind == texture_kind_2d || kind == texture_kind_1d || kind == texture_kind_rectangle }
+
+// A mutable texture's image made from its levels as they are now, with storage usage. What memory it lacks leaves it out of
+// its unit (a blank). Share lock held; outside a draw's own packets.
+unsafe func ready_mutable(_ c: *mut Context, _ t: *mut GlTexture) {
+    if t.pointee.immutable_levels != 0 || t.pointee.kind == 0 || t.pointee.kind == texture_kind_buffer || multisample_kind(t.pointee.kind) { return }
+    if ensure_image(c, t) != 0 || t.pointee.stores || t.pointee.image == nil || !image_texture_format(t.pointee.image_format) { return }
+    t.pointee.stores = true
+    if remake_image(c, t, t.pointee.image_format, t.pointee.image_base, t.pointee.image_width, t.pointee.image_height, t.pointee.image_depth,
+        t.pointee.image_mips) != 0 { t.pointee.stores = false }
+}
+
+// How image `b` of `p` reads its unit: 0 not at all (a blank), 1 through a view, 2 a 3D texture's slice (a stand-in), 3 a
+// buffer texture's texels.
+// Share lock held.
+unsafe func image_use(_ c: *mut Context, _ p: *mut GlCode, _ b: Int) -> Int {
+    let kind = p.pointee.image_kinds.span()[b]
+    let u = c.pointee.images.units[Int(p.pointee.image_units.span()[b])]
+    let t = u.texture
+    if t != nil && t.pointee.kind == texture_kind_buffer {
+        if t.pointee.buffer == nil || u.level != 0 || u32(kind & 15) != texture_kind_buffer || texel_words(t.pointee.buffer_format) { return 0 }
+        let read = level_format(unit_format(kind, u.format))
+        return if read.sample == u32((kind >> 4) & 3) && neutral.view_compatible(read.storage, level_format(t.pointee.buffer_format).storage) { 3 } else { 0 }
+    }
+    if t == nil || !t.pointee.stores || t.pointee.image == nil || !holds_level(t, u.level) { return 0 }
+    let f = level_format(unit_format(kind, u.format))
+    if f.sample != u32((kind >> 4) & 3) || !neutral.view_compatible(f.storage, level_format(t.pointee.image_format).storage) { return 0 }
+    // Host Vulkan takes no image a pass both renders to and binds.
+    if !c.pointee.display.pointee.metal && p.pointee.kernel == nil && c.pointee.framebuffer != nil {
+        for k in 0..<attachment_points { if c.pointee.framebuffer.pointee.points[k].texture == t { return 0 } }
+    }
+    let own = t.pointee.kind
+    let wanted = u32(kind & 15)
+    if flat_kind(own) || u.layered { return if own == wanted { 1 } else { 0 } }
+    if wanted != (if own == texture_kind_1d_array { texture_kind_1d } else { texture_kind_2d }) { return 0 }
+    if own == texture_kind_3d { return if u32(u.layer) < chain_size(t.pointee.image_depth, Int(image_mip(t, Int(u.level)) - t.pointee.first_mip)) { 2 } else { 0 } }
+    return if u32(u.layer) < (if own == texture_kind_cube { 6 } else { t.pointee.image_depth }) { 1 } else { 0 }
+}
+
+// A blank's place in ImageState.blank, by an image's kind (image_kind): 2D, cube, 3D, 2D array, buffer, cube array, 1D and
+// 1D array (a rectangle's is 2D's), each of three classes.
+func blank_index(_ kind: u8) -> Int {
+    let own = u32(kind & 15)
+    let shape = if own == texture_kind_cube { 1 } else if own == texture_kind_3d { 2 } else if own == texture_kind_2d_array { 3 }
+        else if own == texture_kind_buffer { 4 } else if own == texture_kind_cube_array { 5 } else if own == texture_kind_1d { 6 }
+        else if own == texture_kind_1d_array { 7 } else { 0 }
+    return shape * 3 + Int((kind >> 4) & 3) + (if kind & image_kind_r32 != 0 { 24 } else { 0 })
+}
+
+// Readies `p`'s images' mutable textures. Whether resolving the images records commands no pass takes: a slice's copy, or a blank's first clear. Share lock held.
+@inline(.never)
+unsafe func images_part_pass(_ c: *mut Context, _ p: *mut GlCode) -> Bool {
+    if c.pointee.core != 0 {
+        for b in 0..<p.pointee.image_units.count() {
+            let t = c.pointee.images.units[Int(p.pointee.image_units.span()[b])].texture
+            if t != nil && t.pointee.immutable_levels == 0 { ready_mutable(c, t) }
+        }
+    }
+    for b in 0..<p.pointee.image_units.count() {
+        let use = image_use(c, p, b)
+        if use == 2 || (use == 0 && c.pointee.images.blank[blank_index(p.pointee.image_kinds.span()[b])] == nil) { return true }
+    }
+    return false
+}
+
+// A storage image of one level: of texture kind `kind`, `width` by `height`. nil without memory.
+unsafe func storage_image(_ c: *mut Context, _ kind: u32, _ format: u32, _ width: u32, _ height: u32) -> *mut target.ResourceHandle {
+    let cube = kind == texture_kind_cube || kind == texture_kind_cube_array
+    let shape = neutral.ImageShape(mips: 1, layers: if cube { 6 } else { 1 }, cube: if cube { 1 } else { 0 }, dims: if kind == texture_kind_3d { 3 } else if is_one_d(kind) { 1 } else { 2 },
+        depth: 1, samples: 1, storage: 1, formats: 1, host: 0)
+    let device = device_of(c)
+    var bytes: u64 = 0
+    var alignment: u64 = 0
+    if !device.pointee.image_requirements(width, height, format, true, true, shape, &bytes, &alignment) { return nil }
+    let image = device.pointee.whole_image(bytes, width, height, format, true, true, shape)
+    return image
+}
+
+// The view an image uniform of texture kind `own` takes: a cube's as an array of its faces, as Rumi declares it.
+func image_view_kind(_ own: u32) -> u32 { return if own == texture_kind_cube || own == texture_kind_cube_array { neutral.view_2d_array } else { view_kind_of(own) } }
+
+// The blank image's view for an image of `kind`, cleared to zeros when made (outside a pass). nil without memory.
+unsafe func blank_image(_ c: *mut Context, _ kind: u8, _ id: *mut u64) -> *mut target.ResourceHandle {
+    let s = &c.pointee.images
+    let k = blank_index(kind)
+    if s.pointee.blank[k] == nil {
+        let class_ = u32((kind >> 4) & 3)
+        let own = u32(kind & 15)
+        // Vulkan requires the view to match an explicit r32i, r32ui or r32f
+        // shader declaration even after the application deletes the texture.
+        let single = kind & image_kind_r32 != 0
+        let format: u32 = if single { if class_ == class_int { 99 } else if class_ == class_uint { 98 } else { 100 } }
+            else if class_ == class_int { 108 } else if class_ == class_uint { 107 } else { 109 }
+        if own == texture_kind_buffer { return blank_texel(c, k, format, id) }
+        let image = storage_image(c, own, format, 1, 1)
+        if image == nil { return nil }
+        end_pass(c)
+        let layers: u32 = if own == texture_kind_cube || own == texture_kind_cube_array { 6 } else { 1 }
+        let view = device_of(c).pointee.view(image.pointee, image_view_kind(own), 0, 1, 0, layers, false, neutral.identity_swizzle, 0)
+        if view == nil || !c.pointee.recorder.hold(image) { target.drop_box(view); target.drop_box(image); return nil }
+        for layer in 0..<layers {
+            c.pointee.recorder.stream.pointee.push(recording.Packet(op: recording.Opcode.clear_image.raw_value(), repeats: 1, first: image.pointee.packet(),
+                second: nil, offset: 0, length: 0, values: [0, 0, 0, 0, 0, layer, 0, 0]))
+        }
+        target.drop_box(image)
+        s.pointee.blank[k] = view
+        s.pointee.blank_ids[k] = view_ids.fetch_add(1, ordering: .relaxed)
+    }
+    id.pointee = s.pointee.blank_ids[k]
+    return s.pointee.blank[k]
+}
+
+// Blank `k`, a buffer image's: a texel of zeros in `format`. nil without memory.
+unsafe func blank_texel(_ c: *mut Context, _ k: Int, _ format: u32, _ id: *mut u64) -> *mut target.ResourceHandle {
+    let s = &c.pointee.images
+    let device = device_of(c)
+    if s.pointee.blank_texels == nil {
+        s.pointee.blank_texels = buffer_memory(device, 48)
+        if s.pointee.blank_texels == nil { return nil }
+        for j in 0..<48 { raw.offset(s.pointee.blank_texels.pointee.mapping, by: j).pointee = 0 }
+    }
+    let view = device.pointee.buffer_view(raw.as_const(s.pointee.blank_texels.pointee.handle), u64(16 * (k % 3)), 1, format, true)
+    if view == nil { return nil }
+    s.pointee.blank[k] = view
+    s.pointee.blank_ids[k] = view_ids.fetch_add(1, ordering: .relaxed)
+    id.pointee = s.pointee.blank_ids[k]
+    return view
+}
+
+// `image`'s view of level `level`, layers [`layer`, `layer` + `layers`), as `view_kind` in `format`: one its allocation keeps.
+unsafe func storage_view(_ c: *mut Context, _ image: *mut Allocation, _ view_kind: u32, _ level: u32, _ layer: u32, _ layers: u32, _ format: u32,
+    _ id: *mut u64) -> *mut target.ResourceHandle {
+    // Keyed apart from sampled_view's (below bit 48) and texel views (bit 63): bit 62, the kind, level, format, layers and first layer.
+    let key = (u64(1) << 62) | (u64(view_kind) << 48) | (u64(level) << 40) | (u64(format) << 32) | (u64(layers) << 16) | u64(layer)
+    var v = image.pointee.views
+    while v != nil {
+        if v.pointee.key == key { id.pointee = v.pointee.id; return v.pointee.view }
+        v = v.pointee.next
+    }
+    let view = device_of(c).pointee.view(image.pointee.handle.pointee, view_kind, level, 1, layer, layers, false, neutral.identity_swizzle, format)
+    if view == nil { return nil }
+    let made = target.box(ImageView(key: key, view: view, id: view_ids.fetch_add(1, ordering: .relaxed), next: image.pointee.views))
+    if made == nil { target.drop_box(view); return nil }
+    image.pointee.views = made
+    id.pointee = made.pointee.id
+    return view
+}
+
+// The stand-in of `from`'s slice, among the `count` taken for this draw or dispatch (`stands`): the one there, or the next.
+// nil without memory. Two images of one slice share it.
+unsafe func stand_for(_ c: *mut Context, _ from: *mut Allocation, _ width: u32, _ height: u32, _ format: u32, _ mip: u32, _ layer: u32, _ writes: Bool,
+    _ stands: *mut [SliceStand; 16], _ count: *mut Int) -> *mut Allocation {
+    for k in 0..<count.pointee {
+        let s = &stands.pointee[k]
+        if s.pointee.from == from && s.pointee.mip == mip && s.pointee.layer == layer {
+            if writes { s.pointee.writes = true }
+            return s.pointee.image
+        }
+    }
+    let kept = &c.pointee.images.slices[count.pointee]
+    if kept.pointee.image == nil || kept.pointee.width != width || kept.pointee.height != height || kept.pointee.format != format {
+        let image = storage_image(c, texture_kind_2d, format, width, height)
+        if image == nil { return nil }
+        let made = make_storage(image, nil, 0)
+        if made == nil { return nil }
+        // (Copies still to come from the old one: what images_part_pass's end_pass recorded already.)
+        storage_release(kept.pointee.image)
+        kept.pointee.image = made
+        kept.pointee.width = width
+        kept.pointee.height = height
+        kept.pointee.format = format
+    }
+    stands.pointee[count.pointee] = SliceStand(from: from, image: kept.pointee.image, width: width, height: height, format: format, mip: mip, layer: layer,
+        writes: writes)
+    count.pointee += 1
+    return kept.pointee.image
+}
+
+// Image `b` of `p`: its view and id, and the allocation the submission keeps (nil for a blank); `stands` takes a slice's
+// stand-in. nil without memory. Share lock held.
+unsafe func resolve_image(_ c: *mut Context, _ p: *mut GlCode, _ b: Int, _ id: *mut u64, _ allocation: *mut *mut Allocation, _ stands: *mut [SliceStand; 16],
+    _ count: *mut Int) -> *mut target.ResourceHandle {
+    let use = image_use(c, p, b)
+    if use == 0 { return blank_image(c, p.pointee.image_kinds.span()[b], id) }
+    let u = c.pointee.images.units[Int(p.pointee.image_units.span()[b])]
+    let t = u.texture
+    if use == 3 {
+        let view = buffer_texture_view(c, t, unit_format(p.pointee.image_kinds.span()[b], u.format), true, id, allocation)
+        // A mapped buffer, or one of no texels.
+        return if view != nil { view } else { blank_image(c, p.pointee.image_kinds.span()[b], id) }
+    }
+    let level = image_mip(t, Int(u.level))
+    let format = level_format(unit_format(p.pointee.image_kinds.span()[b], u.format)).storage
+    if use == 2 {
+        let stand = stand_for(c, t.pointee.image, chain_size(t.pointee.image_width, Int(level - t.pointee.first_mip)), chain_size(t.pointee.image_height, Int(level - t.pointee.first_mip)),
+            level_format(t.pointee.image_format).storage, level, u32(u.layer), u.access != GL_READ_ONLY, stands, count)
+        if stand == nil { return nil }
+        allocation.pointee = stand
+        return storage_view(c, stand, neutral.view_2d, 0, 0, 1, format, id)
+    }
+    allocation.pointee = t.pointee.image
+    let own = t.pointee.kind
+    if !flat_kind(own) && !u.layered { return storage_view(c, t.pointee.image, if own == texture_kind_1d_array { neutral.view_1d } else { neutral.view_2d }, level, image_layer(t, Int(u.layer)), 1, format, id) }
+    let layers = if arrayed_kind(own) { t.pointee.image_depth } else { u32(faces_of(own)) }
+    return storage_view(c, t.pointee.image, image_view_kind(own), level, t.pointee.first_layer, layers, format, id)
+}
+
+unsafe func copy_slice(_ c: *mut Context, _ s: SliceStand, _ back: Bool) {
+    let whole = s.mip | (s.layer << 16)
+    c.pointee.recorder.stream.pointee.push(recording.Packet(op: recording.Opcode.copy_image.raw_value(), repeats: 1,
+        first: (if back { s.image } else { s.from }).pointee.handle.pointee.packet(), second: (if back { s.from } else { s.image }).pointee.handle.pointee.packet(),
+        offset: 0, length: u64(neutral.copy_all), values: [0, 0, s.width, s.height, 0, 0, if back { 0 } else { whole }, if back { whole } else { 0 }]))
+}
+
+// Copies the slices stood in for into their images, outside a pass. False without memory.
+unsafe func open_slices(_ c: *mut Context, _ stands: *mut [SliceStand; 16], _ count: Int) -> Bool {
+    end_pass(c)
+    for k in 0..<count {
+        if !c.pointee.recorder.keep_allocation(stands.pointee[k].from) { return false }
+        c.pointee.images.slices[k] = stands.pointee[k]
+        copy_slice(c, stands.pointee[k], false)
+    }
+    c.pointee.images.open = count
+    return true
+}
+
+// ... and back, where the pass or dispatch may have written them (end_pass, compute.yugo).
+@inline(.never)
+unsafe func close_slices(_ c: *mut Context) {
+    let count = c.pointee.images.open
+    c.pointee.images.open = 0
+    for k in 0..<count { if c.pointee.images.slices[k].writes { copy_slice(c, c.pointee.images.slices[k], true) } }
+}

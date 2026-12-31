@@ -1,0 +1,305 @@
+import conversion.d3d
+import conversion.neutral
+import conversion.target
+import core
+import d3d12_api as dx
+import recording
+
+// Copies between textures and buffers: CopyTextureRegion and CopyResource of
+// any format, level, layer and slice. A buffer side is a placed footprint: rows `RowPitch` bytes
+// apart (a multiple of 256) from `Offset` (a multiple of 512), depth slices a footprint's rows
+// apart. Block formats copy whole blocks. CopyTextureRegion names one plane of a depth-stencil
+// texture. CopyResource moves both together.
+
+// A texture copy location's subresource: its level, layer and extent.
+struct Subresource {
+    let level: u32
+    let layer: u32
+    let width: u32
+    let height: u32
+    let depth: u32
+    let aspect: u32 = 0
+}
+
+extension Allocation {
+    // Subresources are numbered by the description's MipLevels; levels past the full chain, which
+    // Direct3D 12 takes (each 1x1) and the native texture lacks, are .none.
+    func subresource(_ index: u32, for_copy: Bool = false) -> Subresource? {
+        let mips = u32(self.desc.MipLevels)
+        let layers = self.shape.layers
+        let per_plane = u64(mips) * u64(layers)
+        var local = index
+        var aspect = if neutral.has_depth(self.native) { neutral.copy_depth } else { neutral.copy_color }
+        // The stencil indices follow all the depth levels and layers (lay_footprints).
+        // Only texture copies can name that plane here. Tiles and resolves keep their own limits.
+        if u64(index) >= per_plane {
+            if !for_copy || !neutral.has_stencil(self.native) || u64(index) >= self.subresource_total() { return .none }
+            local = index - u32(per_plane)
+            aspect = neutral.copy_stencil
+        }
+        let level = local % mips
+        if level >= self.shape.mips { return .none }
+        let extent = self.extent(level)
+        return .some(Subresource(level: level, layer: local / mips, width: extent[0], height: extent[1],
+            depth: if self.shape.dims == 3 { core.max(self.shape.depth >> level, 1) } else { 1 }, aspect: aspect))
+    }
+
+    // How many subresources barriers may name: each level of each layer, of each plane (a
+    // depth-stencil format's depth and stencil).
+    func subresource_total() -> u64 {
+        let family = if let entry = d3d.dxgi_format(self.desc.Format) { entry.family } else { u32(0) }
+        let planes: u64 = if family == 19 || family == 44 { 2 } else { 1 }
+        return u64(self.desc.MipLevels) * u64(self.shape.layers) * planes
+    }
+
+    // A block format's side (4), else 1.
+    func block_side() -> u32 { return if let entry = d3d.dxgi_format(self.desc.Format) { d3d.block_side_of(entry) } else { 1 } }
+
+    // The layer a transfer packet names for depth slice `z` of a subresource at `layer`.
+    func packet_layer(_ layer: u32, _ z: u32) -> u32 { return if self.shape.dims == 3 { z } else { layer } }
+}
+
+// `extent` texels as whole blocks of `side` (Direct3D 12's measure of a block format's levels).
+func blocks(_ extent: u32, _ side: u32) -> u32 { return (extent + side - 1) / side * side }
+
+// A buffer copy location's footprint: where its rows start, their pitch, and its extent in texels.
+struct Footprint {
+    let offset: u64
+    let pitch: u64
+    let width: u32
+    let height: u32
+    let depth: u32
+    let texel: u64 = 0
+}
+
+// A placed footprint inside a buffer of `capacity` bytes, for texels of `format`; .none when it does
+// not fit or its alignments are wrong.
+unsafe func footprint(_ location: borrowing dx.D3D12_TEXTURE_COPY_LOCATION, _ capacity: u64) -> Footprint? {
+    if location.Type != dx.D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT { return .none }
+    let placed = location.anonymous_2.PlacedFootprint
+    let f = placed.Footprint
+    guard let format = d3d.dxgi_format(f.Format) else { return .none }
+    let side = d3d.block_side_of(format)
+    let texel = u64(d3d.texel_bytes(format))
+    let offset = u64(placed.Offset)
+    if f.Width == 0 || f.Height == 0 || f.Depth == 0 || f.RowPitch % 256 != 0 || offset % 512 != 0 { return .none }
+    let row = u64((f.Width + side - 1) / side) * texel
+    let rows = u64((f.Height + side - 1) / side)
+    if u64(f.RowPitch) < row { return .none }
+    let span = u64(f.RowPitch) * (rows * u64(f.Depth) - 1) + row
+    if offset > capacity || span > capacity - offset { return .none }
+    return .some(Footprint(offset: offset, pitch: u64(f.RowPitch), width: f.Width, height: f.Height, depth: f.Depth, texel: texel))
+}
+
+extension RecordedList {
+    public unsafe mutating func copy_resource(_ dest: *AllocationHandle, _ source: *AllocationHandle) -> i32 {
+        if dest == nil || source == nil { return invalid_argument }
+        let dst = dest.pointee.allocation
+        let src = source.pointee.allocation
+        let desc = src.pointee.desc
+        if dst.pointee.id == src.pointee.id || dst.pointee.buffer() != src.pointee.buffer() || desc.Width != dst.pointee.desc.Width {
+            return invalid_argument
+        }
+        if src.pointee.buffer() { return self.copy_buffer(dest, 0, source, 0, u64(desc.Width)) }
+        if desc.Height != dst.pointee.desc.Height || desc.DepthOrArraySize != dst.pointee.desc.DepthOrArraySize ||
+            desc.MipLevels != dst.pointee.desc.MipLevels || src.pointee.shape.dims != dst.pointee.shape.dims {
+            return invalid_argument
+        }
+        self.draw.end_pass(self.stream)
+        let status = self.work.use_copy(dst, src)
+        if status != 0 { return status }
+        // Each level the textures have, of each layer.
+        for layer in 0..<src.pointee.shape.layers {
+            for level in 0..<src.pointee.shape.mips {
+                guard let s = src.pointee.subresource(level + layer * u32(desc.MipLevels)) else { return invalid_argument }
+                let box = recording.Box(left: 0, top: 0, front: 0, right: s.width, bottom: s.height, back: s.depth)
+                self.image_copy(dst.pointee, s, 0, 0, 0, src.pointee, s, box)
+            }
+        }
+        return 0
+    }
+
+    public unsafe mutating func copy_texture(_ dest: *AllocationHandle, _ to: *dx.D3D12_TEXTURE_COPY_LOCATION,
+        _ x: u32, _ y: u32, _ z: u32, _ source: *AllocationHandle, _ from: *dx.D3D12_TEXTURE_COPY_LOCATION,
+        _ region: *dx.D3D12_BOX) -> i32 {
+        self.draw.end_pass(self.stream)
+        if dest == nil || source == nil || to == nil || from == nil { return invalid_argument }
+        let dst = dest.pointee.allocation
+        let src = source.pointee.allocation
+        if dst.pointee.buffer() && src.pointee.buffer() { return invalid_argument }
+        // The source region: the box, or the source's whole subresource or footprint.
+        var whole = recording.Box(left: 0, top: 0, front: 0, right: 0, bottom: 0, back: 0)
+        var src_sub = Subresource(level: 0, layer: 0, width: 0, height: 0, depth: 0)
+        var src_foot = Footprint(offset: 0, pitch: 0, width: 0, height: 0, depth: 0)
+        if src.pointee.buffer() {
+            guard let f = footprint(from.pointee, u64(src.pointee.desc.Width)) else { return invalid_argument }
+            src_foot = f
+            whole = recording.Box(left: 0, top: 0, front: 0, right: f.width, bottom: f.height, back: f.depth)
+        } else {
+            if from.pointee.Type != dx.D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX { return invalid_argument }
+            guard let s = src.pointee.subresource(from.pointee.anonymous_2.SubresourceIndex, for_copy: true) else { return invalid_argument }
+            src_sub = s
+            // A block format's level is whole blocks, as Direct3D 12 measures copies (a 2x2 level is a 4x4 block).
+            let side = src.pointee.block_side()
+            whole = recording.Box(left: 0, top: 0, front: 0, right: blocks(s.width, side), bottom: blocks(s.height, side), back: s.depth)
+        }
+        var box = whole
+        if region != nil {
+            let r = region.pointee
+            box = recording.Box(left: r.left, top: r.top, front: r.front, right: r.right, bottom: r.bottom, back: r.back)
+            // An empty box copies nothing.
+            if box.left >= box.right || box.top >= box.bottom || box.front >= box.back { return 0 }
+            if box.right > whole.right || box.bottom > whole.bottom || box.back > whole.back { return invalid_argument }
+        }
+        let width = box.right - box.left
+        let height = box.bottom - box.top
+        let slices = box.back - box.front
+        // Metal copies a texture's texels: a block reaching past a source level's edge copies what the level has.
+        if !src.pointee.buffer() {
+            box = recording.Box(left: box.left, top: box.top, front: box.front, right: core.min(box.right, core.max(src_sub.width, box.left)),
+                bottom: core.min(box.bottom, core.max(src_sub.height, box.top)), back: box.back)
+        }
+        if dst.pointee.buffer() {
+            guard let f = footprint(to.pointee, u64(dst.pointee.desc.Width)) else { return invalid_argument }
+            if src_sub.aspect != neutral.copy_color && f.texel != u64(neutral.copy_texel_bytes(src.pointee.native, src_sub.aspect)) {
+                return invalid_argument
+            }
+            if x > f.width || width > f.width - x || y > f.height || height > f.height - y || z > f.depth || slices > f.depth - z {
+                return invalid_argument
+            }
+            let status = self.work.use_copy(dst, src)
+            if status != 0 { return status }
+            self.texture_to_buffer(dst.pointee, f, x, y, z, src.pointee, src_sub, box)
+            return 0
+        }
+        if to.pointee.Type != dx.D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX { return invalid_argument }
+        guard let d = dst.pointee.subresource(to.pointee.anonymous_2.SubresourceIndex, for_copy: true) else { return invalid_argument }
+        let dst_side = dst.pointee.block_side()
+        let dst_width = blocks(d.width, dst_side)
+        let dst_height = blocks(d.height, dst_side)
+        if x > dst_width || width > dst_width - x || y > dst_height || height > dst_height - y || z > d.depth || slices > d.depth - z {
+            return invalid_argument
+        }
+        let planar = dst.pointee.native == neutral.format_d32_s8
+        if src.pointee.buffer() {
+            if d.aspect != neutral.copy_color && src_foot.texel != u64(neutral.copy_texel_bytes(dst.pointee.native, d.aspect)) {
+                return invalid_argument
+            }
+        } else {
+            // Different layers or mips of the same allocation can be copied independently.
+            if (dst.pointee.id == src.pointee.id && to.pointee.anonymous_2.SubresourceIndex == from.pointee.anonymous_2.SubresourceIndex) ||
+                planar != (src.pointee.native == neutral.format_d32_s8) ||
+                (planar && d.aspect != src_sub.aspect) { return invalid_argument }
+        }
+        let status = self.work.use_copy(dst, src)
+        if status != 0 { return status }
+        if src.pointee.buffer() {
+            self.buffer_to_texture(dst.pointee, d, x, y, z, src.pointee, src_foot, box)
+        } else {
+            self.image_copy(dst.pointee, d, x, y, z, src.pointee, src_sub, box, aspect: if planar { d.aspect } else { neutral.copy_all })
+        }
+        return 0
+    }
+
+    // ResolveSubresource: multisampled subresource `src_index` of `src` into single-sampled
+    // subresource `dst_index` of `dst`, of one size and native format, as `format` (a typed format
+    // both take, not integer or depth) reads them.
+    public unsafe mutating func resolve_subresource(_ device: *target.Device, _ dst: *AllocationHandle, _ dst_index: u32, _ src: *AllocationHandle, _ src_index: u32,
+        _ format: u32) -> i32 {
+        return self.resolve_region(device, dst, dst_index, 0, 0, src, src_index, nil, format)
+    }
+
+    // ResolveSubresourceRegion's average: `rect` of the source (all of it for nil) to (x, y) of the
+    // destination. A format not both images' own (typeless textures resolved as sRGB) takes a pass, which resolves whole
+    // subresources; a part of one is averaged in the images' own format.
+    public unsafe mutating func resolve_region(_ device: *target.Device, _ dst: *AllocationHandle, _ dst_index: u32, _ x: u32, _ y: u32, _ src: *AllocationHandle,
+        _ src_index: u32, _ rect: *dx.D3D12_RECT, _ format: u32) -> i32 {
+        if dst == nil || src == nil { return invalid_argument }
+        let to = dst.pointee.allocation
+        let from = src.pointee.allocation
+        if to.pointee.buffer() || from.pointee.buffer() || from.pointee.shape.samples == 1 || to.pointee.shape.samples != 1 ||
+            neutral.integer_format(from.pointee.native) ||
+            neutral.depth_slot(from.pointee.native) != .none || !d3d.view_of(from.pointee.desc.Format, format) ||
+            !d3d.view_of(to.pointee.desc.Format, format) { return invalid_argument }
+        guard let d = to.pointee.subresource(dst_index), let s = from.pointee.subresource(src_index) else { return invalid_argument }
+        var left: u32 = 0
+        var top: u32 = 0
+        var width = s.width
+        var height = s.height
+        if rect != nil {
+            let r = rect.pointee
+            if r.left < 0 || r.top < 0 || r.right <= r.left || r.bottom <= r.top || u32(r.right) > s.width || u32(r.bottom) > s.height {
+                return invalid_argument
+            }
+            left = u32(r.left); top = u32(r.top); width = u32(r.right - r.left); height = u32(r.bottom - r.top)
+        } else if d.width != s.width || d.height != s.height { return invalid_argument }
+        if x > d.width || width > d.width - x || y > d.height || height > d.height - y { return invalid_argument }
+        var status = self.work.use_resource(from, state_resolve_source)
+        if status == 0 { status = self.work.use_resource(to, state_resolve_dest) }
+        if status != 0 { return status }
+        self.draw.end_pass(self.stream)
+        guard let typed = d3d.dxgi_format(format), typed.view != 0 else { return invalid_argument }
+        if typed.view != from.pointee.native || typed.view != to.pointee.native {
+            if image_renders(to.pointee.desc, to.pointee.native) && width == s.width && height == s.height && width == d.width && height == d.height {
+                let targets = self.combinations.resolving(device, from.pointee, s.layer, to.pointee, d.level, d.layer, width, height, typed.view)
+                if targets == nil { return target_failure }
+                status = self.work.use_targets(targets.pointee)
+                if status != 0 { return status }
+                self.draw.begin_pass(self.stream, targets.pointee.pass(), nil, 1, 0, 0)
+                self.draw.end_pass(self.stream)
+                return 0
+            }
+            if from.pointee.native != to.pointee.native { return invalid_argument }
+        }
+        self.stream.pointee.push(recording.Packet(op: recording.Opcode.resolve_image.raw_value(), repeats: 1,
+            first: from.pointee.storage.pointee.packet(), second: to.pointee.storage.pointee.packet(), offset: u64(d.level | (d.layer << 16)),
+            length: 0, values: [left, top, x, y, width, height, s.layer, 0]))
+        return 0
+    }
+
+    // Copies `box` of texture subresource `s` to texture subresource `d` at (x, y, z), slice by slice.
+    unsafe mutating func image_copy(_ dst: borrowing Allocation, _ d: Subresource, _ x: u32, _ y: u32, _ z: u32,
+        _ src: borrowing Allocation, _ s: Subresource, _ box: recording.Box, aspect: u32 = 0) {
+        for k in 0..<(box.back - box.front) {
+            self.stream.pointee.push(recording.Packet(op: recording.Opcode.copy_image.raw_value(), repeats: 1,
+                first: src.storage.pointee.packet(), second: dst.storage.pointee.packet(), offset: 0, length: u64(aspect),
+                values: [box.left, box.top, box.right - box.left, box.bottom - box.top, x, y,
+                    s.level | (src.packet_layer(s.layer, box.front + k) << 16), d.level | (dst.packet_layer(d.layer, z + k) << 16)]))
+        }
+    }
+
+    // Copies `box` of footprint `f` in buffer `src` to texture subresource `d` at (x, y, z).
+    unsafe mutating func buffer_to_texture(_ dst: borrowing Allocation, _ d: Subresource, _ x: u32, _ y: u32, _ z: u32,
+        _ src: borrowing Allocation, _ f: Footprint, _ box: recording.Box) {
+        guard let format = d3d.dxgi_format(dst.desc.Format) else { return }
+        let side = d3d.block_side_of(format)
+        let texel = if d.aspect == neutral.copy_color { u64(d3d.texel_bytes(format)) } else { f.texel }
+        let slice = f.pitch * u64((f.height + side - 1) / side)
+        for k in 0..<(box.back - box.front) {
+            let at = f.offset + u64(box.front + k) * slice + u64(box.top / side) * f.pitch + u64(box.left / side) * texel
+            // Metal writes a texture's texels: a block reaching past the level's edge writes what the level has.
+            let width = core.min(box.right - box.left, d.width - core.min(x, d.width))
+            let height = core.min(box.bottom - box.top, d.height - core.min(y, d.height))
+            self.stream.pointee.push(recording.Packet(op: recording.Opcode.buffer_to_image.raw_value(), repeats: 1,
+                first: src.storage.pointee.packet(), second: dst.storage.pointee.packet(), offset: at, length: f.pitch,
+                values: [x, y, width, height, d.aspect, d.level, dst.packet_layer(d.layer, z + k), 0]))
+        }
+    }
+
+    // Copies `box` of texture subresource `s` to footprint `f` in buffer `dst` at (x, y, z).
+    unsafe mutating func texture_to_buffer(_ dst: borrowing Allocation, _ f: Footprint, _ x: u32, _ y: u32, _ z: u32,
+        _ src: borrowing Allocation, _ s: Subresource, _ box: recording.Box) {
+        guard let format = d3d.dxgi_format(src.desc.Format) else { return }
+        let side = d3d.block_side_of(format)
+        let texel = if s.aspect == neutral.copy_color { u64(d3d.texel_bytes(format)) } else { f.texel }
+        let slice = f.pitch * u64((f.height + side - 1) / side)
+        for k in 0..<(box.back - box.front) {
+            let at = f.offset + u64(z + k) * slice + u64(y / side) * f.pitch + u64(x / side) * texel
+            self.stream.pointee.push(recording.Packet(op: recording.Opcode.image_to_buffer.raw_value(), repeats: 1,
+                first: dst.storage.pointee.packet(), second: src.storage.pointee.packet(), offset: at, length: f.pitch,
+                values: [box.left, box.top, box.right - box.left, box.bottom - box.top, s.aspect, s.level,
+                    src.packet_layer(s.layer, box.front + k), 0]))
+        }
+    }
+}
+

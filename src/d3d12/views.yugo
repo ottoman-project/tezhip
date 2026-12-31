@@ -1,0 +1,415 @@
+import conversion.d3d
+import conversion.neutral
+import conversion.target
+import core
+import d3d12_api as dx
+import raw
+
+// A texture's views and render targets: each made at its first descriptor
+// and kept as long as the texture, so writing descriptors again creates nothing. A view's key is
+// what target.Device.view takes; a render target's (`kind` 1) what target.Device.attachments takes.
+
+struct ViewKey: core.Hashable {
+    let words: [u32; 10]
+}
+
+let view_shader: u32 = 0
+let view_target: u32 = 1
+let view_texels: u32 = 2
+let view_depth: u32 = 3
+
+// A depth-stencil target: level `mip`, layers [base_layer, base_layer + layers) of a depth image.
+func depth_key(_ mip: u32, _ base_layer: u32, _ layers: u32) -> ViewKey {
+    return ViewKey(words: [view_depth, mip, base_layer, layers, 0, 0, 0, 0, 0, 0])
+}
+
+// A buffer's typed view (target.Device.buffer_view): `texels` texels of `format` from byte `offset`,
+// shaders writing it with `storage`.
+func texel_key(_ offset: u64, _ texels: u32, _ format: u32, _ storage: Bool) -> ViewKey {
+    return ViewKey(words: [view_texels, u32(truncating: offset), u32(offset >> 32), texels, format, if storage { 1 } else { 0 }, 0, 0, 0, 0])
+}
+
+// An array view of one layer as a plain view of it, which shaders declaring no array read (ResourceHandle.heap_image's `flat`);
+// .none for other views.
+func flat_key(_ key: ViewKey) -> ViewKey? {
+    if key.words[0] != view_shader || key.words[5] != 1 { return .none }
+    let plain: u32 = if key.words[1] == neutral.view_1d_array { neutral.view_1d } else if key.words[1] == neutral.view_2d_array { neutral.view_2d }
+        else { return .none }
+    var words = key.words
+    words[1] = plain
+    return .some(ViewKey(words: words))
+}
+
+// A shader view: `type_` a neutral.view_* number, levels [base_mip, base_mip + mips) and layers
+// [base_layer, base_layer + layers), the stencil aspect, a packed swizzle and a format (0 for the
+// image's own).
+func shader_key(_ type_: u32, _ base_mip: u32, _ mips: u32, _ base_layer: u32, _ layers: u32, _ stencil: Bool, _ swizzle: u32,
+    _ format: u32) -> ViewKey {
+    return ViewKey(words: [view_shader, type_, base_mip, mips, base_layer, layers, if stencil { 1 } else { 0 }, swizzle, format, 0])
+}
+
+// A shader view that samples no level below `least` past its first (srv_min_lod), its last word the image's level.
+func clamped_key(_ key: ViewKey, _ least: f32) -> ViewKey {
+    var words = key.words
+    words[9] = core.bit_pattern32(f32(words[2]) + least)
+    return ViewKey(words: words)
+}
+
+// A render target: level `mip`, layers [base_layer, base_layer + layers) rendered as `format` (0 for
+// the image's own).
+func target_key(_ mip: u32, _ base_layer: u32, _ layers: u32, _ format: u32) -> ViewKey {
+    return ViewKey(words: [view_target, mip, base_layer, layers, format, 0, 0, 0, 0, 0])
+}
+
+struct ViewCache {
+    var views: core.HashMap<ViewKey, *mut target.ResourceHandle>
+
+    deinit { unsafe { for entry in borrow self.views { target.drop_box(entry.pointee.1) } } }
+}
+
+func view_cache() -> ViewCache? {
+    guard let views = core.try_hash_map<ViewKey, *mut target.ResourceHandle>(capacity: 0, allocator: core.system_allocator())
+        else { return .none }
+    return .some(ViewCache(views: consume views))
+}
+
+extension Allocation {
+    // The texture's view or render target `key` names, made at its first use; nil when the target
+    // cannot make it. It lives as long as the texture.
+    unsafe func view(_ device: *target.Device, _ key: ViewKey) -> *mut target.ResourceHandle {
+        let cache = core.lock_mutex(self.views)
+        if let found = cache.pointee.views.get(key) { return found.pointee }
+        let w = key.words
+        var made: *mut target.ResourceHandle = nil
+        if w[0] == view_shader {
+            made = device.pointee.view(self.storage.pointee, w[1], w[2], w[3], w[4], w[5], w[6] != 0, w[7], w[8], min_lod: core.f32_from_bits(w[9]))
+        } else if w[0] == view_texels {
+            made = device.pointee.buffer_view(raw.as_const(self.storage), u64(w[1]) | (u64(w[2]) << 32), w[3], w[4], w[5] != 0)
+        } else if w[0] == view_depth {
+            let none: [*mut target.ResourceHandle; 9] = [nil; 9]
+            var levels: [u32; 9] = [0; 9]
+            var layers: [u32; 9] = [0; 9]
+            levels[8] = w[1]
+            layers[8] = w[2]
+            let extent = self.extent(w[1])
+            made = device.pointee.attachments(&none[0], 0, self.storage, levels, layers, extent[0], extent[1], &none[0], [0; 9], [0; 9], 0,
+                w[3], [0; neutral.color_targets], [0; neutral.color_targets], 0)
+        } else {
+            let colors: [*mut target.ResourceHandle; 1] = [self.storage]
+            let none: [*mut target.ResourceHandle; 9] = [nil; 9]
+            var levels: [u32; 9] = [0; 9]
+            var layers: [u32; 9] = [0; 9]
+            levels[0] = w[1]
+            layers[0] = w[2]
+            var formats: [u32; neutral.color_targets] = [0; neutral.color_targets]
+            formats[0] = w[4]
+            let extent = self.extent(w[1])
+            // Layered over the view's layers, so a clear clears each; draws land on the first.
+            made = device.pointee.attachments(&colors[0], 1, nil, levels, layers, extent[0], extent[1], &none[0], [0; 9], [0; 9], 0,
+                w[3], formats, [0; neutral.color_targets], 0)
+        }
+        if made == nil { return nil }
+        if case .err(_) = cache.pointee.views.try_insert(key, made) {
+            target.drop_box(made)
+            return nil
+        }
+        return made
+    }
+
+    // A level's width and height.
+    func extent(_ level: u32) -> [u32; 2] {
+        return [core.max(u32(self.desc.Width) >> level, 1), core.max(self.desc.Height >> level, 1)]
+    }
+}
+
+// D3D12's component mapping (3 bits a component: 0 to 3 a component of the view's format, 4 zero,
+// 5 one) over the format's own swizzle (neutral's packing), packed as neutral packs swizzles.
+func view_swizzle(_ mapping: u32, _ format: u32) -> u32? {
+    var packed: u32 = 0
+    for k in 0..<4 {
+        let source = (mapping >> u32(3 * k)) & 7
+        let value: u32 = if source < 4 { (format >> (8 * source)) & 0xff } else if source == 4 { 1 } else if source == 5 { 2 } else { 0 }
+        if value == 0 { return .none }
+        packed |= value << u32(8 * k)
+    }
+    return .some(packed)
+}
+
+// The levels a view takes from `first`: `count`, or (u32's largest) every level from it.
+func view_levels(_ first: u32, _ count: u32, _ total: u32) -> u32? {
+    if first >= total { return .none }
+    let levels = if count == u32.max_value { total - first } else { count }
+    if levels == 0 || levels > total - first { return .none }
+    return .some(levels)
+}
+
+// The layers a view takes from `first`: `count`, or (u32's largest) every layer from it.
+func view_layers(_ first: u32, _ count: u32, _ total: u32) -> u32? {
+    if first >= total { return .none }
+    let layers = if count == u32.max_value { total - first } else { count }
+    if layers == 0 || layers > total - first { return .none }
+    return .some(layers)
+}
+
+// The view format a view of `requested` (DXGI_FORMAT_UNKNOWN for the resource's own) takes of
+// texture `a`, as target.Device.view takes it (0 for the image's own), with its aspect and swizzle.
+struct ViewFormat { let format: u32; let stencil: Bool; let swizzle: u32; let native: u32 }
+
+func view_format(_ a: borrowing Allocation, _ requested: u32) -> ViewFormat? {
+    let dxgi = if requested == dx.DXGI_FORMAT_UNKNOWN { a.desc.Format } else { requested }
+    guard let entry = d3d.dxgi_format(dxgi), let family = d3d.dxgi_format(a.desc.Format) else { return .none }
+    // A view casts within the resource's family alone, and needs a typed format. A planar depth-stencil texture of a
+    // typed format (D32_FLOAT_S8X24_UINT, D24_UNORM_S8_UINT) takes its planes' formats too.
+    let plane = entry.aspect != d3d.aspect_whole && neutral.has_stencil(a.native)
+    if entry.view == 0 || entry.family != family.family { return .none }
+    let color_pair = a.shape.formats == neutral.srgb_views && linear_view(entry.view) == linear_view(a.native)
+    if !plane && !color_pair && !d3d.view_of(a.desc.Format, dxgi) { return .none }
+    let stencil = entry.aspect == d3d.aspect_stencil
+    // A depth image's views, its aspects' and its family's color formats' (R32_FLOAT of a D32 image),
+    // are of the image's own format, which shaders read as they would the color format.
+    let depth_image = neutral.depth_slot(a.native) != .none
+    let format = if entry.aspect != d3d.aspect_whole || entry.view == a.native || depth_image { u32(0) } else { entry.view }
+    return .some(ViewFormat(format: format, stencil: stencil, swizzle: entry.swizzle, native: entry.view))
+}
+
+// The plane a view of format `f` names: a depth-stencil texture's stencil is plane 1
+// (X24_TYPELESS_G8_UINT, X32_TYPELESS_G8X24_UINT), every other view plane 0.
+func plane_of(_ f: ViewFormat) -> u32 { return if f.stencil { 1 } else { 0 } }
+
+// What a heap entry says of an SRV `key` of texture `a` for shaders' multisampled reads (target heap_image's `one`): 1 for a
+// 2D view of a texture of one sample, 2 for a 2D array view of one, 0 otherwise. Multisampled view dimensions are of any
+// texture's first level.
+func one_sample(_ a: borrowing Allocation, _ key: ViewKey) -> u32 {
+    if a.shape.samples != 1 { return 0 }
+    return if key.words[1] == neutral.view_2d { 1 } else if key.words[1] == neutral.view_2d_array { 2 } else { 0 }
+}
+
+// An SRV's view of texture `a`, or .none for a description Direct3D refuses or Tezhip does not take.
+unsafe func srv_key(_ a: borrowing Allocation, _ desc: *dx.D3D12_SHADER_RESOURCE_VIEW_DESC) -> ViewKey? {
+    let shape = a.shape
+    if desc == nil {
+        // The resource's own: every level and layer, as its dimension and samples say.
+        guard let f = view_format(a, dx.DXGI_FORMAT_UNKNOWN) else { return .none }
+        let type_ = if shape.dims == 3 { neutral.view_3d } else if shape.dims == 1 { if shape.layers > 1 { neutral.view_1d_array } else { neutral.view_1d } }
+            else if shape.layers > 1 { neutral.view_2d_array } else { neutral.view_2d }
+        return .some(shader_key(type_, 0, shape.mips, 0, shape.layers, f.stencil, f.swizzle, f.format))
+    }
+    let d = desc.pointee
+    guard let f = view_format(a, d.Format), let swizzle = view_swizzle(d.Shader4ComponentMapping, f.swizzle) else { return .none }
+    let u = d.anonymous_3
+    var type_: u32 = 0
+    var first_mip: u32 = 0
+    var mip_count: u32 = 1
+    var first_layer: u32 = 0
+    var layer_count: u32 = 1
+    let dim = d.ViewDimension
+    if dim == dx.D3D12_SRV_DIMENSION_TEXTURE1D && shape.dims == 1 {
+        type_ = neutral.view_1d; first_mip = u.Texture1D.MostDetailedMip; mip_count = u.Texture1D.MipLevels
+    } else if dim == dx.D3D12_SRV_DIMENSION_TEXTURE1DARRAY && shape.dims == 1 {
+        type_ = neutral.view_1d_array; first_mip = u.Texture1DArray.MostDetailedMip; mip_count = u.Texture1DArray.MipLevels
+        first_layer = u.Texture1DArray.FirstArraySlice; layer_count = u.Texture1DArray.ArraySize
+    } else if dim == dx.D3D12_SRV_DIMENSION_TEXTURE2D && shape.dims == 2 && shape.samples == 1 {
+        if u.Texture2D.PlaneSlice != plane_of(f) { return .none }
+        type_ = neutral.view_2d; first_mip = u.Texture2D.MostDetailedMip; mip_count = u.Texture2D.MipLevels
+    } else if dim == dx.D3D12_SRV_DIMENSION_TEXTURE2DARRAY && shape.dims == 2 && shape.samples == 1 {
+        if u.Texture2DArray.PlaneSlice != plane_of(f) { return .none }
+        type_ = neutral.view_2d_array; first_mip = u.Texture2DArray.MostDetailedMip; mip_count = u.Texture2DArray.MipLevels
+        first_layer = u.Texture2DArray.FirstArraySlice; layer_count = u.Texture2DArray.ArraySize
+    } else if dim == dx.D3D12_SRV_DIMENSION_TEXTURE2DMS && shape.dims == 2 {
+        type_ = neutral.view_2d
+    } else if dim == dx.D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY && shape.dims == 2 {
+        type_ = neutral.view_2d_array; first_layer = u.Texture2DMSArray.FirstArraySlice; layer_count = u.Texture2DMSArray.ArraySize
+    } else if dim == dx.D3D12_SRV_DIMENSION_TEXTURE3D && shape.dims == 3 {
+        type_ = neutral.view_3d; first_mip = u.Texture3D.MostDetailedMip; mip_count = u.Texture3D.MipLevels
+    } else if dim == dx.D3D12_SRV_DIMENSION_TEXTURECUBE && shape.dims == 2 && shape.samples == 1 && shape.layers >= 6 {
+        type_ = neutral.view_cube; first_mip = u.TextureCube.MostDetailedMip; mip_count = u.TextureCube.MipLevels; layer_count = 6
+    } else if dim == dx.D3D12_SRV_DIMENSION_TEXTURECUBEARRAY && shape.dims == 2 && shape.samples == 1 && shape.layers >= 6 {
+        type_ = neutral.view_cube_array; first_mip = u.TextureCubeArray.MostDetailedMip; mip_count = u.TextureCubeArray.MipLevels
+        first_layer = u.TextureCubeArray.First2DArrayFace
+        // NumCubes of UINT_MAX is every whole cube from the first face on (as for ArraySize).
+        if first_layer >= shape.layers { return .none }
+        let cubes = if u.TextureCubeArray.NumCubes == u32.max_value { (shape.layers - first_layer) / 6 } else { u.TextureCubeArray.NumCubes }
+        if cubes == 0 || cubes > shape.layers / 6 { return .none }
+        layer_count = 6 * cubes
+    } else { return .none }
+    guard let mips = view_levels(first_mip, mip_count, shape.mips), let layers = view_layers(first_layer, layer_count, shape.layers)
+        else { return .none }
+    return .some(shader_key(type_, first_mip, mips, first_layer, layers, f.stencil, swizzle, f.format))
+}
+
+// A texture UAV's view of `a` (one level; no component mapping), or .none.
+unsafe func uav_key(_ a: borrowing Allocation, _ desc: *dx.D3D12_UNORDERED_ACCESS_VIEW_DESC) -> ViewKey? {
+    let shape = a.shape
+    if shape.storage == 0 { return .none }
+    if desc == nil {
+        guard let f = view_format(a, dx.DXGI_FORMAT_UNKNOWN) else { return .none }
+        let type_ = if shape.dims == 3 { neutral.view_3d } else if shape.layers > 1 { neutral.view_2d_array } else { neutral.view_2d }
+        return .some(shader_key(type_, 0, 1, 0, shape.layers, false, neutral.identity_swizzle, f.format))
+    }
+    let d = desc.pointee
+    guard let f = view_format(a, d.Format) else { return .none }
+    let u = d.anonymous_2
+    let dim = d.ViewDimension
+    var type_: u32 = 0
+    var mip: u32 = 0
+    var first_layer: u32 = 0
+    var layer_count: u32 = 1
+    if dim == dx.D3D12_UAV_DIMENSION_TEXTURE1D && shape.dims == 1 {
+        type_ = neutral.view_1d; mip = u.Texture1D.MipSlice
+    } else if dim == dx.D3D12_UAV_DIMENSION_TEXTURE1DARRAY && shape.dims == 1 {
+        type_ = neutral.view_1d_array; mip = u.Texture1DArray.MipSlice
+        first_layer = u.Texture1DArray.FirstArraySlice; layer_count = u.Texture1DArray.ArraySize
+    } else if dim == dx.D3D12_UAV_DIMENSION_TEXTURE2D && shape.dims == 2 {
+        if u.Texture2D.PlaneSlice != 0 { return .none }
+        type_ = neutral.view_2d; mip = u.Texture2D.MipSlice
+    } else if dim == dx.D3D12_UAV_DIMENSION_TEXTURE2DARRAY && shape.dims == 2 {
+        if u.Texture2DArray.PlaneSlice != 0 { return .none }
+        type_ = neutral.view_2d_array; mip = u.Texture2DArray.MipSlice
+        first_layer = u.Texture2DArray.FirstArraySlice; layer_count = u.Texture2DArray.ArraySize
+    } else if dim == dx.D3D12_UAV_DIMENSION_TEXTURE3D && shape.dims == 3 {
+        // A 3D UAV's W slices are the level's own: the whole level, as Metal views 3D textures.
+        type_ = neutral.view_3d; mip = u.Texture3D.MipSlice
+        if u.Texture3D.FirstWSlice != 0 || (u.Texture3D.WSize != u32.max_value && u.Texture3D.WSize != core.max(shape.depth >> mip, 1)) {
+            return .none
+        }
+    } else { return .none }
+    if mip >= shape.mips { return .none }
+    guard let layers = view_layers(first_layer, layer_count, shape.layers) else { return .none }
+    return .some(shader_key(type_, mip, 1, first_layer, layers, false, neutral.identity_swizzle, f.format))
+}
+
+// An RTV's render target of `a`, or .none: color textures of a format that renders. A 3D texture's
+// layers are its depth planes at the level (W slices), which passes render to as layers.
+unsafe func rtv_key(_ a: borrowing Allocation, _ desc: *dx.D3D12_RENDER_TARGET_VIEW_DESC) -> ViewKey? {
+    let shape = a.shape
+    if a.desc.Flags & dx.D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET == 0 { return .none }
+    let requested = if desc == nil { dx.DXGI_FORMAT_UNKNOWN } else { desc.pointee.Format }
+    guard let f = view_format(a, requested), let entry = d3d.dxgi_format(if requested == 0 { a.desc.Format } else { requested }),
+        d3d.renders(entry) else { return .none }
+    if desc == nil { return .some(target_key(0, 0, if shape.dims == 3 { shape.depth } else { shape.layers }, f.format)) }
+    let d = desc.pointee
+    let u = d.anonymous_2
+    let dim = d.ViewDimension
+    var mip: u32 = 0
+    var first_layer: u32 = 0
+    var layer_count: u32 = 1
+    if dim == dx.D3D12_RTV_DIMENSION_TEXTURE1D && shape.dims == 1 {
+        mip = u.Texture1D.MipSlice
+    } else if dim == dx.D3D12_RTV_DIMENSION_TEXTURE1DARRAY && shape.dims == 1 {
+        mip = u.Texture1DArray.MipSlice; first_layer = u.Texture1DArray.FirstArraySlice; layer_count = u.Texture1DArray.ArraySize
+    } else if dim == dx.D3D12_RTV_DIMENSION_TEXTURE2D && shape.dims == 2 && shape.samples == 1 {
+        if u.Texture2D.PlaneSlice != 0 { return .none }
+        mip = u.Texture2D.MipSlice
+    } else if dim == dx.D3D12_RTV_DIMENSION_TEXTURE2DARRAY && shape.dims == 2 && shape.samples == 1 {
+        if u.Texture2DArray.PlaneSlice != 0 { return .none }
+        mip = u.Texture2DArray.MipSlice; first_layer = u.Texture2DArray.FirstArraySlice; layer_count = u.Texture2DArray.ArraySize
+    } else if dim == dx.D3D12_RTV_DIMENSION_TEXTURE2DMS && shape.dims == 2 {
+    } else if dim == dx.D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY && shape.dims == 2 {
+        first_layer = u.Texture2DMSArray.FirstArraySlice; layer_count = u.Texture2DMSArray.ArraySize
+    } else if dim == dx.D3D12_RTV_DIMENSION_TEXTURE3D && shape.dims == 3 {
+        // W slices of the level's depth planes (a WSize of UINT_MAX every one from the first).
+        mip = u.Texture3D.MipSlice; first_layer = u.Texture3D.FirstWSlice; layer_count = u.Texture3D.WSize
+        if mip >= shape.mips { return .none }
+        guard let planes = view_layers(first_layer, layer_count, core.max(shape.depth >> mip, 1)) else { return .none }
+        return .some(target_key(mip, first_layer, planes, f.format))
+    } else { return .none }
+    if mip >= shape.mips { return .none }
+    guard let layers = view_layers(first_layer, layer_count, shape.layers) else { return .none }
+    return .some(target_key(mip, first_layer, layers, f.format))
+}
+
+// The image format a render target of `key` renders in.
+func target_format(_ a: borrowing Allocation, _ key: ViewKey) -> u32 { return if key.words[4] != 0 { key.words[4] } else { a.native } }
+
+
+// A buffer view (an SRV's or UAV's): raw and structured views a range of the buffer, which heaps
+// hold as storage buffers; typed views a texel view. .none for a description Direct3D refuses or
+// Tezhip does not take (a typed view whose offset Metal's texture buffers do not take, until Rumi
+// reads typed views from aligned-down ones).
+struct BufferView {
+    let offset: u64
+    let size: u64
+    // A typed view's texel view; .none for raw and structured views.
+    let texels: ViewKey?
+    // The texels its texel view starts before it.
+    var skip: u32 = 0
+}
+
+unsafe func buffer_view(_ device: *target.Device, _ a: borrowing Allocation, _ format: u32, _ first: u64, _ count: u32, _ stride: u32, _ raw_view: Bool,
+    _ storage: Bool) -> BufferView? {
+    let width = u64(a.desc.Width)
+    if count == 0 { return .none }
+    if raw_view {
+        // A byte address buffer's words: R32_TYPELESS.
+        if format != dx.DXGI_FORMAT_R32_TYPELESS || stride != 0 { return .none }
+        let offset = first * 4
+        let size = u64(count) * 4
+        if offset > width || size > width - offset { return .none }
+        return .some(BufferView(offset: offset, size: size, texels: .none))
+    }
+    if stride != 0 {
+        // Strides of 16-bit structures (Shader Model 6.2) are even. Shaders read a view by words,
+        // so it starts at one (Tezhip does not take others) and its size takes in its last word
+        // where the buffer has it.
+        if format != dx.DXGI_FORMAT_UNKNOWN || stride % 2 != 0 { return .none }
+        let offset = first * u64(stride)
+        var size = u64(count) * u64(stride)
+        if offset > width || size > width - offset || offset % 4 != 0 { return .none }
+        if size % 4 != 0 && size + 2 <= width - offset { size += 2 }
+        return .some(BufferView(offset: offset, size: size, texels: .none))
+    }
+    let rgb = d3d.rgb32_view(format)
+    if rgb != 0 {
+        // These native SRVs start at any element, including 12 bytes into the buffer.
+        let bytes = u64(neutral.rgb32_bytes)
+        if storage || !device.pointee.raster_traits().rgb32_srvs || first > width / bytes { return .none }
+        let offset = first * bytes
+        let size = u64(count) * bytes
+        if size > width - offset { return .none }
+        return .some(BufferView(offset: offset, size: size, texels: .some(texel_key(offset, count, rgb, false))))
+    }
+    guard let entry = d3d.dxgi_format(format) else { return .none }
+    if entry.view == 0 || !neutral.texel_format(entry.view) { return .none }
+    let bytes = u64(neutral.copy_texel_bytes(entry.view, neutral.copy_color))
+    let offset = first * bytes
+    let size = u64(count) * bytes
+    if bytes == 0 || offset > width || size > width - offset { return .none }
+    // Metal's texture buffers start at 16-byte boundaries (probed): the texel view starts at the one before, whose
+    // texels until the view's first shaders skip. Not where typed buffers start at any texel (target.Device.texel_aligned).
+    let lead = if device.pointee.texel_aligned() { u64(0) } else { offset % 16 }
+    if lead % bytes != 0 { return .none }
+    let skip = u32(lead / bytes)
+    return .some(BufferView(offset: offset, size: size, texels: .some(texel_key(offset - lead, count + skip, entry.view, storage)), skip: skip))
+}
+
+// A DSV's target of texture `a`, or .none for a description Direct3D refuses or Tezhip does not
+// take. Its format must be the depth image's (a typeless family's depth format among them).
+unsafe func dsv_key(_ a: borrowing Allocation, _ desc: *dx.D3D12_DEPTH_STENCIL_VIEW_DESC) -> ViewKey? {
+    let shape = a.shape
+    if a.desc.Flags & dx.D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL == 0 || shape.dims != 2 || neutral.depth_slot(a.native) == .none {
+        return .none
+    }
+    if desc == nil { return .some(depth_key(0, 0, shape.layers)) }
+    let d = desc.pointee
+    if d.Format != dx.DXGI_FORMAT_UNKNOWN {
+        guard let entry = d3d.dxgi_format(d.Format), let family = d3d.dxgi_format(a.desc.Format) else { return .none }
+        if entry.family != family.family || depth_target_format(d.Format) != a.native { return .none }
+    }
+    if d.Flags > 3 { return .none }
+    let u = d.anonymous_3
+    var mip: u32 = 0
+    var first_layer: u32 = 0
+    var layer_count: u32 = 1
+    let dim = d.ViewDimension
+    if dim == dx.D3D12_DSV_DIMENSION_TEXTURE2D && shape.samples == 1 {
+        mip = u.Texture2D.MipSlice
+    } else if dim == dx.D3D12_DSV_DIMENSION_TEXTURE2DARRAY && shape.samples == 1 {
+        mip = u.Texture2DArray.MipSlice; first_layer = u.Texture2DArray.FirstArraySlice; layer_count = u.Texture2DArray.ArraySize
+    } else if dim == dx.D3D12_DSV_DIMENSION_TEXTURE2DMS {
+    } else if dim == dx.D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY {
+        first_layer = u.Texture2DMSArray.FirstArraySlice; layer_count = u.Texture2DMSArray.ArraySize
+    } else { return .none }
+    if mip >= shape.mips { return .none }
+    guard let layers = view_layers(first_layer, layer_count, shape.layers) else { return .none }
+    return .some(depth_key(mip, first_layer, layers))
+}

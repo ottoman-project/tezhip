@@ -1,0 +1,233 @@
+import core
+import raw
+import sync
+import vk_icd as vk
+
+// Timeline semaphores (VK_KHR_timeline_semaphore), kept on the CPU as Tezhip's fences are:
+// Tezhip runs one queue in order and knows each submission's completion by its serial. A
+// timeline holds the value its host signals and completed submissions reached, and the
+// signals of submissions still in flight (serial and value), which complete in serial order.
+// A submission's wait needs nothing on the GPU when the value is reached by then in queue
+// order: already, or by a submission before it. A wait for a value only the host can still
+// signal (wait before signal) defers that submission, and every one after it, in a FIFO that
+// the host's signals release. Device-wide locks guard the timelines' state and the queue.
+
+// The signals in flight a timeline keeps; a submission that would add one more first waits
+// for the oldest to complete.
+let timeline_signals: Int = 12
+
+@repr("C") struct TimelineSignal {
+    var serial: u64
+    var value: u64
+}
+
+// A deferred submission: one VkSubmitInfo's command buffers and semaphore operations, copied
+// (`values` beside `waits` and `signals`, 0 for binary semaphores), and the fence the last part
+// of its vkQueueSubmit signals.
+struct Deferred {
+    var commands: core.Buffer<vk.VkCommandBuffer>
+    var waits: core.Buffer<vk.VkSemaphore>
+    var wait_values: core.Buffer<u64>
+    var stages: core.Buffer<u32>
+    var signals: core.Buffer<vk.VkSemaphore>
+    var signal_values: core.Buffer<u64>
+    let fence: vk.VkFence
+}
+
+// The value a timeline reached: its host signals and the signals of completed submissions,
+// which leave its list. The caller holds the timelines lock.
+unsafe func timeline_value(_ device: *mut DeviceState, _ semaphore: *mut Semaphore) -> u64 {
+    let completed = device.pointee.completed.load(ordering: .acquiring)
+    var kept: u32 = 0
+    for k in 0..<Int(semaphore.pointee.pending_count) {
+        let signal = semaphore.pointee.pending[k]
+        if signal.serial <= completed {
+            semaphore.pointee.value = core.max(semaphore.pointee.value, signal.value)
+        } else {
+            semaphore.pointee.pending[Int(kept)] = signal
+            kept += 1
+        }
+    }
+    semaphore.pointee.pending_count = kept
+    return semaphore.pointee.value
+}
+
+// The value a timeline reaches once the submissions made so far complete.
+unsafe func timeline_reachable(_ device: *mut DeviceState, _ semaphore: *mut Semaphore) -> u64 {
+    var reach = timeline_value(device, semaphore)
+    for k in 0..<Int(semaphore.pointee.pending_count) { reach = core.max(reach, semaphore.pointee.pending[k].value) }
+    return reach
+}
+
+// The serial of the earliest submission in flight whose signal reaches `value`; 0 for none.
+unsafe func timeline_serial(_ semaphore: *mut Semaphore, _ value: u64) -> u64 {
+    var serial: u64 = 0
+    for k in 0..<Int(semaphore.pointee.pending_count) {
+        let signal = semaphore.pointee.pending[k]
+        if signal.value >= value && (serial == 0 || signal.serial < serial) { serial = signal.serial }
+    }
+    return serial
+}
+
+// Records a submission's signal of `value`. The caller holds the queue lock (not the
+// timelines lock).
+unsafe func timeline_signal_at(_ device: *mut DeviceState, _ semaphore: *mut Semaphore, _ serial: u64, _ value: u64) {
+    while true {
+        let lock = core.lock_mutex(device.pointee.timelines)
+        let _ = timeline_value(device, semaphore)
+        let count = Int(semaphore.pointee.pending_count)
+        if count < timeline_signals {
+            semaphore.pointee.pending[count] = TimelineSignal(serial: serial, value: value)
+            semaphore.pointee.pending_count += 1
+            drop(lock)
+            return
+        }
+        let oldest = semaphore.pointee.pending[0].serial
+        drop(lock)
+        if device.pointee.wait_serial(oldest, u64.max_value) != 1 { return }
+    }
+}
+
+unsafe func timeline_of(_ value: vk.VkSemaphore) -> *mut Semaphore {
+    let semaphore = live<Semaphore, vk.VkSemaphore_T>(value, kind_semaphore)
+    return if semaphore != nil && semaphore.pointee.timeline != 0 { semaphore } else { nil }
+}
+
+unsafe func semaphore_counter_value(_ handle: vk.VkDevice, _ value: vk.VkSemaphore, _ output: *mut u64) -> i32 {
+    let device = device_state(handle)
+    let semaphore = timeline_of(value)
+    if device == nil || semaphore == nil || output == nil { return vk.VK_ERROR_INITIALIZATION_FAILED }
+    if device.pointee.is_lost() { return vk.VK_ERROR_DEVICE_LOST }
+    device.pointee.advance(0)
+    let lock = core.lock_mutex(device.pointee.timelines)
+    output.pointee = timeline_value(device, semaphore)
+    drop(lock)
+    return vk.VK_SUCCESS
+}
+
+// The host's signal, which may release deferred submissions.
+unsafe func signal_semaphore(_ handle: vk.VkDevice, _ info: *vk.VkSemaphoreSignalInfo) -> i32 {
+    let device = device_state(handle)
+    if device == nil || info == nil || info.pointee.pNext != nil { return vk.VK_ERROR_INITIALIZATION_FAILED }
+    let semaphore = timeline_of(info.pointee.semaphore)
+    if semaphore == nil { return vk.VK_ERROR_INITIALIZATION_FAILED }
+    let lock = core.lock_mutex(device.pointee.timelines)
+    let _ = timeline_value(device, semaphore)
+    semaphore.pointee.value = core.max(semaphore.pointee.value, info.pointee.value)
+    drop(lock)
+    return flush_deferred(device)
+}
+
+// vkWaitSemaphores: for all of them, or any (VK_SEMAPHORE_WAIT_ANY_BIT), to reach their values.
+// A value a submission in flight reaches is waited for as its serial; one only the host or a
+// deferred submission can reach, in short slices.
+unsafe func wait_semaphores(_ handle: vk.VkDevice, _ info: *vk.VkSemaphoreWaitInfo, _ timeout: u64) -> i32 {
+    let device = device_state(handle)
+    if device == nil || info == nil || info.pointee.pNext != nil || info.pointee.semaphoreCount == 0 { return vk.VK_ERROR_INITIALIZATION_FAILED }
+    let count = Int(info.pointee.semaphoreCount)
+    let any = info.pointee.flags & vk.VK_SEMAPHORE_WAIT_ANY_BIT != 0
+    for k in 0..<count { if timeline_of(raw.offset_const(info.pointee.pSemaphores, by: k).pointee) == nil { return vk.VK_ERROR_INITIALIZATION_FAILED } }
+    let start = sync.monotonic_nanoseconds()
+    while true {
+        if device.pointee.is_lost() { return vk.VK_ERROR_DEVICE_LOST }
+        device.pointee.advance(0)
+        var reached = 0
+        // The serial to wait for: the earliest that satisfies one (any), or the latest each
+        // needs (all); 0 when some value has no submission in flight to reach it.
+        var wanted: u64 = 0
+        var unreachable = false
+        let lock = core.lock_mutex(device.pointee.timelines)
+        for k in 0..<count {
+            let semaphore = raw.cast<vk.VkSemaphore_T, Semaphore>(raw.offset_const(info.pointee.pSemaphores, by: k).pointee)
+            let target = raw.offset_const(info.pointee.pValues, by: k).pointee
+            if timeline_value(device, semaphore) >= target {
+                reached += 1
+                continue
+            }
+            let serial = timeline_serial(semaphore, target)
+            if serial == 0 { unreachable = true }
+            else if wanted == 0 || (any && serial < wanted) || (!any && serial > wanted) { wanted = serial }
+        }
+        drop(lock)
+        if (any && reached > 0) || reached == count { return vk.VK_SUCCESS }
+        let elapsed = u64(core.max(0, sync.monotonic_nanoseconds() - start))
+        if elapsed >= timeout { return vk.VK_TIMEOUT }
+        let remaining = timeout - elapsed
+        if wanted != 0 && (any || !unreachable) {
+            if device.pointee.wait_serial(wanted, remaining) == 2 { return vk.VK_ERROR_DEVICE_LOST }
+        } else {
+            let _ = device.pointee.target.pointee.wait_timeline(device.pointee.reserved.load(ordering: .relaxed) + 1,
+                core.min(remaining, u64(1_000_000)))
+        }
+    }
+}
+
+// Whether a submit info's timeline waits (`count` semaphores, and their values when `values`
+// is not nil) are reached in queue order: already, or by the submissions made so far.
+unsafe func waits_reached(_ device: *mut DeviceState, _ waits: *vk.VkSemaphore, _ values: *u64, _ count: Int) -> Bool {
+    if values == nil { return true }
+    let lock = core.lock_mutex(device.pointee.timelines)
+    var reached = true
+    for k in 0..<count {
+        let semaphore = timeline_of(raw.offset_const(waits, by: k).pointee)
+        if semaphore != nil && timeline_reachable(device, semaphore) < raw.offset_const(values, by: k).pointee { reached = false }
+    }
+    drop(lock)
+    return reached
+}
+
+// Submits the deferred submissions whose waits are reached, in order, stopping at the first
+// that is not. Takes the queue lock.
+unsafe func flush_deferred(_ device: *mut DeviceState) -> i32 {
+    let queue = core.lock_mutex(device.pointee.queue)
+    var status = vk.VK_SUCCESS
+    while status == vk.VK_SUCCESS {
+        guard let front = queue.pointee.front_mut() else { break }
+        let waits = front.pointee.waits.span()
+        let values = front.pointee.wait_values.span()
+        if waits.count != 0 && !waits_reached(device, &waits[0], &values[0], waits.count) { break }
+        guard let item = queue.pointee.pop_front() else { break }
+        status = submit_deferred(device, consume item)
+    }
+    drop(queue)
+    return status
+}
+
+// Submits one deferred submit info, rebuilt as Vulkan describes it. The caller holds the
+// queue lock.
+unsafe func submit_deferred(_ device: *mut DeviceState, _ item: Deferred) -> i32 {
+    var timeline = raw.assume_init(raw.zeroed<vk.VkTimelineSemaphoreSubmitInfo>())
+    timeline.sType = vk.VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO
+    let waits = item.waits.span()
+    let wait_values = item.wait_values.span()
+    let stages = item.stages.span()
+    let signals = item.signals.span()
+    let signal_values = item.signal_values.span()
+    let commands = item.commands.span()
+    timeline.waitSemaphoreValueCount = u32(wait_values.count)
+    timeline.pWaitSemaphoreValues = if wait_values.count == 0 { nil } else { &wait_values[0] }
+    timeline.signalSemaphoreValueCount = u32(signal_values.count)
+    timeline.pSignalSemaphoreValues = if signal_values.count == 0 { nil } else { &signal_values[0] }
+    var submit = raw.assume_init(raw.zeroed<vk.VkSubmitInfo>())
+    submit.sType = vk.VK_STRUCTURE_TYPE_SUBMIT_INFO
+    submit.pNext = raw.as_const(raw.erase(&timeline))
+    submit.waitSemaphoreCount = u32(waits.count)
+    submit.pWaitSemaphores = if waits.count == 0 { nil } else { &waits[0] }
+    submit.pWaitDstStageMask = if stages.count == 0 { nil } else { &stages[0] }
+    submit.commandBufferCount = u32(commands.count)
+    submit.pCommandBuffers = if commands.count == 0 { nil } else { &commands[0] }
+    submit.signalSemaphoreCount = u32(signals.count)
+    submit.pSignalSemaphores = if signals.count == 0 { nil } else { &signals[0] }
+    return submit_now(device, 1, raw.as_const(&submit), item.fence)
+}
+
+// Waits until no submission is deferred, in short slices (the host's signals release them).
+unsafe func wait_deferred(_ device: *mut DeviceState) {
+    while true {
+        let queue = core.lock_mutex(device.pointee.queue)
+        let empty = queue.pointee.count() == 0
+        drop(queue)
+        if empty || device.pointee.is_lost() { return }
+        let _ = device.pointee.target.pointee.wait_timeline(device.pointee.reserved.load(ordering: .relaxed) + 1, 1_000_000)
+    }
+}

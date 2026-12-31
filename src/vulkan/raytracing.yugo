@@ -1,0 +1,461 @@
+import conversion.neutral
+import conversion.target
+import core
+import raw
+import recording
+import sync
+import vk_icd as vk
+
+// Ray tracing pipelines (VK_KHR_ray_tracing_pipeline), offered where the target traces rays
+// (Instance.ray_pipelines; TEZHIP_RAY_PIPELINES=0 hides them).
+//
+// On host Vulkan a pipeline is the host's, a module a stage (make_host_pipeline), and so are its groups' handles, its stages' stack
+// sizes and its launches. Libraries keep their stages, which pipelines linking them compile again: their groups' handles are the
+// linked pipeline's alone (no VK_EXT_pipeline_library_group_handles), and there is no capture and replay.
+//
+// On Metal, a pipeline's stages and groups become one compute
+// kernel (target.spirv_ray_shader, Rumi's kir_to_msl_raypipe), a Pipeline whose `compute` is 2:
+// it binds at the ray tracing point (Recorder.trace), and its group count is its `vertex_bindings`.
+// A group's handle is 32 bytes: the group's index + 1 in the first word, which the kernel reads
+// from binding table records, Tezhip's tag in the second, zeros after. vkCmdTraceRaysKHR records the
+// launch (the four binding table regions and the size, Rumi's RumiLaunch) for replay to run the
+// kernel over; vkCmdTraceRaysIndirectKHR the regions and its command's device address, from which
+// replay's tezhip_trace_indirect reads the size. Stages keep no
+// stack, so their stack sizes are 0 and the pipeline's dynamic stack size is accepted and unused.
+
+let handle_bytes: Int = 32
+let handle_tag: u32 = 0x4b524159   // "KRAY"
+let launch_bytes: Int = 112
+// A recorded launch: RumiLaunch, then an indirect launch's command's address (0 for a direct one)
+// and its kind (launch_direct, launch_indirect, launch_indirect2: the regions too in the command,
+// VkTraceRaysIndirectCommand2KHR), then a word of padding.
+let record_bytes: Int = 128
+let launch_direct: u32 = neutral.launch_direct
+let launch_indirect: u32 = neutral.launch_indirect
+let launch_indirect2: u32 = neutral.launch_indirect2
+// maxRayRecursionDepth: a pipeline's stages are written once a ray level (Rumi's spirv_ray_pipeline).
+// A pipeline asking more (invalid usage, yet applications written for 31 do) takes this many, its
+// traces past them tracing nothing, as Vulkan leaves undefined.
+let ray_depth_limit: u32 = 4
+// VK_PIPELINE_CREATE_RAY_TRACING_SKIP_TRIANGLES_BIT_KHR and _SKIP_AABBS_BIT_KHR
+// (rayTraversalPrimitiveCulling): every trace skips triangles or boxes, as with the ray flags
+// gl_RayFlagsSkipTrianglesEXT (0x100) and gl_RayFlagsSkipAABBEXT (0x200), which the launch carries
+// (Rumi's RumiLaunch) and incoming ray flags leave out.
+let skip_triangles_flag: u32 = 0x1000
+let skip_boxes_flag: u32 = 0x2000
+// VK_PIPELINE_CREATE_RAY_TRACING_NO_NULL_{ANY_HIT,CLOSEST_HIT,MISS,INTERSECTION}_SHADERS_BIT_KHR: the
+// application's promise that the binding table names no group without such a stage, which Tezhip's
+// kernel, testing every record's group, needs not.
+let no_null_flags: u32 = 0x4000 | 0x8000 | 0x10000 | 0x20000
+func ray_culling(_ flags: u32) -> u32 {
+    return (if flags & skip_triangles_flag != 0 { u32(0x100) } else { 0 }) | (if flags & skip_boxes_flag != 0 { u32(0x200) } else { 0 })
+}
+
+// A pipeline's stages and groups at most (Rumi's spirv_ray_pipeline and the ABI take as many;
+// its kernel's text budget, 16 MiB, bounds it too): CTS large_shader_set.gpu.4096 asks 4,097.
+let ray_stage_limit: u32 = 8192
+
+// VK_PIPELINE_CREATE_LIBRARY_BIT_KHR (VK_KHR_pipeline_library): a library of stages and groups
+// (RayLibrary) for other ray tracing pipelines to link, which is never bound.
+let library_flag: u32 = 0x800
+
+// A ray tracing pipeline library's stages and groups, as linking takes them (Pipeline.library, its
+// Pipeline's compute 3): each stage's module (its entry point, specialization and layout applied)
+// one after another, `lengths` bytes each, and each group's group_words words (type, then general,
+// closest-hit, any-hit and intersection stages, indices into the library's stages, then its key).
+// The groups and stages of libraries it links follow its own, as in a pipeline linking it. A
+// pipeline linking it copies them, so it may be destroyed once that pipeline is made. A pipeline
+// that linked libraries (compute 2) keeps its groups alone, whose keys its handles hold.
+struct RayLibrary {
+    var modules: core.Buffer<u8>
+    var lengths: core.Buffer<u32>
+    var groups: core.Buffer<u32>
+    // Each stage's Vulkan stage bit.
+    var kinds: core.Buffer<u32>
+    // A host Vulkan pipeline's group handles, 32 bytes each; the stack its launches take, unless commands set it (`sets_stack`).
+    var handles: core.Buffer<u8>
+    let stack: u32
+    let sets_stack: Bool
+}
+
+// A group's words (Rumi's kir_msl_group_words): its type, its four stages, and its key, its
+// handle's first word, on which the kernel dispatches. A pipeline's own groups' keys are their
+// index + 1 (at most 8,192); a library's are (its serial << 14) | (index + 1), so a group's handle is
+// the same in a library and in every pipeline linking it (pipelineLibraryGroupHandles), and differs
+// from every own group's. Serials run from 1 to 2^18 - 1 and then again (two libraries 262,143 apart
+// linked into one pipeline repeat keys, which fails its compile).
+let group_words: Int = 6
+let library_serials: sync.Atomic<u32> = sync.atomic(u32(0))
+// VK_PIPELINE_CREATE_RAY_TRACING_SHADER_GROUP_HANDLE_CAPTURE_REPLAY_BIT_KHR
+// (rayTracingPipelineShaderGroupHandleCaptureReplay, not mixed): a group's capture data is its
+// handle, and a group given one (pShaderGroupCaptureReplayHandle) takes its key.
+let capture_replay_flag: u32 = 0x80000
+
+// VK_SHADER_UNUSED_KHR, a group's stage it has none of.
+let shader_unused: u32 = 0xffff_ffff
+
+unsafe func create_ray_pipelines(_ handle: vk.VkDevice, _ deferred: vk.VkDeferredOperationKHR, _ cache: vk.VkPipelineCache, _ count: u32,
+    _ inputs: *vk.VkRayTracingPipelineCreateInfoKHR, _ callbacks: *vk.VkAllocationCallbacks, _ outputs: *mut vk.VkPipeline) -> i32 {
+    for i in 0..<Int(count) { raw.offset(outputs, by: i).pointee = nil }
+    let device = device_state(handle)
+    if device == nil { return vk.VK_ERROR_INITIALIZATION_FAILED }
+    var result = vk.VK_SUCCESS
+    for i in 0..<Int(count) {
+        // The pipeline with its flags2 (maintenance5) as its flags.
+        var info = raw.offset_const(inputs, by: i).pointee
+        guard let flags = pipeline_flags(info.pNext, info.flags) else {
+            if result == vk.VK_SUCCESS { result = unsupported }
+            continue
+        }
+        info.flags = flags
+        let start = sync.monotonic_nanoseconds()
+        let status = make_ray_pipeline(device, raw.as_const(&info), raw.offset(outputs, by: i))
+        if status == vk.VK_SUCCESS { creation_feedback(info.pNext, start) }
+        if status != vk.VK_SUCCESS && result == vk.VK_SUCCESS { result = status }
+        if status != vk.VK_SUCCESS && flags & early_return != 0 { break }
+    }
+    return result
+}
+
+// Whether a pipeline's dynamic states are the ray tracing stack size alone, or none.
+unsafe func ray_dynamic_states(_ input: *vk.VkPipelineDynamicStateCreateInfo) -> Bool {
+    if input == nil { return true }
+    for k in 0..<Int(input.pointee.dynamicStateCount) {
+        if raw.offset_const(input.pointee.pDynamicStates, by: k).pointee != vk.VK_DYNAMIC_STATE_RAY_TRACING_PIPELINE_STACK_SIZE_KHR { return false }
+    }
+    return true
+}
+
+unsafe func make_ray_pipeline(_ device: *mut DeviceState, _ input: *vk.VkRayTracingPipelineCreateInfoKHR, _ output: *mut vk.VkPipeline) -> i32 {
+    let info = input.pointee
+    let linked = if info.pLibraryInfo != nil { Int(info.pLibraryInfo.pointee.libraryCount) } else { 0 }
+    if !device.pointee.ray_pipelines || !feedback_chain(info.pNext) ||
+        info.flags & ~(pipeline_hints | skip_triangles_flag | skip_boxes_flag | no_null_flags | library_flag | capture_replay_flag) != 0 ||
+        info.flags & (skip_triangles_flag | skip_boxes_flag) == (skip_triangles_flag | skip_boxes_flag) ||
+        (linked == 0 && info.flags & library_flag == 0 && (info.stageCount == 0 || info.groupCount == 0)) ||
+        (linked > 0 && info.pLibraryInfo.pointee.pLibraries == nil) ||
+        info.stageCount > ray_stage_limit || info.groupCount > ray_stage_limit || !ray_dynamic_states(info.pDynamicState) {
+        return unsupported
+    }
+    let layout = live<PipelineLayout, vk.VkPipelineLayout_T>(info.layout, kind_pipeline_layout)
+    if layout == nil { return vk.VK_ERROR_INITIALIZATION_FAILED }
+    // Each stage's module (its entry point, specialization and layout applied), one after another.
+    var modules = core.buffer<u8>(capacity: 4096)
+    var lengths = core.buffer<u32>(capacity: Int(info.stageCount))
+    var kinds = core.buffer<u32>(capacity: Int(info.stageCount))
+    for k in 0..<Int(info.stageCount) {
+        let stage = raw.offset_const(info.pStages, by: k)
+        let bit = stage.pointee.stage
+        if bit & ray_stages == 0 || bit & (bit - 1) != 0 { return unsupported }
+        guard let code = stage_spirv(device, stage, layout) else { return unsupported }
+        for b in code.span() { modules.append(b) }
+        lengths.append(u32(code.count()))
+        kinds.append(bit)
+    }
+    // Each group's type, stages (indices into the pipeline's stages and then its libraries', in
+    // order, checked once those are known) and key (group_words).
+    let serial = if info.flags & library_flag == 0 { u32(0) } else { library_serials.fetch_add(1, ordering: .relaxed) % 262143 + 1 }
+    var groups = core.buffer<u32>(capacity: group_words * Int(info.groupCount))
+    var replayed = false
+    for g in 0..<Int(info.groupCount) {
+        let group = raw.offset_const(info.pGroups, by: g).pointee
+        let words: [u32; 4] = [group.generalShader, group.closestHitShader, group.anyHitShader, group.intersectionShader]
+        if group.type_c > vk.VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR { return unsupported }
+        var key = (serial << 14) | (u32(g) + 1)
+        if group.pShaderGroupCaptureReplayHandle != nil && info.flags & capture_replay_flag != 0 {
+            let captured = raw.cast_const<Void, u32>(group.pShaderGroupCaptureReplayHandle)
+            if captured.pointee == 0 || raw.offset_const(captured, by: 1).pointee != handle_tag { return vk.VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS }
+            key = captured.pointee
+            replayed = true
+        }
+        groups.append(group.type_c)
+        for w in words { groups.append(w) }
+        groups.append(key)
+    }
+    // The libraries' stages and groups after the pipeline's own, their stage indices moved past
+    // the stages before them.
+    for l in 0..<linked {
+        let library = live<Pipeline, vk.VkPipeline_T>(raw.offset_const(info.pLibraryInfo.pointee.pLibraries, by: l).pointee, kind_pipeline)
+        if library == nil || library.pointee.library == nil { return vk.VK_ERROR_INITIALIZATION_FAILED }
+        let held = library.pointee.library
+        let base = u32(lengths.count())
+        if lengths.count() + held.pointee.lengths.count() > Int(ray_stage_limit) ||
+            groups.count() + held.pointee.groups.count() > group_words * Int(ray_stage_limit) {
+            return unsupported
+        }
+        for b in held.pointee.modules.span() { modules.append(b) }
+        for length in held.pointee.lengths.span() { lengths.append(length) }
+        for kind in held.pointee.kinds.span() { kinds.append(kind) }
+        let words = held.pointee.groups.span()
+        for k in 0..<words.count {
+            let stage = k % group_words >= 1 && k % group_words <= 4
+            groups.append(if !stage || words[k] == shader_unused { words[k] } else { words[k] + base })
+        }
+    }
+    let own = groups.span()
+    for k in 0..<(group_words * Int(info.groupCount)) {
+        let stage = k % group_words >= 1 && k % group_words <= 4
+        if stage && own[k] != shader_unused && Int(own[k]) >= lengths.count() { return vk.VK_ERROR_INITIALIZATION_FAILED }
+    }
+    let group_count = u32(groups.count() / group_words)
+    // A library keeps them for pipelines that link it.
+    if info.flags & library_flag != 0 {
+        let held = boxed(RayLibrary(modules: consume modules, lengths: consume lengths, groups: consume groups, kinds: consume kinds,
+            handles: core.buffer<u8>(capacity: 0), stack: 0, sets_stack: false))
+        if held == nil { return out_of_host_memory }
+        let pipeline = place(device, Pipeline(header: Header(kind: kind_pipeline, generation: 0), native: nil, packet: nil, sets: 0,
+            vertex_bindings: group_count, dynamic: 0, views: 1, more: nil, viewport: [0; 8], scissor: [0; 8],
+            layout_keys: [set_key(layout, 0), set_key(layout, 1), set_key(layout, 2), set_key(layout, 3)], compute: 3, formats: 0,
+            rare: ray_culling(info.flags), topology: 0, prepared: 0, library: held, graphics: nil, variants: nil, indirect: nil, indirect_variants: nil, numbered: false))
+        if pipeline == nil {
+            target.drop_box(held)
+            return out_of_host_memory
+        }
+        output.pointee = raw.cast<Pipeline, vk.VkPipeline_T>(pipeline)
+        return vk.VK_SUCCESS
+    }
+    if lengths.count() == 0 || groups.count() == 0 { return unsupported }
+    if !device.pointee.target.pointee.uses_metal() {
+        return make_host_pipeline(device, input, layout, modules.span(), lengths.span(), kinds.span(), groups.span(), output)
+    }
+    var shader: *mut target.ShaderHandle = nil
+    // The sets the layout binds directly (each a uniform buffer alone) its stages read as such.
+    if device.pointee.target.pointee.spirv_ray_shader(modules.span(), lengths.span(), groups.span(), core.min(info.maxPipelineRayRecursionDepth, ray_depth_limit),
+        layout.pointee.direct, layout.pointee.dynamic_bindings, layout.pointee.dynamic_starts, &shader) != 0 || shader == nil { return unsupported }
+    let push = shader.pointee.summary().push_bytes
+    var result = vk.VK_SUCCESS
+    var native: *mut target.ResourceHandle = nil
+    let sets = used_sets(shader.pointee.resources())
+    // Ray tracing stages are compute stages in layouts (ray_stages_as_compute).
+    if push > layout.pointee.push_limits[2] || !layout_accepts(layout.pointee, shader.pointee.resources(), stage_compute) {
+        result = refused
+    } else {
+        let layouts: [neutral.SetLayoutDesc; 4] = [set_desc(layout, 0), set_desc(layout, 1), set_desc(layout, 2), set_desc(layout, 3)]
+        native = device.pointee.target.pointee.compute_pipeline(shader.pointee, &layouts[0], sets, push, false)
+        if native == nil { result = vk.VK_ERROR_INITIALIZATION_FAILED }
+    }
+    target.drop_box(shader)
+    if result != vk.VK_SUCCESS { return result }
+    // Libraries' and replayed groups keep their keys, which the pipeline's handles hold.
+    var keys: *mut RayLibrary = nil
+    if linked > 0 || replayed {
+        keys = boxed(RayLibrary(modules: core.buffer<u8>(capacity: 0), lengths: core.buffer<u32>(capacity: 0), groups: consume groups,
+            kinds: core.buffer<u32>(capacity: 0), handles: core.buffer<u8>(capacity: 0), stack: 0, sets_stack: false))
+        if keys == nil {
+            target.drop_box(native)
+            return out_of_host_memory
+        }
+    }
+    let pipeline = place(device, Pipeline(header: Header(kind: kind_pipeline, generation: 0), native: native,
+        packet: native.pointee.packet(), sets: sets, vertex_bindings: group_count, dynamic: 0, views: 1, more: nil, viewport: [0; 8],
+        scissor: [0; 8], layout_keys: [set_key(layout, 0), set_key(layout, 1), set_key(layout, 2), set_key(layout, 3)], compute: 2, formats: 0,
+        rare: ray_culling(info.flags), topology: 0, prepared: 0, library: keys, graphics: nil, variants: nil, indirect: nil, indirect_variants: nil, numbered: false))
+    if pipeline == nil {
+        target.drop_box(native)
+        if keys != nil { target.drop_box(keys) }
+        return out_of_host_memory
+    }
+    output.pointee = raw.cast<Pipeline, vk.VkPipeline_T>(pipeline)
+    return vk.VK_SUCCESS
+}
+
+// Host Vulkan's pipeline of `modules`' stages (each `lengths` bytes, of stage bit `kinds`) in `groups` (group_words each).
+unsafe func make_host_pipeline(_ device: *mut DeviceState, _ input: *vk.VkRayTracingPipelineCreateInfoKHR, _ layout: *mut PipelineLayout,
+    _ modules: ReadSpan<u8>, _ lengths: ReadSpan<u32>, _ kinds: ReadSpan<u32>, _ groups: ReadSpan<u32>, _ output: *mut vk.VkPipeline) -> i32 {
+    let info = input.pointee
+    let host = device.pointee.target
+    var shaders = RayShaders(handles: core.buffer<*mut target.ShaderHandle>(capacity: lengths.count))
+    var sets: u32 = 0
+    var at = 0
+    for length in lengths {
+        var shader: *mut target.ShaderHandle = nil
+        if host.pointee.ray_stage_shader(&modules[at], Int(length), &shader) != 0 || shader == nil { return unsupported }
+        shaders.handles.append(shader)
+        at += Int(length)
+        // Ray tracing stages are compute stages in layouts (ray_stages_as_compute).
+        if shader.pointee.summary().push_bytes > layout.pointee.push_limits[2] ||
+            !layout_accepts(layout.pointee, shader.pointee.resources(), stage_compute) { return refused }
+        sets |= used_sets(shader.pointee.resources())
+    }
+    let count = groups.count / group_words
+    var shaped = core.buffer<u32>(capacity: 4 * count)
+    for g in 0..<count { for k in 1..<5 { shaped.append(groups[group_words * g + k]) } }
+    var handles = core.buffer_repeating(u8(0), count: handle_bytes * count)
+    let layouts: [neutral.SetLayoutDesc; 4] = [set_desc(layout, 0), set_desc(layout, 1), set_desc(layout, 2), set_desc(layout, 3)]
+    let depth = core.min(info.maxPipelineRayRecursionDepth, device.pointee.ray_recursion)
+    let native = host.pointee.host_ray_pipeline(shaders.handles.span(), kinds, shaped.span(), depth, &layouts[0], sets,
+        info.flags & (skip_triangles_flag | skip_boxes_flag | no_null_flags), &handles.mutable_span()[0])
+    if native == nil { return vk.VK_ERROR_INITIALIZATION_FAILED }
+    let kept = boxed(RayLibrary(modules: core.buffer<u8>(capacity: 0), lengths: core.buffer<u32>(capacity: 0), groups: core.buffer<u32>(capacity: 0),
+        kinds: core.buffer<u32>(capacity: 0), handles: consume handles, stack: default_ray_stack(raw.as_const(host), native, kinds, shaped.span(), depth),
+        sets_stack: info.pDynamicState != nil && info.pDynamicState.pointee.dynamicStateCount != 0))
+    if kept == nil {
+        target.drop_box(native)
+        return out_of_host_memory
+    }
+    let pipeline = place(device, Pipeline(header: Header(kind: kind_pipeline, generation: 0), native: native,
+        packet: native.pointee.packet(), sets: sets, vertex_bindings: u32(count), dynamic: 0, views: 1, more: nil, viewport: [0; 8],
+        scissor: [0; 8], layout_keys: [set_key(layout, 0), set_key(layout, 1), set_key(layout, 2), set_key(layout, 3)], compute: 2, formats: 0,
+        rare: ray_culling(info.flags), topology: 0, prepared: 0, library: kept, graphics: nil, variants: nil, indirect: nil, indirect_variants: nil, numbered: false))
+    if pipeline == nil {
+        target.drop_box(native)
+        target.drop_box(kept)
+        return out_of_host_memory
+    }
+    output.pointee = raw.cast<Pipeline, vk.VkPipeline_T>(pipeline)
+    return vk.VK_SUCCESS
+}
+
+// Stages a pipeline is made from, which need not outlive that.
+struct RayShaders {
+    var handles: core.Buffer<*mut target.ShaderHandle>
+
+    deinit { unsafe { for shader in self.handles.span() { target.drop_box(shader) } } }
+}
+
+// The stack a pipeline whose commands set none has (Vulkan's default): its ray generation stage, then its deepest traces and calls.
+unsafe func default_ray_stack(_ device: *target.Device, _ pipeline: *mut target.ResourceHandle, _ kinds: ReadSpan<u32>, _ groups: ReadSpan<u32>,
+    _ depth: u32) -> u32 {
+    var raygen: u64 = 0
+    var callable: u64 = 0
+    // Closest hit and miss stages, which trace again; and any-hit within intersection.
+    var deep: u64 = 0
+    var candidate: u64 = 0
+    for g in 0..<groups.count / 4 {
+        let general = groups[4 * g]
+        if general != shader_unused {
+            let bytes = target.ray_stack(device, pipeline.pointee, u32(g), 0)
+            let kind = kinds[Int(general)]
+            if kind == vk.VK_SHADER_STAGE_RAYGEN_BIT_KHR { raygen = core.max(raygen, bytes) }
+            else if kind == vk.VK_SHADER_STAGE_CALLABLE_BIT_KHR { callable = core.max(callable, bytes) }
+            else { deep = core.max(deep, bytes) }
+            continue
+        }
+        if groups[4 * g + 1] != shader_unused { deep = core.max(deep, target.ray_stack(device, pipeline.pointee, u32(g), 1)) }
+        let any_hit = if groups[4 * g + 2] != shader_unused { target.ray_stack(device, pipeline.pointee, u32(g), 2) } else { 0 }
+        let intersection = if groups[4 * g + 3] != shader_unused { target.ray_stack(device, pipeline.pointee, u32(g), 3) } else { 0 }
+        candidate = core.max(candidate, any_hit + intersection)
+    }
+    let total = raygen + (if depth > 0 { core.max(deep, candidate) + u64(depth - 1) * deep } else { 0 }) + 2 * callable
+    return u32(core.min(total, u64(u32.max_value)))
+}
+
+// Groups `first..<first + count`'s handles, 32 bytes each: a pipeline's, or a library's
+// (pipelineLibraryGroupHandles), each group's key first.
+unsafe func ray_group_handles(_ handle: vk.VkDevice, _ value: vk.VkPipeline, _ first: u32, _ count: u32, _ size: UInt, _ data: *mut Void) -> i32 {
+    let pipeline = live<Pipeline, vk.VkPipeline_T>(value, kind_pipeline)
+    if device_state(handle) == nil || pipeline == nil || (pipeline.pointee.compute != 2 && pipeline.pointee.compute != 3) || data == nil || count == 0 ||
+        first > pipeline.pointee.vertex_bindings || count > pipeline.pointee.vertex_bindings - first || u64(size) < u64(handle_bytes) * u64(count) {
+        return vk.VK_ERROR_INITIALIZATION_FAILED
+    }
+    let words = raw.cast<Void, u32>(data)
+    // The host's handles; a library there has none (Offers.rays.replays).
+    if !device_state(handle).pointee.target.pointee.uses_metal() {
+        if pipeline.pointee.compute != 2 { return vk.VK_ERROR_INITIALIZATION_FAILED }
+        let held = pipeline.pointee.library.pointee.handles.span()
+        let bytes = raw.cast<Void, u8>(data)
+        for k in 0..<(handle_bytes * Int(count)) { raw.offset(bytes, by: k).pointee = held[handle_bytes * Int(first) + k] }
+        return vk.VK_SUCCESS
+    }
+    for k in 0..<Int(count) {
+        for w in 0..<(handle_bytes / 4) { raw.offset(words, by: k * (handle_bytes / 4) + w).pointee = 0 }
+        let g = Int(first) + k
+        let held = pipeline.pointee.library
+        raw.offset(words, by: k * (handle_bytes / 4)).pointee = if held == nil { u32(g) + 1 } else { held.pointee.groups.span()[group_words * g + 5] }
+        raw.offset(words, by: k * (handle_bytes / 4) + 1).pointee = handle_tag
+    }
+    return vk.VK_SUCCESS
+}
+
+// Groups' capture data (shaderGroupHandleCaptureReplaySize, 32 bytes each): their handles, whose
+// keys a pipeline created with them takes (capture_replay_flag).
+unsafe func ray_capture_handles(_ handle: vk.VkDevice, _ value: vk.VkPipeline, _ first: u32, _ count: u32, _ size: UInt, _ data: *mut Void) -> i32 {
+    return ray_group_handles(handle, value, first, count, size, data)
+}
+
+// The host's; Metal's stages keep no stack of their own (target.ray_stack).
+unsafe func ray_group_stack_size(_ handle: vk.VkDevice, _ value: vk.VkPipeline, _ group: u32, _ shader: u32) -> UInt {
+    let device = device_state(handle)
+    let pipeline = live<Pipeline, vk.VkPipeline_T>(value, kind_pipeline)
+    if device == nil || pipeline == nil || pipeline.pointee.compute != 2 || group >= pipeline.pointee.vertex_bindings || shader > 3 { return 0 }
+    return UInt(target.ray_stack(raw.as_const(device.pointee.target), pipeline.pointee.native.pointee, group, shader))
+}
+
+unsafe func cmd_set_ray_stack_size(_ handle: vk.VkCommandBuffer, _ size: u32) {
+    let r = recorder(handle)
+    if r != nil { r.pointee.ray_stack = size }
+}
+
+// A launch of the bound ray tracing pipeline over width x height x depth rays, its binding table
+// regions as given (the raygen region's size must be its stride, one record).
+unsafe func cmd_trace_rays(_ handle: vk.VkCommandBuffer, _ raygen: *vk.VkStridedDeviceAddressRegionKHR,
+    _ miss: *vk.VkStridedDeviceAddressRegionKHR, _ hit: *vk.VkStridedDeviceAddressRegionKHR,
+    _ callable: *vk.VkStridedDeviceAddressRegionKHR, _ width: u32, _ height: u32, _ depth: u32) {
+    let r = recorder(handle)
+    if r == nil { return }
+    if u64(width) * u64(height) * u64(depth) > u64(1) << 30 {
+        r.pointee.refuse(refused)
+        return
+    }
+    record_trace(r, raygen, miss, hit, callable, width, height, depth, 0, launch_direct)
+}
+
+// An indirect launch: its size the VkTraceRaysIndirectCommandKHR at `address` holds when it runs
+// (4-byte aligned, rayTracingPipelineTraceRaysIndirect).
+unsafe func cmd_trace_rays_indirect(_ handle: vk.VkCommandBuffer, _ raygen: *vk.VkStridedDeviceAddressRegionKHR,
+    _ miss: *vk.VkStridedDeviceAddressRegionKHR, _ hit: *vk.VkStridedDeviceAddressRegionKHR,
+    _ callable: *vk.VkStridedDeviceAddressRegionKHR, _ address: u64) {
+    let r = recorder(handle)
+    if r == nil { return }
+    if address == 0 || address & 3 != 0 {
+        r.pointee.refuse(refused)
+        return
+    }
+    record_trace(r, raygen, miss, hit, callable, 0, 0, 0, address, launch_indirect)
+}
+
+// An indirect launch whose regions are the command's too (VkTraceRaysIndirectCommand2KHR at
+// `address`, 4-byte aligned; rayTracingPipelineTraceRaysIndirect2).
+unsafe func cmd_trace_rays_indirect2(_ handle: vk.VkCommandBuffer, _ address: u64) {
+    let r = recorder(handle)
+    if r == nil { return }
+    if address == 0 || address & 3 != 0 {
+        r.pointee.refuse(refused)
+        return
+    }
+    let none = vk.VkStridedDeviceAddressRegionKHR(deviceAddress: 0, stride: 0, size: 0)
+    record_trace(r, &none, &none, &none, &none, 0, 0, 0, address, launch_indirect2)
+}
+
+// Records a launch (record_bytes: the regions, the size, and an indirect launch's address).
+unsafe func record_trace(_ r: *mut Recorder, _ raygen: *vk.VkStridedDeviceAddressRegionKHR, _ miss: *vk.VkStridedDeviceAddressRegionKHR,
+    _ hit: *vk.VkStridedDeviceAddressRegionKHR, _ callable: *vk.VkStridedDeviceAddressRegionKHR, _ width: u32, _ height: u32, _ depth: u32,
+    _ address: u64, _ kind: u32) {
+    if raygen == nil || miss == nil || hit == nil || callable == nil ||
+        (kind != launch_indirect2 && (raygen.pointee.deviceAddress == 0 || raygen.pointee.size != raygen.pointee.stride)) {
+        r.pointee.refuse(refused)
+        return
+    }
+    if !point_ready(r, &r.pointee.trace, 1) { return }
+    guard var record = core.try_buffer<u8>(capacity: record_bytes, allocator: core.system_allocator()) else {
+        r.pointee.refuse(out_of_host_memory)
+        return
+    }
+    for region in [raygen, miss, hit, callable] {
+        let words: [u64; 3] = [region.pointee.deviceAddress, region.pointee.stride, region.pointee.size]
+        for w in words { for k in 0..<8 { record.append(u8(truncating: w >> u64(8 * k))) } }
+    }
+    let culling = r.pointee.trace.pipeline.pointee.rare
+    for w in [width, height, depth, culling] { for k in 0..<4 { record.append(u8(truncating: w >> u32(8 * k))) } }
+    for k in 0..<8 { record.append(u8(truncating: address >> u64(8 * k))) }
+    for w in [kind, u32(0)] { for k in 0..<4 { record.append(u8(truncating: w >> u32(8 * k))) } }
+    // The record stays where it is when the buffer holding it moves into `updates`.
+    let writable = record.mutable_span()
+    let pointer = raw.erase(&writable[0])
+    if case .err(_) = r.pointee.updates.try_append(consume record) {
+        r.pointee.refuse(out_of_host_memory)
+        return
+    }
+    let held = r.pointee.trace.pipeline.pointee.library
+    r.pointee.stream.trace_rays(pointer, if held == nil { 0 } else if held.pointee.sets_stack { r.pointee.ray_stack } else { held.pointee.stack })
+}

@@ -1,0 +1,713 @@
+import conversion.target
+import core
+import d3d12_api as dx
+import raw
+import recording
+import sync
+import rumi
+
+typealias AllocatorObject = ChildObject<dx.ID3D12CommandAllocator, CommandAllocator>
+typealias ListObject = ChildObject<dx.ID3D12GraphicsCommandList, CommandList>
+
+struct CommandAllocator {
+    let kind: i32
+    let state: sync.Shared<AllocatorState>
+}
+
+struct CommandList {
+    let kind: i32
+    let owner: *mut dx.ID3D12Device
+    let device: *target.Device
+    var allocator: sync.Shared<AllocatorState>
+    var stamp: ListState = ListState()
+    var recorded: RecordedList
+    // A bundle's calls and the objects they name (bundles.yugo); empty for other lists.
+    var calls: core.Buffer<u32>
+    var objects: core.Buffer<*mut Void>
+    // Inside BeginRenderPass, and the resolves EndRenderPass makes (ladders.yugo).
+    var in_render_pass: Bool = false
+    var pass_resolves: core.Buffer<PassResolve>
+
+    deinit {
+        unsafe {
+            if self.stamp.recording {
+                let held = core.lock_mutex(device_object(self.owner).pointee.state)
+                self.allocator.pointee.abandon()
+                drop(held)
+            }
+        }
+    }
+
+    unsafe mutating func begin(_ state: borrowing sync.Shared<AllocatorState>, _ pipeline: *PipelineHandle) -> i32 {
+        let status = self.recorded.begin(&self.stamp, state.pointee, pipeline)
+        if status == 0 { self.allocator = state }
+        return status
+    }
+
+    unsafe mutating func close() -> i32 {
+        return self.recorded.close(&self.stamp, self.allocator.pointee)
+    }
+}
+
+unsafe func allocator_query(_ interface: *mut dx.ID3D12CommandAllocator, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return child_query<dx.ID3D12CommandAllocator, CommandAllocator>(interface, id, output, dx.IID_ID3D12CommandAllocator,
+        dx.IID_ID3D12Pageable)
+}
+
+unsafe func reset_allocator(_ interface: *mut dx.ID3D12CommandAllocator) -> i32 {
+    let allocator = child<dx.ID3D12CommandAllocator, CommandAllocator>(interface)
+    let device = device_object(allocator.pointee.owner)
+    let held = core.lock_mutex(device.pointee.state)
+    let state = &allocator.pointee.data.state.pointee
+    device.pointee.settle(&held.pointee, state.pointee.last_use.load(ordering: .relaxed))
+    if held.pointee.timeline.lost { return dx.DXGI_ERROR_DEVICE_REMOVED }
+    return state.pointee.reset(held.pointee.timeline.retired)
+}
+
+static var allocator_methods: dx.ID3D12CommandAllocatorVtbl = dx.ID3D12CommandAllocatorVtbl(QueryInterface: allocator_query,
+    AddRef: child_add_ref<dx.ID3D12CommandAllocator, CommandAllocator>,
+    Release: child_release<dx.ID3D12CommandAllocator, CommandAllocator>,
+    GetPrivateData: get_private<dx.ID3D12CommandAllocator>, SetPrivateData: set_private<dx.ID3D12CommandAllocator>,
+    SetPrivateDataInterface: set_private_interface<dx.ID3D12CommandAllocator>, SetName: set_name<dx.ID3D12CommandAllocator>,
+    GetDevice: child_device<dx.ID3D12CommandAllocator, CommandAllocator>, Reset: reset_allocator)
+
+unsafe func create_allocator_object(_ owner: *mut dx.ID3D12Device, _ kind: i32, _ id: *dx.GUID,
+    _ output: *mut *mut Void) -> i32 {
+    if output != nil { output.pointee = nil }
+    if !command_list_type(kind) && kind != dx.D3D12_COMMAND_LIST_TYPE_BUNDLE { return invalid_argument }
+    if !create_iid(id, dx.IID_ID3D12CommandAllocator) { return dx.E_NOINTERFACE }
+    if output == nil { return 1 }
+    guard let pool = create_scratch_pool(), let generated = create_scratch_pool(), let records = record_arena() else { return out_of_memory }
+    let state = AllocatorState(generation: sync.atomic(u64(1)), recording: sync.atomic(u32(0)), last_use: sync.atomic(u64(0)),
+        scratch: consume pool, generated: consume generated, records: consume records)
+    guard case .ok(let shared) = sync.try_shared(consume state, allocator: core.system_allocator()) else { return out_of_memory }
+    let object = new_child(dx.ID3D12CommandAllocator(lpVtbl: &allocator_methods), owner,
+        CommandAllocator(kind: kind, state: consume shared))
+    return publish_child(object, output)
+}
+
+unsafe func local_allocator(_ interface: *mut dx.ID3D12CommandAllocator, _ owner: *dx.ID3D12Device,
+    _ kind: i32) -> *mut AllocatorObject {
+    let object = child_local<dx.ID3D12CommandAllocator, CommandAllocator, dx.ID3D12CommandAllocatorVtbl>(
+        interface, owner, &allocator_methods)
+    if object == nil || object.pointee.data.kind != kind { return nil }
+    return object
+}
+
+unsafe func list_query(_ interface: *mut dx.ID3D12GraphicsCommandList, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    let status = child_query<dx.ID3D12GraphicsCommandList, CommandList>(interface, id, output, dx.IID_ID3D12GraphicsCommandList,
+        dx.IID_ID3D12CommandList)
+    // GraphicsCommandList1 to 7: the same object (ladders.yugo); bundles answer the first alone.
+    let bundled = child<dx.ID3D12GraphicsCommandList, CommandList>(interface).pointee.data.kind == dx.D3D12_COMMAND_LIST_TYPE_BUNDLE
+    if status != dx.E_NOINTERFACE || output == nil || !list_iid(id, bundled) { return status }
+    let _ = child_add_ref<dx.ID3D12GraphicsCommandList, CommandList>(interface)
+    output.pointee = raw.erase(interface)
+    return 0
+}
+
+unsafe func create_list_object(_ owner: *mut dx.ID3D12Device, _ node: u32, _ kind: i32, _ input: *mut dx.ID3D12CommandAllocator, _ pipeline: *mut dx.ID3D12PipelineState,
+    _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if output != nil { output.pointee = nil }
+    let bundled = kind == dx.D3D12_COMMAND_LIST_TYPE_BUNDLE
+    if node > 1 || (!command_list_type(kind) && !bundled) || input == nil || input.pointee.lpVtbl != &allocator_methods {
+        return invalid_argument
+    }
+    if id == nil || (!create_iid(id, dx.IID_ID3D12GraphicsCommandList) && !list_iid(id, bundled)) { return dx.E_NOINTERFACE }
+    let allocator = local_allocator(input, raw.as_const(owner), kind)
+    if allocator == nil || !valid_pipeline(pipeline, raw.as_const(owner), kind) { return invalid_argument }
+    if output == nil { return 1 }
+    if !bundled && list_vtable() == nil { return out_of_memory }
+    guard let recorded = create_recorded_list() else { return out_of_memory }
+    let device = device_object(owner)
+    let object = new_child(dx.ID3D12GraphicsCommandList(lpVtbl: if bundled { &bundle_methods } else { list_vtable() }), owner,
+        CommandList(kind: kind, owner: owner, device: device.pointee.backend.device(), allocator: allocator.pointee.data.state,
+            recorded: consume recorded, calls: core.buffer<u32>(capacity: 0), objects: core.buffer<*mut Void>(capacity: 0),
+            pass_resolves: core.buffer<PassResolve>(capacity: 0)))
+    if object == nil { return out_of_memory }
+
+    let tables = core.lock_mutex(device.pointee.registry)
+    // The device's static sampler heap, made with the device.
+    object.pointee.data.recorded.draw.statics = tables.pointee.statics
+    if case .some(let zeros) = inout tables.pointee.zeros { object.pointee.data.recorded.draw.zeros = zeros.pointee.allocation.pointee.storage }
+    drop(tables)
+    let held = core.lock_mutex(device.pointee.state)
+    let status = object.pointee.data.begin(allocator.pointee.data.state, pipeline_handle(pipeline, raw.as_const(owner)))
+    drop(held)
+    if status != 0 {
+        target.drop_box(object)
+        return status
+    }
+    if bundled { object.pointee.data.begin_calls(pipeline) }
+    return publish_child(object, output)
+}
+
+// CreateCommandList1: a list made closed, without an allocator until its first Reset.
+unsafe func create_closed_list(_ owner: *mut dx.ID3D12Device, _ node: u32, _ kind: i32, _ flags: u32, _ id: *dx.GUID,
+    _ output: *mut *mut Void) -> i32 {
+    if output != nil { output.pointee = nil }
+    let bundled = kind == dx.D3D12_COMMAND_LIST_TYPE_BUNDLE
+    if node > 1 || flags != 0 || (!command_list_type(kind) && !bundled) { return invalid_argument }
+    if id == nil || (!create_iid(id, dx.IID_ID3D12GraphicsCommandList) && !list_iid(id, bundled)) { return dx.E_NOINTERFACE }
+    if output == nil { return 1 }
+    // Its stand-in allocator's generation is the list's own, so an empty execution is no error.
+    guard let pool = create_scratch_pool(), let generated = create_scratch_pool(), let records = record_arena() else { return out_of_memory }
+    let state = AllocatorState(generation: sync.atomic(u64(0)), recording: sync.atomic(u32(0)), last_use: sync.atomic(u64(0)),
+        scratch: consume pool, generated: consume generated, records: consume records)
+    guard case .ok(let shared) = sync.try_shared(consume state, allocator: core.system_allocator()) else { return out_of_memory }
+    if !bundled && list_vtable() == nil { return out_of_memory }
+    guard let recorded = create_recorded_list() else { return out_of_memory }
+    let device = device_object(owner)
+    let object = new_child(dx.ID3D12GraphicsCommandList(lpVtbl: if bundled { &bundle_methods } else { list_vtable() }), owner,
+        CommandList(kind: kind, owner: owner, device: device.pointee.backend.device(), allocator: consume shared,
+            recorded: consume recorded, calls: core.buffer<u32>(capacity: 0), objects: core.buffer<*mut Void>(capacity: 0),
+            pass_resolves: core.buffer<PassResolve>(capacity: 0)))
+    if object == nil { return out_of_memory }
+    let tables = core.lock_mutex(device.pointee.registry)
+    object.pointee.data.recorded.draw.statics = tables.pointee.statics
+    if case .some(let zeros) = inout tables.pointee.zeros { object.pointee.data.recorded.draw.zeros = zeros.pointee.allocation.pointee.storage }
+    drop(tables)
+    return publish_child(object, output)
+}
+
+unsafe func list_type(_ interface: *mut dx.ID3D12GraphicsCommandList) -> i32 {
+    return child<dx.ID3D12GraphicsCommandList, CommandList>(interface).pointee.data.kind
+}
+
+unsafe func close_list(_ interface: *mut dx.ID3D12GraphicsCommandList) -> i32 {
+    let list = child<dx.ID3D12GraphicsCommandList, CommandList>(interface)
+    let held = core.lock_mutex(device_object(list.pointee.owner).pointee.state)
+    let status = list.pointee.data.close()
+    drop(held)
+    return status
+}
+
+unsafe func reset_list(_ interface: *mut dx.ID3D12GraphicsCommandList, _ input: *mut dx.ID3D12CommandAllocator,
+    _ pipeline: *mut dx.ID3D12PipelineState) -> i32 {
+    let list = child<dx.ID3D12GraphicsCommandList, CommandList>(interface)
+    let owner = list.pointee.owner
+    let kind = list.pointee.data.kind
+    let allocator = local_allocator(input, raw.as_const(owner), kind)
+    if allocator == nil || !valid_pipeline(pipeline, raw.as_const(owner), kind) { return invalid_argument }
+
+    let held = core.lock_mutex(device_object(owner).pointee.state)
+    let status = list.pointee.data.begin(allocator.pointee.data.state, pipeline_handle(pipeline, raw.as_const(owner)))
+    drop(held)
+    if status == 0 && kind == dx.D3D12_COMMAND_LIST_TYPE_BUNDLE { list.pointee.data.begin_calls(pipeline) }
+    return status
+}
+
+unsafe func command_list(_ interface: *mut dx.ID3D12CommandList) -> *mut ListObject {
+    return raw.cast<dx.ID3D12CommandList, ListObject>(interface)
+}
+
+unsafe func local_list(_ interface: *mut dx.ID3D12CommandList, _ owner: *dx.ID3D12Device, _ kind: i32) -> *mut ListObject {
+    let list = child_local<dx.ID3D12GraphicsCommandList, CommandList, dx.ID3D12GraphicsCommandListVtbl>(
+        raw.cast<dx.ID3D12CommandList, dx.ID3D12GraphicsCommandList>(interface), owner, list_vtable())
+    if list == nil || list.pointee.data.kind != kind { return nil }
+    return list
+}
+
+// Recording methods preserve the first error for the HRESULT returned by Close.
+unsafe func record(_ interface: *mut dx.ID3D12GraphicsCommandList, _ graphics: Bool) -> *mut ListObject {
+    let list = child<dx.ID3D12GraphicsCommandList, CommandList>(interface)
+    if !list.pointee.data.stamp.recording || list.pointee.data.stamp.error < 0 { return nil }
+    if graphics && list.pointee.data.kind != dx.D3D12_COMMAND_LIST_TYPE_DIRECT {
+        list.pointee.data.stamp.error = invalid_argument
+        return nil
+    }
+    return list
+}
+
+// record for compute commands, which direct and compute lists take.
+unsafe func record_compute(_ interface: *mut dx.ID3D12GraphicsCommandList) -> *mut ListObject {
+    let list = record(interface, false)
+    if list == nil { return nil }
+    let kind = list.pointee.data.kind
+    if kind != dx.D3D12_COMMAND_LIST_TYPE_DIRECT && kind != dx.D3D12_COMMAND_LIST_TYPE_COMPUTE {
+        list.pointee.data.stamp.error = invalid_argument
+        return nil
+    }
+    return list
+}
+
+// CopyTiles (tiles.yugo): direct and compute lists.
+unsafe func copy_tiles(_ interface: *mut dx.ID3D12GraphicsCommandList, _ resource: *mut dx.ID3D12Resource,
+    _ start: *dx.D3D12_TILED_RESOURCE_COORDINATE, _ size: *dx.D3D12_TILE_REGION_SIZE, _ buffer: *mut dx.ID3D12Resource, _ offset: UInt,
+    _ flags: u32) {
+    let list = record(interface, false)
+    if list == nil { return }
+    let owner = raw.as_const(list.pointee.owner)
+    list.pointee.data.stamp.error = list.pointee.data.recorded.copy_tiles(resource_handle(resource, owner), start, size,
+        resource_handle(buffer, owner), u64(offset), flags)
+}
+
+unsafe func copy_buffer(_ interface: *mut dx.ID3D12GraphicsCommandList, _ dest: *mut dx.ID3D12Resource, _ to: UInt,
+    _ source: *mut dx.ID3D12Resource, _ from: UInt, _ count: UInt) {
+    let list = record(interface, false)
+    if list == nil { return }
+    let owner = raw.as_const(list.pointee.owner)
+    list.pointee.data.stamp.error = list.pointee.data.recorded.copy_buffer(resource_handle(dest, owner), u64(to),
+        resource_handle(source, owner), u64(from), u64(count))
+}
+
+unsafe func copy_resource(_ interface: *mut dx.ID3D12GraphicsCommandList, _ dest: *mut dx.ID3D12Resource,
+    _ source: *mut dx.ID3D12Resource) {
+    let list = record(interface, false)
+    if list == nil { return }
+    let owner = raw.as_const(list.pointee.owner)
+    list.pointee.data.stamp.error = list.pointee.data.recorded.copy_resource(resource_handle(dest, owner),
+        resource_handle(source, owner))
+}
+
+unsafe func copy_texture(_ interface: *mut dx.ID3D12GraphicsCommandList, _ to: *dx.D3D12_TEXTURE_COPY_LOCATION,
+    _ x: u32, _ y: u32, _ z: u32, _ from: *dx.D3D12_TEXTURE_COPY_LOCATION, _ region: *dx.D3D12_BOX) {
+    let list = record(interface, false)
+    if list == nil { return }
+    let owner = raw.as_const(list.pointee.owner)
+    let dest: *AllocationHandle = if to == nil { nil } else { resource_handle(to.pointee.pResource, owner) }
+    let source: *AllocationHandle = if from == nil { nil } else { resource_handle(from.pointee.pResource, owner) }
+    list.pointee.data.stamp.error = list.pointee.data.recorded.copy_texture(dest, to, x, y, z, source, from, region)
+}
+
+unsafe func resolve_subresource(_ interface: *mut dx.ID3D12GraphicsCommandList, _ dst: *mut dx.ID3D12Resource, _ dst_index: u32,
+    _ src: *mut dx.ID3D12Resource, _ src_index: u32, _ format: u32) {
+    let list = record(interface, true)
+    if list == nil { return }
+    let owner = raw.as_const(list.pointee.owner)
+    list.pointee.data.stamp.error = list.pointee.data.recorded.resolve_subresource(device_object(list.pointee.owner).pointee.backend.device(), resource_handle(dst, owner), dst_index,
+        resource_handle(src, owner), src_index, format)
+}
+
+unsafe func transition_barriers(_ recorded: *mut RecordedList, _ owner: *dx.ID3D12Device, _ count: u32,
+    _ input: *dx.D3D12_RESOURCE_BARRIER) -> i32 {
+    if count == 0 { return 0 }
+    recorded.pointee.order()
+    if input == nil { return invalid_argument }
+    for i in 0..<Int(count) {
+        let barrier = raw.offset_const(input, by: i).pointee
+        if barrier.Flags != dx.D3D12_RESOURCE_BARRIER_FLAG_NONE { return not_implemented }
+        // A UAV barrier orders the dispatches before it with those after. Both targets order all else after work that wrote
+        // what it uses (the host Vulkan encoder's hazard tracking, Metal's serial fence and in-encoder barriers), so it
+        // needs only a known resource, or none.
+        if barrier.Type == dx.D3D12_RESOURCE_BARRIER_TYPE_UAV {
+            let uav = barrier.anonymous_2.UAV.pResource
+            if uav != nil && resource_handle(uav, owner) == nil { return invalid_argument }
+            recorded.pointee.dispatches_ordered = true
+            continue
+        }
+        if barrier.Type != dx.D3D12_RESOURCE_BARRIER_TYPE_TRANSITION { return not_implemented }
+        let transition = barrier.anonymous_2.Transition
+        let resource = resource_handle(transition.pResource, owner)
+        let status = recorded.pointee.transition(resource, transition.Subresource, transition.StateBefore, transition.StateAfter)
+        if status != 0 { return status }
+    }
+    return 0
+}
+
+unsafe func barriers(_ interface: *mut dx.ID3D12GraphicsCommandList, _ count: u32, _ input: *dx.D3D12_RESOURCE_BARRIER) {
+    let list = record(interface, false)
+    if list == nil { return }
+    list.pointee.data.stamp.error = transition_barriers(&list.pointee.data.recorded, raw.as_const(list.pointee.owner), count, input)
+}
+
+unsafe func set_targets(_ interface: *mut dx.ID3D12GraphicsCommandList, _ count: u32,
+    _ targets: *dx.D3D12_CPU_DESCRIPTOR_HANDLE, _ contiguous: i32, _ depth: *dx.D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let list = record(interface, true)
+    if list == nil { return }
+    if count > 8 || (count != 0 && targets == nil) {
+        list.pointee.data.stamp.error = invalid_argument
+        return
+    }
+    // The render targets' handles: `count` of them, or with RTsSingleHandleToDescriptorRange the
+    // range from the first.
+    var addresses: [u64; 8] = [0; 8]
+    let stride = u64(descriptor_stride(dx.D3D12_DESCRIPTOR_HEAP_TYPE_RTV))
+    for i in 0..<Int(count) {
+        addresses[i] = if contiguous != 0 { u64(targets.pointee.ptr) + u64(i) * stride } else { u64(raw.offset_const(targets, by: i).pointee.ptr) }
+    }
+    let depth_address: u64 = if depth == nil { 0 } else { u64(depth.pointee.ptr) }
+    let object = device_object(list.pointee.owner)
+    let tables = core.lock_mutex(object.pointee.registry)
+    list.pointee.data.stamp.error = list.pointee.data.recorded.set_targets(object.pointee.backend.device(), raw.as_const(&tables.pointee),
+        raw.anchored_read_span(raw.as_const(&addresses[0]), anchor: raw.as_const(&addresses[0]), count: Int(count)), depth_address)
+}
+
+unsafe func execute_indirect(_ interface: *mut dx.ID3D12GraphicsCommandList, _ signature: *mut dx.ID3D12CommandSignature, _ count: u32,
+    _ arguments: *mut dx.ID3D12Resource, _ offset: UInt, _ counts: *mut dx.ID3D12Resource, _ counts_offset: UInt) {
+    let list = record_compute(interface)
+    if list == nil { return }
+    let owner = raw.as_const(list.pointee.owner)
+    let counted: *AllocationHandle = if counts == nil { nil } else { resource_handle(counts, owner) }
+    if counts != nil && counted == nil {
+        list.pointee.data.stamp.error = invalid_argument
+        return
+    }
+    list.pointee.data.stamp.error = list.pointee.data.recorded.execute_indirect(list.pointee.data.device, signature_of(signature, owner),
+        count, resource_handle(arguments, owner), u64(offset), counted, u64(counts_offset))
+}
+
+unsafe func begin_query(_ interface: *mut dx.ID3D12GraphicsCommandList, _ heap: *mut dx.ID3D12QueryHeap, _ kind: u32, _ index: u32) {
+    let list = record(interface, true)
+    if list == nil { return }
+    list.pointee.data.stamp.error = list.pointee.data.recorded.begin_query(query_heap_of(heap, raw.as_const(list.pointee.owner)), kind, index)
+}
+
+unsafe func end_query(_ interface: *mut dx.ID3D12GraphicsCommandList, _ heap: *mut dx.ID3D12QueryHeap, _ kind: u32, _ index: u32) {
+    let list = record(interface, true)
+    if list == nil { return }
+    list.pointee.data.stamp.error = list.pointee.data.recorded.end_query(query_heap_of(heap, raw.as_const(list.pointee.owner)), kind, index)
+}
+
+unsafe func resolve_queries(_ interface: *mut dx.ID3D12GraphicsCommandList, _ heap: *mut dx.ID3D12QueryHeap, _ kind: u32, _ start: u32,
+    _ count: u32, _ buffer: *mut dx.ID3D12Resource, _ offset: UInt) {
+    let list = record_compute(interface)
+    if list == nil { return }
+    let owner = raw.as_const(list.pointee.owner)
+    list.pointee.data.stamp.error = list.pointee.data.recorded.resolve_queries(query_heap_of(heap, owner), kind, start, count,
+        resource_handle(buffer, owner), u64(offset))
+}
+
+// ClearUnorderedAccessViewUint and Float: the view at the CPU handle (a CPU heap's) of `resource`.
+unsafe func clear_uav(_ interface: *mut dx.ID3D12GraphicsCommandList, _ cpu: dx.D3D12_CPU_DESCRIPTOR_HANDLE, _ resource: *mut dx.ID3D12Resource,
+    _ values: [u32; 4], _ float: Bool, _ count: u32, _ rects: *dx.RECT) {
+    let list = record_compute(interface)
+    if list == nil { return }
+    let owner = raw.as_const(list.pointee.owner)
+    let object = device_object(list.pointee.owner)
+    let tables = core.lock_mutex(object.pointee.registry)
+    list.pointee.data.stamp.error = list.pointee.data.recorded.clear_uav(object.pointee.backend.device(), raw.as_const(&tables.pointee),
+        u64(cpu.ptr), resource_handle(resource, owner), values, float, count, rects)
+}
+
+unsafe func clear_uav_uint(_ interface: *mut dx.ID3D12GraphicsCommandList, _ gpu: dx.D3D12_GPU_DESCRIPTOR_HANDLE,
+    _ cpu: dx.D3D12_CPU_DESCRIPTOR_HANDLE, _ resource: *mut dx.ID3D12Resource, _ values: *u32, _ count: u32, _ rects: *dx.RECT) {
+    if values == nil { return }
+    var words: [u32; 4] = [0; 4]
+    for k in 0..<4 { words[k] = raw.offset_const(values, by: k).pointee }
+    clear_uav(interface, cpu, resource, words, false, count, rects)
+}
+
+unsafe func clear_uav_float(_ interface: *mut dx.ID3D12GraphicsCommandList, _ gpu: dx.D3D12_GPU_DESCRIPTOR_HANDLE,
+    _ cpu: dx.D3D12_CPU_DESCRIPTOR_HANDLE, _ resource: *mut dx.ID3D12Resource, _ values: *f32, _ count: u32, _ rects: *dx.RECT) {
+    if values == nil { return }
+    var words: [u32; 4] = [0; 4]
+    for k in 0..<4 { words[k] = core.bit_pattern32(raw.offset_const(values, by: k).pointee) }
+    clear_uav(interface, cpu, resource, words, true, count, rects)
+}
+
+unsafe func clear_depth(_ interface: *mut dx.ID3D12GraphicsCommandList, _ handle: dx.D3D12_CPU_DESCRIPTOR_HANDLE, _ flags: u32,
+    _ depth: f32, _ stencil: u8, _ count: u32, _ rects: *dx.RECT) {
+    let list = record(interface, true)
+    if list == nil { return }
+    let object = device_object(list.pointee.owner)
+    let tables = core.lock_mutex(object.pointee.registry)
+    list.pointee.data.stamp.error = list.pointee.data.recorded.clear_depth(raw.as_const(&tables.pointee), u64(handle.ptr), flags,
+        depth, stencil, count, rects)
+}
+
+unsafe func clear_target(_ interface: *mut dx.ID3D12GraphicsCommandList, _ handle: dx.D3D12_CPU_DESCRIPTOR_HANDLE,
+    _ color: *f32, _ count: u32, _ rects: *dx.D3D12_RECT) {
+    let list = record(interface, true)
+    if list == nil { return }
+    let object = device_object(list.pointee.owner)
+    let tables = core.lock_mutex(object.pointee.registry)
+    list.pointee.data.stamp.error = list.pointee.data.recorded.clear_target(raw.as_const(&tables.pointee), u64(handle.ptr), color,
+        count, rects)
+}
+
+unsafe func clear_state(_ interface: *mut dx.ID3D12GraphicsCommandList, _ pipeline: *mut dx.ID3D12PipelineState) {
+    let list = record(interface, false)
+    if list == nil { return }
+    let handle = pipeline_handle(pipeline, raw.as_const(list.pointee.owner))
+    if pipeline != nil && (handle == nil || !pipeline_fits(handle, list.pointee.data.kind)) {
+        list.pointee.data.stamp.error = invalid_argument
+        return
+    }
+    list.pointee.data.recorded.clear_state(handle)
+}
+
+// DiscardResource leaves contents undefined: those that were there will do.
+unsafe func discard_resource(_ interface: *mut dx.ID3D12GraphicsCommandList, _ resource: *mut dx.ID3D12Resource,
+    _ region: *dx.D3D12_DISCARD_REGION) {
+    let list = record(interface, false)
+    if list == nil { return }
+    if resource == nil || resource_handle(resource, raw.as_const(list.pointee.owner)) == nil {
+        list.pointee.data.stamp.error = invalid_argument
+    }
+}
+
+unsafe func set_pipeline(_ interface: *mut dx.ID3D12GraphicsCommandList, _ pipeline: *mut dx.ID3D12PipelineState) {
+    // Compute lists take compute pipelines (set_pipeline_object checks).
+    let list = record(interface, false)
+    if list == nil { return }
+    list.pointee.data.stamp.error = set_pipeline_object(&list.pointee.data.recorded, raw.as_const(list.pointee.owner),
+        list.pointee.data.kind, pipeline)
+}
+
+unsafe func set_root(_ interface: *mut dx.ID3D12GraphicsCommandList, _ root: *mut dx.ID3D12RootSignature) {
+    let list = record(interface, true)
+    if list == nil { return }
+    list.pointee.data.stamp.error = set_root_object(&list.pointee.data.recorded, raw.as_const(list.pointee.owner),
+        list.pointee.data.kind, root)
+}
+
+unsafe func set_heaps(_ interface: *mut dx.ID3D12GraphicsCommandList, _ count: u32, _ heaps: **mut dx.ID3D12DescriptorHeap) {
+    // Compute lists bind heaps too.
+    let list = record(interface, false)
+    if list == nil { return }
+    list.pointee.data.stamp.error = set_heap_objects(&list.pointee.data.recorded, raw.as_const(list.pointee.owner), count, heaps)
+}
+
+// Binds the heap a table's `address` lies in (DrawState.adopt_heap); .none when it does, else the error.
+unsafe func adopt_heap(_ list: *mut ListObject, _ address: u64) -> i32? {
+    let tables = core.lock_mutex(device_object(list.pointee.owner).pointee.registry)
+    let status = list.pointee.data.recorded.adopt_heap(raw.as_const(&tables.pointee), address)
+    drop(tables)
+    return if status == 0 { .none } else { .some(status) }
+}
+
+unsafe func set_table(_ interface: *mut dx.ID3D12GraphicsCommandList, _ parameter: u32, _ handle: dx.D3D12_GPU_DESCRIPTOR_HANDLE) {
+    let list = record(interface, true)
+    if list == nil { return }
+    let recorded = &list.pointee.data.recorded
+    var status = recorded.pointee.set_table(parameter, u64(handle.ptr))
+    if status == needs_registry { status = adopt_heap(list, u64(handle.ptr)) ?? recorded.pointee.set_table(parameter, u64(handle.ptr)) }
+    list.pointee.data.stamp.error = status
+}
+
+unsafe func set_vertices(_ interface: *mut dx.ID3D12GraphicsCommandList, _ first: u32, _ count: u32,
+    _ views: *dx.D3D12_VERTEX_BUFFER_VIEW) {
+    let list = record(interface, true)
+    if list == nil { return }
+    // Views inside allocations the list already holds need no registry lock.
+    var status = list.pointee.data.recorded.draw.set_vertices(nil, first, count, views)
+    if status == needs_registry {
+        let tables = core.lock_mutex(device_object(list.pointee.owner).pointee.registry)
+        status = list.pointee.data.recorded.draw.set_vertices(raw.as_const(&tables.pointee), first, count, views)
+    }
+    list.pointee.data.stamp.error = status
+}
+
+unsafe func set_index(_ interface: *mut dx.ID3D12GraphicsCommandList, _ view: *dx.D3D12_INDEX_BUFFER_VIEW) {
+    let list = record(interface, true)
+    if list == nil { return }
+    var status = list.pointee.data.recorded.draw.set_index(nil, view)
+    if status == needs_registry {
+        let tables = core.lock_mutex(device_object(list.pointee.owner).pointee.registry)
+        status = list.pointee.data.recorded.draw.set_index(raw.as_const(&tables.pointee), view)
+    }
+    list.pointee.data.stamp.error = status
+}
+
+// SOSetTargets (stream_output.yugo): its views looked up with the device's registry (rare enough to take its lock).
+unsafe func set_stream_targets(_ interface: *mut dx.ID3D12GraphicsCommandList, _ first: u32, _ count: u32,
+    _ views: *dx.D3D12_STREAM_OUTPUT_BUFFER_VIEW) {
+    let list = record(interface, true)
+    if list == nil { return }
+    let tables = core.lock_mutex(device_object(list.pointee.owner).pointee.registry)
+    let recorded = &list.pointee.data.recorded
+    list.pointee.data.stamp.error = recorded.pointee.draw.set_stream_targets(recorded.pointee.stream, raw.as_const(&tables.pointee), first,
+        count, views)
+}
+
+unsafe func set_topology(_ interface: *mut dx.ID3D12GraphicsCommandList, _ topology: u32) {
+    let list = record(interface, true)
+    if list != nil { list.pointee.data.recorded.draw.set_topology(topology) }
+}
+
+unsafe func set_viewport(_ interface: *mut dx.ID3D12GraphicsCommandList, _ count: u32, _ input: *dx.D3D12_VIEWPORT) {
+    let list = record(interface, true)
+    if list == nil { return }
+    list.pointee.data.stamp.error = list.pointee.data.recorded.draw.set_viewport(count, input)
+}
+
+unsafe func set_scissor(_ interface: *mut dx.ID3D12GraphicsCommandList, _ count: u32, _ input: *dx.D3D12_RECT) {
+    let list = record(interface, true)
+    if list == nil { return }
+    list.pointee.data.stamp.error = list.pointee.data.recorded.draw.set_scissor(count, input)
+}
+
+unsafe func draw_indexed(_ interface: *mut dx.ID3D12GraphicsCommandList, _ count: u32, _ instances: u32,
+    _ first: u32, _ base: i32, _ instance: u32) {
+    let list = record(interface, true)
+    if list == nil { return }
+    let draw = recording.Draw(indices: count, instances: instances, first_index: first, base_vertex: base, first_instance: instance)
+    list.pointee.data.stamp.error = list.pointee.data.recorded.draw_indexed(list.pointee.data.device, draw)
+}
+
+unsafe func set_constant(_ interface: *mut dx.ID3D12GraphicsCommandList, _ parameter: u32, _ value: u32, _ offset: u32) {
+    let list = record(interface, true)
+    if list == nil { return }
+    let values: [u32; 1] = [value]
+    list.pointee.data.stamp.error = list.pointee.data.recorded.set_constants(parameter, offset, 1, &values[0])
+}
+
+unsafe func set_constants(_ interface: *mut dx.ID3D12GraphicsCommandList, _ parameter: u32, _ count: u32, _ values: *Void,
+    _ offset: u32) {
+    let list = record(interface, true)
+    if list == nil { return }
+    list.pointee.data.stamp.error = list.pointee.data.recorded.set_constants(parameter, offset, count, raw.cast_const<Void, u32>(values))
+}
+
+unsafe func set_blend_factor(_ interface: *mut dx.ID3D12GraphicsCommandList, _ factor: *f32) {
+    let list = record(interface, true)
+    if list != nil { list.pointee.data.recorded.draw.set_blend_factor(factor) }
+}
+
+unsafe func set_stencil_reference(_ interface: *mut dx.ID3D12GraphicsCommandList, _ reference: u32) {
+    let list = record(interface, true)
+    if list != nil { list.pointee.data.recorded.draw.set_stencil_reference(reference) }
+}
+
+unsafe func draw_instanced(_ interface: *mut dx.ID3D12GraphicsCommandList, _ vertices: u32, _ instances: u32,
+    _ first_vertex: u32, _ first_instance: u32) {
+    let list = record(interface, true)
+    if list == nil { return }
+    list.pointee.data.stamp.error = list.pointee.data.recorded.draw_vertices(list.pointee.data.device, vertices, instances,
+        first_vertex, first_instance)
+}
+
+unsafe func set_compute_root(_ interface: *mut dx.ID3D12GraphicsCommandList, _ root: *mut dx.ID3D12RootSignature) {
+    let list = record_compute(interface)
+    if list == nil { return }
+    list.pointee.data.stamp.error = set_compute_root_object(&list.pointee.data.recorded, raw.as_const(list.pointee.owner),
+        list.pointee.data.kind, root)
+}
+
+unsafe func set_compute_table(_ interface: *mut dx.ID3D12GraphicsCommandList, _ parameter: u32,
+    _ handle: dx.D3D12_GPU_DESCRIPTOR_HANDLE) {
+    let list = record_compute(interface)
+    if list == nil { return }
+    let recorded = &list.pointee.data.recorded
+    var status = recorded.pointee.set_compute_table(parameter, u64(handle.ptr))
+    if status == needs_registry { status = adopt_heap(list, u64(handle.ptr)) ?? recorded.pointee.set_compute_table(parameter, u64(handle.ptr)) }
+    list.pointee.data.stamp.error = status
+}
+
+unsafe func set_compute_constant(_ interface: *mut dx.ID3D12GraphicsCommandList, _ parameter: u32, _ value: u32, _ offset: u32) {
+    let list = record_compute(interface)
+    if list == nil { return }
+    let values: [u32; 1] = [value]
+    list.pointee.data.stamp.error = list.pointee.data.recorded.set_compute_constants(parameter, offset, 1, &values[0])
+}
+
+unsafe func set_compute_constants(_ interface: *mut dx.ID3D12GraphicsCommandList, _ parameter: u32, _ count: u32,
+    _ values: *Void, _ offset: u32) {
+    let list = record_compute(interface)
+    if list == nil { return }
+    list.pointee.data.stamp.error = list.pointee.data.recorded.set_compute_constants(parameter, offset, count,
+        raw.cast_const<Void, u32>(values))
+}
+
+// SetGraphicsRoot*View and SetComputeRoot*View: a root descriptor's buffer address.
+unsafe func set_address(_ interface: *mut dx.ID3D12GraphicsCommandList, _ parameter: u32, _ address: UInt, _ kind: u32) {
+    let list = record(interface, true)
+    if list == nil { return }
+    list.pointee.data.stamp.error = list.pointee.data.recorded.set_address(parameter, kind, u64(address))
+}
+
+unsafe func set_compute_address(_ interface: *mut dx.ID3D12GraphicsCommandList, _ parameter: u32, _ address: UInt, _ kind: u32) {
+    let list = record_compute(interface)
+    if list == nil { return }
+    list.pointee.data.stamp.error = list.pointee.data.recorded.set_compute_address(parameter, kind, u64(address))
+}
+
+unsafe func set_cbv(_ interface: *mut dx.ID3D12GraphicsCommandList, _ parameter: u32, _ address: UInt) {
+    set_address(interface, parameter, address, rumi.d3d12_parameter_cbv)
+}
+unsafe func set_srv(_ interface: *mut dx.ID3D12GraphicsCommandList, _ parameter: u32, _ address: UInt) {
+    set_address(interface, parameter, address, rumi.d3d12_parameter_srv)
+}
+unsafe func set_uav(_ interface: *mut dx.ID3D12GraphicsCommandList, _ parameter: u32, _ address: UInt) {
+    set_address(interface, parameter, address, rumi.d3d12_parameter_uav)
+}
+unsafe func set_compute_cbv(_ interface: *mut dx.ID3D12GraphicsCommandList, _ parameter: u32, _ address: UInt) {
+    set_compute_address(interface, parameter, address, rumi.d3d12_parameter_cbv)
+}
+unsafe func set_compute_srv(_ interface: *mut dx.ID3D12GraphicsCommandList, _ parameter: u32, _ address: UInt) {
+    set_compute_address(interface, parameter, address, rumi.d3d12_parameter_srv)
+}
+unsafe func set_compute_uav(_ interface: *mut dx.ID3D12GraphicsCommandList, _ parameter: u32, _ address: UInt) {
+    set_compute_address(interface, parameter, address, rumi.d3d12_parameter_uav)
+}
+
+unsafe func dispatch(_ interface: *mut dx.ID3D12GraphicsCommandList, _ x: u32, _ y: u32, _ z: u32) {
+    let list = record_compute(interface)
+    if list == nil { return }
+    list.pointee.data.stamp.error = list.pointee.data.recorded.dispatch(list.pointee.data.device, x, y, z)
+}
+
+// SetPredication (predication.yugo): direct and compute lists.
+unsafe func set_predication(_ interface: *mut dx.ID3D12GraphicsCommandList, _ buffer: *mut dx.ID3D12Resource, _ offset: UInt, _ op: u32) {
+    let list = record_compute(interface)
+    if list == nil { return }
+    let handle: *AllocationHandle = if buffer == nil { nil } else { resource_handle(buffer, raw.as_const(list.pointee.owner)) }
+    if buffer != nil && handle == nil {
+        list.pointee.data.stamp.error = invalid_argument
+        return
+    }
+    list.pointee.data.stamp.error = list.pointee.data.recorded.set_predication(list.pointee.data.device, handle, u64(offset), op)
+}
+
+static var list_methods: dx.ID3D12GraphicsCommandListVtbl = dx.ID3D12GraphicsCommandListVtbl(
+    QueryInterface: list_query,
+    AddRef: child_add_ref<dx.ID3D12GraphicsCommandList, CommandList>,
+    Release: child_release<dx.ID3D12GraphicsCommandList, CommandList>,
+    GetPrivateData: get_private<dx.ID3D12GraphicsCommandList>,
+    SetPrivateData: set_private<dx.ID3D12GraphicsCommandList>,
+    SetPrivateDataInterface: set_private_interface<dx.ID3D12GraphicsCommandList>,
+    SetName: set_name<dx.ID3D12GraphicsCommandList>,
+    GetDevice: child_device<dx.ID3D12GraphicsCommandList, CommandList>,
+    GetType: list_type,
+    Close: close_list,
+    Reset: reset_list,
+    ClearState: clear_state,
+    DrawInstanced: draw_instanced,
+    DrawIndexedInstanced: draw_indexed,
+    Dispatch: dispatch,
+    CopyBufferRegion: copy_buffer,
+    CopyTextureRegion: copy_texture,
+    CopyResource: copy_resource,
+    CopyTiles: copy_tiles,
+    ResolveSubresource: resolve_subresource,
+    IASetPrimitiveTopology: set_topology,
+    RSSetViewports: set_viewport,
+    RSSetScissorRects: set_scissor,
+    OMSetBlendFactor: set_blend_factor,
+    OMSetStencilRef: set_stencil_reference,
+    SetPipelineState: set_pipeline,
+    ResourceBarrier: barriers,
+    ExecuteBundle: execute_bundle,
+    SetDescriptorHeaps: set_heaps,
+    SetComputeRootSignature: set_compute_root,
+    SetGraphicsRootSignature: set_root,
+    SetComputeRootDescriptorTable: set_compute_table,
+    SetGraphicsRootDescriptorTable: set_table,
+    SetComputeRoot32BitConstant: set_compute_constant,
+    SetGraphicsRoot32BitConstant: set_constant,
+    SetComputeRoot32BitConstants: set_compute_constants,
+    SetGraphicsRoot32BitConstants: set_constants,
+    SetComputeRootConstantBufferView: set_compute_cbv,
+    SetGraphicsRootConstantBufferView: set_cbv,
+    SetComputeRootShaderResourceView: set_compute_srv,
+    SetGraphicsRootShaderResourceView: set_srv,
+    SetComputeRootUnorderedAccessView: set_compute_uav,
+    SetGraphicsRootUnorderedAccessView: set_uav,
+    IASetIndexBuffer: set_index,
+    IASetVertexBuffers: set_vertices,
+    SOSetTargets: set_stream_targets,
+    OMSetRenderTargets: set_targets,
+    ClearDepthStencilView: clear_depth,
+    ClearRenderTargetView: clear_target,
+    ClearUnorderedAccessViewUint: clear_uav_uint,
+    ClearUnorderedAccessViewFloat: clear_uav_float,
+    DiscardResource: discard_resource,
+    BeginQuery: begin_query,
+    EndQuery: end_query,
+    ResolveQueryData: resolve_queries,
+    SetPredication: set_predication,
+    // Markers and events are for tools, which Tezhip has none of: ignored.
+    SetMarker: ignored3<dx.ID3D12GraphicsCommandList, u32, *Void, u32>,
+    BeginEvent: ignored3<dx.ID3D12GraphicsCommandList, u32, *Void, u32>,
+    EndEvent: ignored0<dx.ID3D12GraphicsCommandList>,
+    ExecuteIndirect: execute_indirect)

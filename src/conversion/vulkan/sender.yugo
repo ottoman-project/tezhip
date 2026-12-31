@@ -1,0 +1,310 @@
+import core
+import raw
+import recording
+import sync
+import vk
+
+// Submission and presentation on a thread of the device's own. Handing a command buffer to the queue and a
+// frame to the window system takes the driver and the kernel up to a few tenths of a millisecond, which the program's thread need not
+// wait for. The thread starts with the first submission that presents. It takes those, and whatever is submitted while it still has some,
+// so the queue sees submissions in their order; others go to the queue at once, for a thread's wake would only delay who waits for them.
+//
+// Where the frontend lets it (encode_on_sender) the thread also encodes what it submits, from a copy of its packets: the program's thread then
+// only records. Whatever the encoding reads and writes, images' states among it, is the sender's meanwhile, or locked. Others are encoded by
+// the program's thread, and the sender takes their command buffers: a Vulkan application may change or destroy what sets updated after binding
+// name and no pending work uses.
+//
+// The queue and the swapchains belong to one thread at a time: a caller that uses either itself waits for the sender first (`finish_sends`), and
+// one that asks after a submission waits until the sender is done with it (Submission.sent): its fence is the sender's until then, and a
+// program that waits for a frame's work (glFinish) finds the frame presented. Callers serialize that with submission, as
+// for every other use of the device; waits for a submission may come from any thread.
+
+// What one submission gives the queue: its command buffer, semaphores, and the presents that follow it.
+struct SendJob {
+    // Its command buffer's and fence's holder, which outlives the job (Submission's deinit).
+    var result: *mut Submission
+    // Whether the sender encodes it, from the packets it holds.
+    var encodes: Bool
+    var signals: [vk.VkSemaphore; present_signals]
+    var signal_values: [u64; present_signals]
+    var signal_count: u32
+    var waits: [vk.VkSemaphore; submission_waits]
+    var wait_values: [u64; submission_waits]
+    var wait_stages: [u32; submission_waits]
+    var wait_count: u32
+    // Whether any of the semaphores is a timeline.
+    var timelines: Bool
+    var presents: [PendingPresent; presents_per_submission]
+    var present_count: Int
+}
+
+// Gives `job` to the queue, then presents. False when the queue refuses it, which then presents nothing.
+unsafe func send(_ target: *mut Device, _ job: *mut SendJob) -> Bool {
+    var info = zero<vk.VkSubmitInfo>()
+    info.sType = vk.VK_STRUCTURE_TYPE_SUBMIT_INFO
+    info.commandBufferCount = 1
+    info.pCommandBuffers = raw.as_const(&job.pointee.result.pointee.command)
+    var values = zero<vk.VkTimelineSemaphoreSubmitInfo>()
+    values.sType = vk.VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO
+    values.signalSemaphoreValueCount = job.pointee.signal_count
+    values.pSignalSemaphoreValues = raw.as_const(&job.pointee.signal_values[0])
+    values.waitSemaphoreValueCount = job.pointee.wait_count
+    values.pWaitSemaphoreValues = raw.as_const(&job.pointee.wait_values[0])
+    if job.pointee.timelines { info.pNext = raw.as_const(raw.erase(&values)) }
+    info.signalSemaphoreCount = job.pointee.signal_count
+    if job.pointee.signal_count != 0 { info.pSignalSemaphores = raw.as_const(&job.pointee.signals[0]) }
+    info.waitSemaphoreCount = job.pointee.wait_count
+    if job.pointee.wait_count != 0 {
+        info.pWaitSemaphores = raw.as_const(&job.pointee.waits[0])
+        info.pWaitDstStageMask = raw.as_const(&job.pointee.wait_stages[0])
+    }
+    if target.pointee.fns.vkQueueSubmit(target.pointee.queue, 1, raw.as_const(&info), job.pointee.result.pointee.fence) != vk.VK_SUCCESS { return false }
+    // The host presents, after the work that made their images ready. A surface that
+    // changed since (out of date or suboptimal) only loses the frame.
+    if job.pointee.present_count != 0 {
+        guard case .some(let chain) = target.pointee.swapchains else { return true }
+        for p in 0..<job.pointee.present_count {
+            let pending = job.pointee.presents[p]
+            var present = zero<vk.VkPresentInfoKHR>()
+            present.sType = vk.VK_STRUCTURE_TYPE_PRESENT_INFO_KHR
+            present.waitSemaphoreCount = 1
+            present.pWaitSemaphores = &pending.ready
+            present.swapchainCount = 1
+            present.pSwapchains = &pending.swapchain
+            present.pImageIndices = &pending.index
+            let _ = chain.vkQueuePresentKHR(target.pointee.queue, raw.as_const(&present))
+            if pending.connection != nil { flush_connection(pending.connection) }
+        }
+    }
+    return true
+}
+
+// The most submissions that wait for the thread; one more waits for room. Programs keep about three frames in flight.
+const sender_jobs = 8
+const sender_room: u64 = 8
+// The thread's stack in bytes: drivers may compile pipelines on it (viewport_copies.yugo), as they do on a program's own.
+const sender_stack = 8 << 20
+
+// The lock's own: the counters are atomics, changed under it so that no wait misses a change.
+struct SenderState {
+    var stop: Bool
+    var thread: Optional<Thread<u32>>
+}
+
+// A batch's packets copied, in one block that later ones reuse.
+struct HeldBatch {
+    var batch: recording.Batch
+    var packets: *mut recording.Packet
+    var packet_room: Int
+    var spans: *mut recording.PacketSpan
+    var span_room: Int
+
+    deinit {
+        unsafe {
+            if self.packets != nil { raw.deallocate(self.packets, count: self.packet_room, allocator: raw.system_allocator()) }
+            if self.spans != nil { raw.deallocate(self.spans, count: self.span_room, allocator: raw.system_allocator()) }
+        }
+    }
+
+    // False without memory.
+    unsafe mutating func copy(_ from: *recording.Batch) -> Bool {
+        let given = from.pointee.count
+        var total = 0
+        for s in 0..<given { total += raw.offset_const(from.pointee.spans, by: s).pointee.count }
+        if total > self.packet_room {
+            if self.packets != nil { raw.deallocate(self.packets, count: self.packet_room, allocator: raw.system_allocator()) }
+            self.packets = nil
+            self.packet_room = 0
+            let room = total + total / 2
+            guard let block = raw.allocate<recording.Packet>(count: room, allocator: raw.system_allocator()) else { return false }
+            self.packets = block
+            self.packet_room = room
+        }
+        if given > self.span_room {
+            if self.spans != nil { raw.deallocate(self.spans, count: self.span_room, allocator: raw.system_allocator()) }
+            self.spans = nil
+            self.span_room = 0
+            guard let block = raw.allocate<recording.PacketSpan>(count: given * 2, allocator: raw.system_allocator()) else { return false }
+            self.spans = block
+            self.span_room = given * 2
+        }
+        var at = self.packets
+        for s in 0..<given {
+            let span = raw.offset_const(from.pointee.spans, by: s).pointee
+            raw.initialize(raw.offset(self.spans, by: s), to: recording.PacketSpan(start: raw.as_const(at), count: span.count))
+            if span.count == 0 { continue }
+            raw.copy_bytes(raw.cast<recording.Packet, u8>(at), from: raw.cast_const<recording.Packet, u8>(span.start), count: span.count * raw.size_of<recording.Packet>())
+            at = raw.offset(at, by: span.count)
+        }
+        self.batch = recording.Batch(spans: raw.as_const(self.spans), count: given)
+        return true
+    }
+}
+
+func no_batch() -> HeldBatch { return HeldBatch(batch: recording.Batch(spans: nil, count: 0), packets: nil, packet_room: 0, spans: nil, span_room: 0) }
+
+public struct Sender {
+    let target: *mut Device
+    // Of submission n, slot n % sender_jobs: the submitting thread's until `given` counts it, then the sender's until `done` does.
+    var jobs: [SendJob; sender_jobs]
+    // What it encodes, by slot.
+    var held: [HeldBatch; sender_jobs]
+    let state: Mutex<SenderState>
+    let changed: sync.Condvar
+    // How many submissions the thread was given, and how many it is done with.
+    let given: sync.Atomic<u64>
+    let done: sync.Atomic<u64>
+}
+
+struct SenderStart { let sender: *mut Sender }
+unsafe extension SenderStart: Send {}
+
+extension Sender {
+    // Counts one more in `counter` and wakes those waiting.
+    unsafe func advance(_ counter: *sync.Atomic<u64>) {
+        {
+            let _held = core.lock_mutex(self.state)
+            let _ = counter.pointee.fetch_add(1, ordering: .releasing)
+        }
+        self.changed.notify_all()
+    }
+
+    // Waits until `counter` is `value`, up to `timeout` nanoseconds (u64.max_value: however long); whether it is.
+    unsafe func reaches(_ counter: *sync.Atomic<u64>, _ value: u64, _ timeout: u64) -> Bool {
+        if counter.pointee.load(ordering: .acquiring) >= value { return true }
+        if timeout == 0 { return false }
+        let forever = timeout > u64(i64.max_value) / 2
+        let end = if forever { i64.max_value } else { sync.monotonic_nanoseconds() + i64(timeout) }
+        while true {
+            let held = core.lock_mutex(self.state)
+            if counter.pointee.load(ordering: .acquiring) >= value { return true }
+            if forever { let _ = self.changed.wait(consume held, self.state); continue }
+            let left = end - sync.monotonic_nanoseconds()
+            if left <= 0 { return false }
+            let _ = self.changed.wait_timeout(consume held, self.state, nanoseconds: left)
+        }
+    }
+
+    func busy() -> Bool { return self.done.load(ordering: .acquiring) != self.given.load(ordering: .relaxed) }
+
+    // Waits for the next submission's slot to be free; its index.
+    unsafe func slot() -> Int {
+        let number = self.given.load(ordering: .relaxed)
+        if number >= sender_room { let _ = self.reaches(&self.done, number - sender_room + 1, u64.max_value) }
+        return Int(number % sender_room)
+    }
+
+    // Copies `batch` for the next submission given; false without memory.
+    unsafe mutating func hold(_ batch: *recording.Batch) -> Bool {
+        let k = self.slot()
+        return self.held[k].copy(batch)
+    }
+
+    // Gives `job` to the thread, once it has room; its number is one past `given`'s before.
+    unsafe mutating func give(_ job: *mut SendJob) {
+        raw.copy_bytes(raw.cast<SendJob, u8>(&self.jobs[self.slot()]), from: raw.cast_const<SendJob, u8>(raw.as_const(job)), count: raw.size_of<SendJob>())
+        self.advance(&self.given)
+    }
+}
+
+func sender_main(_ start: SenderStart) -> u32 {
+    unsafe {
+        let sender = start.sender
+        var next: u64 = 0
+        while true {
+            if sender.pointee.given.load(ordering: .acquiring) == next {
+                let held = core.lock_mutex(sender.pointee.state)
+                if sender.pointee.given.load(ordering: .acquiring) == next {
+                    if held.pointee.stop { return 0 }
+                    let _ = sender.pointee.changed.wait(consume held, sender.pointee.state)
+                }
+                continue
+            }
+            let k = Int(next % sender_room)
+            let job: *mut SendJob = &sender.pointee.jobs[k]
+            if (job.pointee.encodes && !encode_job(sender.pointee.target, job, raw.as_const(&sender.pointee.held[k].batch), false)) || !send(sender.pointee.target, job) { job.pointee.result.pointee.refused = true }
+            next += 1
+            // The first may have had the driver and its layers make what they drop at exit.
+            if next == 1 { exit_first() }
+            sender.pointee.advance(&sender.pointee.done)
+        }
+    }
+}
+
+// Whether `batch` presents: frontends' present packets end their batches, or nearly.
+unsafe func batch_presents(_ batch: *recording.Batch) -> Bool {
+    var s = batch.pointee.count
+    var looks = 16
+    while s > 0 && looks > 0 {
+        s -= 1
+        let span = raw.offset_const(batch.pointee.spans, by: s).pointee
+        var i = span.count
+        while i > 0 && looks > 0 {
+            i -= 1
+            looks -= 1
+            if raw.offset_const(span.start, by: i).pointee.op == recording.Opcode.present.raw_value() { return true }
+        }
+    }
+    return false
+}
+
+// Whether devices of a host present on a thread: not MoltenVK's (`portable`), whose Mac has Metal's own route.
+// TEZHIP_SENDER=0 or 1 says otherwise.
+unsafe func sends(_ portable: Bool) -> Bool {
+    let asked = recording.get_environment(raw.c_string("TEZHIP_SENDER"))
+    if asked != nil && (asked.pointee == 48 || asked.pointee == 49) { return asked.pointee == 49 }
+    return !portable
+}
+
+// The device's sender for a submission that presents or not: nil where the queue takes it at once.
+unsafe func sender_for(_ target: *mut Device, _ presents: Bool) -> *mut Sender {
+    let sender = target.pointee.sender
+    if sender != nil { return if presents || sender.pointee.busy() { sender } else { nil } }
+    if !presents || !target.pointee.sends { return nil }
+    guard case .ok(let mutex) = core.try_mutex(SenderState(stop: false, thread: .none), allocator: core.system_allocator()) else { return nil }
+    let made = host_object(Sender(target: target, jobs: raw.assume_init(raw.zeroed<[SendJob; sender_jobs]>()), held: [no_batch(), no_batch(), no_batch(), no_batch(), no_batch(), no_batch(), no_batch(), no_batch()],
+        state: consume mutex,
+        changed: sync.condvar(), given: sync.atomic(u64(0)), done: sync.atomic(u64(0))))
+    if made == nil { return nil }
+    // Without a thread the device goes on without one.
+    target.pointee.sends = false
+    switch core.try_spawn(sender_main, SenderStart(sender: made), stack_size: sender_stack) {
+        case .ok(let thread):
+            let held = core.lock_mutex(made.pointee.state)
+            held.pointee.thread = .some(consume thread)
+        case .err(_):
+            drop_object(made)
+            return nil
+    }
+    target.pointee.sender = made
+    at_exit(finish_at_exit, raw.erase(made))
+    return made
+}
+
+// Waits until the thread is done with all it was given: the queue and the swapchains are then the caller's.
+unsafe func finish_sends(_ target: *mut Device) {
+    let sender = target.pointee.sender
+    if sender != nil { let _ = sender.pointee.reaches(&sender.pointee.done, sender.pointee.given.load(ordering: .relaxed), u64.max_value) }
+}
+
+// The process exits with the device open: what the thread was given is done first, unless the GPU has hung.
+unsafe func finish_at_exit(_ context: *mut Void) -> i32 {
+    let sender = raw.from_void<Sender>(context)
+    let _ = sender.pointee.reaches(&sender.pointee.done, sender.pointee.given.load(ordering: .acquiring), 2_000_000_000)
+    return 0
+}
+
+// Ends the thread, once it is done.
+unsafe func drop_sender(_ sender: *mut Sender) {
+    if sender == nil { return }
+    forget_exit(raw.erase(sender))
+    var thread: Optional<Thread<u32>> = .none
+    {
+        let held = core.lock_mutex(sender.pointee.state)
+        held.pointee.stop = true
+        thread = core.replace(&held.pointee.thread, .none)
+    }
+    sender.pointee.changed.notify_all()
+    switch consume thread { case .some(let running): let _ = core.join(consume running); case .none: {} }
+    drop_object(sender)
+}

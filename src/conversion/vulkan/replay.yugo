@@ -1,0 +1,769 @@
+import conversion.neutral
+import core
+import raw
+import recording
+import vk
+
+// A pass's viewports and scissors as its packets set them (multiViewport): each one by index, the
+// count the first viewport's packet carries (0 for one), the scissors clipped away (a bit each),
+// and whether the first viewport and scissor have been set (a with-count pipeline's bind sets
+// them again only then). Draws of a single viewport set them as before; the rest goes through
+// set_view_at.
+struct HostViews {
+    var viewports: [vk.VkViewport; 16]
+    var scissors: [vk.VkRect2D; 16]
+    var count: u32
+    var empty: u32
+    var viewport_set: Bool
+    // Whether the command buffer's viewports are to be set again: a pipeline with its own was bound since.
+    var unset: Bool
+    var scissor_set: Bool
+}
+
+// A pipeline that repeats the first (Pipeline.repeats) has every viewport the host takes set, those past the count as copies.
+// Viewport or scissor `index` (a packet's), set where the pipeline has its counts dynamic with
+// the with-count commands (all of them), else alone; returns whether the draws are clipped away
+// (every scissor of the count empty), or nil for an index past 16.
+@inline(.never)
+unsafe func set_view_at(_ views: inout HostViews, _ device: *mut Device, _ command: vk.VkCommandBuffer, _ pipeline: *mut Pipeline,
+    _ index: u32, _ viewport: vk.VkViewport?, _ rect: recording.Rect?) -> Bool? {
+    if index >= 16 { return .none }
+    let fns = raw.as_const(&device.pointee.fns)
+    let counted = pipeline != nil && pipeline.pointee.counted
+    let count = core.max(views.count, u32(1))
+    if let v = viewport {
+        views.viewports[Int(index)] = v
+        if counted {
+            guard case .some(let t) = device.pointee.extended_dynamic else { return .none }
+            if pipeline.pointee.repeats {
+                let total = device.pointee.viewports_offered
+                for k in Int(count)..<Int(total) { views.viewports[k] = views.viewports[0] }
+                t.vkCmdSetViewportWithCountEXT(command, total, raw.as_const(&views.viewports[0]))
+            } else { t.vkCmdSetViewportWithCountEXT(command, count, raw.as_const(&views.viewports[0])) }
+        } else {
+            fns.pointee.vkCmdSetViewport(command, index, 1, raw.as_const(&views.viewports[Int(index)]))
+        }
+    }
+    if let r = rect {
+        views.scissors[Int(index)] = vk.VkRect2D(offset: vk.VkOffset2D(x: i32(r.x), y: i32(r.y)),
+            extent: vk.VkExtent2D(width: u32(r.width), height: u32(r.height)))
+        views.empty = if r.empty() { views.empty | (u32(1) << index) } else { views.empty & ~(u32(1) << index) }
+        if counted {
+            guard case .some(let t) = device.pointee.extended_dynamic else { return .none }
+            if pipeline.pointee.repeats {
+                let total = device.pointee.viewports_offered
+                for k in Int(count)..<Int(total) { views.scissors[k] = views.scissors[0] }
+                t.vkCmdSetScissorWithCountEXT(command, total, raw.as_const(&views.scissors[0]))
+            } else { t.vkCmdSetScissorWithCountEXT(command, count, raw.as_const(&views.scissors[0])) }
+        } else {
+            fns.pointee.vkCmdSetScissor(command, index, 1, raw.as_const(&views.scissors[Int(index)]))
+        }
+    }
+    let mask = (u32(1) << count) - 1
+    return .some(views.empty & mask == mask)
+}
+
+// The viewports set so far, for a pipeline that takes them after one with its own. Those of a pipeline with dynamic counts are set
+// by its bind.
+@inline(.never)
+unsafe func set_again(_ views: inout HostViews, _ device: *mut Device, _ command: vk.VkCommandBuffer, _ pipeline: *mut Pipeline) {
+    views.unset = false
+    if !views.viewport_set || pipeline.pointee.counted { return }
+    device.pointee.fns.vkCmdSetViewport(command, 0, core.clamp(views.count, lower: 1, upper: 16), raw.as_const(&views.viewports[0]))
+}
+
+// The most vertex buffers one command binds.
+const vertex_run = 8
+
+// `sets_end`: how many of `packets` run up to the last bind_set.
+unsafe func render_pass<const Trace: Int>(_ encoder: inout Encoder, _ begin: recording.Packet,
+    _ packets: ReadSpan<recording.Packet>, _ sets_end: Int) -> Bool {
+    // A pass names its targets (color slots and a depth image) or a color image's own pass.
+    let targets = if begin.values[7] & recording.pass_targets != 0 { raw.from_void<Targets>(begin.first) } else { nil }
+    let own: *mut Image = if targets != nil { nil } else { raw.from_void<Image>(begin.first) }
+    let depth = if targets != nil { targets.pointee.depth } else { nil }
+    // Attachment layouts have to be established before entering the render pass.
+    // Passes bind the same few images many times; after an image's first transition
+    // here, another to the same layout and access changes nothing, so the most recent
+    // images are skipped without looking up their layouts again.
+    var seen: [*mut Image; 8] = [nil; 8]
+    var next_seen = 0
+    var writes_storage = false
+    encoder.shared = 0
+    for packet in packets[0..<sets_end] {
+        if packet.op == recording.Opcode.bind_set.raw_value() {
+            let resolved = raw.from_void<Set>(packet.first)
+            if resolved == nil { return false }
+            // Draws reading writable sets may write storage later passes read.
+            if resolved.pointee.writable_mask != 0 || resolved.pointee.writable_elements != 0 { writes_storage = true }
+            var images = resolved.pointee.image_mask
+            while images != 0 {
+                let binding = Int(core.trailing_zeros(images))
+                images &= images - 1
+                let image = resolved.pointee.images[binding]
+                var repeated = false
+                for k in 0..<8 { if seen[k] == image { repeated = true } }
+                if repeated { continue }
+                // Storage images are read and written in the general layout. An attachment's image may be sampled, in
+                // subresources the pass does not write.
+                let storage = resolved.pointee.writable_mask & (u32(1) << u32(binding)) != 0
+                let attached = attachment_of(own, targets, image)
+                if attached != 0 && storage {
+                    // A set updated after binding may name images no shader of the pass uses (Encoder.move_elements).
+                    if resolved.pointee.after_bind { continue }
+                    return false
+                }
+                encoder.shared |= attached
+                if !encoder.transition(image, if storage { vk.VK_IMAGE_LAYOUT_GENERAL } else { image.pointee.read_layout },
+                    shader_stages | encoder.device.pointee.more_stages, vk.VK_ACCESS_SHADER_READ_BIT | (if storage { vk.VK_ACCESS_SHADER_WRITE_BIT } else { 0 })) { return false }
+                seen[next_seen] = image
+                next_seen = (next_seen + 1) % 8
+            }
+            // Descriptor arrays' elements, likewise.
+            if resolved.pointee.elements.count() != 0 && !encoder.move_elements(resolved, own, targets, false) { return false }
+        }
+    }
+
+    // A pass capturing stream output, which its frontend marks (recording.pass_prepares).
+    let captures = begin.values[7] & recording.pass_prepares != 0 && opens_capture(packets)
+    let texels = targets != nil && targets.pointee.texels
+    if texels && !encoder.move_texels(targets, true) { return false }
+    if captures { before_capture(encoder) }
+    if begin.second != nil && !encoder.prepare_counts(raw.from_void<QueryPool>(begin.second), packets) { return false }
+    // The host's conditional rendering block begun outside passes, which may not end inside one: ended before a pass whose own
+    // load clears pause it (recording's condition packets; conditions.yugo).
+    let lifted = encoder.held_condition != nil && packets.count != 0 && packets[0].op == recording.Opcode.condition.raw_value() &&
+        packets[0].values[1] != 0 && encoder.lift_condition()
+    var resumed = false
+    if !encoder.begin_pass(own, targets, begin.values[4], begin.values[5], [begin.values[0], begin.values[1], begin.values[2], begin.values[3]], begin.values[6],
+        begin.values[7] & ~(recording.pass_targets | recording.pass_prepares | recording.pass_clears | recording.pass_waits)) { return false }
+    // After this pass, later passes wait for the storage its draws may write.
+    if writes_storage { encoder.draws_for_draws = true }
+    let command = encoder.command
+    let fns = encoder.fns
+    let extent = if targets != nil { recording.Extent(width: targets.pointee.width, height: targets.pointee.height) }
+        else { recording.Extent(width: own.pointee.width, height: own.pointee.height) }
+
+    var pipeline: *mut Pipeline = nil
+    var layout: vk.VkPipelineLayout = nil
+    var sets: [vk.VkDescriptorSet; set_slots] = [nil; set_slots]
+    var heaps: [*mut Set; set_slots] = [nil; set_slots]
+    // How many dynamic offsets each set takes, and the first; a set taking several (its
+    // dynamic uniform buffers beside other bindings) has them all in `several`.
+    var dynamic: [u32; set_slots] = [0; set_slots]
+    var offsets: [u32; set_slots] = [0; set_slots]
+    var several: [[u32; 12]; set_slots] = [[0; 12]; set_slots]
+    var bound_several: [[u32; 12]; set_slots] = [[0; 12]; set_slots]
+    // The offsets a dynamic_more packet holds for the next bind_set (take_several).
+    var more: [u32; 5] = [0; 5]
+    var more_count: u32 = 0
+    // Sets bound that a pipeline of the last layout, `laid`'s, reads as they are, with their offsets. Pipelines of the same sets
+    // share a layout (pushing_layout), as those of one Direct3D 12 root signature do.
+    var laid: *mut Pipeline = nil
+    var bound: [vk.VkDescriptorSet; set_slots] = [nil; set_slots]
+    var bound_offsets: [u32; set_slots] = [0; set_slots]
+    var dirty = false
+    var clipped = false
+    let zero_viewport = vk.VkViewport(x: 0, y: 0, width: 0, height: 0, minDepth: 0, maxDepth: 1)
+    let zero_rect = vk.VkRect2D(offset: vk.VkOffset2D(x: 0, y: 0), extent: vk.VkExtent2D(width: 0, height: 0))
+    // The pipeline's copy bound in its place, whose viewport is views.viewports[0] (viewport_copies.yugo).
+    var copied = false
+    var views = HostViews(viewports: [zero_viewport; 16], scissors: [zero_rect; 16], count: 0, empty: 0, viewport_set: false, unset: false,
+        scissor_set: false)
+    // Native vertex and index bindings outlive a render pass, so a draw must not
+    // rely on bindings an earlier pass or command list made.
+    var vertices_bound: u32 = 0
+    var index_bound = false
+    // Vertex buffers of the slots before the next packet's, which one command binds with it.
+    var run_buffers: [vk.VkBuffer; vertex_run] = [nil; vertex_run]
+    var run_offsets: [UInt; vertex_run] = [0; vertex_run]
+    var run = 0
+    var next = 0
+    var calls = recording.ReplayCounts()
+    var capture = no_capture()
+    for packet in packets {
+        next += 1
+        switch packet.opcode() {
+            case .some(.bind_pipeline):
+                // Transform feedback cannot go on across pipelines: frontends end the pass between them.
+                if capture.phase == capture_active { return false }
+                pipeline = raw.from_void<Pipeline>(packet.first)
+                let copy = if pipeline.pointee.recipe != nil && views.viewport_set && views.count <= 1 { viewport_copy(&encoder, pipeline, views.viewports[0]) }
+                    else { nil }
+                copied = copy != nil
+                fns.pointee.vkCmdBindPipeline(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, if copied { copy } else { pipeline.pointee.state })
+                const if Trace != 0 { calls.pipeline += 1 }
+                if pipeline.pointee.layout != layout {
+                    layout = pipeline.pointee.layout
+                    forget_sets(&bound, laid, pipeline)
+                    laid = pipeline
+                }
+                dirty = true
+                if copied || pipeline.pointee.fixed { views.unset = true } else if views.unset { set_again(&views, encoder.device, command, pipeline) }
+                // A pipeline whose counts commands set takes them, and every viewport and scissor, again.
+                if pipeline.pointee.counted && views.viewport_set {
+                    let first_viewport = views.viewports[0]
+                    guard let _ = set_view_at(&views, encoder.device, command, pipeline, 0, .some(first_viewport), .none) else { return false }
+                }
+                if pipeline.pointee.counted && views.scissor_set {
+                    let first = views.scissors[0]
+                    let rect = recording.Rect(x: u64(first.offset.x), y: u64(first.offset.y), width: u64(first.extent.width),
+                        height: u64(first.extent.height))
+                    guard let cut = set_view_at(&views, encoder.device, command, pipeline, 0, .none, .some(rect)) else { return false }
+                    clipped = cut
+                }
+            case .some(.vertex):
+                // A slot of no buffer reads zeros where the device has null descriptors.
+                let bound = raw.from_void<Buffer>(packet.first)
+                if bound == nil && !encoder.device.pointee.nulls { return false }
+                let buffer: vk.VkBuffer = if bound != nil { bound.pointee.handle } else { nil }
+                let offset = UInt(packet.offset)
+                if packet.values[0] >= 32 { return false }
+                if packet.values[2] != 0 {
+                    // With its binding's stride (vkCmdBindVertexBuffers2EXT).
+                    if !bind_strided(encoder.device, command, packet.values[0], buffer, offset, packet.values[1]) { return false }
+                    const if Trace != 0 { calls.vertex += 1 }
+                } else {
+                    run_buffers[run] = buffer
+                    run_offsets[run] = offset
+                    run += 1
+                    let more = run < vertex_run && next < packets.count && packets[next].op == recording.Opcode.vertex.raw_value() &&
+                        packets[next].values[0] == packet.values[0] + 1 && packets[next].values[2] == 0
+                    if !more {
+                        fns.pointee.vkCmdBindVertexBuffers(command, packet.values[0] + 1 - u32(run), u32(run), raw.as_const(&run_buffers[0]),
+                            raw.as_const(&run_offsets[0]))
+                        run = 0
+                        const if Trace != 0 { calls.vertex += 1 }
+                    }
+                }
+                vertices_bound |= u32(1) << packet.values[0]
+            case .some(.index):
+                // 8-bit indices are Metal's alone (target.Offers.index8): a host device never binds them.
+                if packet.values[0] == recording.index_narrow { return false }
+                let buffer = raw.from_void<Buffer>(packet.first).pointee.handle
+                let wide = packet.values[0] != 0
+                let kind = if wide { vk.VK_INDEX_TYPE_UINT32 } else { vk.VK_INDEX_TYPE_UINT16 }
+                fns.pointee.vkCmdBindIndexBuffer(command, buffer, UInt(packet.offset), kind)
+                index_bound = true
+            case .some(.bind_set):
+                let slot = Int(packet.values[0])
+                if slot >= set_slots { return false }
+                let set = raw.from_void<Set>(packet.first)
+                if set == nil || (set.pointee.handle == nil && set.pointee.heap.address == 0) { return false }
+                if slot == 0 && set.pointee.handle != nil && set.pointee.failed_aliases.load(ordering: .relaxed) != 0 { return false }
+                // 256 is the largest minUniformBufferOffsetAlignment Vulkan allows, so
+                // these offsets suit every device.
+                if packet.length != 0 {
+                    if !take_several(set, packet, more, more_count, &several[slot]) { return false }
+                    offsets[slot] = several[slot][0]
+                } else {
+                    if packet.offset != 0 && (set.pointee.dynamic == 0 || packet.offset % 256 != 0 ||
+                        packet.offset > set.pointee.limit || packet.offset > u64(u32.max_value)) { return false }
+                    offsets[slot] = u32(packet.offset)
+                }
+                more_count = 0
+                dynamic[slot] = set.pointee.dynamic
+                sets[slot] = set.pointee.handle
+                heaps[slot] = set
+                dirty = true
+            case .some(.viewport):
+                let v = packet.viewport()
+                let viewport = vk.VkViewport(x: v[0], y: v[1], width: v[2], height: v[3],
+                    minDepth: v[4], maxDepth: v[5])
+                let index = packet.values[6]
+                if copied {
+                    if index == 0 && packet.values[7] <= 1 && same_viewport(viewport, views.viewports[0]) { continue }
+                    // Its sets, constants and other states stay: the copy's layout and dynamic states are the pipeline's, but the viewport.
+                    fns.pointee.vkCmdBindPipeline(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.pointee.state)
+                    copied = false
+                    set_again(&views, encoder.device, command, pipeline)
+                }
+                if index == 0 {
+                    views.count = packet.values[7]
+                    views.viewport_set = true
+                    // The packets of the other viewports follow; until then they are not Vulkan's empty ones.
+                    for k in 1..<Int(core.clamp(views.count, lower: 1, upper: 16)) { if views.viewports[k].width == 0 { views.viewports[k] = viewport } }
+                }
+                if index != 0 || views.count > 1 || pipeline != nil && pipeline.pointee.counted {
+                    guard let cut = set_view_at(&views, encoder.device, command, pipeline, index, .some(viewport), .none) else { return false }
+                    if views.count > 1 { clipped = cut }
+                } else {
+                    views.viewports[0] = viewport
+                    if pipeline != nil && pipeline.pointee.fixed { views.unset = true } else { fns.pointee.vkCmdSetViewport(command, 0, 1, &viewport) }
+                }
+                const if Trace != 0 { calls.viewport += 1 }
+            case .some(.scissor):
+                let rect = packet.rect().clipped(to: extent)
+                if packet.values[4] == 0 { views.scissor_set = true }
+                if packet.values[4] != 0 || views.count > 1 || pipeline != nil && pipeline.pointee.counted {
+                    guard let cut = set_view_at(&views, encoder.device, command, pipeline, packet.values[4], .none, .some(rect)) else { return false }
+                    clipped = cut
+                    continue
+                }
+                views.scissors[0] = vk.VkRect2D(offset: vk.VkOffset2D(x: i32(rect.x), y: i32(rect.y)),
+                    extent: vk.VkExtent2D(width: u32(rect.width), height: u32(rect.height)))
+                clipped = rect.empty()
+                if !clipped {
+                    let scissor = vk.VkRect2D(offset: vk.VkOffset2D(x: i32(rect.x), y: i32(rect.y)),
+                        extent: vk.VkExtent2D(width: u32(rect.width), height: u32(rect.height)))
+                    fns.pointee.vkCmdSetScissor(command, 0, 1, &scissor)
+                    const if Trace != 0 { calls.scissor += 1 }
+                }
+            case .some(.draw_indexed), .some(.draw), .some(.draw_indirect), .some(.draw_indexed_indirect), .some(.draw_indirect_count),
+                .some(.draw_mesh_tasks), .some(.draw_mesh_tasks_indirect),
+                .some(.execute_generated), .some(.draw_multi):
+                // A clipped draw still captures.
+                if capture.phase != capture_none {
+                    if !capture_draw(&capture, encoder.device, command, pipeline, clipped) { return false }
+                    if clipped && capture.phase != capture_active { continue }
+                } else if clipped { continue }
+                let indexed = packet.op == recording.Opcode.draw_indexed.raw_value() ||
+                    packet.op == recording.Opcode.draw_indexed_indirect.raw_value()
+                if pipeline == nil || (indexed && !index_bound) || pipeline.pointee.vertex_slots & ~vertices_bound != 0 { return false }
+                if dirty && pipeline.pointee.direct {
+                    let before = encoder.heaps_bound
+                    if !encoder.bind_heaps(pipeline.pointee.used_sets, heaps) { return false }
+                    const if Trace != 0 { for k in 0..<2 { if encoder.heaps_bound[k] != before[k] { calls.sets[k] += 1 } } }
+                    dirty = false
+                } else if dirty {
+                    encoder.forget_heaps()
+                    for slot in 0..<set_slots {
+                        let set = sets[slot]
+                        if (pipeline.pointee.used_sets & (u32(1) << u32(slot))) == 0 { continue }
+                        if set == nil { return false }
+                        let one = dynamic[slot] <= 1
+                        if set == bound[slot] && offsets[slot] == bound_offsets[slot] &&
+                            (one || same_offsets(several[slot], bound_several[slot])) { continue }
+                        fns.pointee.vkCmdBindDescriptorSets(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            pipeline.pointee.layout, u32(slot), 1, &set, dynamic[slot],
+                            if one { raw.as_const(&offsets[slot]) } else { raw.as_const(&several[slot][0]) })
+                        // Over a set of another layout, or none known, this may disturb those after it.
+                        if bound[slot] == nil { forget_after(&bound, slot) }
+                        bound[slot] = set
+                        bound_offsets[slot] = offsets[slot]
+                        if !one { bound_several[slot] = several[slot] }
+                        const if Trace != 0 { calls.sets[slot] += 1 }
+                    }
+                    dirty = false
+                }
+                if packet.op == recording.Opcode.draw_indirect_count.raw_value() {
+                    // DrawAuto: as many vertices as a stream output counter's bytes hold.
+                    if !draw_byte_count(encoder.device, command, packet) { return false }
+                } else if packet.op == recording.Opcode.execute_generated.raw_value() {
+                    if capture.phase != capture_none || !execute_generated(command, packet, pipeline) { return false }
+                } else if packet.op >= recording.Opcode.draw_indirect.raw_value() {
+                    if packet.op == recording.Opcode.draw_multi.raw_value() {
+                        if !draw_multi(encoder.device, command, packet, index_bound) { return false }
+                    } else if packet.op == recording.Opcode.draw_mesh_tasks.raw_value() || packet.op == recording.Opcode.draw_mesh_tasks_indirect.raw_value() {
+                        // Mesh pipelines' alone; the frontend gives them no other draws.
+                        if !pipeline.pointee.meshes || capture.phase != capture_none || !draw_mesh_tasks(encoder.device, command, packet) { return false }
+                    } else if !draw_indirect(fns, command, if encoder.device.pointee.multi_draw { encoder.device.pointee.max_draws } else { 1 },
+                        packet, indexed) { return false }
+                } else if indexed {
+                    let draw = packet.draw()
+                    for _ in 0..<Int(packet.repeats) {
+                        fns.pointee.vkCmdDrawIndexed(command, draw.indices, draw.instances, draw.first_index,
+                            draw.base_vertex, draw.first_instance)
+                    }
+                } else {
+                    let v = packet.values
+                    for _ in 0..<Int(packet.repeats) { fns.pointee.vkCmdDraw(command, v[0], v[1], v[2], v[3]) }
+                }
+                const if Trace != 0 { calls.draws += u64(packet.repeats) }
+            case .some(.transform_feedback):
+                if !capture_packet(&capture, encoder.device, command, packet) { return false }
+            // Blocks begun and ended inside the pass; a block begun outside it, paused for its own load clears (lifted),
+            // begins again inside it after them and ends at its end.
+            case .some(.condition):
+                if lifted && packet.values[1] != 0 {
+                    if packet.first == nil { continue }
+                    resumed = true
+                }
+                if !begin_condition(encoder.device, command, packet) { return false }
+            case .some(.push_constants):
+                // Whole words, at most 8, inside the range every frontend layout declares (D3D12's
+                // root block the widest, neutral.push_block_bytes).
+                let length = packet.length
+                let block = u64(neutral.push_block_bytes)
+                if pipeline == nil || !pipeline.pointee.pushes || packet.offset % 4 != 0 || length % 4 != 0 || length == 0 || length > 32 ||
+                    packet.offset > block || length > block - packet.offset { return false }
+                var words = packet.values
+                if pipeline.pointee.direct {
+                    encoder.push_data(u32(packet.offset), raw.as_const(&words[0]), u32(length))
+                    continue
+                }
+                fns.pointee.vkCmdPushConstants(command, pipeline.pointee.layout, encoder.device.pointee.stages, u32(packet.offset), u32(length),
+                    raw.as_const(raw.erase(&words)))
+            case .some(.clear_attachments):
+                // values[7] names the color slot; the depth image's aspects follow its format;
+                // values[6] bits 8-19 and 20-31 the first layer and the count less one.
+                let rect = packet.clear_rect()
+                let aspects = packet.values[6] & 0xff
+                let first_layer = (packet.values[6] >> 8) & 0xfff
+                let layer_count = (packet.values[6] >> 20) + 1
+                let pass_layers: u32 = if targets != nil { targets.pointee.layers } else { 1 }
+                let slot = packet.values[7]
+                let has_color = if targets != nil { slot < targets.pointee.formats.count && targets.pointee.colors[Int(slot)] != nil }
+                    else { slot == 0 }
+                if !rect.inside(extent) || aspects == 0 || aspects > 7 || first_layer >= pass_layers ||
+                    layer_count > pass_layers - first_layer || (aspects & 1 != 0 && !has_color) ||
+                    (aspects & 6 != 0 && depth == nil) ||
+                    (aspects & 4 != 0 && (depth == nil || depth.pointee.aspect & vk.VK_IMAGE_ASPECT_STENCIL_BIT == 0)) { return false }
+                var clears: [vk.VkClearAttachment; 2] = [zero<vk.VkClearAttachment>(), zero<vk.VkClearAttachment>()]
+                var count: u32 = 0
+                if aspects & 1 != 0 {
+                    var value = zero<vk.VkClearColorValue>()
+                    value.uint32 = [packet.values[0], packet.values[1], packet.values[2], packet.values[3]]
+                    clears[0].aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT
+                    clears[0].colorAttachment = slot
+                    clears[0].clearValue.color = value
+                    count = 1
+                }
+                if aspects & 6 != 0 {
+                    clears[Int(count)].aspectMask = (if aspects & 2 != 0 { vk.VK_IMAGE_ASPECT_DEPTH_BIT } else { 0 }) |
+                        (if aspects & 4 != 0 { vk.VK_IMAGE_ASPECT_STENCIL_BIT } else { 0 })
+                    clears[Int(count)].clearValue.depthStencil = vk.VkClearDepthStencilValue(depth: depth_clear_value(depth.pointee.format, packet.values[4]),
+                        stencil: packet.values[5] & 0xff)
+                    count += 1
+                }
+                let region = vk.VkClearRect(rect: vk.VkRect2D(offset: vk.VkOffset2D(x: i32(rect.x), y: i32(rect.y)),
+                    extent: vk.VkExtent2D(width: u32(rect.width), height: u32(rect.height))), baseArrayLayer: first_layer,
+                    layerCount: layer_count)
+                fns.pointee.vkCmdClearAttachments(command, count, raw.as_const(&clears[0]), 1, &region)
+                if encoder.device.pointee.clears_unbind {
+                    for slot in 0..<set_slots { bound[slot] = nil }
+                    dirty = true
+                }
+            // Occlusion queries of a host query pool, within the pass.
+            // Inside a pass an event waited for is set already.
+            case .some(.wait_event): {}
+            case .some(.begin_query), .some(.end_query):
+                if !query_in_pass(&encoder, packet) { return false }
+            case .some(.depth_bias):
+                // Constant factor, clamp, slope factor.
+                fns.pointee.vkCmdSetDepthBias(command, core.f32_from_bits(packet.values[0]), core.f32_from_bits(packet.values[1]),
+                    core.f32_from_bits(packet.values[2]))
+            case .some(.blend_constants):
+                let rgba: [f32; 4] = [core.f32_from_bits(packet.values[0]), core.f32_from_bits(packet.values[1]),
+                    core.f32_from_bits(packet.values[2]), core.f32_from_bits(packet.values[3])]
+                fns.pointee.vkCmdSetBlendConstants(command, &rgba[0])
+            case .some(.stencil_masks):
+                // values[4]: bit 0 the compare masks, bit 1 the write masks.
+                if packet.values[4] & 1 != 0 {
+                    fns.pointee.vkCmdSetStencilCompareMask(command, vk.VK_STENCIL_FACE_FRONT_BIT, packet.values[0] & 0xff)
+                    fns.pointee.vkCmdSetStencilCompareMask(command, vk.VK_STENCIL_FACE_BACK_BIT, packet.values[1] & 0xff)
+                }
+                if packet.values[4] & 2 != 0 {
+                    fns.pointee.vkCmdSetStencilWriteMask(command, vk.VK_STENCIL_FACE_FRONT_BIT, packet.values[2] & 0xff)
+                    fns.pointee.vkCmdSetStencilWriteMask(command, vk.VK_STENCIL_FACE_BACK_BIT, packet.values[3] & 0xff)
+                }
+            case .some(.raster_state), .some(.depth_stencil_state):
+                if !extended_state(encoder.device, command, packet) { return false }
+            case .some(.stencil_reference):
+                fns.pointee.vkCmdSetStencilReference(command, vk.VK_STENCIL_FACE_FRONT_BIT, packet.values[0] & 0xff)
+                fns.pointee.vkCmdSetStencilReference(command, vk.VK_STENCIL_FACE_BACK_BIT, packet.values[1] & 0xff)
+            // The encoder ordered the pass against earlier work when it began.
+            case .some(.barrier): {}
+            case .some(.dynamic_more):
+                if !take_more(packet, &more, &more_count) { return false }
+            default: return false
+        }
+    }
+    if resumed { end_condition(encoder.device, command) }
+    fns.pointee.vkCmdEndRenderPass(command)
+    if lifted { encoder.restore_condition(true) }
+    if encoder.shared != 0 { encoder.detach(own, targets) }
+    if captures { after_capture(encoder) }
+    if texels && !encoder.move_texels(targets, false) { return false }
+    const if Trace != 0 { calls.report("vulkan") }
+    return true
+}
+
+// A begin_query or end_query packet within a pass.
+@inline(.never)
+unsafe func query_in_pass(_ encoder: inout Encoder, _ packet: recording.Packet) -> Bool {
+    let pool = raw.from_void<QueryPool>(packet.first)
+    if pool == nil || packet.values[0] >= pool.pointee.count { return false }
+    if pool.pointee.results != nil { return encoder.count_query(packet) }
+    if packet.op == recording.Opcode.begin_query.raw_value() {
+        encoder.fns.pointee.vkCmdBeginQuery(encoder.command, pool.pointee.handle, packet.values[0],
+            if packet.values[1] != 0 { vk.VK_QUERY_CONTROL_PRECISE_BIT } else { 0 })
+    } else {
+        encoder.fns.pointee.vkCmdEndQuery(encoder.command, pool.pointee.handle, packet.values[0])
+    }
+    return true
+}
+
+// An indirect draw packet's draws, from the host buffer it names: one command for all of
+// them, or with `multi` off one per draw.
+// A vertex binding with its stride, through the host's VK_EXT_extended_dynamic_state.
+@cold
+unsafe func bind_strided(_ device: *mut Device, _ command: vk.VkCommandBuffer, _ slot: u32, _ buffer: vk.VkBuffer, _ offset: UInt,
+    _ stride: u32) -> Bool {
+    guard let t = device.pointee.extended_dynamic else { return false }
+    let stride_value = UInt(stride)
+    t.vkCmdBindVertexBuffers2EXT(command, slot, 1, &buffer, &offset, nil, &stride_value)
+    return true
+}
+
+// raster_state and depth_stencil_state packets, through the host's
+// VK_EXT_extended_dynamic_state: each state the packet's mask names.
+@cold
+unsafe func extended_state(_ device: *mut Device, _ command: vk.VkCommandBuffer, _ packet: recording.Packet) -> Bool {
+    let v = packet.values
+    if packet.op == recording.Opcode.raster_state.raw_value() {
+        if v[3] & 7 != 0 {
+            guard let t = device.pointee.extended_dynamic else { return false }
+            if v[3] & 1 != 0 { t.vkCmdSetCullModeEXT(command, v[0]) }
+            if v[3] & 2 != 0 { t.vkCmdSetFrontFaceEXT(command, v[1]) }
+            if v[3] & 4 != 0 { t.vkCmdSetPrimitiveTopologyEXT(command, v[2]) }
+        }
+        if v[3] & 0x38 != 0 {
+            guard let t2 = device.pointee.extended_dynamic2 else { return false }
+            if v[3] & 8 != 0 { t2.vkCmdSetRasterizerDiscardEnableEXT(command, v[4]) }
+            if v[3] & 16 != 0 { t2.vkCmdSetDepthBiasEnableEXT(command, v[5]) }
+            if v[3] & 32 != 0 { t2.vkCmdSetPrimitiveRestartEnableEXT(command, v[6]) }
+        }
+        return true
+    }
+    if v[6] == neutral.packet_depth_bounds {
+        device.pointee.fns.vkCmdSetDepthBounds(command, core.f32_from_bits(v[0]), core.f32_from_bits(v[1]))
+        return true
+    }
+    guard let t = device.pointee.extended_dynamic else { return false }
+    if v[6] & 1 != 0 { t.vkCmdSetDepthTestEnableEXT(command, v[0]) }
+    if v[6] & 2 != 0 { t.vkCmdSetDepthWriteEnableEXT(command, v[1]) }
+    if v[6] & 4 != 0 { t.vkCmdSetDepthCompareOpEXT(command, v[2]) }
+    if v[6] & 8 != 0 { t.vkCmdSetStencilTestEnableEXT(command, v[3]) }
+    if v[6] & 16 != 0 {
+        for f in 0..<2 {
+            let ops = v[4 + f]
+            t.vkCmdSetStencilOpEXT(command, if f == 0 { vk.VK_STENCIL_FACE_FRONT_BIT } else { vk.VK_STENCIL_FACE_BACK_BIT }, ops & 15,
+                (ops >> 4) & 15, (ops >> 8) & 15, (ops >> 12) & 15)
+        }
+    }
+    return true
+}
+
+// `per_command` draws at most a host command (the host's maxDrawIndirectCount with
+// multiDrawIndirect, else 1); a packet of more is several commands.
+unsafe func draw_indirect(_ fns: *vk.TezhipHostDevice, _ command: vk.VkCommandBuffer, _ per_command: u32, _ packet: recording.Packet,
+    _ indexed: Bool) -> Bool {
+    let buffer = raw.from_void<Buffer>(packet.first)
+    let count = packet.values[0]
+    let stride = packet.values[1]
+    let size = if indexed { recording.indirect_indexed_bytes } else { recording.indirect_draw_bytes }
+    if buffer == nil || !recording.indirect_within(packet.offset, count, stride, size, buffer.pointee.size) { return false }
+    var done: u32 = 0
+    while done < count || (count == 0 && done == 0) {
+        let each = core.min(count - done, per_command)
+        let offset = UInt(packet.offset + u64(done) * u64(stride))
+        if indexed {
+            fns.pointee.vkCmdDrawIndexedIndirect(command, buffer.pointee.handle, offset, each, stride)
+        } else {
+            fns.pointee.vkCmdDrawIndirect(command, buffer.pointee.handle, offset, each, stride)
+        }
+        if count == 0 { break }
+        done += each
+    }
+    return true
+}
+
+// Several draws a command (draw_multi), as the host's own: VkMultiDrawInfoEXT's or, indexed (values[3] 1, with indices
+// bound), VkMultiDrawIndexedInfoEXT's, packed; false where the device has no such commands.
+@inline(.never)
+unsafe func draw_multi(_ target: *mut Device, _ command: vk.VkCommandBuffer, _ packet: recording.Packet, _ index_bound: Bool) -> Bool {
+    guard case .some(let calls) = target.pointee.multi_draws else { return false }
+    let count = packet.values[0]
+    let indexed = packet.values[3] != 0
+    let size: u32 = if indexed { 12 } else { 8 }
+    if packet.second == nil || count >= target.pointee.multi_draw_most || packet.length != u64(count) * u64(size) || (indexed && !index_bound) {
+        return false
+    }
+    if indexed {
+        calls.vkCmdDrawMultiIndexedEXT(command, count, raw.cast_const<Void, vk.VkMultiDrawIndexedInfoEXT>(raw.as_const(packet.second)),
+            packet.values[1], packet.values[2], size, nil)
+    } else {
+        calls.vkCmdDrawMultiEXT(command, count, raw.cast_const<Void, vk.VkMultiDrawInfoEXT>(raw.as_const(packet.second)), packet.values[1],
+            packet.values[2], size)
+    }
+    return true
+}
+
+// A mesh pipeline's draw, direct or indirect; false for another draw.
+@inline(.never)
+unsafe func draw_mesh_tasks(_ target: *mut Device, _ command: vk.VkCommandBuffer, _ packet: recording.Packet) -> Bool {
+    guard case .some(let calls) = target.pointee.meshes else { return false }
+    let v = packet.values
+    if packet.op == recording.Opcode.draw_mesh_tasks.raw_value() {
+        for _ in 0..<Int(packet.repeats) { calls.vkCmdDrawMeshTasksEXT(command, v[0], v[1], v[2]) }
+        return true
+    }
+    if packet.op != recording.Opcode.draw_mesh_tasks_indirect.raw_value() { return false }
+    let buffer = raw.from_void<Buffer>(packet.first)
+    if buffer == nil || !recording.indirect_within(packet.offset, v[0], v[1], 12, buffer.pointee.size) { return false }
+    let each = if target.pointee.multi_draw { target.pointee.max_draws } else { 1 }
+    var done: u32 = 0
+    while done < v[0] {
+        let count = core.min(v[0] - done, each)
+        calls.vkCmdDrawMeshTasksIndirectEXT(command, buffer.pointee.handle, UInt(packet.offset + u64(done) * u64(v[1])), count, v[1])
+        done += count
+    }
+    return true
+}
+
+func same_offsets(_ a: [u32; 12], _ b: [u32; 12]) -> Bool {
+    for i in 0..<12 { if a[i] != b[i] { return false } }
+    return true
+}
+
+// Forgets the sets `pipeline` cannot read as bound for the layout of `last` (nil for none): Vulkan keeps a set across pipeline
+// layouts while those agree on it and on every set before it. Both apart, for the replay loop's registers.
+@inline(.never)
+unsafe func forget_sets(_ bound: *mut [vk.VkDescriptorSet; set_slots], _ last: *mut Pipeline, _ pipeline: *mut Pipeline) {
+    var same = last != nil
+    for slot in 0..<set_slots {
+        same = same && pipeline.pointee.sets[slot] != nil && pipeline.pointee.sets[slot] == last.pointee.sets[slot]
+        if !same { bound.pointee[slot] = nil }
+    }
+}
+
+@inline(.never)
+unsafe func forget_after(_ bound: *mut [vk.VkDescriptorSet; set_slots], _ slot: Int) {
+    for after in slot + 1..<set_slots { bound.pointee[after] = nil }
+}
+
+// A dynamic_more packet's offsets, which the next bind_set or compute_set takes.
+func take_more(_ packet: recording.Packet, _ more: *mut [u32; 5], _ count: *mut u32) -> Bool {
+    if packet.length == 0 || packet.length > u64(recording.set_offsets_limit - recording.bind_packet_offsets) { return false }
+    unsafe {
+        for i in 0..<5 { more.pointee[i] = packet.values[i] }
+        count.pointee = u32(packet.length)
+    }
+    return true
+}
+
+// A bind_set or compute_set packet's dynamic offsets for a set whose dynamic uniform buffers
+// share it with other bindings (values[1..], `length` of them, in binding order), into
+// `output`; false unless there is one for each such buffer, a whole word that keeps its range
+// inside its buffer (the frontend checks Vulkan's alignments).
+unsafe func take_several(_ set: *mut Set, _ packet: recording.Packet, _ more: [u32; 5], _ more_count: u32,
+    _ output: *mut [u32; 12]) -> Bool {
+    let past = if packet.length > u64(recording.bind_packet_offsets) { u32(packet.length) - recording.bind_packet_offsets } else { u32(0) }
+    if packet.length > u64(recording.set_offsets_limit) || past != more_count || packet.offset != 0 ||
+        u64(set.pointee.dynamic) != packet.length { return false }
+    // In binding order, each within its buffer's largest offset (Set.limits, by place): the
+    // packet's seven, then the dynamic_more packet's.
+    for j in 0..<Int(set.pointee.dynamic) {
+        let value = if j < Int(recording.bind_packet_offsets) { packet.values[1 + j] } else { more[j - Int(recording.bind_packet_offsets)] }
+        if value % 4 != 0 || value > set.pointee.limits[j] { return false }
+        output.pointee[j] = value
+    }
+    return true
+}
+
+// The pass's attachments that are `image`'s (Encoder.shared's bits): `own`, or `targets`' color slots and depth image.
+// Whether the pass over `own` or `targets` renders to an image a set updated after binding named (Image.tabled).
+unsafe func attaches_tabled(_ own: *mut Image, _ targets: *mut Targets) -> Bool {
+    if targets == nil { return own != nil && own.pointee.tabled }
+    if targets.pointee.depth != nil && targets.pointee.depth.pointee.tabled { return true }
+    for image in targets.pointee.colors { if image != nil && image.pointee.tabled { return true } }
+    return false
+}
+
+unsafe func attachment_of(_ own: *mut Image, _ targets: *mut Targets, _ image: *mut Image) -> u32 {
+    if targets == nil { return if image == own { 1 } else { 0 } }
+    var found: u32 = if image == targets.pointee.depth { 0x100 } else { 0 }
+    for k in 0..<neutral.color_targets {
+        if targets.pointee.colors[k] == image { found |= u32(1) << u32(k) }
+    }
+    return found
+}
+
+unsafe func replay_packets<const Trace: Int>(_ encoder: inout Encoder, _ packets: ReadSpan<recording.Packet>) -> Bool {
+    var i = 0
+    var bound = DispatchBindings(pipeline: nil)
+    while i < packets.count {
+        let packet = packets[i]
+        if packet.op >= recording.Opcode.build_acceleration.raw_value() && packet.op <= recording.Opcode.trace_rays.raw_value() {
+            bound.pipeline = nil
+            if !encoder.ray_work(packet) { return false }
+            i += 1
+            continue
+        }
+        if encoder.rays_pending && !(packet.op >= recording.Opcode.bind_compute.raw_value() && packet.op < recording.Opcode.dispatch.raw_value()) {
+            encoder.finish_rays()
+        }
+        if (packet.op >= recording.Opcode.bind_compute.raw_value() && packet.op <= recording.Opcode.dispatch.raw_value()) ||
+            packet.op == recording.Opcode.dispatch_indirect.raw_value() || packet.op == recording.Opcode.dynamic_more.raw_value() ||
+            packet.op == recording.Opcode.execute_generated.raw_value() {
+            if !encoder.compute(packet, &bound) { return false }
+            i += 1
+            continue
+        }
+        // Other packets may issue native compute work or overwrite push constants.
+        bound.pipeline = nil
+        if packet.op == recording.Opcode.begin_pass.raw_value() {
+            encoder.clearing = packet.values[7] & recording.pass_clears != 0 && encoder.extra_mask == 0 && clears_alone(packets, i)
+            if encoder.clearing && fold_clear(&encoder.folded, packets, i) {
+                i += 2
+                continue
+            }
+            let first = i + 1
+            var end = first
+            // Long passes' packets fill more than a near cache: they are walked once here, and what binds sets is walked again.
+            var sets_end = first
+            while end < packets.count {
+                let op = packets[end].op
+                if op == recording.Opcode.end_pass.raw_value() { break }
+                end += 1
+                if op == recording.Opcode.bind_set.raw_value() { sets_end = end }
+            }
+            if end == packets.count || !render_pass<Trace>(&encoder, packet, packets[first..<end], sets_end - first) { return false }
+            i = end + 1
+        } else if packet.op == recording.Opcode.pass_color.raw_value() {
+            // Color slot values[4]'s clear and actions, for the next begin_pass.
+            let index = packet.values[4]
+            if index == 0 || index > 7 || packet.values[5] > 2 || packet.values[6] > 1 { return false }
+            let base = Int(index - 1) * 6
+            for k in 0..<4 { encoder.extra_colors[base + k] = packet.values[k] }
+            encoder.extra_colors[base + 4] = packet.values[5]
+            encoder.extra_colors[base + 5] = packet.values[6]
+            encoder.extra_mask |= u32(1) << index
+            i += 1
+        } else if packet.op == recording.Opcode.buffer_to_image.raw_value() {
+            let taken = encoder.buffer_image_copies(packets, i)
+            if taken == 0 { return false }
+            i += taken
+        } else if (packet.op == recording.Opcode.image_to_buffer.raw_value() || packet.op == recording.Opcode.copy_buffer.raw_value()) &&
+            i + 1 < packets.count && forward_copy_pair(packet, packets[i + 1]) {
+            let image = packet.op == recording.Opcode.image_to_buffer.raw_value()
+            let taken = if image { encoder.buffer_image_copies(packets, i) } else { encoder.buffer_copies(packets, i) }
+            if taken == 0 { return false }
+            i += taken
+        } else {
+            if !encoder.transfer(packet) { return false }
+            i += 1
+        }
+    }
+    return true
+}
+
+// Replays each span in order into one command buffer; layout tracking carries across spans.
+unsafe func replay(_ encoder: inout Encoder, _ batch: *recording.Batch) -> Bool {
+    let trace = recording.tracing(recording.trace_replay)
+    for s in 0..<batch.pointee.count {
+        let span = raw.offset_const(batch.pointee.spans, by: s).pointee
+        if span.count == 0 { continue }
+        // A span inherits no compute state from the one before it.
+        encoder.compute_pipeline = nil
+        encoder.compute_sets = [nil; set_slots]
+        encoder.compute_offsets = [0; set_slots]
+        encoder.compute_push_end = 0
+        let packets = raw.anchored_read_span(span.start, anchor: span.start, count: span.count)
+        let replayed = if trace { replay_packets<1>(&encoder, packets) } else { replay_packets<0>(&encoder, packets) }
+        if !replayed { return false }
+    }
+    if encoder.rays_pending { encoder.finish_rays() }
+    return true
+}

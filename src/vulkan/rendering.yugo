@@ -1,0 +1,710 @@
+import conversion.neutral
+import core
+import raw
+import vk_icd as vk
+
+// VK_KHR_dynamic_rendering (Vulkan 1.3 core): render pass instances begun from their
+// attachments' views alone. Tezhip renders each as a render pass of one subpass over a
+// framebuffer of those views, as vkCreateRenderPass and vkCreateFramebuffer would make them
+// (pipeline.make_render_pass, make_framebuffer). Both are made the first time a device begins
+// rendering with those views and operations, and kept in the device's cache
+// (DeviceState.renderings), so a later begin with them costs a lookup; destroying a view drops
+// the entries naming it (forget_renderings), which also invalidates the command buffers that
+// began rendering with them, as Vulkan's own rule for a destroyed view does. Pipelines and
+// secondary command buffers take their formats from VkPipelineRenderingCreateInfo and
+// VkCommandBufferInheritanceRenderingInfo (rendering_subpass).
+
+// VkRenderingFlagBits.
+let rendering_secondary: u32 = 1
+let rendering_suspending: u32 = 2
+let rendering_resuming: u32 = 4
+// VK_RENDERING_CONTENTS_INLINE_BIT_EXT: commands of its own beside secondaries' (VK_EXT_nested_command_buffer), as
+// Tezhip takes either way.
+let rendering_contents_inline: u32 = 0x10
+// Tezhip's own flag to rendering_key: no resolves (a split rendering's parts but its last).
+let rendering_unresolved: u32 = 0x80
+// VK_RESOLVE_MODE_AVERAGE_BIT, which color resolves of float formats take.
+let resolve_average: u32 = 2
+// VK_ATTACHMENT_LOAD_OP_NONE_KHR and VK_ATTACHMENT_STORE_OP_NONE: the attachment is neither
+// read nor written there, which Tezhip keeps as loading and storing it.
+let load_op_none: u32 = 1000400000
+let store_op_none: u32 = 1000301000
+
+// The attachments and operations of a render pass instance, equal for begins that share an
+// implicit render pass and framebuffer. Operations are Vulkan's, a suspending instance's
+// stores and a resuming one's loads already made STORE and LOAD.
+struct RenderingKey {
+    var colors: [vk.VkImageView; neutral.color_targets]
+    var resolves: [vk.VkImageView; neutral.color_targets]
+    // Each color slot's load op | store op << 4 | resolve mode << 8.
+    var color_ops: [u32; neutral.color_targets]
+    // The depth and stencil attachments' view (one view when both are named), and their
+    // resolve view.
+    var depth: vk.VkImageView
+    var depth_resolve: vk.VkImageView
+    // Depth's load op | store op << 4 | resolve mode << 8, stencil's likewise from bit 16; bit
+    // 30 when the depth attachment is named, bit 31 when the stencil attachment is.
+    var depth_ops: u32
+    var count: u32
+    var layers: u32
+    var views: u32
+    // The render area's far corner, when there are no attachments to size the framebuffer.
+    var width: u32
+    var height: u32
+}
+
+func same_rendering(_ a: borrowing RenderingKey, _ b: borrowing RenderingKey) -> Bool {
+    if a.count != b.count || a.depth != b.depth || a.depth_resolve != b.depth_resolve || a.depth_ops != b.depth_ops ||
+        a.layers != b.layers || a.views != b.views || a.width != b.width || a.height != b.height { return false }
+    for i in 0..<Int(a.count) {
+        if a.colors[i] != b.colors[i] || a.resolves[i] != b.resolves[i] || a.color_ops[i] != b.color_ops[i] { return false }
+    }
+    return true
+}
+
+// A cached render pass and framebuffer, and their generations, which differ once either was
+// destroyed (by forget_renderings, or by the device's own destruction).
+struct RenderingEntry {
+    var key: RenderingKey
+    var pass: *mut RenderPass
+    var framebuffer: *mut Framebuffer
+    var pass_generation: u32
+    var framebuffer_generation: u32
+    var alive: Bool
+}
+
+// An attachment's operations as RenderingKey packs them; false for those Tezhip refuses.
+func attachment_ops(_ load: u32, _ store: u32, _ resolve: u32, _ flags: u32, _ output: *mut u32) -> Bool {
+    var l = if load == load_op_none { vk.VK_ATTACHMENT_LOAD_OP_LOAD } else { load }
+    var s = if store == store_op_none { vk.VK_ATTACHMENT_STORE_OP_STORE } else { store }
+    // Resolve modes are single bits below 0x40 (stencil's fit under RenderingKey's flags).
+    if l > vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE || s > vk.VK_ATTACHMENT_STORE_OP_DONT_CARE || resolve > 0x3f { return false }
+    if flags & rendering_resuming != 0 { l = vk.VK_ATTACHMENT_LOAD_OP_LOAD }
+    if flags & rendering_suspending != 0 { s = vk.VK_ATTACHMENT_STORE_OP_STORE }
+    let mode = if flags & rendering_unresolved != 0 { u32(0) } else { resolve }
+    unsafe { output.pointee = l | (s << 4) | (mode << 8) }
+    return true
+}
+
+// The key of a begin's attachments; false for what Tezhip refuses.
+unsafe func rendering_key(_ info: borrowing vk.VkRenderingInfo, _ area: vk.VkRect2D, _ key: *mut RenderingKey, _ extra: u32 = 0) -> Bool {
+    let flags = info.flags | extra
+    if info.colorAttachmentCount > u32(neutral.color_targets) || (info.colorAttachmentCount != 0 && info.pColorAttachments == nil) ||
+        info.flags & ~(rendering_secondary | rendering_suspending | rendering_resuming | rendering_contents_inline) != 0 || (info.viewMask == 0 && info.layerCount == 0) {
+        return false
+    }
+    var k = RenderingKey(colors: [nil; neutral.color_targets], resolves: [nil; neutral.color_targets], color_ops: [0; neutral.color_targets],
+        depth: nil, depth_resolve: nil, depth_ops: 0, count: info.colorAttachmentCount, layers: if info.viewMask != 0 { 1 } else { info.layerCount },
+        views: info.viewMask, width: 0, height: 0)
+    var any = false
+    for i in 0..<Int(info.colorAttachmentCount) {
+        let a = raw.offset_const(info.pColorAttachments, by: i).pointee
+        if a.pNext != nil { return false }
+        if a.imageView == nil { continue }
+        let resolving = a.resolveMode != 0 && a.resolveImageView != nil
+        if !attachment_ops(a.loadOp, a.storeOp, if resolving { a.resolveMode } else { 0 }, flags, &k.color_ops[i]) { return false }
+        k.colors[i] = a.imageView
+        if resolving && flags & rendering_unresolved == 0 { k.resolves[i] = a.resolveImageView }
+        any = true
+    }
+    // Depth and stencil name one view, or one of them none.
+    let depth = info.pDepthAttachment
+    let stencil = info.pStencilAttachment
+    let depth_view: vk.VkImageView = if depth != nil { depth.pointee.imageView } else { nil }
+    let stencil_view: vk.VkImageView = if stencil != nil { stencil.pointee.imageView } else { nil }
+    if (depth != nil && depth.pointee.pNext != nil) || (stencil != nil && stencil.pointee.pNext != nil) ||
+        (depth_view != nil && stencil_view != nil && depth_view != stencil_view) { return false }
+    var depth_resolve_view: vk.VkImageView = nil
+    if depth_view != nil {
+        let a = depth.pointee
+        let resolving = a.resolveMode != 0 && a.resolveImageView != nil
+        var ops: u32 = 0
+        if !attachment_ops(a.loadOp, a.storeOp, if resolving { a.resolveMode } else { 0 }, flags, &ops) { return false }
+        k.depth_ops |= ops | (u32(1) << 30)
+        if resolving && flags & rendering_unresolved == 0 { depth_resolve_view = a.resolveImageView }
+    }
+    if stencil_view != nil {
+        let a = stencil.pointee
+        let resolving = a.resolveMode != 0 && a.resolveImageView != nil
+        var ops: u32 = 0
+        if !attachment_ops(a.loadOp, a.storeOp, if resolving { a.resolveMode } else { 0 }, flags, &ops) { return false }
+        k.depth_ops |= (ops << 16) | (u32(1) << 31)
+        if resolving && flags & rendering_unresolved == 0 {
+            if depth_resolve_view != nil && depth_resolve_view != a.resolveImageView { return false }
+            depth_resolve_view = a.resolveImageView
+        }
+    }
+    k.depth = if depth_view != nil { depth_view } else { stencil_view }
+    k.depth_resolve = depth_resolve_view
+    // Without attachments, the render area sizes the framebuffer.
+    if !any && k.depth == nil {
+        k.width = u32(area.offset.x) + area.extent.width
+        k.height = u32(area.offset.y) + area.extent.height
+    }
+    key.pointee = k
+    return true
+}
+
+// The render pass and framebuffer for `key`, made as vkCreateRenderPass and
+// vkCreateFramebuffer would make them: attachments in the order color slots, depth, color
+// resolves, depth resolve. An aspect of the depth attachment the instance does not name is
+// loaded and stored, so it keeps its texels; so is an aspect of the depth resolve image it
+// does not resolve.
+unsafe func make_rendering(_ device: *mut DeviceState, _ key: borrowing RenderingKey, _ pass_out: *mut *mut RenderPass,
+    _ framebuffer_out: *mut *mut Framebuffer) -> i32 {
+    var attachments: [vk.VkAttachmentDescription; 18] = [raw.assume_init(raw.zeroed<vk.VkAttachmentDescription>()); 18]
+    var views: [vk.VkImageView; 18] = [nil; 18]
+    let unused = vk.VkAttachmentReference(attachment: vk.VK_ATTACHMENT_UNUSED, layout: vk.VK_IMAGE_LAYOUT_UNDEFINED)
+    var colors: [vk.VkAttachmentReference; neutral.color_targets] = [unused; neutral.color_targets]
+    var resolves: [vk.VkAttachmentReference; neutral.color_targets] = [unused; neutral.color_targets]
+    var count: u32 = 0
+    var width = key.width
+    var height = key.height
+    let sized = key.width == 0 && key.height == 0
+    if sized {
+        width = u32.max_value
+        height = u32.max_value
+    }
+    let color_layout = vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+    let depth_layout = vk.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+    for i in 0..<Int(key.count) {
+        let view = live<ImageView, vk.VkImageView_T>(key.colors[i], kind_view)
+        if key.colors[i] == nil { continue }
+        if view == nil || load_kind(header(view.pointee.image)) != kind_image { return unsupported }
+        let image = view.pointee.image
+        let ops = key.color_ops[i]
+        attachments[Int(count)] = vk.VkAttachmentDescription(flags: 0, format: view.pointee.format, samples: image.pointee.shape.samples,
+            loadOp: ops & 0xf, storeOp: (ops >> 4) & 0xf, stencilLoadOp: vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            stencilStoreOp: vk.VK_ATTACHMENT_STORE_OP_DONT_CARE, initialLayout: color_layout, finalLayout: color_layout)
+        colors[i] = vk.VkAttachmentReference(attachment: count, layout: color_layout)
+        views[Int(count)] = key.colors[i]
+        width = core.min(width, core.max(image.pointee.width >> view.pointee.level, 1))
+        height = core.min(height, core.max(image.pointee.height >> view.pointee.level, 1))
+        count += 1
+    }
+    let depth_reference = vk.VkAttachmentReference(attachment: count, layout: depth_layout)
+    let has_depth = key.depth_ops & (u32(1) << 30) != 0
+    let has_stencil = key.depth_ops & (u32(1) << 31) != 0
+    if key.depth != nil {
+        let view = live<ImageView, vk.VkImageView_T>(key.depth, kind_view)
+        if view == nil || load_kind(header(view.pointee.image)) != kind_image { return unsupported }
+        let image = view.pointee.image
+        // An aspect the instance does not name keeps its texels.
+        let keep = vk.VK_ATTACHMENT_LOAD_OP_LOAD | (vk.VK_ATTACHMENT_STORE_OP_STORE << 4)
+        let depth_ops = if has_depth { key.depth_ops & 0xff } else { keep }
+        let stencil_ops = if has_stencil { (key.depth_ops >> 16) & 0xff } else { keep }
+        attachments[Int(count)] = vk.VkAttachmentDescription(flags: 0, format: view.pointee.format, samples: image.pointee.shape.samples,
+            loadOp: depth_ops & 0xf, storeOp: (depth_ops >> 4) & 0xf, stencilLoadOp: stencil_ops & 0xf,
+            stencilStoreOp: (stencil_ops >> 4) & 0xf, initialLayout: depth_layout, finalLayout: depth_layout)
+        views[Int(count)] = key.depth
+        width = core.min(width, core.max(image.pointee.width >> view.pointee.level, 1))
+        height = core.min(height, core.max(image.pointee.height >> view.pointee.level, 1))
+        count += 1
+    }
+    var resolving = false
+    for i in 0..<Int(key.count) {
+        if key.resolves[i] == nil { continue }
+        let view = live<ImageView, vk.VkImageView_T>(key.resolves[i], kind_view)
+        if view == nil { return unsupported }
+        attachments[Int(count)] = vk.VkAttachmentDescription(flags: 0, format: view.pointee.format, samples: vk.VK_SAMPLE_COUNT_1_BIT,
+            loadOp: vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE, storeOp: vk.VK_ATTACHMENT_STORE_OP_STORE,
+            stencilLoadOp: vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE, stencilStoreOp: vk.VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            initialLayout: color_layout, finalLayout: color_layout)
+        resolves[i] = vk.VkAttachmentReference(attachment: count, layout: color_layout)
+        views[Int(count)] = key.resolves[i]
+        resolving = true
+        count += 1
+    }
+    var depth_resolve = DepthResolve(attachment: vk.VK_ATTACHMENT_UNUSED, modes: 0)
+    if key.depth_resolve != nil {
+        let view = live<ImageView, vk.VkImageView_T>(key.depth_resolve, kind_view)
+        if view == nil { return unsupported }
+        let depth_mode = if has_depth { (key.depth_ops >> 8) & 0xff } else { 0 }
+        let stencil_mode = if has_stencil { (key.depth_ops >> 24) & 0x3f } else { 0 }
+        // Aspects it does not resolve keep their texels.
+        attachments[Int(count)] = vk.VkAttachmentDescription(flags: 0, format: view.pointee.format, samples: vk.VK_SAMPLE_COUNT_1_BIT,
+            loadOp: vk.VK_ATTACHMENT_LOAD_OP_LOAD, storeOp: vk.VK_ATTACHMENT_STORE_OP_STORE,
+            stencilLoadOp: vk.VK_ATTACHMENT_LOAD_OP_LOAD, stencilStoreOp: vk.VK_ATTACHMENT_STORE_OP_STORE,
+            initialLayout: depth_layout, finalLayout: depth_layout)
+        depth_resolve = DepthResolve(attachment: count, modes: neutral.resolve_depth_modes(depth_mode, stencil_mode))
+        views[Int(count)] = key.depth_resolve
+        count += 1
+    }
+    if width == 0 || height == 0 || width == u32.max_value { return unsupported }
+    var subpass = raw.assume_init(raw.zeroed<vk.VkSubpassDescription>())
+    subpass.pipelineBindPoint = vk.VK_PIPELINE_BIND_POINT_GRAPHICS
+    subpass.colorAttachmentCount = key.count
+    if key.count != 0 { subpass.pColorAttachments = raw.as_const(&colors[0]) }
+    if resolving { subpass.pResolveAttachments = raw.as_const(&resolves[0]) }
+    if key.depth != nil { subpass.pDepthStencilAttachment = &depth_reference }
+    var multiview = raw.assume_init(raw.zeroed<vk.VkRenderPassMultiviewCreateInfo>())
+    multiview.sType = vk.VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO
+    multiview.subpassCount = 1
+    multiview.pViewMasks = &key.views
+    var info = raw.assume_init(raw.zeroed<vk.VkRenderPassCreateInfo>())
+    info.sType = vk.VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO
+    if key.views != 0 { info.pNext = raw.cast_const<vk.VkRenderPassMultiviewCreateInfo, Void>(raw.as_const(&multiview)) }
+    info.attachmentCount = count
+    if count != 0 { info.pAttachments = raw.as_const(&attachments[0]) }
+    info.subpassCount = 1
+    info.pSubpasses = raw.as_const(&subpass)
+    var pass: *mut RenderPass = nil
+    let status = make_render_pass(device, raw.as_const(&info), raw.as_const(&depth_resolve), &pass)
+    if status != vk.VK_SUCCESS { return status }
+    var frame = raw.assume_init(raw.zeroed<vk.VkFramebufferCreateInfo>())
+    frame.sType = vk.VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO
+    frame.renderPass = raw.cast<RenderPass, vk.VkRenderPass_T>(pass)
+    frame.attachmentCount = count
+    if count != 0 { frame.pAttachments = raw.as_const(&views[0]) }
+    frame.width = width
+    frame.height = height
+    frame.layers = key.layers
+    var framebuffer: *mut Framebuffer = nil
+    let made = make_framebuffer(device, raw.as_const(&frame), &framebuffer)
+    if made != vk.VK_SUCCESS {
+        drop_render_pass(device, pass)
+        return made
+    }
+    pass_out.pointee = pass
+    framebuffer_out.pointee = framebuffer
+    return vk.VK_SUCCESS
+}
+
+// The device's render pass and framebuffer for `key`, made on first use.
+unsafe func rendering_entry(_ device: *mut DeviceState, _ key: borrowing RenderingKey, _ pass_out: *mut *mut RenderPass,
+    _ framebuffer_out: *mut *mut Framebuffer) -> i32 {
+    let list = core.lock_mutex(device.pointee.renderings)
+    var spare: *mut RenderingEntry = nil
+    for entry in list.pointee.span() {
+        if !entry.pointee.alive {
+            spare = entry
+            continue
+        }
+        if same_rendering(entry.pointee.key, key) {
+            pass_out.pointee = entry.pointee.pass
+            framebuffer_out.pointee = entry.pointee.framebuffer
+            return vk.VK_SUCCESS
+        }
+    }
+    var pass: *mut RenderPass = nil
+    var framebuffer: *mut Framebuffer = nil
+    let status = make_rendering(device, key, &pass, &framebuffer)
+    if status != vk.VK_SUCCESS { return status }
+    let made = RenderingEntry(key: key, pass: pass, framebuffer: framebuffer, pass_generation: load_generation(header(pass)),
+        framebuffer_generation: load_generation(header(framebuffer)), alive: true)
+    if spare == nil {
+        spare = array<RenderingEntry>(1)
+        var appended = spare != nil
+        if appended { if case .err(_) = list.pointee.try_append(spare) { appended = false } }
+        if !appended {
+            if spare != nil { free_array(spare, 1) }
+            drop_framebuffer(device, framebuffer)
+            drop_render_pass(device, pass)
+            return out_of_host_memory
+        }
+    }
+    spare.pointee = made
+    pass_out.pointee = pass
+    framebuffer_out.pointee = framebuffer
+    return vk.VK_SUCCESS
+}
+
+// Drops the cached render passes and framebuffers that name `view`, before it is destroyed:
+// command buffers that began rendering with them become invalid, as with the view itself.
+// Those the device's destruction already destroyed are left alone.
+unsafe func forget_renderings(_ device: *mut DeviceState, _ view: *mut ImageView) {
+    let handle = raw.cast<ImageView, vk.VkImageView_T>(view)
+    let list = core.lock_mutex(device.pointee.renderings)
+    for entry in list.pointee.span() {
+        if !entry.pointee.alive { continue }
+        let key = entry.pointee.key
+        var names = key.depth == handle || key.depth_resolve == handle
+        for i in 0..<Int(key.count) { if key.colors[i] == handle || key.resolves[i] == handle { names = true } }
+        if !names { continue }
+        let framebuffer = entry.pointee.framebuffer
+        let pass = entry.pointee.pass
+        if load_kind(header(framebuffer)) == kind_framebuffer && load_generation(header(framebuffer)) == entry.pointee.framebuffer_generation {
+            drop_framebuffer(device, framebuffer)
+        }
+        if load_kind(header(pass)) == kind_render_pass && load_generation(header(pass)) == entry.pointee.pass_generation {
+            drop_render_pass(device, pass)
+        }
+        entry.pointee.alive = false
+    }
+    drop(list)
+    // Imageless framebuffers' made framebuffers over the view too.
+    let made = core.lock_mutex(device.pointee.imageless_made)
+    for entry in made.pointee.span() {
+        if !entry.pointee.alive { continue }
+        var names = false
+        for k in 0..<Int(entry.pointee.count) { if entry.pointee.views[k] == handle { names = true } }
+        if names { drop_imageless_entry(device, entry) }
+    }
+}
+
+// Frees the caches' entries as the device closes (their objects went with its cells).
+unsafe func free_renderings(_ device: *mut DeviceState) {
+    let list = core.lock_mutex(device.pointee.renderings)
+    for entry in list.pointee.span() { free_array(entry, 1) }
+    list.pointee.truncate(count: 0)
+    let made = core.lock_mutex(device.pointee.imageless_made)
+    for entry in made.pointee.span() { free_array(entry, 1) }
+    made.pointee.truncate(count: 0)
+}
+
+// VK_KHR_imageless_framebuffer: an imageless framebuffer's framebuffer for a render pass and
+// the views a begin names, made as vkCreateFramebuffer would make it from them and kept in the
+// device's list (DeviceState.imageless_made) until one of the views, or the imageless
+// framebuffer, is destroyed; the render pass's generation keys it, so a pass made in a
+// destroyed one's place makes its own.
+struct ImagelessEntry {
+    var owner: *mut Framebuffer
+    var owner_generation: u32
+    var pass: *mut RenderPass
+    var pass_generation: u32
+    var views: [vk.VkImageView; 32]
+    var count: u32
+    var made: *mut Framebuffer
+    var made_generation: u32
+    var alive: Bool
+}
+
+unsafe func imageless_framebuffer(_ device: *mut DeviceState, _ owner: *mut Framebuffer, _ pass: *mut RenderPass, _ views: *vk.VkImageView,
+    _ count: u32) -> *mut Framebuffer {
+    if count != owner.pointee.attachment_count || count > 32 || (count != 0 && views == nil) { return nil }
+    let owner_generation = load_generation(header(owner))
+    let pass_generation = load_generation(header(pass))
+    let list = core.lock_mutex(device.pointee.imageless_made)
+    var spare: *mut ImagelessEntry = nil
+    for entry in list.pointee.span() {
+        if !entry.pointee.alive {
+            spare = entry
+            continue
+        }
+        if entry.pointee.owner != owner || entry.pointee.owner_generation != owner_generation || entry.pointee.pass != pass ||
+            entry.pointee.pass_generation != pass_generation || entry.pointee.count != count { continue }
+        var same = true
+        for k in 0..<Int(count) { if entry.pointee.views[k] != raw.offset_const(views, by: k).pointee { same = false } }
+        if same { return entry.pointee.made }
+    }
+    var frame = raw.assume_init(raw.zeroed<vk.VkFramebufferCreateInfo>())
+    frame.sType = vk.VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO
+    frame.renderPass = raw.cast<RenderPass, vk.VkRenderPass_T>(pass)
+    frame.attachmentCount = count
+    frame.pAttachments = views
+    frame.width = owner.pointee.width
+    frame.height = owner.pointee.height
+    frame.layers = owner.pointee.layers
+    var made: *mut Framebuffer = nil
+    if make_framebuffer(device, raw.as_const(&frame), &made) != vk.VK_SUCCESS { return nil }
+    var entry = ImagelessEntry(owner: owner, owner_generation: owner_generation, pass: pass, pass_generation: pass_generation,
+        views: [nil; 32], count: count, made: made, made_generation: load_generation(header(made)), alive: true)
+    for k in 0..<Int(count) { entry.views[k] = raw.offset_const(views, by: k).pointee }
+    if spare == nil {
+        spare = array<ImagelessEntry>(1)
+        var appended = spare != nil
+        if appended { if case .err(_) = list.pointee.try_append(spare) { appended = false } }
+        if !appended {
+            if spare != nil { free_array(spare, 1) }
+            drop_framebuffer(device, made)
+            return nil
+        }
+    }
+    spare.pointee = entry
+    return made
+}
+
+// Drops the made framebuffers an entry list holds that `matches` names (by view or owner).
+unsafe func drop_imageless_entry(_ device: *mut DeviceState, _ entry: *mut ImagelessEntry) {
+    let made = entry.pointee.made
+    if load_kind(header(made)) == kind_framebuffer && load_generation(header(made)) == entry.pointee.made_generation {
+        drop_framebuffer(device, made)
+    }
+    entry.pointee.alive = false
+}
+
+// Drops the framebuffers made for an imageless framebuffer, before it is destroyed.
+unsafe func forget_imageless(_ device: *mut DeviceState, _ owner: *mut Framebuffer) {
+    let list = core.lock_mutex(device.pointee.imageless_made)
+    for entry in list.pointee.span() {
+        if entry.pointee.alive && entry.pointee.owner == owner { drop_imageless_entry(device, entry) }
+    }
+}
+
+// vkCmdBeginRenderingKHR: a render pass instance over the cached pass and framebuffer of
+// its attachments, begun as vkCmdBeginRenderPass begins one of one subpass, each
+// attachment's clear value its own. Unlike render passes, secondary command buffers may
+// begin and end whole instances, whose packets vkCmdExecuteCommands copies outside passes.
+unsafe func cmd_begin_rendering(_ handle: vk.VkCommandBuffer, _ input: *vk.VkRenderingInfo) {
+    let r = recorder(handle)
+    if r == nil { return }
+    // A secondary command buffer may hold whole instances, unless it continues one.
+    if input == nil || r.pointee.stream.continues_pass() || r.pointee.draw.pass_open {
+        r.pointee.refuse(refused)
+        return
+    }
+    let info = input.pointee
+    var area = info.renderArea
+    var key = raw.assume_init(raw.zeroed<RenderingKey>())
+    if !group_render_area(info.pNext, &area) || area.offset.x < 0 || area.offset.y < 0 || area.extent.width == 0 ||
+        area.extent.height == 0 || !rendering_key(info, area, &key) {
+        r.pointee.refuse(unsupported)
+        return
+    }
+    // A rendering whose attachments the fragment stage may read through their textures (local
+    // reads of depth or stencil, or of multisampled color at other samples, in layout
+    // RENDERING_LOCAL_READ or GENERAL) stores every attachment, so that a barrier after their
+    // writes may split it (split_rendering).
+    let sources = if r.pointee.device.pointee.local_read { split_sources(info) } else { u32(0) }
+    let splits = sources != 0
+    if splits && !rendering_key(info, area, &key, rendering_suspending) {
+        r.pointee.refuse(unsupported)
+        return
+    }
+    var pass: *mut RenderPass = nil
+    var framebuffer: *mut Framebuffer = nil
+    let status = rendering_entry(r.pointee.device, key, &pass, &framebuffer)
+    if status != vk.VK_SUCCESS {
+        r.pointee.refuse(status)
+        return
+    }
+    r.pointee.split_pass = nil
+    r.pointee.split_framebuffer = nil
+    r.pointee.split_bare = nil
+    r.pointee.split_bare_next = nil
+    r.pointee.split_sources = 0
+    if splits {
+        if !split_entry(r, info, area, resolves(key)) { return }
+        r.pointee.split_sources = sources
+    }
+    if u64(area.offset.x) + u64(area.extent.width) > u64(framebuffer.pointee.width) ||
+        u64(area.offset.y) + u64(area.extent.height) > u64(framebuffer.pointee.height) {
+        r.pointee.refuse(unsupported)
+        return
+    }
+    r.pointee.note(header(framebuffer))
+    r.pointee.render_area = [u32(area.offset.x), u32(area.offset.y), area.extent.width, area.extent.height]
+    r.pointee.render_pass = nil
+    // Clear values by attachment, as the pass orders them.
+    let sub = pass.pointee.first
+    var clears: [vk.VkClearValue; 18] = [raw.assume_init(raw.zeroed<vk.VkClearValue>()); 18]
+    for i in 0..<Int(sub.color_count) {
+        let index = sub.color_indices[i]
+        if index != vk.VK_ATTACHMENT_UNUSED { clears[Int(index)] = raw.offset_const(info.pColorAttachments, by: i).pointee.clearValue }
+    }
+    if sub.depth_index != vk.VK_ATTACHMENT_UNUSED {
+        var value = raw.assume_init(raw.zeroed<vk.VkClearValue>())
+        var depth_stencil = vk.VkClearDepthStencilValue(depth: 0, stencil: 0)
+        if info.pDepthAttachment != nil { depth_stencil.depth = info.pDepthAttachment.pointee.clearValue.depthStencil.depth }
+        if info.pStencilAttachment != nil { depth_stencil.stencil = info.pStencilAttachment.pointee.clearValue.depthStencil.stencil }
+        value.depthStencil = depth_stencil
+        clears[Int(sub.depth_index)] = value
+    }
+    begin_subpass(r, sub, framebuffer.pointee.first, raw.as_const(&clears[0]), pass.pointee.attachment_count, framebuffer)
+}
+
+unsafe func cmd_end_rendering(_ handle: vk.VkCommandBuffer) {
+    let r = recorder(handle)
+    if r != nil {
+        r.pointee.split_pass = nil
+        r.pointee.split_framebuffer = nil
+        r.pointee.split_bare = nil
+        r.pointee.split_bare_next = nil
+        r.pointee.split_sources = 0
+    }
+    cmd_end_render_pass(handle)
+}
+
+// The writes after which a barrier splits a begin's rendering (Recorder.split_sources): 1 when
+// it names a depth or stencil attachment, 2 a multisampled color attachment, in a layout its
+// fragment stages may read it in as an input attachment (VK_KHR_dynamic_rendering_local_read).
+let layout_local_read: u32 = 1000232000
+func local_layout(_ layout: u32) -> Bool { return layout == layout_local_read || layout == vk.VK_IMAGE_LAYOUT_GENERAL }
+unsafe func split_sources(_ info: borrowing vk.VkRenderingInfo) -> u32 {
+    var sources: u32 = 0
+    for a in [info.pDepthAttachment, info.pStencilAttachment] {
+        if a != nil && a.pointee.imageView != nil && local_layout(a.pointee.imageLayout) { sources |= 1 }
+    }
+    if info.pColorAttachments == nil { return sources }
+    for i in 0..<Int(info.colorAttachmentCount) {
+        let a = raw.offset_const(info.pColorAttachments, by: i).pointee
+        if a.imageView == nil || !local_layout(a.imageLayout) { continue }
+        let view = live<ImageView, vk.VkImageView_T>(a.imageView, kind_view)
+        if view != nil && view.pointee.image.pointee.shape.samples > 1 { sources |= 2 }
+    }
+    return sources
+}
+
+// Whether a key resolves an attachment.
+func resolves(_ key: borrowing RenderingKey) -> Bool {
+    if key.depth_resolve != nil { return true }
+    for i in 0..<Int(key.count) { if key.resolves[i] != nil { return true } }
+    return false
+}
+
+// The pass and framebuffer that resume a splitting rendering, loading and storing every
+// attachment (Recorder.split_pass); and of one that resolves, the open part's and the resuming
+// one's like them but resolving nothing (Recorder.split_bare, split_bare_next).
+@cold
+@inline(.never)
+unsafe func split_entry(_ r: *mut Recorder, _ info: borrowing vk.VkRenderingInfo, _ area: vk.VkRect2D, _ resolving: Bool) -> Bool {
+    let resuming = rendering_suspending | rendering_resuming
+    var pass: *mut RenderPass = nil
+    let framebuffer = split_framebuffer(r, info, area, resuming, &pass)
+    if framebuffer == nil { return false }
+    r.pointee.split_pass = pass
+    r.pointee.split_framebuffer = framebuffer
+    if resolving {
+        var unused: *mut RenderPass = nil
+        r.pointee.split_bare = split_framebuffer(r, info, area, rendering_suspending | rendering_unresolved, &unused)
+        r.pointee.split_bare_next = split_framebuffer(r, info, area, resuming | rendering_unresolved, &unused)
+        if r.pointee.split_bare == nil || r.pointee.split_bare_next == nil { return false }
+    }
+    return true
+}
+
+// The cached framebuffer (and its pass) of a begin's attachments under Tezhip's flags `extra`,
+// noted for the recording; nil, the recording refused, when Tezhip refuses them.
+unsafe func split_framebuffer(_ r: *mut Recorder, _ info: borrowing vk.VkRenderingInfo, _ area: vk.VkRect2D, _ extra: u32,
+    _ pass: *mut *mut RenderPass) -> *mut Framebuffer {
+    var key = raw.assume_init(raw.zeroed<RenderingKey>())
+    if !rendering_key(info, area, &key, extra) {
+        r.pointee.refuse(unsupported)
+        return nil
+    }
+    var framebuffer: *mut Framebuffer = nil
+    let status = rendering_entry(r.pointee.device, key, pass, &framebuffer)
+    if status != vk.VK_SUCCESS {
+        r.pointee.refuse(status)
+        return nil
+    }
+    r.pointee.note(header(framebuffer))
+    return framebuffer
+}
+
+// Whether a barrier's source stages or accesses take in the attachment writes `sources` names
+// (Recorder.split_sources): depth and stencil (1), color (2).
+func split_after(_ sources: u32, _ stages: u64, _ access: u64) -> Bool {
+    let broad: u64 = 0x8000 | 0x10000               // stages: all graphics, all commands
+    if stages & broad != 0 || access & 0x10000 != 0 { return true }   // or memory writes
+    // Early and late fragment tests; depth/stencil attachment writes.
+    if sources & 1 != 0 && (stages & (0x100 | 0x200) != 0 || access & 0x400 != 0) { return true }
+    // Color attachment output; color attachment writes.
+    return sources & 2 != 0 && (stages & 0x400 != 0 || access & 0x100 != 0)
+}
+
+// Splits a dynamic rendering at a barrier after the writes it reads through textures: Metal
+// reads neither depth nor stencil at the fragment, nor a multisampled color attachment at
+// another sample than the fragment's own, so the fragment stage reads those through their
+// textures, which hold what passes stored. The pass ends, storing every attachment, and resumes,
+// loading them; bound state is applied again at the next draw. Other color reads are at the
+// fragment (framebuffer fetch) either way. Vulkan resolves as the instance ends, so a part
+// that resolves takes, once split, the like targets that resolve nothing (its begin_pass
+// rewritten; they differ in nothing else).
+@cold
+@inline(.never)
+unsafe func split_rendering(_ r: *mut Recorder) {
+    if r.pointee.query_open && r.pointee.outer_queries == nil {
+        r.pointee.refuse(unsupported)
+        return
+    }
+    if r.pointee.split_bare != nil {
+        r.pointee.stream.set_first(r.pointee.pass_packet, r.pointee.split_bare.pointee.first.pass)
+        r.pointee.split_bare = r.pointee.split_bare_next
+    }
+    r.pointee.stream.end_pass()
+    r.pointee.draw.pass_open = false
+    if r.pointee.stamp_count != 0 { flush_timestamps(r) }
+    let framebuffer = r.pointee.split_framebuffer
+    begin_subpass(r, r.pointee.split_pass.pointee.first, framebuffer.pointee.first, nil, 0, framebuffer)
+}
+
+// The subpass a pipeline or a secondary command buffer renders in under dynamic rendering:
+// `count` color formats (VK_FORMAT_UNDEFINED for an unused slot), a depth and a stencil format
+// (one, or both the same), `samples` and the view mask; nil for formats Tezhip does not render.
+unsafe func rendering_subpass(_ count: u32, _ formats: *u32, _ depth: u32, _ stencil: u32, _ samples: u32, _ views: u32) -> Subpass? {
+    if count > u32(neutral.color_targets) || (count != 0 && formats == nil) || (depth != 0 && stencil != 0 && depth != stencil) ||
+        views > 0xff { return .none }
+    var colors: [u32; neutral.color_targets] = [0; neutral.color_targets]
+    for i in 0..<Int(count) {
+        let format = raw.offset_const(formats, by: i).pointee
+        if format == 0 { continue }
+        if !neutral.renders(format) || !pass_samples(samples, format) { return .none }
+        colors[i] = format
+    }
+    let depth_format = if depth != 0 { depth } else { stencil }
+    if depth_format != 0 && (neutral.depth_slot(depth_format) == .none || !pass_samples(samples, depth_format)) { return .none }
+    return .some(Subpass(color_count: count, formats: colors, actions: [0; neutral.color_targets],
+        color_indices: [vk.VK_ATTACHMENT_UNUSED; neutral.color_targets], depth_format: depth_format, depth_ops: 0,
+        depth_index: vk.VK_ATTACHMENT_UNUSED, key: neutral.formats_key(colors, depth_format, samples) | (u64(views) << multiview_bits),
+        resolve_key: 0, samples: samples, resolve_indices: [vk.VK_ATTACHMENT_UNUSED; neutral.color_targets],
+        depth_resolve_index: vk.VK_ATTACHMENT_UNUSED, depth_resolve_modes: 0, depth_resolve_clears: 0, inputs: 0, views: views,
+        clear_views: [0; 10], fetch_map: 0))
+}
+
+// A pipeline's VkPipelineRenderingCreateInfo, nil without one; false for any other structure
+// in the chain.
+unsafe func pipeline_rendering(_ next: *Void, _ output: *mut *vk.VkPipelineRenderingCreateInfo,
+    _ indices: *mut *vk.VkRenderingInputAttachmentIndexInfoKHR, _ locations: *mut *vk.VkRenderingAttachmentLocationInfoKHR) -> Bool {
+    output.pointee = nil
+    indices.pointee = nil
+    locations.pointee = nil
+    var node = raw.cast_const<Void, vk.VkBaseInStructure>(next)
+    while node != nil {
+        if node.pointee.sType == vk.VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO {
+            output.pointee = raw.cast_const<vk.VkBaseInStructure, vk.VkPipelineRenderingCreateInfo>(node)
+        } else if node.pointee.sType == vk.VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR {
+            indices.pointee = raw.cast_const<vk.VkBaseInStructure, vk.VkRenderingInputAttachmentIndexInfoKHR>(node)
+        } else if node.pointee.sType == vk.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR {
+            locations.pointee = raw.cast_const<vk.VkBaseInStructure, vk.VkRenderingAttachmentLocationInfoKHR>(node)
+        } else if node.pointee.sType != vk.VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO &&
+            node.pointee.sType != vk.VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO {
+            // Creation feedback is written once the pipeline is made (creation_feedback); flags2
+            // (maintenance5) were read into the pipeline's flags (pipeline_flags).
+            return false
+        }
+        node = node.pointee.pNext
+    }
+    return true
+}
+
+// The input attachments a dynamic-rendering pipeline reads locally (VK_KHR_dynamic_rendering_local_read)
+// as rumi.spirv_stage's `fetched`: each color attachment's input attachment index (`indices`,
+// else each attachment's own index) maps to its slot. Depth and stencil inputs read their
+// textures (split_rendering), as multisampled ones do at other samples than the fragment's own
+// (rumi.kir_fetch_sampled, bit 63, when `samples` is more than 1). None for an index past the
+// nibbles, shown as u64.max_value.
+let fetch_sampled: u64 = u64(1) << 63
+unsafe func local_read_map(_ colors: u32, _ indices: *vk.VkRenderingInputAttachmentIndexInfoKHR, _ samples: u32) -> u64 {
+    var map: u64 = if samples > 1 { fetch_sampled } else { 0 }
+    let limit: u32 = if samples > 1 { 15 } else { 16 }
+    for c in 0..<Int(colors) {
+        var index = u32(c)
+        if indices != nil {
+            if c >= Int(indices.pointee.colorAttachmentCount) { break }
+            if indices.pointee.pColorAttachmentInputIndices != nil {
+                index = raw.offset_const(indices.pointee.pColorAttachmentInputIndices, by: c).pointee
+            }
+        }
+        if index == vk.VK_ATTACHMENT_UNUSED { continue }
+        if index >= limit { return u64.max_value }
+        map |= u64(c + 1) << u64(4 * index)
+    }
+    return map
+}
+
+// Color attachment locations from commands: Vulkan has them match the bound pipeline's, which
+// its fragment stage was compiled for (pipeline.attachment_locations), so they change nothing.
+unsafe func cmd_set_attachment_locations(_ handle: vk.VkCommandBuffer, _ info: *vk.VkRenderingAttachmentLocationInfoKHR) {
+    let r = recorder(handle)
+    if r == nil { return }
+    if info == nil { r.pointee.refuse(refused) }
+}
+
+// Input attachment indices from commands: Vulkan has them match the bound pipeline's, which its
+// fragment stage was compiled for (local_read_map), so they change nothing.
+unsafe func cmd_set_input_indices(_ handle: vk.VkCommandBuffer, _ info: *vk.VkRenderingInputAttachmentIndexInfoKHR) {
+    let r = recorder(handle)
+    if r == nil { return }
+    if info == nil { r.pointee.refuse(refused) }
+}

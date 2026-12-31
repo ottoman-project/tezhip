@@ -1,0 +1,113 @@
+// Direct3D's calls that wait in 32-bit code. Going to 64-bit code and back costs some 300 cycles, and a
+// frame can have thousands of calls that only set state. The functions tools/direct3d32.py writes for those (BATCHED) put them in one queue,
+// which every call that does cross runs first (system.windows.yugo's replay): on any thread, so that calls keep their order.
+// A call waits only when 64-bit code could not have refused it, as its answer is given at once. What its pointers show is copied.
+import raw
+import sync
+import win32
+
+// Shared by all of Direct3D's 32-bit DLLs; system.windows.yugo has the same.
+@repr(ordered)
+struct Queue {
+    var lock: sync.Atomic<u32>
+    var used: sync.Atomic<u32>                   // of `words`, by whole calls: a number and how many words follow (its upper half), then those
+    var replaying: sync.Atomic<u32>              // the thread that runs them, 0 for none
+    var kinds: [u32; 4]                          // Direct3D 9's kinds of objects: the lower halves of their destroy functions' addresses
+    var words: [u32; 4096]
+}
+const queue_words: u32 = 4096
+static var queue: *mut Queue = nil
+
+const buffer_kind: Int = 0
+const shader_kind: Int = 1
+const declaration_kind: Int = 2
+const texture_kind: Int = 3
+const vertex_stage: u32 = 1                      // src/d3d9/shader.yugo's
+const pixel_stage: u32 = 2
+
+unsafe func words_at(_ a: u32) -> *mut u32 { return raw.from_address<u32>(UInt(a)) }
+
+// Room for a call of `count` words, with the queue locked; nil when the call has to cross: no room, or this thread's own replay called the
+// program.
+@inline(.always) unsafe func room(_ count: u32) -> *mut u32 {
+    let q = queue
+    if q == nil { return nil }
+    while true {
+        if case .ok(_) = q.pointee.lock.compare_exchange(expected: 0, desired: 1, ordering: .acquiring, failure_ordering: .relaxed) { break }
+        if q.pointee.replaying.load(ordering: .relaxed) == asm("mov {r}, fs:[0x24]", r: out u32) { return nil }
+        win32.SwitchToThread()
+    }
+    let used = q.pointee.used.load(ordering: .relaxed)
+    if used + count + 1 > queue_words { q.pointee.lock.store(0, ordering: .releasing); return nil }
+    return &q.pointee.words[Int(used)]
+}
+@inline(.always) unsafe func close(_ count: u32) {
+    let used = queue.pointee.used.load(ordering: .relaxed)
+    queue.pointee.used.store(used + count + 1, ordering: .releasing)
+    queue.pointee.lock.store(0, ordering: .releasing)
+}
+
+// The call `number` with `count` words of arguments at `a` waits.
+@inline(.always) unsafe func wait(_ number: u32, _ a: *u32, _ count: u32) -> u32 {
+    let at = room(count)
+    if at == nil { return run_command(number, a) }
+    at[0] = number | (count << 16)
+    for k in 0..<Int(count) { at[k + 1] = a[k] }
+    close(count)
+    return 0
+}
+
+// The same, with copies of what up to three arguments point at: `bytes` for each argument in `places`, whole words. Null stays null.
+@inline(.always) unsafe func wait_with<const N: Int>(_ number: u32, _ a: *u32, _ count: u32, _ places: [Int; N], _ bytes: [u32; N]) -> u32 {
+    var total = count
+    for i in 0..<N { if a[places[i]] != 0 { total += bytes[i] / 4 } }
+    let at = room(total)
+    if at == nil { return run_command(number, a) }
+    at[0] = number | (total << 16)
+    for k in 0..<Int(count) { at[k + 1] = a[k] }
+    var next = Int(count) + 1
+    for i in 0..<N {
+        let from = a[places[i]]
+        if from == 0 { continue }
+        let words = Int(bytes[i] / 4)
+        for k in 0..<words { at[next + k] = raw.read_unaligned<u32>(raw.as_const(raw.offset(words_at(from), by: k))) }
+        at[places[i] + 1] = u32(raw.address(raw.as_const(&at[next])))
+        next += words
+    }
+    close(total)
+    return 0
+}
+
+func is_sampler(_ k: u32) -> Bool { return k < 16 || (k >= 257 && k <= 260) }     // D3DVERTEXTEXTURESAMPLER0 to 3
+
+// Null, or an object of `kind` that `device` made: ResourceHeader's words (src/d3d9/resource.yugo).
+@inline(.always) unsafe func is_own(_ device: u32, _ object: u32, _ kind: Int) -> Bool {
+    if object == 0 { return true }
+    let header = words_at(object)
+    return header[4] == device && queue != nil && header[6] == queue.pointee.kinds[kind]
+}
+// ... and a buffer of indices (1) or vertices (0), or a shader of `stage`: the byte after the header.
+@inline(.always) unsafe func is_own_with(_ device: u32, _ object: u32, _ kind: Int, _ detail: u32) -> Bool {
+    return is_own(device, object, kind) && (object == 0 || words_at(object)[8] & 0xff == detail)
+}
+
+@inline(.always) func in_rows(_ start: u32, _ count: u32, _ rows: u32) -> Bool { return start <= rows && count <= rows - start }
+
+func is_frequency(_ stream: u32, _ setting: u32) -> Bool {
+    let kind = setting >> 30                     // D3DSTREAMSOURCE_INDEXEDDATA 1, INSTANCEDATA 2
+    return stream < 16 && setting != 0 && kind != 3 && !(stream == 0 && kind == 2)
+}
+
+// Vertex formats Direct3D has taken once, which it takes again: whether one is right shows in the 64-bit code alone.
+static let formats: [sync.Atomic<u32>; 64] = zeroed
+unsafe func set_format(_ number: u32, _ a: *u32, _ count: u32) -> u32 {
+    let format = a[1]
+    let place = Int((format ^ (format >> 6) ^ (format >> 16)) & 63)
+    if format & 1 != 0 { return run_command(number, a) }     // Direct3D 8's shader, which may be gone the next time
+    if format != 0 && formats[place].load(ordering: .relaxed) == format { return wait(number, a, count) }
+    let answer = run_command(number, a)
+    if answer == 0 { formats[place].store(format, ordering: .relaxed) }
+    return answer
+}
+
+unsafe func opened_with(_ start: *mut Start) { queue = raw.from_address<Queue>(UInt(start.pointee.queue)) }

@@ -1,0 +1,185 @@
+import core
+import dxil
+import rumi.d3d
+import rumi.kir
+
+// 16-bit types: DXIL's i16 and half on KIR's 32-bit values, so neither target
+// needs 16-bit capabilities.
+// - An i16 is an unsigned word holding its 16 bits in the low half, the high half zero. Equality,
+//   unsigned order and the bitwise operations then need nothing; an operation that can carry past
+//   16 bits (add, sub, mul, shl, a conversion) is masked after, and one reading its operands as
+//   signed (sdiv, srem, ashr, the signed compares, IMax, IMin) sign-extends them first.
+// - A half is a float. Where the program uses native 16-bit types (the shader flag
+//   UseNativeLowPrecision, DXC's -enable-16bit-types), each operation's result is rounded to half
+//   (dx_round_half). With minimum precision alone (min16float, no such flag) it keeps the float's
+//   precision, as minimum precision allows; min16int and min16uint are still exact 16-bit integers,
+//   which minimum precision allows too.
+// Memory holds i16 and half arrays as words, as KIR arrays of 32-bit scalars: DXIL addresses them
+// by element. Raw and structured buffers, which DXIL addresses by byte, refuse 16-bit elements.
+
+func dx_is_short(_ m: borrowing dxil.IrModule, _ type_: Int) -> Bool {
+    let t = m.types.span()[type_]
+    return t.kind == .integer && t.width == 16
+}
+
+func dx_is_half(_ m: borrowing dxil.IrModule, _ type_: Int) -> Bool { return m.types.span()[type_].kind == .half }
+
+func dx_is_narrow(_ m: borrowing dxil.IrModule, _ type_: Int) -> Bool { return dx_is_short(m, type_) || dx_is_half(m, type_) }
+
+// A 64-bit integer, or a struct whose first member is one (ResRet.i64, CBufRet.i64).
+func dx_is_wide(_ m: borrowing dxil.IrModule, _ type_: Int) -> Bool {
+    if type_ < 0 { return false }
+    let t = m.types.span()[type_]
+    if t.kind == .integer { return t.width == 64 }
+    if t.kind == .struct_ && t.count > 0 { let first = m.types.span()[m.type_lists.span()[t.first]]; return first.kind == .integer && first.width == 64 }
+    return false
+}
+
+// A 64-bit float (double).
+func dx_is_double(_ m: borrowing dxil.IrModule, _ type_: Int) -> Bool {
+    return type_ >= 0 && m.types.span()[type_].kind == .double_
+}
+
+// Pack two 32-bit unsigned words (low first) into a double via OpBitcast.
+func dx_pack_double(_ d: inout Dx, _ low: kir.KirRef, _ high: kir.KirRef) -> Result<kir.KirRef, kir.ShaderError> {
+    if d.double_ < 0 { return .err(dx_unsupported(d)) }
+    let uvec2 = d.vectors[kir.rumi_kind_unsigned * 5 + 2]
+    let pair = dx_make(&d, .alu(.construct), uvec2, core.read_span([low, high]))?
+    return dx_make(&d, .alu(.bitcast), d.double_, core.read_span([pair]))
+}
+
+// Unpack a double into its low and high 32-bit unsigned words via OpBitcast.
+func dx_unpack_double(_ d: inout Dx, _ value: kir.KirRef) -> Result<(kir.KirRef, kir.KirRef), kir.ShaderError> {
+    let uvec2 = d.vectors[kir.rumi_kind_unsigned * 5 + 2]
+    let pair = dx_make(&d, .alu(.bitcast), uvec2, core.read_span([value]))?
+    let low = kir.kir_make_extract(&d.s, d.block, d.uint_, pair, 0)?
+    let high = kir.kir_make_extract(&d.s, d.block, d.uint_, pair, 1)?
+    return .ok((low, high))
+}
+
+// An i16's word with its high half cleared.
+func dx_mask16(_ d: inout Dx, _ x: kir.KirRef) -> Result<kir.KirRef, kir.ShaderError> {
+    let mask = dx_uint(&d, 0xffff)?
+    return dx_make(&d, .alu(.iand), d.uint_, core.read_span([x, mask]))
+}
+
+// An i16 sign-extended to a 32-bit word.
+func dx_sext16(_ d: inout Dx, _ x: kir.KirRef) -> Result<kir.KirRef, kir.ShaderError> {
+    let sixteen = dx_uint(&d, 16)?
+    let up = dx_make(&d, .alu(.shl), d.uint_, core.read_span([x, sixteen]))?
+    let signed = dx_make(&d, .alu(.bitcast), d.int_, core.read_span([up]))?
+    let amount = dx_signed(&d, 16)?
+    let down = dx_make(&d, .alu(.sar), d.int_, core.read_span([signed, amount]))?
+    return dx_make(&d, .alu(.bitcast), d.uint_, core.read_span([down]))
+}
+
+// A half result rounded to half where the program uses native 16-bit types: to nearest, ties to
+// even, keeping half's subnormals (OpQuantizeToF16 would flush them), past its range to infinity,
+// NaNs and infinities as they are. Normal halves round the float's mantissa to 10 bits on its bits;
+// below half's smallest normal (2^-14), the value rounds to a multiple of 2^-24, scaled by 2^24 and
+// back, exactly.
+func dx_round_half(_ d: inout Dx, _ x: kir.KirRef) -> Result<kir.KirRef, kir.ShaderError> {
+    if !d.native16 { return .ok(x) }
+    // Metal's own conversions (`windows` is its programs') round so, and keep subnormals.
+    if d.windows {
+        let half = dx_narrow_type(&d, true)?
+        let rounded = dx_make(&d, .alu(.fconvert), half, core.read_span([x]))?
+        return dx_make(&d, .alu(.fconvert), d.float_, core.read_span([rounded]))
+    }
+    let bits = dx_make(&d, .alu(.bitcast), d.uint_, core.read_span([x]))?
+    let sign_mask = dx_uint(&d, 0x8000_0000)?
+    let magnitude_mask = dx_uint(&d, 0x7fff_ffff)?
+    let sign = dx_make(&d, .alu(.iand), d.uint_, core.read_span([bits, sign_mask]))?
+    let magnitude = dx_make(&d, .alu(.iand), d.uint_, core.read_span([bits, magnitude_mask]))?
+    // Normal: + 0xfff + the kept mantissa's lowest bit, then the dropped 13 bits cleared.
+    let thirteen = dx_uint(&d, 13)?
+    let one = dx_uint(&d, 1)?
+    let kept = dx_make(&d, .alu(.shr), d.uint_, core.read_span([magnitude, thirteen]))?
+    let lowest = dx_make(&d, .alu(.iand), d.uint_, core.read_span([kept, one]))?
+    let half_ulp = dx_uint(&d, 0x0fff)?
+    let biased = dx_make(&d, .alu(.iadd), d.uint_, core.read_span([magnitude, half_ulp]))?
+    let carried = dx_make(&d, .alu(.iadd), d.uint_, core.read_span([biased, lowest]))?
+    let clear = dx_uint(&d, 0xffff_e000)?
+    let rounded = dx_make(&d, .alu(.iand), d.uint_, core.read_span([carried, clear]))?
+    let largest = dx_uint(&d, 0x477f_e000)?   // 65504
+    let infinity = dx_uint(&d, 0x7f80_0000)?
+    let over = dx_make(&d, .alu(.ugt), d.bool_, core.read_span([rounded, largest]))?
+    let normal = dx_make(&d, .alu(.select), d.uint_, core.read_span([over, infinity, rounded]))?
+    // Subnormal: round(|x| * 2^24) * 2^-24.
+    let absolute = dx_make(&d, .alu(.bitcast), d.float_, core.read_span([magnitude]))?
+    let up = dx_float(&d, 0x4b80_0000)?      // 2^24
+    let down = dx_float(&d, 0x3380_0000)?    // 2^-24
+    let scaled = dx_exact(&d, .alu(.fmul), d.float_, core.read_span([absolute, up]))?
+    let whole = dx_make(&d, .glsl(.round_even), d.float_, core.read_span([scaled]))?
+    let back = dx_exact(&d, .alu(.fmul), d.float_, core.read_span([whole, down]))?
+    let subnormal = dx_make(&d, .alu(.bitcast), d.uint_, core.read_span([back]))?
+    let smallest_normal = dx_uint(&d, 0x3880_0000)?   // 2^-14
+    let small = dx_make(&d, .alu(.ult), d.bool_, core.read_span([magnitude, smallest_normal]))?
+    let finite = dx_make(&d, .alu(.select), d.uint_, core.read_span([small, subnormal, normal]))?
+    let special = dx_make(&d, .alu(.uge), d.bool_, core.read_span([magnitude, infinity]))?
+    let result = dx_make(&d, .alu(.select), d.uint_, core.read_span([special, magnitude, finite]))?
+    let signed = dx_make(&d, .alu(.ior), d.uint_, core.read_span([result, sign]))?
+    return dx_make(&d, .alu(.bitcast), d.float_, core.read_span([signed]))
+}
+
+// A value of IR type `type_` made canonical: an i16 masked, a half rounded; others as they are.
+func dx_narrowed(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ type_: Int, _ x: kir.KirRef) -> Result<kir.KirRef, kir.ShaderError> {
+    if dx_is_short(m, type_) { return dx_mask16(&d, x) }
+    if dx_is_half(m, type_) { return dx_round_half(&d, x) }
+    return .ok(x)
+}
+
+// An operand of IR type `type_` read as signed: an i16 sign-extended.
+func dx_widened_signed(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ type_: Int, _ x: kir.KirRef) -> Result<kir.KirRef, kir.ShaderError> {
+    return if dx_is_short(m, type_) { dx_sext16(&d, x) } else { .ok(x) }
+}
+
+// A half's bits (IR constants hold them) as a float's: exactly, subnormals normalized.
+func dx_half_to_float_bits(_ h: u32) -> u32 {
+    let sign = (h & 0x8000) << 16
+    let exponent = (h >> 10) & 0x1f
+    let mantissa = h & 0x3ff
+    if exponent == 0 {
+        if mantissa == 0 { return sign }
+        var e: u32 = 113
+        var bits = mantissa
+        while bits & 0x400 == 0 { bits <<= 1; e -= 1 }
+        return sign | (e << 23) | ((bits & 0x3ff) << 13)
+    }
+    if exponent == 31 { return sign | 0x7f80_0000 | (mantissa << 13) }
+    return sign | ((exponent + 112) << 23) | (mantissa << 13)
+}
+
+// An IR constant's bits as its KIR scalar's: an i16's 16, a half's as a float's, others' low 32.
+func dx_constant_bits(_ m: borrowing dxil.IrModule, _ type_: Int, _ bits: u64) -> u32 {
+    if dx_is_short(m, type_) { return u32(bits & 0xffff) }
+    if dx_is_half(m, type_) { return dx_half_to_float_bits(u32(bits & 0xffff)) }
+    return u32(bits & 0xffff_ffff)
+}
+
+// cbufferLoadLegacy (59) of 16-bit rows: with native 16-bit types (CBufRet.i16.8, .f16.8) a row's
+// eight values packed two to a word, low half first; with minimum precision (CBufRet.i16, .f16, four
+// members) each value its own word, as DXC lays minimum-precision constants out: its low 16 bits,
+// an integer's or a half's (the reading vkd3d's SM 6 tests of minimum precision accept, AMD's).
+func dx_cbuffer_row16(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ words: kir.KirRef, _ count: Int, _ float_: Bool)
+    -> Result<(), kir.ShaderError> {
+    var parts: [kir.KirRef; 8] = [kir.kir_none(); 8]
+    for c in 0..<count {
+        var x = kir.kir_none()
+        if count == 8 {
+            let word = kir.kir_make_extract(&d.s, d.block, d.uint_, words, c / 2)?
+            let shift = dx_uint(&d, u32(16 * (c % 2)))?
+            let shifted = dx_make(&d, .alu(.shr), d.uint_, core.read_span([word, shift]))?
+            x = dx_mask16(&d, shifted)?
+            if float_ { x = d3d.d3d_f16tof32(&d.s, dx_lanes(d), x)? }
+        } else {
+            let word = kir.kir_make_extract(&d.s, d.block, d.uint_, words, c)?
+            x = dx_mask16(&d, word)?
+            if float_ { x = d3d.d3d_f16tof32(&d.s, dx_lanes(d), x)? }
+        }
+        parts[c] = x
+    }
+    let all = core.read_span(parts)
+    dx_set_parts(&d, m, i.value, all[0..<count])
+    return .ok(())
+}

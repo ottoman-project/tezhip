@@ -1,0 +1,491 @@
+import core
+import rumi.kir
+
+// GLSL 4.60 written from KIR (GL_ARB_gl_spirv): how a SPIR-V shader enters the GL frontend, whose linker,
+// reflection and stage variants all start from text. The SPIR-V reader makes the KIR (kir_from_spirv's `gl`), and one stage's
+// text comes out, which glsl_compile takes as any shader's.
+//
+// SPIR-V's interfaces match by number, never by name, and the names it may carry are not GL's to show. So each global takes a
+// name made of its number, and stages that share one (a uniform's location, a block's binding) agree on it and merge as GLSL's
+// do; a structure is named by what it holds, for the same reason. The GL frontend hides every one of them.
+//
+// An SSA value is a variable at the top of its function (v and its instruction), so control flow never moves it out of scope. A
+// pointer has no variable: each use writes the l-value it names. Control flow follows Rumi's MSL (kir_to_msl_cf.yugo): a jump
+// out of more than its innermost construct sets a flag and breaks outwards, and a phi's sources are written on the edges.
+
+// A construct a jump may leave: a loop (0), the block standing for its body when it has a continue list (1), or a switch (2).
+struct GlslScope { let kind: Int; let node: Int }
+
+struct GlslWriter {
+    var out: core.Buffer<u8>
+    var indent: Int = 0
+    var scopes: core.Buffer<GlslScope>
+    var function: Int = -1
+    var structs: core.Buffer<u64>        // a structure type's name (glsl_x_struct_name), 0 for other types
+    var copies: core.Buffer<Int>         // a global's place among those of its number, which its name tells apart
+    var constants: core.Buffer<Bool>     // the constants written as globals: the arrays and structures something names
+    var wrong: Int = -1                  // the word of the first thing GLSL has no words for, -1 for none
+}
+
+func glsl_x_put(_ w: inout GlslWriter, _ text: StaticString) { for b in core.string_bytes(text) { w.out.append(b) } }
+
+func glsl_x_digits(_ w: inout GlslWriter, _ value: u64) {
+    if value >= 10 { glsl_x_digits(&w, value / 10) }
+    w.out.append(u8(truncating: 48 + value % 10))
+}
+
+func glsl_x_int(_ w: inout GlslWriter, _ value: Int) {
+    if value < 0 { w.out.append(45); glsl_x_digits(&w, u64(0 - value)) } else { glsl_x_digits(&w, u64(value)) }
+}
+
+func glsl_x_name(_ w: inout GlslWriter, _ prefix: StaticString, _ index: Int) { glsl_x_put(&w, prefix); glsl_x_int(&w, index) }
+
+func glsl_x_line(_ w: inout GlslWriter) {
+    w.out.append(10)
+    for _ in 0..<w.indent { w.out.append(9) }
+}
+
+func glsl_x_hex(_ w: inout GlslWriter, _ value: u64, _ digits: Int) {
+    for k in 0..<digits {
+        let d = u8(truncating: value >> u64(4 * (digits - 1 - k))) & 15
+        w.out.append(if d < 10 { 48 + d } else { 87 + d })
+    }
+}
+
+func glsl_x_wrong(_ w: inout GlslWriter, _ word: Int) { if w.wrong < 0 { w.wrong = core.max(word, 0) } }
+
+// The type at the bottom of arrays.
+func glsl_x_innermost(_ s: borrowing kir.KirShader, _ type_: Int) -> Int {
+    var t = type_
+    while kir.kir_any_array(s.types.span()[t]) { t = s.types.span()[t].element }
+    return t
+}
+
+func glsl_x_opaque(_ s: borrowing kir.KirShader, _ type_: Int) -> Bool {
+    if type_ < 0 { return false }
+    let k = s.types.span()[glsl_x_innermost(s, type_)].kind
+    return k == .image || k == .sampler || k == .sampled_image
+}
+
+func glsl_x_pointer(_ s: borrowing kir.KirShader, _ type_: Int) -> Bool { return type_ >= 0 && s.types.span()[type_].kind == .pointer }
+
+// A type's scalar, or the type itself for what is no scalar, vector or matrix.
+func glsl_x_scalar(_ s: borrowing kir.KirShader, _ type_: Int) -> kir.KirType {
+    var t = s.types.span()[type_]
+    while t.kind == .vector || t.kind == .matrix { t = s.types.span()[t.element] }
+    return t
+}
+
+func glsl_x_lanes(_ s: borrowing kir.KirShader, _ type_: Int) -> Int { return if s.types.span()[type_].kind == .vector { s.types.span()[type_].count } else { 1 } }
+
+// Whether a structure is gl_PerVertex: its members are built-ins.
+func glsl_x_per_vertex(_ s: borrowing kir.KirShader, _ type_: Int) -> Bool {
+    let t = s.types.span()[type_]
+    return t.kind == .struct_ && t.count > 0 && s.members.span()[t.first].builtin >= 0
+}
+
+// An image's or a combined sampler's GLSL type.
+func glsl_x_image(_ w: inout GlslWriter, _ s: borrowing kir.KirShader, _ type_: Int) {
+    let sampler = s.types.span()[type_].kind == .sampled_image
+    let t = if sampler { s.types.span()[s.types.span()[type_].element] } else { s.types.span()[type_] }
+    let texel = s.types.span()[t.element]
+    if texel.kind == .int_ { glsl_x_put(&w, if texel.signed { "i" } else { "u" }) }
+    glsl_x_put(&w, if t.sampled == 2 { "image" } else { "sampler" })
+    switch t.dim {
+        case 0: glsl_x_put(&w, "1D")
+        case 1: glsl_x_put(&w, "2D")
+        case 2: glsl_x_put(&w, "3D")
+        case 3: glsl_x_put(&w, "Cube")
+        case 4: glsl_x_put(&w, "2DRect")
+        case 5: glsl_x_put(&w, "Buffer")
+        default: glsl_x_wrong(&w, 0)
+    }
+    if t.multisampled == 1 { glsl_x_put(&w, "MS") }
+    if t.arrayed == 1 { glsl_x_put(&w, "Array") }
+    if t.depth == 1 && t.sampled != 2 { glsl_x_put(&w, "Shadow") }
+}
+
+// A type's name, arrays' lengths after it from the outermost in (GLSL's `T[2][3]`: two arrays of three).
+func glsl_x_type(_ w: inout GlslWriter, _ s: borrowing kir.KirShader, _ type_: Int) {
+    let t = s.types.span()[type_]
+    switch t.kind {
+        case .void_: glsl_x_put(&w, "void")
+        case .bool_: glsl_x_put(&w, "bool")
+        case .int_:
+            if t.bits != 32 { glsl_x_wrong(&w, 0) }
+            glsl_x_put(&w, if t.signed { "int" } else { "uint" })
+        case .float_:
+            if t.bits == 16 { glsl_x_wrong(&w, 0) }
+            glsl_x_put(&w, if t.bits == 64 { "double" } else { "float" })
+        case .vector:
+            let e = s.types.span()[t.element]
+            if (e.kind == .int_ && e.bits != 32) || (e.kind == .float_ && e.bits == 16) { glsl_x_wrong(&w, 0) }
+            glsl_x_put(&w, if e.kind == .bool_ { "bvec" } else if e.kind == .int_ { if e.signed { "ivec" } else { "uvec" } } else if e.bits == 64 { "dvec" } else { "vec" })
+            glsl_x_int(&w, t.count)
+        case .matrix:
+            glsl_x_name(&w, if glsl_x_scalar(s, type_).bits == 64 { "dmat" } else { "mat" }, t.count)
+            glsl_x_name(&w, "x", s.types.span()[t.element].count)
+        case .array, .runtime_array:
+            glsl_x_type(&w, s, glsl_x_innermost(s, type_))
+            var a = t
+            while kir.kir_any_array(a) {
+                glsl_x_put(&w, "[")
+                if a.kind == .array { glsl_x_int(&w, a.count) }
+                glsl_x_put(&w, "]")
+                a = s.types.span()[a.element]
+            }
+        case .struct_: glsl_x_put(&w, "tz_S"); glsl_x_hex(&w, w.structs.span()[type_], 16)
+        case .image, .sampled_image: glsl_x_image(&w, s, type_)
+        default: glsl_x_wrong(&w, 0)
+    }
+}
+
+// Names each structure by a hash (FNV-1a) of its members' types, and declares those that values take: each once, and none for
+// blocks, which their variables declare.
+func glsl_x_structs(_ w: inout GlslWriter, _ s: borrowing kir.KirShader) {
+    var written = core.buffer<u64>(capacity: 8)
+    for t in 0..<s.types.count() {
+        w.structs.append(0)
+        let r = s.types.span()[t]
+        if r.kind != .struct_ || glsl_x_per_vertex(s, t) { continue }
+        let start = w.out.count()
+        for m in 0..<r.count {
+            glsl_x_put(&w, "\t"); glsl_x_type(&w, s, s.members.span()[r.first + m].type_); glsl_x_name(&w, " m", m); glsl_x_put(&w, ";\n")
+        }
+        let all = w.out.span()
+        let name = glsl_hash(all[start..<all.count])
+        w.structs.mutable_span()[t] = name
+        var known = r.block || r.buffer_block
+        for k in written.span() { if k == name { known = true } }
+        var body = core.buffer<u8>(capacity: w.out.count() - start)
+        for k in start..<w.out.count() { body.append(w.out.span()[k]) }
+        while w.out.count() > start { _ = w.out.pop() }
+        if known { continue }
+        written.append(name)
+        glsl_x_put(&w, "struct tz_S"); glsl_x_hex(&w, name, 16); glsl_x_put(&w, " {\n")
+        for b in body.span() { w.out.append(b) }
+        glsl_x_put(&w, "};\n")
+    }
+}
+
+// A float's exact value in decimal, where it is an integer or takes at most `most` digits; false, writing nothing, elsewhere.
+// `mantissa` · 2^`exponent` is its magnitude.
+func glsl_x_decimal(_ w: inout GlslWriter, _ mantissa: u64, _ exponent: Int, _ most: Int) -> Bool {
+    if mantissa == 0 { glsl_x_put(&w, "0.0"); return true }
+    var m = mantissa
+    var e = exponent
+    while m & 1 == 0 { m >>= 1; e += 1 }
+    if e >= 0 {
+        if e > 10 || m >> 53 != 0 { return false }
+        glsl_x_digits(&w, m << u64(e)); glsl_x_put(&w, ".0")
+        return true
+    }
+    // m / 2^k: k digits after the point, each the whole part of ten times what is left. (Ten times 60 bits fit 64.)
+    let k = 0 - e
+    if k > most || k > 60 { return false }
+    glsl_x_digits(&w, m >> u64(k)); glsl_x_put(&w, ".")
+    let mask = (u64(1) << u64(k)) - 1
+    var left = m & mask
+    while left != 0 {
+        left *= 10
+        w.out.append(u8(truncating: 48 + (left >> u64(k))))
+        left &= mask
+    }
+    return true
+}
+
+// A scalar constant's value from its bits: its exact decimal, or for a float that has no short one its bits. Negative ones in
+// parentheses, as they may follow an operator.
+func glsl_x_scalar_value(_ w: inout GlslWriter, _ t: kir.KirType, _ low: u32, _ high: u32) {
+    if t.kind == .int_ {
+        if !t.signed { glsl_x_digits(&w, u64(low)); glsl_x_put(&w, "u"); return }
+        if low == 0x8000_0000 { glsl_x_put(&w, "(-2147483647 - 1)"); return }
+        if low & 0x8000_0000 != 0 { glsl_x_put(&w, "(-"); glsl_x_digits(&w, u64(0 &- low)); glsl_x_put(&w, ")") } else { glsl_x_digits(&w, u64(low)) }
+        return
+    }
+    let wide = t.bits == 64
+    let bits = if wide { (u64(high) << 32) | u64(low) } else { u64(low) }
+    let field = if wide { Int(truncating: (bits >> 52) & 0x7ff) } else { Int(truncating: (bits >> 23) & 0xff) }
+    let fraction = if wide { bits & 0x000f_ffff_ffff_ffff } else { bits & 0x7f_ffff }
+    let negative = (if wide { bits >> 63 } else { bits >> 31 }) != 0
+    let infinite = field == (if wide { 0x7ff } else { 0xff })
+    // (Negative zero's sign would be lost to a parser that folds -0.0 as a subtraction: its bits.)
+    if !infinite && field != 0 || (field == 0 && fraction == 0 && !negative) {
+        let start = w.out.count()
+        if negative { glsl_x_put(&w, "(-") }
+        let mantissa = if field == 0 { u64(0) } else { fraction | (if wide { u64(1) << 52 } else { u64(1) << 23 }) }
+        // A double's in 15 digits or fewer, which any reader takes exactly.
+        if glsl_x_decimal(&w, mantissa, field - (if wide { 1075 } else { 150 }), if wide { 12 } else { 60 }) {
+            if wide { glsl_x_put(&w, "lf") }
+            if negative { glsl_x_put(&w, ")") }
+            return
+        }
+        while w.out.count() > start { _ = w.out.pop() }
+    }
+    glsl_x_put(&w, if wide { "packDouble2x32(uvec2(0x" } else { "uintBitsToFloat(0x" })
+    glsl_x_hex(&w, u64(low), 8)
+    if wide { glsl_x_put(&w, "u, 0x"); glsl_x_hex(&w, u64(high), 8) }
+    glsl_x_put(&w, if wide { "u))" } else { "u)" })
+}
+
+func glsl_x_zero(_ w: inout GlslWriter, _ s: borrowing kir.KirShader, _ type_: Int) {
+    let t = s.types.span()[type_]
+    switch t.kind {
+        case .bool_: glsl_x_put(&w, "false")
+        case .int_, .float_: glsl_x_scalar_value(&w, t, 0, 0)
+        case .vector, .matrix:
+            glsl_x_type(&w, s, type_); glsl_x_put(&w, "(")
+            var e = t.element
+            while s.types.span()[e].kind == .vector { e = s.types.span()[e].element }
+            glsl_x_zero(&w, s, e); glsl_x_put(&w, ")")
+        case .array, .struct_:
+            // (Written out: 1,024 elements are far past what a shader zeroes by value.)
+            if t.count > 1024 { glsl_x_wrong(&w, 0); return }
+            glsl_x_type(&w, s, type_); glsl_x_put(&w, "(")
+            for k in 0..<t.count {
+                if k > 0 { glsl_x_put(&w, ", ") }
+                glsl_x_zero(&w, s, if t.kind == .array { t.element } else { s.members.span()[t.first + k].type_ })
+            }
+            glsl_x_put(&w, ")")
+        default: glsl_x_wrong(&w, 0)
+    }
+}
+
+func glsl_x_aggregate(_ s: borrowing kir.KirShader, _ type_: Int) -> Bool {
+    let k = s.types.span()[type_].kind
+    return k == .array || k == .struct_
+}
+
+// A constant where it is used: an array or structure by the name of its global, another by its value.
+func glsl_x_constant(_ w: inout GlslWriter, _ s: borrowing kir.KirShader, _ index: Int) {
+    if glsl_x_aggregate(s, s.constants.span()[index].type_) { glsl_x_name(&w, "c", index); return }
+    glsl_x_constant_value(&w, s, index)
+}
+
+func glsl_x_constant_value(_ w: inout GlslWriter, _ s: borrowing kir.KirShader, _ index: Int) {
+    let c = s.constants.span()[index]
+    switch c.kind {
+        case .true_: glsl_x_put(&w, "true")
+        case .false_: glsl_x_put(&w, "false")
+        case .null, .undef: glsl_x_zero(&w, s, c.type_)
+        case .scalar: glsl_x_scalar_value(&w, s.types.span()[c.type_], s.words.span()[c.first], if c.count == 2 { s.words.span()[c.first + 1] } else { 0 })
+        case .composite:
+            glsl_x_type(&w, s, c.type_); glsl_x_put(&w, "(")
+            for k in 0..<c.count {
+                if k > 0 { glsl_x_put(&w, ", ") }
+                glsl_x_constant(&w, s, Int(s.words.span()[c.first + k]))
+            }
+            glsl_x_put(&w, ")")
+    }
+}
+
+// The array and structure constants that instructions, initializers or other such constants name, as globals. Those holding
+// doubles are plain globals, as their bits' packing is no constant expression.
+func glsl_x_constants(_ w: inout GlslWriter, _ s: borrowing kir.KirShader) {
+    for _ in 0..<s.constants.count() { w.constants.append(false) }
+    for r in s.operands.span() { if r.kind == .constant { w.constants.mutable_span()[r.index] = true } }
+    for v in s.variables.span() { if v.initializer >= 0 { w.constants.mutable_span()[v.initializer] = true } }
+    var k = s.constants.count()
+    while k > 0 {
+        k -= 1
+        let c = s.constants.span()[k]
+        if c.kind != .composite || !w.constants.span()[k] { continue }
+        for p in 0..<c.count { w.constants.mutable_span()[Int(s.words.span()[c.first + p])] = true }
+    }
+    for n in 0..<s.constants.count() {
+        let type_ = s.constants.span()[n].type_
+        if !w.constants.span()[n] || !glsl_x_aggregate(s, type_) { continue }
+        if !glsl_x_holds_double(s, type_) { glsl_x_put(&w, "const ") }
+        glsl_x_type(&w, s, type_); glsl_x_name(&w, " c", n); glsl_x_put(&w, " = "); glsl_x_constant_value(&w, s, n); glsl_x_put(&w, ";\n")
+    }
+}
+
+func glsl_x_holds_double(_ s: borrowing kir.KirShader, _ type_: Int) -> Bool {
+    let t = s.types.span()[type_]
+    switch t.kind {
+        case .float_: return t.bits == 64
+        case .vector, .matrix, .array, .runtime_array: return glsl_x_holds_double(s, t.element)
+        case .struct_:
+            for k in 0..<t.count { if glsl_x_holds_double(s, s.members.span()[t.first + k].type_) { return true } }
+            return false
+        default: return false
+    }
+}
+
+// A built-in's GLSL name (SPIR-V's BuiltIn numbers), empty for one GLSL 4.60's core lacks.
+func glsl_x_builtin(_ s: borrowing kir.KirShader, _ builtin: Int, _ input: Bool) -> StaticString {
+    switch builtin {
+        case 0: return "gl_Position"
+        case 1: return "gl_PointSize"
+        case 3: return "gl_ClipDistance"
+        case 4: return "gl_CullDistance"
+        case 5: return "gl_VertexID"
+        case 6: return "gl_InstanceID"
+        case 7: return if s.entry.stage == .geometry && input { "gl_PrimitiveIDIn" } else { "gl_PrimitiveID" }
+        case 8: return "gl_InvocationID"
+        case 9: return "gl_Layer"
+        case 10: return "gl_ViewportIndex"
+        case 11: return "gl_TessLevelOuter"
+        case 12: return "gl_TessLevelInner"
+        case 13: return "gl_TessCoord"
+        case 14: return "gl_PatchVerticesIn"
+        case 15: return "gl_FragCoord"
+        case 16: return "gl_PointCoord"
+        case 17: return "gl_FrontFacing"
+        case 18: return "gl_SampleID"
+        case 19: return "gl_SamplePosition"
+        case 20: return if input { "gl_SampleMaskIn" } else { "gl_SampleMask" }
+        case 22: return "gl_FragDepth"
+        case 23: return "gl_HelperInvocation"
+        case 24: return "gl_NumWorkGroups"
+        case 25: return "gl_WorkGroupSize"
+        case 26: return "gl_WorkGroupID"
+        case 27: return "gl_LocalInvocationID"
+        case 28: return "gl_GlobalInvocationID"
+        case 29: return "gl_LocalInvocationIndex"
+        case 4424: return "gl_BaseVertex"
+        case 4425: return "gl_BaseInstance"
+        case 4426: return "gl_DrawID"
+        default: return ""
+    }
+}
+
+func glsl_x_put_builtin(_ w: inout GlslWriter, _ s: borrowing kir.KirShader, _ builtin: Int, _ input: Bool) {
+    let name = glsl_x_builtin(s, builtin, input)
+    if core.string_bytes(name).count == 0 { glsl_x_wrong(&w, 0) }
+    glsl_x_put(&w, name)
+}
+
+// A global's class for its name, and its number: what other stages know it by.
+func glsl_x_key(_ s: borrowing kir.KirShader, _ v: Int) -> (StaticString, Int, Int) {
+    let variable = s.variables.span()[v]
+    let pointee = s.types.span()[variable.type_].element
+    let part = core.max(kir.kir_variable_decoration(s, v, 31), 0)   // Component
+    let patch = kir.kir_variable_decorated(s, v, 15)
+    let block = s.types.span()[glsl_x_innermost(s, pointee)].block
+    switch variable.storage {
+        case 0:
+            if !glsl_x_opaque(s, pointee) { return ("tz_u", variable.location, 0) }
+            return if variable.location >= 0 { ("tz_t", variable.location, 0) } else { ("tz_n", variable.binding, 0) }
+        case 1: return (if patch { if block { "tz_ipb" } else { "tz_ip" } } else if block { "tz_ib" } else { "tz_i" }, variable.location, part)
+        case 3: return (if patch { if block { "tz_opb" } else { "tz_op" } } else if block { "tz_ob" } else { "tz_o" }, variable.location, part)
+        case 2, 12:
+            let storage = variable.storage == 12 || s.types.span()[glsl_x_innermost(s, pointee)].buffer_block
+            return (if storage { "tz_s" } else { "tz_b" }, variable.binding, 0)
+        case 10: return ("tz_a", variable.binding, core.max(kir.kir_variable_decoration(s, v, 35), 0))   // Offset
+        case 7: return ("l", v, 0)
+        default: return ("g", v, 0)
+    }
+}
+
+// Numbers the globals that share a class and number (two blocks of one binding, say).
+func glsl_x_count_copies(_ w: inout GlslWriter, _ s: borrowing kir.KirShader) {
+    for v in 0..<s.variables.count() {
+        w.copies.append(0)
+        let variable = s.variables.span()[v]
+        if variable.function >= 0 { continue }
+        let mine = glsl_x_key(s, v)
+        for o in 0..<v {
+            if s.variables.span()[o].function >= 0 || s.variables.span()[o].storage != variable.storage { continue }
+            let other = glsl_x_key(s, o)
+            if mine.1 == other.1 && mine.2 == other.2 && glsl_text_equal(core.string_bytes(mine.0), core.string_bytes(other.0)) { w.copies.mutable_span()[v] += 1 }
+        }
+    }
+}
+
+func glsl_x_put_number(_ w: inout GlslWriter, _ s: borrowing kir.KirShader, _ v: Int) {
+    let key = glsl_x_key(s, v)
+    if key.1 >= 0 { glsl_x_int(&w, key.1) } else { glsl_x_put(&w, "x") }
+    if key.2 > 0 { glsl_x_name(&w, "_", key.2) }
+    if s.variables.span()[v].function >= 0 { return }
+    let copy = w.copies.span()[v]
+    if copy > 0 { glsl_x_name(&w, "_c", copy) }
+}
+
+// A variable's name; gl_PerVertex's array's is gl_in or gl_out.
+func glsl_x_variable(_ w: inout GlslWriter, _ s: borrowing kir.KirShader, _ v: Int) {
+    let variable = s.variables.span()[v]
+    if variable.builtin >= 0 { glsl_x_put_builtin(&w, s, variable.builtin, variable.storage == 1); return }
+    if glsl_x_per_vertex(s, glsl_x_innermost(s, s.types.span()[variable.type_].element)) { glsl_x_put(&w, if variable.storage == 1 { "gl_in" } else { "gl_out" }); return }
+    glsl_x_put(&w, glsl_x_key(s, v).0)
+    glsl_x_put_number(&w, s, v)
+}
+
+// The l-value a pointer names.
+func glsl_x_place(_ w: inout GlslWriter, _ s: borrowing kir.KirShader, _ r: kir.KirRef) {
+    if r.kind == .variable { glsl_x_variable(&w, s, r.index); return }
+    if r.kind == .parameter { glsl_x_name(&w, "a", r.index); return }
+    if r.kind != .instruction { glsl_x_wrong(&w, 0); return }
+    let i = s.instructions.span()[r.index]
+    guard case .deref(let step) = i.op else { glsl_x_wrong(&w, i.word); return }
+    let base = s.operands.span()[i.first]
+    let index = s.operands.span()[i.first + 1]
+    if case .struct_ = step {
+        let t = s.types.span()[s.types.span()[kir.kir_ref_type(s, base)].element]
+        let member = Int(kir.kir_ref_bits(s, index) ?? 0)
+        let builtin = s.members.span()[t.first + member].builtin
+        if builtin >= 0 {
+            // A stage's own gl_PerVertex has no instance name.
+            if base.kind != .variable { glsl_x_place(&w, s, base); glsl_x_put(&w, ".") }
+            glsl_x_put_builtin(&w, s, builtin, s.types.span()[kir.kir_ref_type(s, base)].storage == 1)
+            return
+        }
+        glsl_x_place(&w, s, base); glsl_x_name(&w, ".m", member)
+        return
+    }
+    if case .element = step { glsl_x_wrong(&w, i.word) }
+    glsl_x_place(&w, s, base); glsl_x_put(&w, "[")
+    // (A control stage writes its own vertex's outputs, which GLSL knows by the index's spelling.)
+    if glsl_x_own_vertex(s, index) { glsl_x_put(&w, "gl_InvocationID") } else { glsl_x_value(&w, s, index) }
+    glsl_x_put(&w, "]")
+}
+
+// Whether a value is gl_InvocationID (BuiltIn 8), just loaded.
+func glsl_x_own_vertex(_ s: borrowing kir.KirShader, _ r: kir.KirRef) -> Bool {
+    if s.entry.stage != .tessellation_control || r.kind != .instruction { return false }
+    let i = s.instructions.span()[r.index]
+    guard case .intrinsic(.load) = i.op else { return false }
+    let from = s.operands.span()[i.first]
+    return from.kind == .variable && s.variables.span()[from.index].builtin == 8
+}
+
+// The variable an image or sampler value was loaded from.
+func glsl_x_handle(_ w: inout GlslWriter, _ s: borrowing kir.KirShader, _ r: kir.KirRef) {
+    if r.kind == .parameter { glsl_x_name(&w, "a", r.index); return }
+    if r.kind != .instruction { glsl_x_wrong(&w, 0); return }
+    let i = s.instructions.span()[r.index]
+    switch i.op {
+        case .intrinsic(.load): glsl_x_place(&w, s, s.operands.span()[i.first])
+        case .tex(.image), .alu(.copy): glsl_x_handle(&w, s, s.operands.span()[i.first])
+        default: glsl_x_wrong(&w, i.word)
+    }
+}
+
+func glsl_x_value(_ w: inout GlslWriter, _ s: borrowing kir.KirShader, _ r: kir.KirRef) {
+    let type_ = kir.kir_ref_type(s, r)
+    if glsl_x_pointer(s, type_) { glsl_x_place(&w, s, r); return }
+    if glsl_x_opaque(s, type_) { glsl_x_handle(&w, s, r); return }
+    switch r.kind {
+        case .constant: glsl_x_constant(&w, s, r.index)
+        case .instruction: glsl_x_name(&w, "v", r.index)
+        case .parameter: glsl_x_name(&w, "a", r.index)
+        default: glsl_x_wrong(&w, 0)
+    }
+}
+
+// An integer value read as `signed`; SPIR-V's operations take either sign, and GLSL's want one.
+func glsl_x_integer(_ w: inout GlslWriter, _ s: borrowing kir.KirShader, _ r: kir.KirRef, _ signed: Bool) {
+    let type_ = kir.kir_ref_type(s, r)
+    let t = glsl_x_scalar(s, type_)
+    if t.kind != .int_ || t.signed == signed { glsl_x_value(&w, s, r); return }
+    let lanes = glsl_x_lanes(s, type_)
+    glsl_x_put(&w, if lanes == 1 { if signed { "int" } else { "uint" } } else if signed { "ivec" } else { "uvec" })
+    if lanes > 1 { glsl_x_int(&w, lanes) }
+    glsl_x_put(&w, "("); glsl_x_value(&w, s, r); glsl_x_put(&w, ")")
+}
+
+// A value as type `type_`, which differs from its own in an integer's sign alone.
+func glsl_x_as(_ w: inout GlslWriter, _ s: borrowing kir.KirShader, _ r: kir.KirRef, _ type_: Int) {
+    let t = glsl_x_scalar(s, type_)
+    if t.kind == .int_ { glsl_x_integer(&w, s, r, t.signed) } else { glsl_x_value(&w, s, r) }
+}

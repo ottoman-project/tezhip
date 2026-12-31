@@ -1,0 +1,725 @@
+import core
+import dxil
+import rumi.d3d
+import rumi.kir
+
+// dx.op calls: a declaration named dx.op.*, its first argument the opcode. Operands `a`: the callee,
+// the opcode, then the arguments. Semantics are D3D's, as the DXBC front end computes them: min and
+// max return the number beside a NaN, saturate makes NaN 0, and mad rounds its multiply and its add
+// once each; the bit operations (first bits, bit fields, msad) and half conversions are rumi.d3d's,
+// which both front ends share.
+func dx_glsl(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ op: kir.KirGlsl, _ args: ReadSpan<Int>) -> Result<(), kir.ShaderError> {
+    var refs: [kir.KirRef; 3] = [kir.kir_none(); 3]
+    for k in 0..<args.count { refs[k] = dx_ref(&d, m, args[k])? }
+    let type_ = dx_scalar_type(d, m, i.type_)?
+    let all = core.read_span(refs)
+    let produced = dx_make(&d, .glsl(op), type_, all[0..<args.count])?
+    dx_set(&d, m, i.value, .ref(produced))
+    return .ok(())
+}
+
+// Signed glsl operations (smin, smax) on unsigned words.
+func dx_glsl_signed(_ d: inout Dx, _ op: kir.KirGlsl, _ refs: ReadSpan<kir.KirRef>) -> Result<kir.KirRef, kir.ShaderError> {
+    var signed: [kir.KirRef; 3] = [kir.kir_none(); 3]
+    for k in 0..<refs.count { signed[k] = dx_make(&d, .alu(.bitcast), d.int_, core.read_span([refs[k]]))? }
+    let all = core.read_span(signed)
+    let r = dx_make(&d, .glsl(op), d.int_, all[0..<refs.count])?
+    return dx_make(&d, .alu(.bitcast), d.uint_, core.read_span([r]))
+}
+
+func dx_native_id(_ d: inout Dx, _ slot: Int, _ axis: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    let builtins: [Int; 4] = [28, 26, 27, 29]
+    if d.ids[slot].kind == .none {
+        d.ids[slot] = dx_interface(&d, kir.kir_input, kir.rumi_kind_unsigned, if slot == 3 { 1 } else { 3 }, -1, builtins[slot], kir.rumi_smooth)?
+    }
+    var pointer = d.ids[slot]
+    if slot != 3 { pointer = dx_component(&d, pointer, 3, axis)? }
+    return kir.kir_make_load(&d.s, d.block, d.uint_, pointer)
+}
+
+// One-row groups and two-wide rows already place a quad in four consecutive lanes.
+// Avoid reordering groups whose shaders cannot observe the layout. Sample and SampleBias
+// compute implicit gradients with the same shuffles as the explicit derivatives.
+func dx_needs_quad_ids(_ d: borrowing Dx, _ m: borrowing dxil.IrModule) -> Bool {
+    let size = d.s.entry.local_size
+    if size[0] <= 2 || size[0] % 2 != 0 || size[1] % 2 != 0 { return false }
+    let f = m.functions.span()[d.function]
+    var observes_quad = false
+    var reads_id = false
+    for k in f.instructions..<f.instructions + f.instruction_count {
+        let i = m.instructions.span()[k]
+        if i.op != .call { continue }
+        let a = m.operand_span(i)
+        if a.count < 2 { continue }
+        guard let op = m.constant_integer(d.function, a[1]) else { continue }
+        if (op >= 83 && op <= 86) || op == 60 || op == 61 { return true }
+        if op == 111 || op == 122 || op == 123 { observes_quad = true }
+        if op == 93 || op == 95 || op == 96 { reads_id = true }
+        if reads_id && observes_quad { return true }
+    }
+    return false
+}
+
+// SM 6.6 2D quads: the low two bits of WaveGetLaneIndex are the x and y parities.
+// On our linear-lane targets, assign each four native threads to one logical 2x2
+// square within a pair of rows. Keep native wave operations, even when a row pair
+// crosses a wave boundary. Emit once at entry so all branches use the same mapping.
+func dx_quad_ids(_ d: inout Dx) -> Result<(), kir.ShaderError> {
+    let size = d.s.entry.local_size
+    let index = dx_native_id(&d, 3, 0)?
+    let one = dx_uint(&d, 1)?
+    let even = dx_uint(&d, ~u32(1))?
+    let width = dx_uint(&d, u32(size[0]))?
+    let stride = dx_uint(&d, u32(size[0] * 2))?
+    let offset = dx_make(&d, .alu(.umod), d.uint_, core.read_span([index, stride]))?
+    let half = dx_make(&d, .alu(.shr), d.uint_, core.read_span([offset, one]))?
+    let left = dx_make(&d, .alu(.iand), d.uint_, core.read_span([half, even]))?
+    let column = dx_make(&d, .alu(.iand), d.uint_, core.read_span([index, one]))?
+    let x = dx_make(&d, .alu(.ior), d.uint_, core.read_span([left, column]))?
+    let row = dx_make(&d, .alu(.iand), d.uint_, core.read_span([half, one]))?
+    var pair = dx_make(&d, .alu(.udiv), d.uint_, core.read_span([index, stride]))?
+    if size[2] > 1 {
+        let pairs = dx_uint(&d, u32(size[1] / 2))?
+        pair = dx_make(&d, .alu(.umod), d.uint_, core.read_span([pair, pairs]))?
+    }
+    let top = dx_make(&d, .alu(.shl), d.uint_, core.read_span([pair, one]))?
+    let y = dx_make(&d, .alu(.ior), d.uint_, core.read_span([top, row]))?
+    let base = dx_make(&d, .alu(.isub), d.uint_, core.read_span([index, offset]))?
+    let dy = dx_make(&d, .alu(.imul), d.uint_, core.read_span([row, width]))?
+    let start = dx_make(&d, .alu(.iadd), d.uint_, core.read_span([base, dy]))?
+    let flat = dx_make(&d, .alu(.iadd), d.uint_, core.read_span([start, x]))?
+    d.quad_ids = [x, y, flat]
+    return .ok(())
+}
+
+// A compute built-in's component (ThreadId 93, GroupId 94, ThreadIdInGroup 95) or the flattened
+// index (96). The permutation never moves a thread between groups or between z slices.
+func dx_thread_id(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>, _ op: u32) -> Result<(), kir.ShaderError> {
+    if d.s.entry.stage != .compute && d.s.entry.stage != .mesh && d.s.entry.stage != .task { return .err(dx_malformed(d)) }
+    let slot = Int(op) - 93
+    var axis = 0
+    if slot != 3 {
+        if a.count != 3 { return .err(dx_malformed(d)) }
+        guard let c = dx_const_u32(d, m, a[2]) else { return .err(dx_malformed(d)) }
+        if c > 2 { return .err(dx_malformed(d)) }
+        axis = Int(c)
+    }
+    var produced = kir.kir_none()
+    if d.quad_ids[0].kind == .none || slot == 1 || axis == 2 {
+        produced = dx_native_id(&d, slot, axis)?
+    } else if slot == 3 {
+        produced = d.quad_ids[2]
+    } else {
+        produced = d.quad_ids[axis]
+        if slot == 0 {
+            let group = dx_native_id(&d, 1, axis)?
+            let extent = dx_uint(&d, u32(d.s.entry.local_size[axis]))?
+            let base = dx_make(&d, .alu(.imul), d.uint_, core.read_span([group, extent]))?
+            produced = dx_make(&d, .alu(.iadd), d.uint_, core.read_span([base, produced]))?
+        }
+    }
+    dx_set(&d, m, i.value, .ref(produced))
+    return .ok(())
+}
+
+// Bfrev (30, a 64-bit result), Countbits, FirstbitLo, FirstbitHi and FirstbitSHi (31-34, 32-bit
+// results) of a 64-bit integer, on its halves with the 32-bit operations (rumi.d3d): FirstbitHi
+// counts from the 64-bit MSB, and each first-bit search gives all ones for none.
+func dx_wide_bits(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>, _ op: u32) -> Result<(), kir.ShaderError> {
+    if a.count != 3 { return .err(dx_malformed(d)) }
+    let x = dx_ref(&d, m, a[2])?
+    let unsigned = d.uint_
+    let unsigned64 = d.uint64_
+    let thirty_two = dx_wide(&d, 32)?
+    let shifted = dx_make(&d, .alu(.shr), unsigned64, core.read_span([x, thirty_two]))?
+    var low = dx_make(&d, .alu(.uconvert), unsigned, core.read_span([x]))?
+    var high = dx_make(&d, .alu(.uconvert), unsigned, core.read_span([shifted]))?
+    let zero = dx_uint(&d, 0)?
+    let none = dx_uint(&d, 0xffff_ffff)?
+    let offset = dx_uint(&d, 32)?
+    let l = dx_lanes(d)
+    var r = kir.kir_none()
+    switch op {
+        case 30:
+            let reversed_low = dx_make(&d, .alu(.bit_reverse), unsigned, core.read_span([low]))?
+            let reversed_high = dx_make(&d, .alu(.bit_reverse), unsigned, core.read_span([high]))?
+            r = dx_join_words(&d, reversed_high, reversed_low)?
+        case 31:
+            let low_bits = dx_make(&d, .alu(.bit_count), unsigned, core.read_span([low]))?
+            let high_bits = dx_make(&d, .alu(.bit_count), unsigned, core.read_span([high]))?
+            r = dx_make(&d, .alu(.iadd), unsigned, core.read_span([low_bits, high_bits]))?
+        case 32:
+            let in_low = d3d.d3d_firstbit_lo(&d.s, l, low)?
+            let in_high = d3d.d3d_firstbit_lo(&d.s, l, high)?
+            let above = dx_make(&d, .alu(.iadd), unsigned, core.read_span([in_high, offset]))?
+            let high_set = dx_make(&d, .alu(.ine), d.bool_, core.read_span([high, zero]))?
+            let from_high = dx_make(&d, .alu(.select), unsigned, core.read_span([high_set, above, none]))?
+            let low_set = dx_make(&d, .alu(.ine), d.bool_, core.read_span([low, zero]))?
+            r = dx_make(&d, .alu(.select), unsigned, core.read_span([low_set, in_low, from_high]))?
+        default:
+            if op == 34 {   // a negative value's first 0 from the MSB: its complement's first 1
+                let signed_high = dx_make(&d, .alu(.bitcast), d.int_, core.read_span([high]))?
+                let signed_zero = dx_signed(&d, 0)?
+                let negative = dx_make(&d, .alu(.slt), d.bool_, core.read_span([signed_high, signed_zero]))?
+                let not_low = dx_make(&d, .alu(.inot), unsigned, core.read_span([low]))?
+                let not_high = dx_make(&d, .alu(.inot), unsigned, core.read_span([high]))?
+                low = dx_make(&d, .alu(.select), unsigned, core.read_span([negative, not_low, low]))?
+                high = dx_make(&d, .alu(.select), unsigned, core.read_span([negative, not_high, high]))?
+            }
+            let in_high = d3d.d3d_firstbit_hi(&d.s, l, high)?
+            let in_low = d3d.d3d_firstbit_hi(&d.s, l, low)?
+            let below = dx_make(&d, .alu(.iadd), unsigned, core.read_span([in_low, offset]))?
+            let low_set = dx_make(&d, .alu(.ine), d.bool_, core.read_span([low, zero]))?
+            let from_low = dx_make(&d, .alu(.select), unsigned, core.read_span([low_set, below, none]))?
+            let high_set = dx_make(&d, .alu(.ine), d.bool_, core.read_span([high, zero]))?
+            r = dx_make(&d, .alu(.select), unsigned, core.read_span([high_set, in_high, from_low]))?
+    }
+    dx_set(&d, m, i.value, .ref(r))
+    return .ok(())
+}
+
+// A derivative of float `x`: fine or coarse, across x or (vertical) y. A pixel program's is KIR's;
+// a compute program's (Shader Model 6.6) is read from its quad (dx_quad_derivative).
+func dx_derivative(_ d: inout Dx, _ x: kir.KirRef, _ fine: Bool, _ vertical: Bool) -> Result<kir.KirRef, kir.ShaderError> {
+    if d.s.entry.stage == .compute { return dx_quad_derivative(&d, x, fine, vertical) }
+    if d.s.entry.stage != .fragment { return .err(dx_malformed(d)) }
+    dx_capability(&d, 51)
+    let k: kir.KirIntrinsic = if fine { if vertical { .ddy_fine } else { .ddx_fine } } else { if vertical { .ddy_coarse } else { .ddx_coarse } }
+    return dx_make(&d, .intrinsic(k), d.float_, core.read_span([x]))
+}
+
+// Reordered groups and 1D quads use the native quad's vertical bit. For
+// unreordered programs keep the original within-wave row stride restriction.
+func dx_quad_step(_ d: borrowing Dx) -> Int? {
+    if d.quad_ids[0].kind != .none { return .some(2) }
+    let size = d.s.entry.local_size
+    if size[1] == 1 && size[2] == 1 && size[0] % 4 == 0 { return .some(2) }
+    if (size[0] == 2 || size[0] == 4 || size[0] == 8 || size[0] == 16) && size[1] % 2 == 0 { return .some(size[0]) }
+    return .none
+}
+
+// A compute program's derivative from its quad: fine, the difference to the lane across (right less
+// left, bottom less top); coarse, the quad's first column's or row's difference, for all four.
+func dx_quad_derivative(_ d: inout Dx, _ x: kir.KirRef, _ fine: Bool, _ vertical: Bool) -> Result<kir.KirRef, kir.ShaderError> {
+    guard let y_step = dx_quad_step(d) else { return .err(dx_unsupported(d)) }
+    let step = dx_uint(&d, u32(if vertical { y_step } else { 1 }))?
+    dx_capability(&d, 61)
+    if d.s.version < 0x0001_0300 { d.s.version = 0x0001_0300 }
+    let input = dx_subgroup_input(&d, 41)?
+    let lane = kir.kir_make_load(&d.s, d.block, d.uint_, input)?
+    let float_ = d.float_
+    if fine {
+        let across = dx_make(&d, .alu(.ixor), d.uint_, core.read_span([lane, step]))?
+        let other = dx_group(&d, .shuffle, float_, core.read_span([x, across]), 0, 65)?
+        let side = dx_make(&d, .alu(.iand), d.uint_, core.read_span([lane, step]))?
+        let zero = dx_uint(&d, 0)?
+        let first = dx_make(&d, .alu(.ieq), d.bool_, core.read_span([side, zero]))?
+        let forward = dx_exact(&d, .alu(.fsub), float_, core.read_span([other, x]))?
+        let backward = dx_exact(&d, .alu(.fsub), float_, core.read_span([x, other]))?
+        return dx_make(&d, .alu(.select), float_, core.read_span([first, forward, backward]))
+    }
+    let quad_bits = dx_uint(&d, ~u32(1 | y_step))?
+    let corner = dx_make(&d, .alu(.iand), d.uint_, core.read_span([lane, quad_bits]))?
+    let next = dx_make(&d, .alu(.ior), d.uint_, core.read_span([corner, step]))?
+    let a = dx_group(&d, .shuffle, float_, core.read_span([x, corner]), 0, 65)?
+    let b = dx_group(&d, .shuffle, float_, core.read_span([x, next]), 0, 65)?
+    return dx_exact(&d, .alu(.fsub), float_, core.read_span([b, a]))
+}
+
+// The rest of dx_call_op's operations, in a function of their own, which keeps each within the
+// borrow analysis's budget (TEZHIP-YUGO-008).
+func dx_call_rest(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>, _ op: u32) -> Result<(), kir.ShaderError> {
+    switch op {
+        case 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 161, 213:
+            return dx_ray_op(&d, m, i, a, op)
+        case 160: return dx_handle_for_library(&d, m, i, a)
+        case 178, 179, 180, 181, 182, 183: return dx_query_op(&d, m, i, a, op)
+        case 184...212, 214, 215: return dx_query_value(&d, m, i, a, op)
+        case 108 where d.library: return dx_ray_op(&d, m, i, a, op)
+        case 90, 91, 108:   // SampleIndex, Coverage, PrimitiveID: the pixel program's built-ins (PrimitiveID a geometry program's too)
+            let primitive_stage = d.s.entry.stage == .geometry || d.s.entry.stage == .tessellation_control || d.s.entry.stage == .tessellation_evaluation
+            if d.s.entry.stage != .fragment && !(op == 108 && primitive_stage) { return .err(dx_malformed(d)) }
+            var pointer = kir.kir_none()
+            if op == 91 {
+                if d.mask_in.kind == .none { d.mask_in = dx_sample_mask(&d, kir.kir_input)? }
+                let zero = dx_uint(&d, 0)?
+                pointer = kir.kir_make_chain(&d.s, d.block, d.mask_in, core.read_span([zero]))?
+            } else {
+                let builtin = if op == 90 { 18 } else { 7 }
+                dx_capability(&d, if op == 90 { 35 } else { 2 })
+                pointer = dx_builtin_input(&d, builtin)?
+            }
+            let produced = kir.kir_make_load(&d.s, d.block, d.uint_, pointer)?
+            dx_set(&d, m, i.value, .ref(produced))
+        case 71:   // CheckAccessFullyMapped: whether a status (dx_texel_parts') says resident
+            if a.count != 3 { return .err(dx_malformed(d)) }
+            let status = dx_ref(&d, m, a[2])?
+            let zero = dx_uint(&d, 0)?
+            let produced = dx_make(&d, .alu(.ine), d.bool_, core.read_span([status, zero]))?
+            dx_set(&d, m, i.value, .ref(produced))
+        case 72: return dx_dimensions(&d, m, i, a)
+        case 82:   // Discard: if (condition) kill
+            if d.s.entry.stage != .fragment { return .err(dx_malformed(d)) }
+            let c = dx_ref(&d, m, a[2])?
+            // Direct3D's discarded lanes run on as their quad's helpers, which a program reading across quads sees.
+            if dx_demotes(d, m) { dx_conditional_demote(&d, c)? } else { dx_conditional_jump(&d, c, .kill)? }
+        case 83, 84, 85, 86:   // DerivCoarseX, DerivCoarseY, DerivFineX, DerivFineY (a compute program's: dx_quad_derivative)
+            let x = dx_ref(&d, m, a[2])?
+            let produced = dx_derivative(&d, x, op >= 85, op == 84 || op == 86)?
+            dx_set(&d, m, i.value, .ref(produced))
+        case 93, 94, 95, 96: return dx_thread_id(&d, m, i, a, op)
+        case 162, 163, 164: return dx_dot_add(&d, m, i, a, op)
+        case 219: return dx_unpack4x8(&d, m, i, a)
+        case 220: return dx_pack4x8(&d, m, i, a)
+        case 165: return dx_wave_match(&d, m, i, a)
+        case 166: return dx_wave_multi_prefix(&d, m, i, a)
+        case 167: return dx_wave_multi_prefix_bits(&d, m, i, a)
+        case 130, 131:   // LegacyF32ToF16, LegacyF16ToF32
+            let x = dx_ref(&d, m, a[2])?
+            let l = dx_lanes(d)
+            let produced = if op == 130 { d3d.d3d_f32tof16(&d.s, l, x)? } else { d3d.d3d_f16tof32(&d.s, l, x)? }
+            dx_set(&d, m, i.value, .ref(produced))
+        case 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 135, 136: return dx_wave(&d, m, i, a, op)
+        default: return .err(dx_unsupported(d))
+    }
+    return .ok(())
+}
+
+// The stage operations: EmitStream, CutStream, EmitThenCutStream and GSInstanceID (97-100, a
+// geometry program's); a hull or domain program's control points and patch constants (103-107); a
+// mesh or amplification program's (168-173); IsHelperLane (221). A function of their own, which keeps dx_call_op within the borrow
+// analysis's budget (TEZHIP-YUGO-008).
+func dx_stage_op(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>, _ op: u32) -> Result<(), kir.ShaderError> {
+    switch op {
+        case 97, 98, 99:   // EmitStream, CutStream, EmitThenCutStream: [stream], stream 0 alone
+            if d.s.entry.stage != .geometry || a.count != 3 { return .err(dx_malformed(d)) }
+            guard let stream = dx_const_u32(d, m, a[2]) else { return .err(dx_malformed(d)) }
+            if stream != 0 { return .err(dx_unsupported(d)) }
+            let none: [kir.KirRef; 0] = []
+            if op != 98 { _ = dx_make(&d, .intrinsic(.emit), -1, core.read_span(none))? }
+            if op != 97 { _ = dx_make(&d, .intrinsic(.cut), -1, core.read_span(none))? }
+        case 168, 170, 173: return dx_mesh_op(&d, m, i, a, op)
+        case 169: return dx_emit_indices(&d, m, a)
+        case 171, 172: return dx_mesh_output(&d, m, a, op)
+        case 103: return dx_output_point(&d, m, i, a)
+        case 104, 106: return dx_patch_constant(&d, m, i, a, op)
+        case 105:   // DomainLocation: [component] of TessCoord
+            if d.s.entry.stage != .tessellation_evaluation || a.count != 3 { return .err(dx_malformed(d)) }
+            guard let component = dx_const_u32(d, m, a[2]) else { return .err(dx_malformed(d)) }
+            if component > 2 { return .err(dx_malformed(d)) }
+            var coordinate = kir.kir_none()
+            for v in 0..<d.s.variables.count() {
+                let x = d.s.variables.span()[v]
+                if x.builtin == 13 && x.storage == kir.kir_input { coordinate = kir.KirRef(kind: .variable, index: v) }
+            }
+            if coordinate.kind == .none { coordinate = dx_interface(&d, kir.kir_input, kir.rumi_kind_float, 3, -1, 13, kir.rumi_smooth)? }
+            let c = dx_uint(&d, component)?
+            let pointer = kir.kir_make_chain(&d.s, d.block, coordinate, core.read_span([c]))?
+            let produced = kir.kir_make_load(&d.s, d.block, d.float_, pointer)?
+            dx_set(&d, m, i.value, .ref(produced))
+        case 107:   // OutputControlPointID: InvocationId
+            if d.s.entry.stage != .tessellation_control { return .err(dx_malformed(d)) }
+            let pointer = dx_builtin_input(&d, 8)?
+            let produced = kir.kir_make_load(&d.s, d.block, d.uint_, pointer)?
+            dx_set(&d, m, i.value, .ref(produced))
+        case 100:   // GSInstanceID: InvocationId
+            if d.s.entry.stage != .geometry { return .err(dx_malformed(d)) }
+            let pointer = dx_builtin_input(&d, 8)?
+            let produced = kir.kir_make_load(&d.s, d.block, d.uint_, pointer)?
+            dx_set(&d, m, i.value, .ref(produced))
+        case 221:   // IsHelperLane: HelperInvocation in a pixel program, false elsewhere
+            if d.s.entry.stage != .fragment {
+                let no = dx_bool(&d, false)?
+                dx_set(&d, m, i.value, .ref(no))
+                return .ok(())
+            }
+            var helper = kir.kir_none()
+            for v in 0..<d.s.variables.count() {
+                let x = d.s.variables.span()[v]
+                if x.function < 0 && x.builtin == 23 && x.storage == kir.kir_input { helper = kir.KirRef(kind: .variable, index: v) }
+            }
+            if helper.kind == .none {
+                let pointer = kir.kir_pointer_type(&d.s, kir.kir_input, d.bool_)?
+                let index = kir.kir_add_variable(&d.s, kir.KirVar(type_: pointer, storage: kir.kir_input, initializer: -1, function: -1, set: -1,
+                    binding: -1, location: -1, builtin: 23, interpolation: kir.rumi_flat))?
+                helper = kir.KirRef(kind: .variable, index: index)
+            }
+            let produced = kir.kir_make_load(&d.s, d.block, d.bool_, helper)?
+            dx_set(&d, m, i.value, .ref(produced))
+        default: return .err(dx_malformed(d))
+    }
+    return .ok(())
+}
+
+// SetMeshOutputCounts (168: [vertices, primitives]), GetMeshPayload (170: the payload,
+// TaskPayloadWorkgroupEXT memory of the call's type) and DispatchMesh (173: [x, y, z, payload], the
+// mesh workgroups; the payload is its global, dx_payload_global).
+func dx_mesh_op(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>, _ op: u32) -> Result<(), kir.ShaderError> {
+    switch op {
+        case 168:
+            if d.s.entry.stage != .mesh || a.count != 4 { return .err(dx_malformed(d)) }
+            let vertices = dx_ref(&d, m, a[2])?
+            let primitives = dx_ref(&d, m, a[3])?
+            _ = kir.kir_append(&d.s, d.block, .intrinsic(.set_mesh_outputs), -1, core.read_span([vertices, primitives]), d.word, 0)?
+        case 170:
+            if d.s.entry.stage != .mesh || a.count != 2 { return .err(dx_malformed(d)) }
+            if d.payload.kind == .none {
+                let pointer_ir = m.types.span()[i.type_]
+                if pointer_ir.kind != .pointer { return .err(dx_malformed(d)) }
+                let payload_type = dx_memory_type(&d, m, pointer_ir.element, exact: true)?
+                let pointer = kir.kir_pointer_type(&d.s, 5402, payload_type)?
+                d.payload = kir.kir_make_variable(&d.s, pointer)?
+            }
+            let payload = d.payload
+            dx_set(&d, m, i.value, .pointer(payload))
+        default:
+            if d.s.entry.stage != .task || a.count != 6 { return .err(dx_malformed(d)) }
+            let x = dx_ref(&d, m, a[2])?
+            let y = dx_ref(&d, m, a[3])?
+            let z = dx_ref(&d, m, a[4])?
+            _ = kir.kir_append(&d.s, d.block, .intrinsic(.emit_tasks), -1, core.read_span([x, y, z]), d.word, 0)?
+    }
+    return .ok(())
+}
+
+// Dot2AddHalf (162, [accumulator, a.x, a.y, b.x, b.y]): the accumulator plus the halves' products,
+// in float, each operation rounded once. Dot4AddI8Packed and Dot4AddU8Packed (163, 164,
+// [accumulator, a, b]): the accumulator plus the products of the four signed or unsigned bytes of
+// each word, wrapping.
+func dx_dot_add(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>, _ op: u32) -> Result<(), kir.ShaderError> {
+    if a.count != (if op == 162 { 7 } else { 5 }) { return .err(dx_malformed(d)) }
+    var sum = dx_ref(&d, m, a[2])?
+    if op == 162 {
+        for c in 0..<2 {
+            let x = dx_ref(&d, m, a[3 + c])?
+            let y = dx_ref(&d, m, a[5 + c])?
+            let product = dx_exact(&d, .alu(.fmul), d.float_, core.read_span([x, y]))?
+            sum = dx_exact(&d, .alu(.fadd), d.float_, core.read_span([sum, product]))?
+        }
+        dx_set(&d, m, i.value, .ref(sum))
+        return .ok(())
+    }
+    let x = dx_ref(&d, m, a[3])?
+    let y = dx_ref(&d, m, a[4])?
+    let eight = dx_uint(&d, 8)?
+    for byte in 0..<4 {
+        let offset = dx_uint(&d, u32(8 * byte))?
+        let extract: kir.KirAlu = if op == 163 { .bitfield_sextract } else { .bitfield_uextract }
+        let bx = dx_make(&d, .alu(extract), d.uint_, core.read_span([x, offset, eight]))?
+        let by = dx_make(&d, .alu(extract), d.uint_, core.read_span([y, offset, eight]))?
+        let product = dx_make(&d, .alu(.imul), d.uint_, core.read_span([bx, by]))?
+        sum = dx_make(&d, .alu(.iadd), d.uint_, core.read_span([sum, product]))?
+    }
+    dx_set(&d, m, i.value, .ref(sum))
+    return .ok(())
+}
+
+// Pack4x8 (220, [mode, x, y, z, w]): each value's low byte (mode 0), or the value clamped to
+// [0, 255] (1) or [-128, 127] (2) as signed, four bytes low first.
+func dx_pack4x8(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>) -> Result<(), kir.ShaderError> {
+    if a.count != 7 { return .err(dx_malformed(d)) }
+    guard let mode = dx_const_u32(d, m, a[2]) else { return .err(dx_malformed(d)) }
+    if mode > 2 { return .err(dx_malformed(d)) }
+    let mask = dx_uint(&d, 0xff)?
+    var packed = dx_uint(&d, 0)?
+    for c in 0..<4 {
+        var x = dx_ref(&d, m, a[3 + c])?
+        if mode != 0 {
+            // Clamped as signed: an i16 read sign-extended.
+            x = dx_widened_signed(&d, m, m.value(d.function, a[3 + c]).type_, x)?
+            let low = dx_uint(&d, if mode == 1 { 0 } else { 0xffff_ff80 })?
+            let high = dx_uint(&d, if mode == 1 { 255 } else { 127 })?
+            let raised = dx_glsl_signed(&d, .smax, core.read_span([x, low]))?
+            x = dx_glsl_signed(&d, .smin, core.read_span([raised, high]))?
+        }
+        let byte = dx_make(&d, .alu(.iand), d.uint_, core.read_span([x, mask]))?
+        let shift = dx_uint(&d, u32(8 * c))?
+        let placed = dx_make(&d, .alu(.shl), d.uint_, core.read_span([byte, shift]))?
+        packed = dx_make(&d, .alu(.ior), d.uint_, core.read_span([packed, placed]))?
+    }
+    dx_set(&d, m, i.value, .ref(packed))
+    return .ok(())
+}
+
+// Unpack4x8 (219, [mode, packed]): the four bytes, low first, zero-extended (mode 0) or
+// sign-extended (1), as four i32s or i16s (dx.types.fouri32, fouri16).
+func dx_unpack4x8(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst, _ a: ReadSpan<Int>) -> Result<(), kir.ShaderError> {
+    if a.count != 4 { return .err(dx_malformed(d)) }
+    guard let mode = dx_const_u32(d, m, a[2]) else { return .err(dx_malformed(d)) }
+    if mode > 1 { return .err(dx_malformed(d)) }
+    let t = m.types.span()[i.type_]
+    if t.kind != .struct_ || t.count != 4 { return .err(dx_malformed(d)) }
+    let short = dx_is_short(m, m.type_lists.span()[t.first])
+    let packed = dx_ref(&d, m, a[3])?
+    let eight = dx_uint(&d, 8)?
+    var parts: [kir.KirRef; 4] = [kir.kir_none(); 4]
+    for c in 0..<4 {
+        let offset = dx_uint(&d, u32(8 * c))?
+        let extract: kir.KirAlu = if mode == 1 { .bitfield_sextract } else { .bitfield_uextract }
+        parts[c] = dx_make(&d, .alu(extract), d.uint_, core.read_span([packed, offset, eight]))?
+        if short { parts[c] = dx_mask16(&d, parts[c])? }
+    }
+    dx_set_parts(&d, m, i.value, core.read_span(parts))
+    return .ok(())
+}
+
+// A dx.op call. Its 16-bit overloads (.i16, .f16) run on 32-bit values (dxil_narrow.yugo): the
+// result masked or rounded after; IMax and IMin read their i16 operands sign-extended; Bfrev,
+// FirstbitSHi and the wave operations refuse them (their 32-bit forms would differ).
+func dx_call(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst) -> Result<(), kir.ShaderError> {
+    let a = m.operand_span(i)
+    if a.count < 3 { return dx_call_op(&d, m, i) }
+    // 64-bit overloads: IMax, IMin, UMax and UMin; constant buffer rows and raw and structured
+    // buffer access (dxil_resources, dxil_uav), and wave operations; the rest refused (atomics
+    // among them).
+    let wide_args = dx_is_wide(m, m.value(d.function, a[2]).type_)
+    let wide_result = i.value >= 0 && dx_is_wide(m, i.type_)
+    if wide_args || wide_result {
+        guard let op = dx_const_u32(d, m, a[1]) else { return .err(dx_malformed(d)) }
+        d.reason = Int(op)
+        // Wave and quad operations of 64-bit values, by the prelude's shuffles in MSL.
+        if op == 115 || (op >= 117 && op <= 123) { return dx_wave(&d, m, i, a, op) }
+        if op >= 37 && op <= 40 {
+            if a.count != 4 { return .err(dx_malformed(d)) }
+            let x = dx_ref(&d, m, a[2])?
+            let y = dx_ref(&d, m, a[3])?
+            var r = kir.kir_none()
+            let signed64 = d.int64_
+            let unsigned64 = d.uint64_
+            if op <= 38 {
+                let sx = dx_make(&d, .alu(.bitcast), signed64, core.read_span([x]))?
+                let sy = dx_make(&d, .alu(.bitcast), signed64, core.read_span([y]))?
+                let s = dx_make(&d, .glsl(if op == 37 { .smax } else { .smin }), signed64, core.read_span([sx, sy]))?
+                r = dx_make(&d, .alu(.bitcast), unsigned64, core.read_span([s]))?
+            } else {
+                r = dx_make(&d, .glsl(if op == 39 { .umax } else { .umin }), unsigned64, core.read_span([x, y]))?
+            }
+            dx_set(&d, m, i.value, .ref(r))
+            return .ok(())
+        }
+        if op >= 30 && op <= 34 { return dx_wide_bits(&d, m, i, a, op) }
+        if op != 59 && op != 68 && op != 69 && op != 78 && op != 79 && op != 139 && op != 140 { return .err(dx_unsupported(d)) }
+    }
+    let short_args = dx_is_short(m, m.value(d.function, a[2]).type_)
+    let narrow_result = i.value >= 0 && dx_is_narrow(m, i.type_)
+    if !short_args && !narrow_result { return dx_call_op(&d, m, i) }
+    guard let op = dx_const_u32(d, m, a[1]) else { return .err(dx_malformed(d)) }
+    d.reason = Int(op)
+    if short_args && (op == 30 || op == 34 || (op >= 110 && op <= 123) || op == 135 || op == 136) { return .err(dx_unsupported(d)) }
+    if short_args && (op == 37 || op == 38) {
+        if a.count != 4 { return .err(dx_malformed(d)) }
+        let left = dx_ref(&d, m, a[2])?
+        let right = dx_ref(&d, m, a[3])?
+        let x = dx_sext16(&d, left)?
+        let y = dx_sext16(&d, right)?
+        let r = dx_glsl_signed(&d, if op == 37 { .smax } else { .smin }, core.read_span([x, y]))?
+        let masked = dx_mask16(&d, r)?
+        dx_set(&d, m, i.value, .ref(masked))
+        return .ok(())
+    }
+    dx_call_op(&d, m, i)?
+    // loadInput and the cbuffer rows give canonical values already.
+    if !narrow_result || op == 4 || op == 137 || op == 59 { return .ok(()) }
+    guard case .ref(let r) = d.vals.span()[i.value - m.values.count()] else { return .ok(()) }
+    let narrowed = dx_narrowed(&d, m, i.type_, r)?
+    dx_set(&d, m, i.value, .ref(narrowed))
+    return .ok(())
+}
+
+func dx_call_op(_ d: inout Dx, _ m: borrowing dxil.IrModule, _ i: dxil.IrInst) -> Result<(), kir.ShaderError> {
+    let a = m.operand_span(i)
+    let callee = m.value(d.function, a[0])
+    if callee.kind != .function { return .err(dx_unsupported(d)) }
+    let f = m.functions.span()[callee.index]
+    if !f.declaration || !m.name_starts(f.name, "dx.op.") || a.count < 2 { return .err(dx_unsupported(d)) }
+    guard let op = dx_const_u32(d, m, a[1]) else { return .err(dx_malformed(d)) }
+    d.reason = Int(op)
+    let args = a[2..<a.count]
+    switch op {
+        case 4: return dx_load_input(&d, m, i, a)
+        case 137:
+            if d.s.entry.stage != .fragment { return .err(dx_malformed(d)) }
+            return dx_load_input(&d, m, i, a, corner: true)
+        case 5: return dx_store_output(&d, m, a)
+        case 6: return dx_glsl(&d, m, i, .fabs, args)
+        case 7:   // Saturate: NaN to 0
+            let type_ = dx_scalar_type(d, m, i.type_)?
+            let x = dx_ref(&d, m, a[2])?
+            let zero = if type_ == d.double_ { dx_double(&d, 0)? } else { dx_float(&d, 0)? }
+            let one = if type_ == d.double_ { dx_double(&d, 0x3ff0_0000_0000_0000)? } else { dx_float(&d, 0x3f80_0000)? }
+            let produced = dx_make(&d, .glsl(.nclamp), type_, core.read_span([x, zero, one]))?
+            dx_set(&d, m, i.value, .ref(produced))
+        case 8, 9, 10:   // IsNaN, IsInf, IsFinite
+            let x = dx_ref(&d, m, a[2])?
+            var produced = kir.kir_none()
+            if op == 8 { produced = dx_make(&d, .alu(.isnan), d.bool_, core.read_span([x]))? }
+            else if op == 9 { produced = dx_make(&d, .alu(.isinf), d.bool_, core.read_span([x]))? }
+            else {
+                let nan = dx_make(&d, .alu(.isnan), d.bool_, core.read_span([x]))?
+                let inf = dx_make(&d, .alu(.isinf), d.bool_, core.read_span([x]))?
+                let either = dx_make(&d, .alu(.lor), d.bool_, core.read_span([nan, inf]))?
+                produced = dx_make(&d, .alu(.lnot), d.bool_, core.read_span([either]))?
+            }
+            dx_set(&d, m, i.value, .ref(produced))
+        case 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 23:
+            if dx_is_double(m, i.type_) { return .err(dx_unsupported(d)) }
+            let glsl_op: kir.KirGlsl = switch op {
+                case 12: .cos; case 13: .sin; case 14: .tan; case 15: .acos; case 16: .asin; case 17: .atan
+                case 18: .cosh; case 19: .sinh; case 20: .tanh; case 21: .exp2; default: .log2
+            }
+            return dx_glsl(&d, m, i, glsl_op, args)
+        case 22: return dx_glsl(&d, m, i, .fract, args)
+        case 24: return dx_glsl(&d, m, i, .sqrt, args)
+        case 25: return dx_glsl(&d, m, i, .inverse_sqrt, args)
+        case 26: return dx_glsl(&d, m, i, .round_even, args)
+        case 27: return dx_glsl(&d, m, i, .floor, args)
+        case 28: return dx_glsl(&d, m, i, .ceil, args)
+        case 29: return dx_glsl(&d, m, i, .trunc, args)
+        case 30, 31:   // Bfrev, Countbits
+            let x = dx_ref(&d, m, a[2])?
+            let chosen: kir.KirAlu = if op == 30 { .bit_reverse } else { .bit_count }
+            let produced = dx_make(&d, .alu(chosen), d.uint_, core.read_span([x]))?
+            dx_set(&d, m, i.value, .ref(produced))
+        case 32, 33, 34:   // FirstbitLo, FirstbitHi, FirstbitSHi
+            let x = dx_ref(&d, m, a[2])?
+            let l = dx_lanes(d)
+            let produced = switch op {
+                case 32: d3d.d3d_firstbit_lo(&d.s, l, x)?
+                case 33: d3d.d3d_firstbit_hi(&d.s, l, x)?
+                default: d3d.d3d_firstbit_shi(&d.s, l, x)?
+            }
+            dx_set(&d, m, i.value, .ref(produced))
+        case 35: return dx_glsl(&d, m, i, .nmax, args)
+        case 36: return dx_glsl(&d, m, i, .nmin, args)
+        case 37, 38:   // IMax, IMin
+            let x = dx_ref(&d, m, a[2])?
+            let y = dx_ref(&d, m, a[3])?
+            let produced = dx_glsl_signed(&d, if op == 37 { .smax } else { .smin }, core.read_span([x, y]))?
+            dx_set(&d, m, i.value, .ref(produced))
+        case 39: return dx_glsl(&d, m, i, .umax, args)
+        case 40: return dx_glsl(&d, m, i, .umin, args)
+        case 41, 42:   // IMul, UMul: DXIL returns the high word first, KIR the low word.
+            if a.count != 4 || i.value < 0 { return .err(dx_malformed(d)) }
+            let pair = m.types.span()[i.type_]
+            if pair.kind != .struct_ || pair.count != 2 { return .err(dx_malformed(d)) }
+            for k in 0..<2 {
+                let input = m.types.span()[m.value(d.function, a[2 + k]).type_]
+                let output = m.types.span()[m.type_lists.span()[pair.first + k]]
+                if input.kind != .integer || input.width != 32 || output.kind != .integer || output.width != 32 {
+                    return .err(dx_malformed(d))
+                }
+            }
+            let lane = if op == 41 { d.int_ } else { d.uint_ }
+            var x = dx_ref(&d, m, a[2])?
+            var y = dx_ref(&d, m, a[3])?
+            if op == 41 {
+                x = dx_make(&d, .alu(.bitcast), lane, core.read_span([x]))?
+                y = dx_make(&d, .alu(.bitcast), lane, core.read_span([y]))?
+            }
+            let type_ = kir.kir_make_struct(&d.s, core.read_span([lane, lane]), core.read_span([0, 4]), block: false, buffer_block: false)?
+            let product = dx_make(&d, .alu(if op == 41 { .smul_extended } else { .umul_extended }), type_, core.read_span([x, y]))?
+            var high = kir.kir_make_extract(&d.s, d.block, lane, product, 1)?
+            var low = kir.kir_make_extract(&d.s, d.block, lane, product, 0)?
+            if op == 41 {
+                let bits = d.uint_
+                high = dx_make(&d, .alu(.bitcast), bits, core.read_span([high]))?
+                low = dx_make(&d, .alu(.bitcast), bits, core.read_span([low]))?
+            }
+            dx_set_parts(&d, m, i.value, core.read_span([high, low]))
+        case 46:   // FMad: each operation rounded, or both together
+            let type_ = dx_scalar_type(d, m, i.type_)?
+            let x = dx_ref(&d, m, a[2])?
+            let y = dx_ref(&d, m, a[3])?
+            let z = dx_ref(&d, m, a[4])?
+            let produced = dx_multiply_add(&d, x, y, z, type_)?
+            dx_set(&d, m, i.value, .ref(produced))
+        case 48, 49:   // IMad, UMad
+            let x = dx_ref(&d, m, a[2])?
+            let y = dx_ref(&d, m, a[3])?
+            let z = dx_ref(&d, m, a[4])?
+            let product = dx_make(&d, .alu(.imul), d.uint_, core.read_span([x, y]))?
+            let produced = dx_make(&d, .alu(.iadd), d.uint_, core.read_span([product, z]))?
+            dx_set(&d, m, i.value, .ref(produced))
+        case 50:   // Msad: [reference, source, accumulator]
+            let r = dx_ref(&d, m, a[2])?
+            let s = dx_ref(&d, m, a[3])?
+            let c = dx_ref(&d, m, a[4])?
+            let l = dx_lanes(d)
+            let produced = d3d.d3d_msad(&d.s, l, r, s, c)?
+            dx_set(&d, m, i.value, .ref(produced))
+        case 51, 52:   // Ibfe, Ubfe: [width, offset, value]
+            let w = dx_ref(&d, m, a[2])?
+            let o = dx_ref(&d, m, a[3])?
+            let v = dx_ref(&d, m, a[4])?
+            let l = dx_lanes(d)
+            let produced = d3d.d3d_bfe(&d.s, l, op == 51, w, o, v)?
+            dx_set(&d, m, i.value, .ref(produced))
+        case 53:   // Bfi: [width, offset, value, replaced]
+            let w = dx_ref(&d, m, a[2])?
+            let o = dx_ref(&d, m, a[3])?
+            let v = dx_ref(&d, m, a[4])?
+            let b = dx_ref(&d, m, a[5])?
+            let l = dx_lanes(d)
+            let produced = d3d.d3d_bfi(&d.s, l, w, o, v, b)?
+            dx_set(&d, m, i.value, .ref(produced))
+        case 54, 55, 56:   // Dot2, Dot3, Dot4: products summed in component order
+            let n = Int(op) - 52
+            if args.count != 2 * n { return .err(dx_malformed(d)) }
+            let type_ = dx_scalar_type(d, m, i.type_)?
+            var sum = kir.kir_none()
+            for c in 0..<n {
+                let x = dx_ref(&d, m, args[c])?
+                let y = dx_ref(&d, m, args[n + c])?
+                sum = if c == 0 { dx_arithmetic(&d, .alu(.fmul), type_, core.read_span([x, y]))? } else { dx_multiply_add(&d, x, y, sum, type_)? }
+            }
+            dx_set(&d, m, i.value, .ref(sum))
+        case 57: return dx_create_handle(&d, m, i, a)
+        case 216: return dx_annotate_handle(&d, m, i, a)
+        case 217: return dx_handle_from_binding(&d, m, i, a)
+        case 218: return dx_handle_from_heap(&d, m, i, a)
+        case 59: return dx_cbuffer_row(&d, m, i, a)
+        case 60, 61, 62, 63, 64, 65, 73, 74: return dx_sample(&d, m, i, a, op)
+        case 75, 76, 77: return dx_sample_info(&d, m, i, a, op)
+        case 81: return dx_calculate_lod(&d, m, i, a)
+        case 87, 88, 89: return dx_eval(&d, m, i, a, op)
+        case 66, 68: return dx_texture_load(&d, m, i, a, op)
+        case 67:   // textureStore: [uav, c0..c2, v0..v3, mask]
+            if a.count != 11 { return .err(dx_malformed(d)) }
+            let h = dx_handle(&d, m, a[2])?
+            if d.resources.span()[h.resource].class_ != 1 || d.resources.span()[h.resource].image < 0 { return .err(dx_malformed(d)) }
+            return dx_uav_write(&d, m, h, a[3..<6], a[6..<10])
+        case 69, 140:   // bufferStore: [uav, c0, c1, v0..v3, mask]; rawBufferStore: [..., mask, alignment]
+            if (op == 69 && a.count != 10) || (op == 140 && a.count != 11) { return .err(dx_malformed(d)) }
+            let h = dx_handle(&d, m, a[2])?
+            let r = d.resources.span()[h.resource]
+            if r.class_ != 1 { return .err(dx_malformed(d)) }
+            guard let mask = dx_const_u32(d, m, a[9]) else { return .err(dx_malformed(d)) }
+            if r.kind == 11 || r.kind == 12 { return dx_words_store(&d, m, h, r, a[3], a[4], a[5..<9], mask & 15) }
+            if op == 140 || r.kind != 10 { return .err(dx_malformed(d)) }
+            return dx_uav_write(&d, m, h, a[3..<4], a[5..<9])
+        case 139:   // rawBufferLoad: [handle, index, offset, mask, alignment]
+            if a.count != 7 { return .err(dx_malformed(d)) }
+            let h = dx_handle(&d, m, a[2])?
+            let r = d.resources.span()[h.resource]
+            if r.kind != 11 && r.kind != 12 { return .err(dx_malformed(d)) }
+            guard let mask = dx_const_u32(d, m, a[5]) else { return .err(dx_malformed(d)) }
+            return dx_words_load(&d, m, i, h, r, a[3], a[4], mask: mask & 15)
+        case 70: return dx_update_counter(&d, m, i, a)
+        case 78, 79: return dx_resource_atomic(&d, m, i, a, op)
+        case 80: return dx_barrier(&d, m, a)
+        case 101:   // MakeDouble: [low, high] -> double
+            if a.count != 4 { return .err(dx_malformed(d)) }
+            let low = dx_ref(&d, m, a[2])?
+            let high = dx_ref(&d, m, a[3])?
+            let produced = dx_pack_double(&d, low, high)?
+            dx_set(&d, m, i.value, .ref(produced))
+        case 102:   // SplitDouble: [double] -> {i32 low, i32 high}
+            if a.count != 3 { return .err(dx_malformed(d)) }
+            let value = dx_ref(&d, m, a[2])?
+            let (low, high) = dx_unpack_double(&d, value)?
+            dx_set_parts(&d, m, i.value, core.read_span([low, high]))
+        case 97, 98, 99, 100, 103, 104, 105, 106, 107, 168, 169, 170, 171, 172, 173, 221: return dx_stage_op(&d, m, i, a, op)
+        default: return dx_call_rest(&d, m, i, a, op)
+    }
+    return .ok(())
+}

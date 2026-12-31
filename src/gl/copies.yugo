@@ -1,0 +1,359 @@
+import conversion.neutral
+import conversion.target
+import core
+import raw
+import recording
+
+// glCopyTexImage2D and glCopyTexSubImage2D (GL ES 2.0, 3.7.2): a rectangle of the read framebuffer's color
+// into a texture level, the part inside the framebuffer (texels for the rest are undefined, and left as
+// they are). GL's rows are both images' rows, so nothing turns over. RGBA, RGB and LUMINANCE levels in
+// their texture's image take a blit (converting the framebuffer's format; LUMINANCE takes red); ALPHA and
+// LUMINANCE_ALPHA, whose storage holds alpha where no blit puts it, and levels waiting staged, go through
+// memory: the rectangle read back, then written as the level's format.
+
+// Whether a read color of `bits` (red, green, blue, alpha first) has what a level of `format` takes (GL ES 2.0, table
+// 3.9; ES 3.0's sized formats by their base format).
+func copyable(_ format: GLenum, _ bits: [i32; 6]) -> Bool {
+    let red = bits[0] > 0
+    let rgb = red && bits[1] > 0 && bits[2] > 0
+    let alpha = bits[3] > 0
+    let x = level_format(format)
+    if format == 0 || x.sample == class_depth || is_compressed(format) { return false }
+    switch x.base {
+        case GL_RED: return red
+        case GL_RG: return red && bits[1] > 0
+        case GL_ALPHA: return alpha
+        case GL_LUMINANCE, GL_INTENSITY: return red
+        case GL_LUMINANCE_ALPHA: return red && alpha
+        case GL_RGB: return rgb
+        case GL_RGBA: return rgb && alpha
+        default: return false
+    }
+}
+
+// Whether the read framebuffer's color (`source`) copies into a level of `ifmt` (GL ES 3.0, 3.8.5; GL 3.3, 3.8.5): a
+// color of the level's kind (integer formats of one signedness; ES's normalized levels from normalized colors, its
+// float levels from float ones), ES 3.0's encoding alike (sRGB from sRGB), no component the color lacks, and (`sized`, ES 3.0's
+// glCopyTexImage2D of a sized format) the color's component sizes.
+unsafe func copy_valid(_ c: *mut Context, _ ifmt: GLenum, _ source: Destination, _ sized: Bool) -> Bool {
+    // A multisampled framebuffer object is not copied from (a surface's resolves).
+    if source.framebuffer != nil && source.samples > 1 { return false }
+    if !copyable(ifmt, source.bits) { return false }
+    let x = level_format(ifmt)
+    let from_sample = if source.color_internal != 0 { level_format(source.color_internal).sample } else { class_float }
+    if (x.sample == class_int || x.sample == class_uint || from_sample == class_int || from_sample == class_uint) && x.sample != from_sample { return false }
+    if c.pointee.api != api_es3 { return true }
+    var bits: [i32; 6] = [0; 6]
+    var to_kind = GL_NONE
+    var from_kind = GL_NONE
+    storage_bits(x.storage, &bits, &to_kind)
+    storage_bits(source.color_format, &bits, &from_kind)
+    // ES 3.0 (table 3.15): signed normalized formats take no copy and give none; an integer level's sized format matches its
+    // source's component sizes.
+    if to_kind == GL_SIGNED_NORMALIZED || from_kind == GL_SIGNED_NORMALIZED { return false }
+    if x.sample != class_float {
+        if sized {
+            let wanted = internal_bits(ifmt)
+            for k in 0..<4 { if wanted[k] > 0 && wanted[k] != source.bits[k] { return false } }
+        }
+        return true
+    }
+    // Float levels take float colors alone, and normalized ones normalized colors (ES 3.2, 8.6; RGB9_E5 none), of their
+    // encoding.
+    if (to_kind == GL_FLOAT) != (from_kind == GL_FLOAT) || x.storage == 123 { return false }
+    if to_kind == GL_FLOAT {
+        let wanted = internal_bits(ifmt)
+        for k in 0..<4 { if sized && wanted[k] > 0 && wanted[k] != source.bits[k] { return false } }
+        return true
+    }
+    // Unsized levels take normalized sources of 8-bit components at most: none from RGB10_A2 (KHR-GLES3's packed_pixels
+    // refuses every unsized copy of it, and its copy_tex_image_conversions RGBA and LUMINANCE_ALPHA ones).
+    if !sized && source.bits[0] > 8 { return false }
+    let from_srgb = source.color_format == neutral.format_rgba8_srgb
+    if (x.flags & format_srgb != 0) != from_srgb { return false }
+    if sized {
+        let wanted = internal_bits(ifmt)
+        for k in 0..<4 { if wanted[k] > 0 && wanted[k] != source.bits[k] { return false } }
+    }
+    return true
+}
+
+public unsafe func copy_tex_image_2d(_ c: *mut Context, _ target_: GLenum, _ level: GLint, _ internal_format: GLenum, _ x: GLint, _ y: GLint,
+    _ width: GLsizei, _ height: GLsizei, _ border: GLint) {
+    defer { images_changed() }
+    var face = 0
+    let t = bound_texture(c, target_, true, &face)
+    // ES 2.0's unsized formats; ES 3.0's and core's color formats too; core's depth formats (ES refuses them below).
+    let unsized = internal_format == GL_RGBA || internal_format == GL_RGB || internal_format == GL_LUMINANCE || internal_format == GL_ALPHA ||
+        internal_format == GL_LUMINANCE_ALPHA
+    let known = unsized || (c.pointee.api != api_es2 && takes_texture_format(c, internal_format) && !is_compressed(internal_format))
+    if t == nil || !known { record_error(c, GL_INVALID_ENUM); return }
+    let sized = c.pointee.api == api_es3 && !unsized
+    if t.pointee.immutable_levels != 0 { record_error(c, GL_INVALID_OPERATION); return }
+    if level < 0 || Int(level) >= max_levels || width < 0 || height < 0 || border != 0 { record_error(c, GL_INVALID_VALUE); return }
+    if width > (max_texture_size >> level) || height > (max_texture_size >> level) { record_error(c, GL_INVALID_VALUE); return }
+    if target_ != GL_TEXTURE_2D && width != height { record_error(c, GL_INVALID_VALUE); return }
+    let g = c.pointee.share
+    lock_share(g)
+    var source = no_destination()
+    var error = destination(c, true, &source)
+    // Core copies depth and depth-stencil levels from the read framebuffer's depth and stencil.
+    let x_format = level_format(internal_format)
+    let depth_copy = c.pointee.api == api_core && x_format.sample == class_depth
+    if error == 0 && depth_copy && !depth_copy_valid(c, internal_format, source) { error = GL_INVALID_OPERATION }
+    if error == 0 && !depth_copy && (source.color == nil || !copy_valid(c, internal_format, source, sized)) { error = GL_INVALID_OPERATION }
+    if error == 0 {
+        error = define_level(c, t, face, Int(level), u32(width), u32(height), 1, internal_format, nil)
+    }
+    if error == 0 {
+        error = if depth_copy { copy_depth_region(c, t, face, Int(level), 0, 0, x, y, width, height, source) }
+            else { copy_region(c, t, face, Int(level), 0, 0, 0, x, y, width, height, source) }
+    }
+    unlock_share(g)
+    if error != 0 { record_error(c, error) }
+}
+
+// Whether core's read framebuffer gives a depth level of `ifmt` its contents: a single-sampled depth or stencil image with
+// an aspect the level has.
+unsafe func depth_copy_valid(_ c: *mut Context, _ ifmt: GLenum, _ source: Destination) -> Bool {
+    if source.samples > 1 { return false }
+    let from = depth_blit_image(c.pointee.read_framebuffer, c.pointee.read)
+    if from.image == nil { return false }
+    let to = level_format(ifmt).storage
+    // Host Vulkan blits depth and stencil between images of one format alone (vkCmdBlitImage). Others go by a buffer, where 32-bit depths
+    // are the same with stencil and without; between those and 16-bit ones it is refused there.
+    if !c.pointee.display.pointee.metal && to != from.storage && neutral.has_depth(to) && neutral.has_depth(from.storage) &&
+        neutral.copy_texel_bytes(to, neutral.copy_depth) != neutral.copy_texel_bytes(from.storage, neutral.copy_depth) { return false }
+    // Every aspect the level has comes from the read framebuffer: a depth-stencil level needs both its depth and its
+    // stencil there (KHR-GL33's validate_errors checks a framebuffer of one).
+    if neutral.has_depth(to) && !(neutral.has_depth(from.storage) && depth_attached(c.pointee.read_framebuffer, true)) { return false }
+    if neutral.has_stencil(to) && !(neutral.has_stencil(from.storage) && depth_attached(c.pointee.read_framebuffer, false)) { return false }
+    return true
+}
+
+// Whether a framebuffer (nil: a surface, whose image has both) has an image at its depth (`depth`) or stencil point.
+unsafe func depth_attached(_ fb: *mut GlFramebuffer, _ depth: Bool) -> Bool {
+    if fb == nil { return true }
+    return attachment_used(fb.pointee.points[if depth { point_depth } else { point_stencil }])
+}
+
+// Copies the read framebuffer's depth (and stencil, where both have it) in the rectangle (x, y, width, height) into depth
+// level `level` of face `face` at (dx, dy): a drawn depth blit (blit_image with aspects), the level placed in an image
+// first. Share lock held. 0, or the GL error.
+unsafe func copy_depth_region(_ c: *mut Context, _ t: *mut GlTexture, _ face: Int, _ level: Int, _ dx: GLint, _ dy: GLint, _ x: GLint, _ y: GLint,
+    _ width: GLsizei, _ height: GLsizei, _ source: Destination) -> GLenum {
+    let clipped = clip_to([x, y, width, height], source.width, source.height)
+    if clipped[2] == 0 || clipped[3] == 0 { return 0 }
+    let placed = place_level(c, t, face, level)
+    if placed != 0 { return placed }
+    let k = face * max_levels + level
+    t.pointee.levels[k].blank = false
+    let from = depth_blit_image(c.pointee.read_framebuffer, c.pointee.read)
+    let to_storage = level_format(t.pointee.levels[k].format).storage
+    let aspects = (if neutral.has_depth(to_storage) && neutral.has_depth(from.storage) { u32(1) } else { 0 }) |
+        (if neutral.has_stencil(to_storage) && neutral.has_stencil(from.storage) { u32(2) } else { 0 })
+    end_pass(c)
+    let image = t.pointee.image
+    let rec = &c.pointee.recorder
+    if !keep_destination(c, source) || !rec.pointee.keep_allocation(image) || (from.allocation != nil && !rec.pointee.keep_allocation(from.allocation)) {
+        return GL_OUT_OF_MEMORY
+    }
+    let tx = u32(dx + (clipped[0] - x))
+    let ty = u32(dy + (clipped[1] - y))
+    let sx = u32(clipped[0])
+    let sy = u32(clipped[1])
+    let w = u32(clipped[2])
+    let h = u32(clipped[3])
+    if !c.pointee.display.pointee.metal && to_storage != from.storage {
+        // (Rows of 4 bytes a depth, or 1 a stencil index, padded to 4.)
+        let bytes = u64(w) * u64(h) * 4
+        if bytes > u64(u32.max_value) { return GL_OUT_OF_MEMORY }
+        let between = device_of(c).pointee.buffer(u32(bytes))
+        if between == nil { return GL_OUT_OF_MEMORY }
+        let held = rec.pointee.hold(between)
+        if held {
+            for k in 0..<2 {
+                if aspects & (u32(1) << u32(k)) == 0 { continue }
+                let aspect = if k == 0 { neutral.copy_depth } else { neutral.copy_stencil }
+                rec.pointee.stream.pointee.push(recording.Packet(op: recording.Opcode.image_to_buffer.raw_value(), repeats: 1, first: between.pointee.packet(),
+                    second: from.image.pointee.packet(), offset: 0, length: u64(w) * 4, values: [sx, sy, w, h, aspect, from.mip, from.layer, 0]))
+                rec.pointee.stream.pointee.push(recording.Packet(op: recording.Opcode.buffer_to_image.raw_value(), repeats: 1, first: between.pointee.packet(),
+                    second: image.pointee.handle.pointee.packet(), offset: 0, length: u64(w) * 4,
+                    values: [tx, ty, w, h, aspect, image_mip(t, level), image_layer(t, face), 0]))
+            }
+        }
+        target.drop_box(between)
+        return if held { 0 } else { GL_OUT_OF_MEMORY }
+    }
+    let to = u64(image_mip(t, level) | (image_layer(t, face) << 16))
+    rec.pointee.stream.pointee.push(recording.Packet(op: recording.Opcode.blit_image.raw_value(), repeats: 1, first: from.image.pointee.packet(),
+        second: image.pointee.handle.pointee.packet(), offset: u64(from.mip | (from.layer << 16)) | (to << 32),
+        length: recording.blit_length(0, [0, 1], [0, 1], aspects: aspects), values: [sx, sy, sx + w, sy + h, tx, ty, tx + w, ty + h]))
+    return 0
+}
+
+public unsafe func copy_tex_sub_image_2d(_ c: *mut Context, _ target_: GLenum, _ level: GLint, _ xoffset: GLint, _ yoffset: GLint, _ x: GLint,
+    _ y: GLint, _ width: GLsizei, _ height: GLsizei) {
+    defer { images_changed() }
+    var face = 0
+    let t = bound_texture(c, target_, true, &face)
+    if t == nil { record_error(c, GL_INVALID_ENUM); return }
+    if level < 0 || Int(level) >= max_levels || xoffset < 0 || yoffset < 0 || width < 0 || height < 0 { record_error(c, GL_INVALID_VALUE); return }
+    let g = c.pointee.share
+    lock_share(g)
+    let l = t.pointee.levels[face * max_levels + Int(level)]
+    var error: GLenum = 0
+    if l.format == 0 { error = GL_INVALID_OPERATION }
+    else if i64(xoffset) + i64(width) > i64(l.width) || i64(yoffset) + i64(height) > i64(l.height) { error = GL_INVALID_VALUE }
+    var source = no_destination()
+    if error == 0 { error = destination(c, true, &source) }
+    let depth_copy = c.pointee.api == api_core && l.format != 0 && level_format(l.format).sample == class_depth
+    if error == 0 && depth_copy && !depth_copy_valid(c, l.format, source) { error = GL_INVALID_OPERATION }
+    if error == 0 && !depth_copy && (source.color == nil || !copy_valid(c, l.format, source, false)) { error = GL_INVALID_OPERATION }
+    if error == 0 {
+        error = if depth_copy { copy_depth_region(c, t, face, Int(level), xoffset, yoffset, x, y, width, height, source) }
+            else { copy_region(c, t, face, Int(level), xoffset, yoffset, 0, x, y, width, height, source) }
+    }
+    unlock_share(g)
+    if error != 0 { record_error(c, error) }
+}
+
+// glCopyTexImage1D and glCopyTexSubImage1D (GL 3.3 core): a row of the read framebuffer into a 1D level.
+public unsafe func copy_tex_image_1d(_ c: *mut Context, _ target_: GLenum, _ level: GLint, _ internal_format: GLenum, _ x: GLint, _ y: GLint,
+    _ width: GLsizei, _ border: GLint) {
+    defer { images_changed() }
+    if !desktop_api(c) { return }
+    if target_ != GL_TEXTURE_1D { record_error(c, GL_INVALID_ENUM); return }
+    let x_format = tex_format(internal_format, c.pointee.api)
+    if (c.pointee.compat == nil && old_format(internal_format)) || (if case .none = x_format { true } else { false }) { record_error(c, GL_INVALID_ENUM); return }
+    if level < 0 || Int(level) >= max_levels || width < 0 || width > (max_texture_size >> level) || border != 0 { record_error(c, GL_INVALID_VALUE); return }
+    let t = unit_texture(c, texture_kind_1d, Int(c.pointee.active_unit))
+    let g = c.pointee.share
+    lock_share(g)
+    var source = no_destination()
+    var error = destination(c, true, &source)
+    if error == 0 && (source.color == nil || !copy_valid(c, internal_format, source, false)) { error = GL_INVALID_OPERATION }
+    if error == 0 {
+        error = define_level(c, t, 0, Int(level), u32(width), 1, 1, internal_format, nil)
+    }
+    if error == 0 { error = copy_region(c, t, 0, Int(level), 0, 0, 0, x, y, width, 1, source) }
+    unlock_share(g)
+    if error != 0 { record_error(c, error) }
+}
+
+public unsafe func copy_tex_sub_image_1d(_ c: *mut Context, _ target_: GLenum, _ level: GLint, _ xoffset: GLint, _ x: GLint, _ y: GLint,
+    _ width: GLsizei) {
+    defer { images_changed() }
+    if !desktop_api(c) { return }
+    if target_ != GL_TEXTURE_1D { record_error(c, GL_INVALID_ENUM); return }
+    if level < 0 || Int(level) >= max_levels || xoffset < 0 || width < 0 { record_error(c, GL_INVALID_VALUE); return }
+    let t = unit_texture(c, texture_kind_1d, Int(c.pointee.active_unit))
+    let g = c.pointee.share
+    lock_share(g)
+    let l = t.pointee.levels[Int(level)]
+    var error: GLenum = 0
+    if l.format == 0 { error = GL_INVALID_OPERATION } else if i64(xoffset) + i64(width) > i64(l.width) { error = GL_INVALID_VALUE }
+    var source = no_destination()
+    if error == 0 { error = destination(c, true, &source) }
+    if error == 0 && (source.color == nil || !copy_valid(c, l.format, source, false)) { error = GL_INVALID_OPERATION }
+    if error == 0 { error = copy_region(c, t, 0, Int(level), xoffset, 0, 0, x, y, width, 1, source) }
+    unlock_share(g)
+    if error != 0 { record_error(c, error) }
+}
+
+// glCopyTexSubImage3D (ES 3.0): the read framebuffer's rectangle into slice (3D) or layer (2D array) `zoffset` of a level.
+public unsafe func copy_tex_sub_image_3d(_ c: *mut Context, _ target_: GLenum, _ level: GLint, _ xoffset: GLint, _ yoffset: GLint, _ zoffset: GLint,
+    _ x: GLint, _ y: GLint, _ width: GLsizei, _ height: GLsizei) {
+    defer { images_changed() }
+    if !newer_api(c) { return }
+    let t = box_texture(c, target_)
+    if t == nil { record_error(c, GL_INVALID_ENUM); return }
+    if level < 0 || Int(level) >= levels_of_kind(t.pointee.kind) || xoffset < 0 || yoffset < 0 || zoffset < 0 || width < 0 || height < 0 {
+        record_error(c, GL_INVALID_VALUE)
+        return
+    }
+    let g = c.pointee.share
+    lock_share(g)
+    let l = t.pointee.levels[Int(level)]
+    var error: GLenum = 0
+    if l.format == 0 { error = GL_INVALID_OPERATION }
+    else if i64(xoffset) + i64(width) > i64(l.width) || i64(yoffset) + i64(height) > i64(l.height) || i64(zoffset) >= i64(l.depth) { error = GL_INVALID_VALUE }
+    var source = no_destination()
+    if error == 0 { error = destination(c, true, &source) }
+    if error == 0 && (source.color == nil || !copy_valid(c, l.format, source, false)) { error = GL_INVALID_OPERATION }
+    if error == 0 { error = copy_region(c, t, 0, Int(level), xoffset, yoffset, u32(zoffset), x, y, width, height, source) }
+    unlock_share(g)
+    if error != 0 { record_error(c, error) }
+}
+
+// Copies the read framebuffer's rectangle (x, y, width, height) into level `level` of face `face` at (dx, dy).
+// Share lock held (let go while a read waits; the texture held meanwhile). 0, or the GL error.
+unsafe func copy_region(_ c: *mut Context, _ t: *mut GlTexture, _ face: Int, _ level: Int, _ dx: GLint, _ dy: GLint, _ dz: u32, _ x: GLint, _ y: GLint,
+    _ width: GLsizei, _ height: GLsizei, _ source: Destination) -> GLenum {
+    let clipped = clip_to([x, y, width, height], source.width, source.height)
+    if clipped[2] == 0 || clipped[3] == 0 { return 0 }
+    let tx = u32(dx + (clipped[0] - x))
+    let ty = u32(dy + (clipped[1] - y))
+    let w = u32(clipped[2])
+    let h = u32(clipped[3])
+    let k = face * max_levels + level
+    let format = t.pointee.levels[k].format
+    t.pointee.levels[k].blank = false
+    let described = level_format(format)
+    if t.pointee.levels[k].in_image && described.base != GL_ALPHA && described.base != GL_LUMINANCE_ALPHA {
+        end_pass(c)
+        let image = t.pointee.image
+        if !keep_destination(c, source) || !c.pointee.recorder.keep_allocation(image) { return GL_OUT_OF_MEMORY }
+        // A 3D read attachment's slice by its depth range (layer 0).
+        let fb = c.pointee.read_framebuffer
+        let read_three = fb != nil && fb.pointee.read_buffer != GL_NONE && three_d(fb.pointee.points[Int(fb.pointee.read_buffer - GL_COLOR_ATTACHMENT0)])
+        // A 2D array's layer `dz`, or a 3D level's slice `dz` (a 3D image's blit names its slices by depth range, layer 0).
+        let three = t.pointee.kind == texture_kind_3d
+        let sx = u32(clipped[0])
+        let sy = u32(clipped[1])
+        let color = readable_color(c, source)
+        // An RGB level stored with alpha keeps its alpha 1.
+        let keep_alpha = described.base == GL_RGB && storage_has_alpha(described.storage)
+        let l = t.pointee.levels[k]
+        let from = BlitImage(image: color, allocation: source.color_allocation, mip: source.color_mip, layer: source.color_layer, three: read_three,
+            storage: source.color_format, sample: described.sample)
+        let to = BlitImage(image: image.pointee.handle, allocation: image, mip: image_mip(t, level), layer: image_layer(t, face) + dz, three: three,
+            storage: described.storage, sample: described.sample, hidden_alpha: keep_alpha)
+        return if blit_color(c, from, source.color_format, [u32(source.width), u32(source.height)], [sx, sy, sx + w, sy + h], to, described.storage,
+            [l.width, l.height], [tx, ty, tx + w, ty + h], 0, false) { 0 } else { GL_OUT_OF_MEMORY }
+    }
+    // Through memory: the rectangle read as RGBA floats (32-bit integers for integer levels), written as the level's base
+    // format's components (reads.yugo).
+    let integer = described.sample == class_int || described.sample == class_uint
+    let read_format = if integer { GL_RGBA_INTEGER } else { GL_RGBA }
+    let read_type = if integer { if described.sample == class_int { GL_INT } else { GL_UNSIGNED_INT } } else { GL_FLOAT }
+    var read = ReadSource(image: nil, allocation: nil, mip: 0, layer: 0, storage: 0, base: 0, integer: false, signed: false)
+    if !read_source(c, source, false, &read) { return GL_INVALID_OPERATION }
+    guard var pixels = core.try_buffer<u32>(capacity: Int(w * h * 4), allocator: core.system_allocator()) else { return GL_OUT_OF_MEMORY }
+    for _ in 0..<Int(w * h * 4) { pixels.append(0) }
+    t.pointee.refs += 1
+    if !keep_destination(c, source) { release_texture(t); return GL_OUT_OF_MEMORY }
+    var error = read_into(c, read, [u32(clipped[0]), u32(clipped[1]), w, h], raw.cast<u32, u8>(&pixels.mutable_span()[0]), Int(w) * 16, read_format,
+        read_type)
+    if error == 0 {
+        // RGBA to the level's base format, packed: written as client pixels of it (converted to the level's storage).
+        let n = Int(w * h)
+        let base = described.base
+        let out_size = client_components(base)
+        var packed = core.buffer<u32>(capacity: n * out_size)
+        let rgba = pixels.span()
+        for i in 0..<n {
+            let p = 4 * i
+            switch base {
+                case GL_ALPHA: packed.append(rgba[p + 3])
+                case GL_LUMINANCE_ALPHA: { packed.append(rgba[p]); packed.append(rgba[p + 3]) }
+                default: { for j in 0..<out_size { packed.append(rgba[p + j]) } }
+            }
+        }
+        let client = if base == GL_ALPHA || base == GL_LUMINANCE || base == GL_LUMINANCE_ALPHA { base } else { client_format_of(base, described.sample) }
+        error = replace_texels(c, t, face, level, tx, ty, dz, w, h, 1, client, read_type,
+            UnpackSource(pixels: raw.cast_const<u32, u8>(&packed.span()[0]), stride: Int(w) * out_size * 4, image_stride: 0), staging: nil)
+    }
+    release_texture(t)
+    return error
+}

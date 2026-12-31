@@ -1,0 +1,129 @@
+import core
+import raw
+import sync
+
+struct ShaderEntry {
+    let format: u32
+    let stage: u32
+    // Distinguishes translations of the same bytecode, such as a Vulkan stage's
+    // directly bound sets.
+    let variant: u32
+    // And a Vulkan stage's dynamic uniform buffers (rumi.spirv_stage).
+    let dynamic: u64
+    let bytecode: core.Buffer<u8>
+    // Shader handles can outlive this lock and be released on another thread.
+    let weak: sync.Weak<Shader>
+}
+
+// How much the cache takes before it looks for released shaders, and the most bytecode it keeps.
+const first_sweep_entries = 256
+const first_sweep_bytes = 4 * 1024 * 1024
+const most_bytes = 64 * 1024 * 1024
+
+// A pipeline family can request the same unsupported stage in many states.
+// Bound these keys independently so they never displace live shaders.
+const most_refusals = 256
+const most_refusal_bytes = 8 * 1024 * 1024
+struct UnsupportedLayout {
+    let stage: u32
+    let key: core.Buffer<u8>
+}
+
+// Translated shaders still in use, by a hash of their bytecode and variant. Games keep thousands, and look each up again
+// for every new state they are drawn with. An entry whose hash another shader takes is only forgotten: `find` compares
+// everything.
+struct ShaderCache {
+    var entries: core.HashMap<u64, ShaderEntry>
+    // D3D12 layout translations in flight. A hash is only a reason to wait. On wake, find compares the complete key.
+    var translating: core.Buffer<u64>
+    var refused: core.HashMap<u64, UnsupportedLayout>
+    var refusal_bytes: Int = 0
+    // The entries' bytecode, and where the next `sweep` comes: at twice what the last one left, so that
+    // remembering costs the same however many there are.
+    var bytes: Int = 0
+    var sweep_entries: Int = first_sweep_entries
+    var sweep_bytes: Int = first_sweep_bytes
+
+    func unsupported_layout(_ hash: u64, _ stage: u32, _ key: ReadSpan<u8>) -> Bool {
+        guard let prior = self.refused.get(hash) else { return false }
+        return prior.pointee.stage == stage && core.bytes_equal(key, prior.pointee.key.span())
+    }
+
+    // Take the key the caller already built. A full cache starts a new batch.
+    // Collisions and failed insertions can only cause another translation.
+    mutating func remember_unsupported(_ hash: u64, _ stage: u32, _ key: core.Buffer<u8>) {
+        let size = key.capacity()
+        if size > most_refusal_bytes { return }
+        if self.refused.count() >= most_refusals || self.refusal_bytes + size > most_refusal_bytes {
+            self.refused.clear()
+            self.refusal_bytes = 0
+        }
+        let entry = UnsupportedLayout(stage: stage, key: consume key)
+        guard case .ok(let replaced) = self.refused.try_insert(hash, consume entry) else { return }
+        self.refusal_bytes += size
+        if let old = consume replaced { self.refusal_bytes -= old.key.capacity() }
+    }
+
+    func find(_ hash: u64, _ format: u32, _ stage: u32, _ variant: u32, _ dynamic: u64, _ source: ReadSpan<u8>) -> sync.Shared<Shader>? {
+        guard let stored = self.entries.get(hash) else { return .none }
+        if stored.pointee.format == format && stored.pointee.stage == stage && stored.pointee.variant == variant &&
+            stored.pointee.dynamic == dynamic && core.bytes_equal(source, stored.pointee.bytecode.span()) {
+            return sync.upgrade(stored.pointee.weak)
+        }
+        return .none
+    }
+
+    mutating func remember(_ hash: u64, _ format: u32, _ stage: u32, _ variant: u32, _ dynamic: u64, _ source: ReadSpan<u8>,
+        _ shader: borrowing sync.Shared<Shader>) {
+        if self.entries.count() >= self.sweep_entries || self.bytes + source.count > self.sweep_bytes { self.sweep() }
+        guard var bytes = core.try_buffer<u8>(capacity: source.count, allocator: self.entries.allocator()),
+            core.try_append_bytes(&bytes, source) else { return }
+        let entry = ShaderEntry(format: format, stage: stage, variant: variant, dynamic: dynamic, bytecode: consume bytes,
+            weak: sync.downgrade(shader))
+        guard case .ok(let replaced) = self.entries.try_insert(hash, consume entry) else { return }
+        self.bytes += source.count
+        if let old = consume replaced { self.bytes -= old.bytecode.count() }
+    }
+
+    // Forgets released shaders; every shader, when those in use nearly fill the cache on their own.
+    @cold
+    mutating func sweep() {
+        guard var released = core.try_buffer<u64>(capacity: self.entries.count(), allocator: self.entries.allocator()) else { return }
+        for entry in borrow self.entries {
+            if case .none = sync.upgrade(entry.pointee.1.weak) { let _ = released.try_append(entry.pointee.0) }
+        }
+        for i in 0..<released.count() {
+            if let entry = self.entries.remove(released[i]) { self.bytes -= entry.1.bytecode.count() }
+        }
+        if self.bytes > most_bytes / 4 * 3 {
+            self.entries.clear()
+            self.bytes = 0
+        }
+        self.sweep_entries = core.max(first_sweep_entries, 2 * self.entries.count())
+        self.sweep_bytes = core.min(most_bytes, core.max(first_sweep_bytes, 2 * self.bytes))
+    }
+}
+
+// The hash a shader is cached by. Collisions cost a translation, no more, so it need not resist being chosen.
+func shader_hash(_ format: u32, _ stage: u32, _ variant: u32, _ dynamic: u64, _ source: ReadSpan<u8>) -> u64 {
+    var hash = (u64(format) << 32 | u64(stage)) ^ (u64(variant) &* 0x9E37_79B9_7F4A_7C15) ^ (dynamic &* 0xD6E8_FEB8_6659_FD93) ^ u64(source.count)
+    let words = source.count / 8
+    if words > 0 {
+        unsafe {
+            let first = raw.cast_const<u8, u64>(&source[0])
+            for i in 0..<words {
+                hash = (hash ^ raw.read_unaligned<u64>(raw.offset_const(first, by: i))) &* 0x9E37_79B9_7F4A_7C15
+                hash = hash ^ (hash >> 32)
+            }
+        }
+    }
+    for i in (words * 8)..<source.count { hash = (hash ^ u64(source[i])) &* 0x0000_0100_0000_01b3 }
+    return hash ^ (hash >> 29)
+}
+
+func empty_cache(_ allocator: borrowing Allocator) -> ShaderCache? {
+    guard let entries = core.try_hash_map<u64, ShaderEntry>(capacity: 0, allocator: allocator),
+        let refused = core.try_hash_map<u64, UnsupportedLayout>(capacity: 0, allocator: allocator),
+        let translating = core.try_buffer<u64>(capacity: 0, allocator: allocator) else { return .none }
+    return .some(ShaderCache(entries: consume entries, translating: consume translating, refused: consume refused))
+}

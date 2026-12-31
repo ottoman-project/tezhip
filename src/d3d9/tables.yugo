@@ -1,0 +1,238 @@
+import conversion.neutral
+import conversion.target
+import core
+import d3d9_api as dx
+import raw
+
+// Texture tables and samplers. Each stage's samplers are one set (2 for vertex
+// textures, 3 for the pixel stage's) of combined image-samplers, one binding a sampler register the shader
+// reads. Sets are cached by content, D3D11's narrow table cache (src/d3d11/sets.yugo) trimmed: a set is
+// rewritten for another combination only after the last submission binding it retires.
+//
+// A sampler register's state packs into a key below 2^28 (sampler_key); the device makes one target sampler
+// per key, and a table names each binding by its texture's id shifted past the key, or- ed with it.
+
+const d9_table_pool_sets: u32 = 64
+const d9_table_capacity = 1024
+// As D3D11's (src/d3d11/sets.yugo): a full cache rewrites tables unbound for this many submissions, the least recently found
+// of this many.
+const d9_table_idle: u64 = 16
+const d9_table_window = 16
+const d9_table_entries = 16
+let d9_no_table: u32 = 0xffff_ffff
+// The id of an unbound sampler register's texture, which reads the 1x1 opaque black image.
+let unbound_texture_id: u64 = 0
+
+struct D9TableKey: core.Hashable {
+    var layout: u64
+    var count: u32
+    var ids: [u64; 16]
+
+    func hash_into(_ hasher: inout core.Hasher) {
+        var word = UInt(self.layout) ^ UInt(self.count)
+        for i in 0..<Int(self.count) { word = (word ^ UInt(self.ids[i])) &* 0x9E37_79B9_7F4A_7C15 }
+        hasher.combine_uint(word)
+    }
+
+    func equals(_ other: borrowing Self) -> Bool {
+        if self.layout != other.layout || self.count != other.count { return false }
+        for i in 0..<Int(self.count) { if self.ids[i] != other.ids[i] { return false } }
+        return true
+    }
+}
+
+func empty_d9_table_key() -> D9TableKey { return D9TableKey(layout: 0, count: 0, ids: [0; 16]) }
+
+struct D9TableCache {
+    let device: *target.Device
+    var pools: core.Buffer<*mut target.ResourceHandle>
+    var keys: core.Buffer<D9TableKey>
+    var live: core.Buffer<Bool>
+    var last_use: core.Buffer<u64>
+    var used: core.Buffer<u64>
+    var native: core.Buffer<*mut Void>
+    var free: core.Buffer<u32>
+    var map: core.HashMap<D9TableKey, u32>
+    var clock: u64 = 0
+    // Where the search for a set to rewrite goes on, and the retired serial at which one found none.
+    var hand: Int = 0
+    var barren: u64 = u64.max_value
+
+    deinit { unsafe { for pool in self.pools.span() { target.drop_box(pool) } } }
+
+    unsafe func pool(_ slot: u32) -> *mut target.ResourceHandle { return self.pools.span()[Int(slot / d9_table_pool_sets)] }
+    func native_set(_ slot: u32) -> *mut Void { return self.native.span()[Int(slot)] }
+
+    // The first of `recent` (slots a stage bound lately, most recent first) holding `key`, stamped as bound in
+    // `serial`; d9_no_table for none. Checked before the map: content alternating a few textures finds them here.
+    @inline(.always)
+    mutating func find_recent(_ key: borrowing D9TableKey, _ recent: [u32; 4], _ serial: u64) -> u32 {
+        let count = u32(self.keys.count())
+        for r in 0..<4 {
+            let slot = recent[r]
+            if slot < count && self.live.span()[Int(slot)] && self.keys.span()[Int(slot)].equals(key) {
+                self.clock += 1
+                self.last_use.mutable_span()[Int(slot)] = serial
+                self.used.mutable_span()[Int(slot)] = self.clock
+                return slot
+            }
+        }
+        return d9_no_table
+    }
+
+    // The slot holding `key`, stamped as bound in `serial`; `hint` is checked first. d9_no_table for none.
+    mutating func find(_ key: borrowing D9TableKey, _ hint: u32, _ serial: u64) -> u32 {
+        self.clock += 1
+        var slot = d9_no_table
+        if hint < u32(self.keys.count()) && self.live.span()[Int(hint)] && self.keys.span()[Int(hint)].equals(key) {
+            slot = hint
+        } else if let found = self.map.get(key) {
+            slot = found.pointee
+        } else {
+            return d9_no_table
+        }
+        self.last_use.mutable_span()[Int(slot)] = serial
+        self.used.mutable_span()[Int(slot)] = self.clock
+        return slot
+    }
+
+    // Writes `key`'s table into a set with `layout`, binding b holding images[b] sampled by samplers[b].
+    @cold
+    unsafe mutating func make(_ key: borrowing D9TableKey, _ layout: borrowing neutral.SetLayoutDesc, _ images: *(*mut target.ResourceHandle),
+        _ samplers: *(*mut target.ResourceHandle), _ serial: u64, _ retired: u64) -> u32 {
+        let slot = self.take_slot(retired)
+        if slot == d9_no_table { return d9_no_table }
+        let pool = self.pool(slot)
+        let set = slot % d9_table_pool_sets
+        var written = pool.pointee.allocate_set(set, layout, false)
+        for b in 0..<Int(key.count) {
+            if !written { break }
+            written = pool.pointee.write_image(set, u32(b), 0, neutral.kind_combined, raw.as_const(raw.offset_const(images, by: b).pointee),
+                raw.as_const(raw.offset_const(samplers, by: b).pointee))
+        }
+        if !written {
+            self.free.append(slot)
+            return d9_no_table
+        }
+        if case .err(_) = self.map.try_insert(key, slot) {
+            self.free.append(slot)
+            return d9_no_table
+        }
+        self.keys.mutable_span()[Int(slot)] = key
+        self.live.mutable_span()[Int(slot)] = true
+        self.native.mutable_span()[Int(slot)] = pool.pointee.pool_set(set)
+        self.last_use.mutable_span()[Int(slot)] = serial
+        self.used.mutable_span()[Int(slot)] = self.clock
+        return slot
+    }
+
+    // A slot whose table can go; d9_no_table when none can.
+    @inline(.never)
+    mutating func idle_slot(_ retired: u64) -> u32 {
+        let count = self.keys.count()
+        var oldest = d9_no_table
+        var clock = u64.max_value
+        for seen in 0..<count {
+            if seen >= d9_table_window && oldest != d9_no_table { return oldest }
+            let s = if self.hand >= count { 0 } else { self.hand }
+            self.hand = s + 1
+            if self.live.span()[s] && self.last_use.span()[s] + d9_table_idle <= retired && self.used.span()[s] < clock {
+                clock = self.used.span()[s]
+                oldest = u32(s)
+            }
+        }
+        if oldest == d9_no_table { self.barren = retired }
+        return oldest
+    }
+
+    unsafe mutating func take_slot(_ retired: u64) -> u32 {
+        if self.map.count() >= d9_table_capacity {
+            let oldest = if self.barren == retired { d9_no_table } else { self.idle_slot(retired) }
+            if oldest != d9_no_table {
+                let _ = self.map.remove(self.keys.span()[Int(oldest)])
+                self.keys.mutable_span()[Int(oldest)] = empty_d9_table_key()
+                self.live.mutable_span()[Int(oldest)] = false
+                return oldest
+            }
+        }
+        if let slot = self.free.pop() { return slot }
+        let per_kind = d9_table_pool_sets * u32(d9_table_entries)
+        let pool = self.device.pointee.set_pool(d9_table_pool_sets, [per_kind, per_kind, per_kind, 0, 0, 0, 0, 0, 0, 0, 0])
+        if pool == nil { return d9_no_table }
+        let first = u32(self.keys.count())
+        if case .err(_) = self.pools.try_append(pool) { target.drop_box(pool); return d9_no_table }
+        for _ in 0..<d9_table_pool_sets {
+            self.keys.append(empty_d9_table_key())
+            self.live.append(false)
+            self.last_use.append(0)
+            self.used.append(0)
+            self.native.append(nil)
+        }
+        for s in 1..<d9_table_pool_sets { self.free.append(first + d9_table_pool_sets - s) }
+        return first
+    }
+}
+
+unsafe func create_d9_table_cache(_ device: *target.Device) -> *mut D9TableCache {
+    guard let map = core.try_hash_map<D9TableKey, u32>(capacity: 0, allocator: core.system_allocator()) else { return nil }
+    let sets = Int(d9_table_pool_sets)
+    return target.box(D9TableCache(device: device, pools: core.buffer<*mut target.ResourceHandle>(capacity: 4),
+        keys: core.buffer<D9TableKey>(capacity: sets), live: core.buffer<Bool>(capacity: sets), last_use: core.buffer<u64>(capacity: sets),
+        used: core.buffer<u64>(capacity: sets), native: core.buffer<*mut Void>(capacity: sets), free: core.buffer<u32>(capacity: sets),
+        map: consume map))
+}
+
+// Sampler states (D3DSAMPLERSTATETYPE 1 to 13) as a device starts with them.
+func default_sampler_states() -> [u32; 14] {
+    var states: [u32; 14] = [0; 14]
+    states[Int(dx.D3DSAMP_ADDRESSU)] = dx.D3DTADDRESS_WRAP
+    states[Int(dx.D3DSAMP_ADDRESSV)] = dx.D3DTADDRESS_WRAP
+    states[Int(dx.D3DSAMP_ADDRESSW)] = dx.D3DTADDRESS_WRAP
+    states[Int(dx.D3DSAMP_MAGFILTER)] = dx.D3DTEXF_POINT
+    states[Int(dx.D3DSAMP_MINFILTER)] = dx.D3DTEXF_POINT
+    states[Int(dx.D3DSAMP_MIPFILTER)] = dx.D3DTEXF_NONE
+    states[Int(dx.D3DSAMP_MAXANISOTROPY)] = 1
+    return states
+}
+
+// D3DTEXTUREFILTERTYPE as 0 none, 1 point, 2 linear (and the quad filters), 3 anisotropic.
+func filter_code(_ value: u32) -> u32 {
+    return if value == dx.D3DTEXF_POINT { 1 } else if value == dx.D3DTEXF_NONE { 0 } else if value == dx.D3DTEXF_ANISOTROPIC { 3 } else { 2 }
+}
+
+// D3DTEXTUREADDRESS (WRAP 1 to MIRRORONCE 5) as neutral's (repeat 0 to mirror once 4); WRAP for others.
+func address_mode(_ value: u32) -> u32 { return if value >= 1 && value <= 5 { value - 1 } else { 0 } }
+
+// A sampler register's states as a key below 2^28: the addressing modes (3 bits each), the magnification,
+// minification and mip filters (2 bits each: none, point, linear, anisotropic), the anisotropy (less 1, 4
+// bits), the largest mip level used (4 bits), and the border colour's class (2 bits: transparent black,
+// opaque black, opaque white, as D3D11's borders snap).
+func sampler_key(_ states: borrowing [u32; 14]) -> u32 {
+    let color = states[Int(dx.D3DSAMP_BORDERCOLOR)]
+    let alpha = color >> 24
+    let sum = ((color >> 16) & 0xff) + ((color >> 8) & 0xff) + (color & 0xff)
+    let border: u32 = if alpha < 128 { 0 } else if sum < 383 { 1 } else { 2 }
+    return (core.min(states[Int(dx.D3DSAMP_ADDRESSU)], u32(7))) | (core.min(states[Int(dx.D3DSAMP_ADDRESSV)], u32(7)) << 3) |
+        (core.min(states[Int(dx.D3DSAMP_ADDRESSW)], u32(7)) << 6) | (filter_code(states[Int(dx.D3DSAMP_MAGFILTER)]) << 9) |
+        (filter_code(states[Int(dx.D3DSAMP_MINFILTER)]) << 11) | (filter_code(states[Int(dx.D3DSAMP_MIPFILTER)]) << 13) |
+        ((core.min(core.max(states[Int(dx.D3DSAMP_MAXANISOTROPY)], u32(1)), u32(16)) - 1) << 15) |
+        (core.min(states[Int(dx.D3DSAMP_MAXMIPLEVEL)], u32(15)) << 19) | (border << 23)
+}
+
+// The neutral sampler a key stands for. Anisotropic filtering of either kind makes all three filters
+// linear; with no mip filter only the largest level used is read.
+// A shadow map's samplers compare (LESSEQUAL: the reference at most the texel's depth passes), key bit 25.
+let sampler_compare: u32 = u32(1) << 25
+
+func sampler_desc(_ key: u32) -> neutral.SamplerDesc {
+    let mag = (key >> 9) & 3
+    let min = (key >> 11) & 3
+    let mip = (key >> 13) & 3
+    let anisotropic = mag == 3 || min == 3
+    let top = f32((key >> 19) & 15)
+    return neutral.SamplerDesc(min_filter: if min >= 2 { 1 } else { 0 }, mag_filter: if mag >= 2 { 1 } else { 0 },
+        mip_filter: if mip >= 2 || anisotropic { 1 } else { 0 }, address: [address_mode(key & 7), address_mode((key >> 3) & 7), address_mode((key >> 6) & 7)],
+        // The key's border class (0 to 2) as neutral's float VkBorderColor numbering (0, 2, 4).
+        min_lod: top, max_lod: if mip == 0 { top } else { 3.4e38 }, border: ((key >> 23) & 3) * 2,
+        anisotropy: if anisotropic { ((key >> 15) & 15) + 1 } else { 1 }, compare: if key & sampler_compare != 0 { 4 } else { 0 }, unnormalized: 0)
+}

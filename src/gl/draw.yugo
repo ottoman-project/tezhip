@@ -1,0 +1,2413 @@
+import conversion.neutral
+import conversion.target
+import core
+import raw
+import recording
+import rumi
+import sync
+
+// Draws (GL ES 2.0, 2.8): glDrawArrays and glDrawElements into the draw framebuffer's
+// pass, with the current program's stages, a pipeline for the program, vertex layout, state and
+// target formats, the vertex arrays and the uniform block bound.
+//
+// A context keeps, beside its recording:
+// - a transient ring (conversion/target/ring.yugo) for what one draw reads once: the uniform block, a
+//   disabled attribute's current value, rewritten indices. A chunk the recording carves is marked
+//   pending (last_use u64.max) and stamped with the submission's serial when it flushes;
+// - its pipelines by key, and its vertex layouts and target formats interned to small ids;
+// - what is bound in the current pass, so a draw binds only what changed. A new pass binds everything
+//   (each pass binds what it uses).
+//
+// The program's stages are laid out per program and policy (the points variant for GL_POINTS) and
+// cached in the target's shader cache by source (gl_stages.yugo). GL's clip space is KIR's and GL's rows
+// are the target's: the viewport and scissor pass through, and front faces turn
+// over (GL's counter-clockwise is the target's clockwise).
+
+static let executable_ids: sync.Atomic<u64> = sync.atomic(u64(1))
+
+let dirty_viewport: u32 = 1
+let dirty_scissor: u32 = 2
+// state.yugo's dynamic state takes 4, 8 and 16. A draw computes its pipeline key's state words again when
+// pipeline state changed (dirty_pipeline), and its vertex layout and bindings when vertex array state did
+// (dirty_vertex); clears.yugo's clear by draw marks everything.
+let dirty_pipeline: u32 = 32
+let dirty_vertex: u32 = 64
+let dirty_all: u32 = 0xffff_ffff
+
+// Moves after a change to the storage or contents of a buffer draws have read as vertices or as a buffer texture
+// (glBufferData, glBufferSubData, a mapping, its deletion), so a draw does not take the last draw's vertex bindings,
+// which may name a buffer's old storage or conversion. block_epoch is the same for buffers read by uniform blocks: a
+// frame that streams its uniforms keeps its vertex bindings, and the reverse.
+static let buffer_epoch: sync.Atomic<u64> = sync.atomic(u64(1))
+static let block_epoch: sync.Atomic<u64> = sync.atomic(u64(1))
+
+@inline(.always)
+func buffers_changed() { unsafe { _ = buffer_epoch.fetch_add(1, ordering: .relaxed) } }
+
+@inline(.always)
+func blocks_changed() { unsafe { _ = block_epoch.fetch_add(1, ordering: .relaxed) } }
+
+// GlBuffer.read_as: how draws have read a buffer since it was made.
+let read_as_vertices: u8 = 1
+let read_as_block: u8 = 2
+
+// `b`'s storage or contents changed: the epochs of the draws that may have read it move. (A buffer no draw has read yet
+// is in no draw's kept bindings.)
+@inline(.always)
+unsafe func buffer_changed(_ b: *mut GlBuffer) {
+    if b.pointee.read_as & read_as_vertices != 0 { buffers_changed() }
+    if b.pointee.read_as & read_as_block != 0 { blocks_changed() }
+}
+// Marks a binding's offset as a current value's (bit 63, which no buffer offset reaches), so draws know it.
+let constant_offset_mark: u64 = 1 << 63
+
+// A pipeline's key: the program's executable and variant, the interned vertex layout and target formats,
+// and the state words.
+struct GlPipelineKey: core.Hashable {
+    let program: u64
+    let layout: u32
+    let targets: u32
+    let blend: u64
+    let depth: u64
+    let raster: u32
+
+    func hash_into(_ hasher: inout core.Hasher) {
+        hasher.combine_uint(UInt(self.program) ^ (UInt(self.raster) << 40))
+        hasher.combine_uint(UInt(self.layout) ^ (UInt(self.targets) << 32))
+        hasher.combine_uint(UInt(self.blend) ^ (UInt(self.depth) &* 0x9E37_79B9_7F4A_7C15))
+    }
+
+    @inline(.always)
+    func equals(_ other: borrowing Self) -> Bool {
+        return self.program == other.program && self.layout == other.layout && self.targets == other.targets && self.blend == other.blend &&
+            self.depth == other.depth && self.raster == other.raster
+    }
+}
+
+// A vertex layout: each location's format (0 for none) with its instance divisor (format | divisor << 8: the vertex formats
+// are below 256), and its binding's stride and step (stride | step << 24: 0 per vertex, 1 per instance, or
+// neutral.vertex_step_constant).
+struct LayoutKey: core.Hashable {
+    var formats: [u32; 16]
+    var strides: [u32; 16]
+
+    func hash_into(_ hasher: inout core.Hasher) {
+        var word: UInt = 0
+        for i in 0..<16 { word = (word ^ UInt(self.formats[i]) ^ (UInt(self.strides[i]) << 32)) &* 0xD6E8_FEB8_6659_FD93 }
+        hasher.combine_uint(word)
+    }
+
+    func equals(_ other: borrowing Self) -> Bool {
+        for i in 0..<16 { if self.formats[i] != other.formats[i] || self.strides[i] != other.strides[i] { return false } }
+        return true
+    }
+}
+
+// A set of color slots' formats (each below 256, 8 bits a slot), with its depth format, samples (bits 32-39) and the
+// slots without alpha (bits 40-47).
+struct TargetSetKey: core.Hashable {
+    var colors: u64
+    var rest: u64
+
+    func hash_into(_ hasher: inout core.Hasher) { hasher.combine_uint(UInt(self.colors ^ (self.rest &* 0x9E37_79B9_7F4A_7C15))) }
+
+    func equals(_ other: borrowing Self) -> Bool { return self.colors == other.colors && self.rest == other.rest }
+}
+
+// The id of a set of color slots, with its depth format and samples, interned (never 0; 0 when memory runs out).
+unsafe func target_set(_ d: *mut DrawState, _ slots: TargetSlots, _ depth: u32, _ samples: u32) -> u32 {
+    var colors: u64 = 0
+    for i in 0..<8 { colors |= u64(slots.formats[i] & 0xff) << u64(8 * i) }
+    let key = TargetSetKey(colors: colors, rest: u64(depth) | (u64(samples) << 32) | (u64(slots.opaque) << 40))
+    if let found = d.pointee.target_sets.get(key) { return found.pointee }
+    let id = u32(d.pointee.target_sets.count() + 1)
+    if case .err(_) = d.pointee.target_sets.try_insert(key, id) { return 0 }
+    return id
+}
+
+public struct DrawState {
+    var ring: target.TransientRing
+    var pipelines: core.HashMap<GlPipelineKey, *mut target.ResourceHandle>
+    var layouts: core.HashMap<LayoutKey, u32>
+    var formats: core.HashMap<u64, u32>
+    // The last draw's vertex layout, target formats and pipeline key, and what they named, so a draw that
+    // repeats them looks nothing up.
+    var last_layout: LayoutKey
+    var last_layout_mask: u32
+    var last_layout_id: u32
+    var last_formats: u64
+    var last_formats_id: u32
+    var last_key: GlPipelineKey
+    var last_pipeline: *mut target.ResourceHandle
+    // Bound in the current pass (by its number, Context.passes).
+    var bound_pass: u64
+    var pipeline: *mut target.ResourceHandle
+    var buffers: [*mut target.ResourceHandle; 16]
+    var offsets: [u64; 16]
+    var index_buffer: *mut target.ResourceHandle
+    var index_offset: u64
+    var index_wide: Bool
+    // The last gathered vertex bindings and layout (gather_vertices), bound in pass `vertex_pass` (0 when they read
+    // client memory) for executable `vertex_program` at buffer_epoch `vertex_epoch`.
+    var vertex_handles: [*mut target.ResourceHandle; 16]
+    var vertex_offsets: [u64; 16]
+    var vertex_layout_id: u32
+    var vertex_client: Bool
+    var vertex_pass: u64
+    var vertex_program: u64
+    var vertex_epoch: u64
+    // A fan's triangles as indices (0, k - 1, k) for k from 2, for fans of up to `fan_vertices` (fan_pattern).
+    var fan_pattern: *mut Allocation
+    var fan_vertices: u32
+    // Triangle draws of arrays turned to start at their last vertex, likewise (turned_pattern): lists, strips and fans.
+    var turned_patterns: [*mut Allocation; 3]
+    var turned_vertices: [u32; 3]
+    // Whether the draw's indices are turned already, so that its pipeline takes the first vertex (flat_order); and whether
+    // the next draw's are left to Metal's replay (turned_elements).
+    var turned: Bool
+    var replay_turns: Bool
+    var dirty: u32
+    // The program (its executable) and mode of the last draw recorded in full, when a draw after it may take repeats' path; 0 else.
+    var repeat_program: u64
+    var repeat_mode: GLenum
+    // The uniform block bound: its program's executable and version (programs.yugo's uniform_version).
+    var block_executable: u64
+    var block_version: u64
+    // Each location's current value bound (a disabled array's), while its binding stays.
+    var constants: [u32; 64]
+    var client_buffers: core.Buffer<*mut target.ResourceHandle>   // large client copies' boxes, let go after the draw
+    // The last draw's destination (a framebuffer object's or, a surface's), found at image_epoch `drawn_epoch`
+    // (draw_destination).
+    var drawn_framebuffer: *mut GlFramebuffer
+    var drawn_surface: *mut Surface
+    var drawn_epoch: u64
+    var drawn: Destination
+    var target_sets: core.HashMap<TargetSetKey, u32>    // framebuffer objects' sets of several color slots
+}
+
+// The pipeline key's name for the state's per-buffer masks and enables (masks_split): its index among the context's sets
+// (Context.mask_sets), made when new. 0 without memory (the first set's index then: drawn with its masks).
+struct MaskSet {
+    var masks: u64           // each buffer's color mask, 4 bits a buffer, and the blend enables from bit 32
+    var blends: [u32; 8]     // each buffer's factors and equations (core_state.yugo's packed_blend)
+}
+
+unsafe func mask_set(_ c: *mut Context, _ s: *CoreState) -> u64 {
+    var value = MaskSet(masks: u64(s.pointee.blend_enables) << 32, blends: [0; 8])
+    for i in 0..<8 {
+        value.masks |= u64(s.pointee.color_masks[i] & 15) << u64(4 * i)
+        value.blends[i] = if s.pointee.blends_split { packed_blend(s.pointee.buffer_factors[i], s.pointee.buffer_equations[i]) }
+            else { packed_blend(c.pointee.state.blend_factors, c.pointee.state.blend_equations) }
+    }
+    let sets = &c.pointee.mask_sets
+    for k in 0..<sets.pointee.count() {
+        let set = sets.pointee.span()[k]
+        var same = set.masks == value.masks
+        for i in 0..<8 { if set.blends[i] != value.blends[i] { same = false } }
+        if same { return u64(k) }
+    }
+    if case .err(_) = sets.pointee.try_append(value) { return 0 }
+    return u64(sets.pointee.count() - 1)
+}
+
+func open_draw_state() -> Optional<DrawState> {
+    guard let ring = target.open_transient_ring(),
+        let pipelines = core.try_hash_map<GlPipelineKey, *mut target.ResourceHandle>(capacity: 16, allocator: core.system_allocator()),
+        let layouts = core.try_hash_map<LayoutKey, u32>(capacity: 8, allocator: core.system_allocator()),
+        let formats = core.try_hash_map<u64, u32>(capacity: 4, allocator: core.system_allocator()),
+        let target_sets = core.try_hash_map<TargetSetKey, u32>(capacity: 2, allocator: core.system_allocator()),
+        let client_buffers = core.try_buffer<*mut target.ResourceHandle>(capacity: 1, allocator: core.system_allocator()) else { return .none }
+    return .some(DrawState(ring: consume ring, pipelines: consume pipelines, layouts: consume layouts, formats: consume formats,
+        last_layout: LayoutKey(formats: [0; 16], strides: [0; 16]), last_layout_mask: 0, last_layout_id: 0, last_formats: 0, last_formats_id: 0,
+        last_key: GlPipelineKey(program: 0, layout: 0, targets: 0, blend: 0, depth: 0, raster: 0), last_pipeline: nil,
+        bound_pass: 0,
+        pipeline: nil, buffers: [nil; 16], offsets: [0; 16], index_buffer: nil, index_offset: 0, index_wide: false, vertex_handles: [nil; 16], vertex_offsets: [0; 16],
+        vertex_layout_id: 0, vertex_client: false, vertex_pass: 0, vertex_program: 0, vertex_epoch: 0, fan_pattern: nil, fan_vertices: 0,
+        turned_patterns: [nil; 3], turned_vertices: [0; 3], turned: false, replay_turns: false,
+        dirty: dirty_all, repeat_program: 0, repeat_mode: 0, block_executable: 0, block_version: 0, constants: [0; 64],
+        client_buffers: consume client_buffers, drawn_framebuffer: nil, drawn_surface: nil, drawn_epoch: 0, drawn: no_destination(),
+        target_sets: consume target_sets))
+}
+
+// The context's pipelines let go, after its work finished (context.yugo's free_context). Its ring goes with the state.
+unsafe func close_draw_state(_ d: *mut DrawState) {
+    storage_release(d.pointee.fan_pattern)
+    d.pointee.fan_pattern = nil
+    for k in 0..<3 { storage_release(d.pointee.turned_patterns[k]); d.pointee.turned_patterns[k] = nil }
+    var cursor = d.pointee.pipelines.make_cursor()
+    while let pair = d.pointee.pipelines.next(&cursor) { target.drop_box(pair.pointee.1) }
+    d.pointee.pipelines.clear()
+}
+
+// A ring slice (past 1 MiB, a buffer of its own) for the context's recording: its chunk held for the submission and marked pending until
+// the flush stamps it (usage.yugo's flush_locked).
+@inline(.always)
+unsafe func ring_slice(_ c: *mut Context, _ bytes: u64) -> Optional<target.RingSlice> {
+    let q = queue_of(c)
+    let retired = q.pointee.retired.load(ordering: .acquiring)
+    let found = if bytes > 1 << 20 { c.pointee.draw_state.ring.allocate_larger(raw.as_const(device_of(c)), bytes, retired) }
+        else { c.pointee.draw_state.ring.allocate(raw.as_const(device_of(c)), bytes, retired) }
+    guard let slice = found else { return .none }
+    if slice.storage.pointee.last_use != u64.max_value {
+        if !c.pointee.recorder.hold_ring(slice.storage) { return .none }
+    }
+    return .some(slice)
+}
+
+// A vertex attribute array's target format (one neutral.vertex_format takes): floats, half floats and normalized 8- and
+// 16-bit integers of 1, 2 or 4 components, normalized unsigned 2_10_10_10 (A2B10G10R10_UNORM) and desktop's GL_BGRA
+// bytes (B8G8R8A8_UNORM); glVertexAttribIPointer's 8- and 16-bit integers of 1, 2 or 4 components and 32-bit ones of
+// any. 0 for one converted (conversions.yugo).
+func attrib_format(_ array: AttribArray) -> u32 {
+    let n = Int(array.size)
+    let t = array.type_
+    if array.integer {
+        let pick: [u32; 4] = if t == GL_UNSIGNED_BYTE { [13, 20, 0, 41] } else if t == GL_BYTE { [14, 21, 0, 42] }
+            else if t == GL_UNSIGNED_SHORT { [74, 81, 0, 95] } else if t == GL_SHORT { [75, 82, 0, 96] }
+            else if t == GL_UNSIGNED_INT { [98, 101, 104, 107] } else { [99, 102, 105, 108] }
+        return pick[n - 1]
+    }
+    if t == GL_FLOAT { return 100 + 3 * u32(n - 1) }
+    if array.bgra { return if t == GL_UNSIGNED_BYTE { 44 } else { 0 } }
+    if t == GL_HALF_FLOAT {
+        let halves: [u32; 4] = [76, 83, 0, 97]
+        return halves[n - 1]
+    }
+    if t == GL_UNSIGNED_INT_2_10_10_10_REV { return if array.normalized { 64 } else { 0 } }
+    if !array.normalized || n == 3 || t == GL_UNSIGNED_INT_10F_11F_11F_REV { return 0 }
+    let pick: [u32; 4] = if t == GL_UNSIGNED_BYTE { [9, 16, 0, 37] } else if t == GL_BYTE { [10, 17, 0, 38] }
+        else if t == GL_UNSIGNED_SHORT { [70, 77, 0, 91] } else if t == GL_SHORT { [71, 78, 0, 92] } else { [0; 4] }
+    return pick[n - 1]
+}
+
+// A component's bytes (a packed type's whole element), or an index's.
+func type_bytes(_ type_: GLenum) -> u32 {
+    if type_ == GL_FLOAT || type_ == GL_FIXED || type_ == GL_INT || type_ == GL_UNSIGNED_INT || packed_type(type_) || type_ == GL_UNSIGNED_INT_10F_11F_11F_REV { return 4 }
+    if type_ == GL_SHORT || type_ == GL_UNSIGNED_SHORT || type_ == GL_HALF_FLOAT { return 2 }
+    if type_ == GL_DOUBLE { return 8 }
+    return 1
+}
+
+// The target's topology for a mode (VkPrimitiveTopology); fans and loops are drawn as triangle and line
+// lists from rewritten indices.
+func topology_of(_ mode: GLenum) -> u32 {
+    switch mode {
+        case GL_POINTS: return 0
+        case GL_LINES, GL_LINE_LOOP: return 1
+        case GL_LINE_STRIP: return 2
+        case GL_TRIANGLES, GL_TRIANGLE_FAN: return 3
+        // Core's adjacency modes (geometry programs'): VkPrimitiveTopology's 6 to 9.
+        case GL_LINES_ADJACENCY: return 6
+        case GL_LINE_STRIP_ADJACENCY: return 7
+        case GL_TRIANGLES_ADJACENCY: return 8
+        case GL_TRIANGLE_STRIP_ADJACENCY: return 9
+        case GL_PATCHES: return 10
+        default: return 4
+    }
+}
+
+// The program's stages for a draw, laid out on first use: the vertex stage for `points`, the fragment stage for
+// `mask` (0, or 16 plus a static sample mask Metal's fragment stage applies). False when Rumi or the target fails.
+// (Inlined by hand: record_draw_of's two copies would have it called by every draw.)
+@inline(.always)
+unsafe func program_stages(_ c: *mut Context, _ p: *mut GlCode, _ points: Bool, _ mask: u32, _ t: *Destination,
+    _ vertex: *mut *mut target.ShaderHandle, _ fragment: *mut *mut target.ShaderHandle) -> Bool {
+    let broadcast = t.pointee.broadcast
+    // Clip distances enabled, a points draw under core's point state, or sample shading: variants of their own.
+    let extras = c.pointee.stage_extras
+    if extras != 0 && (extras & (stage_extra_clips | stage_extra_samples | stage_extra_blend | stage_extra_logic | stage_extra_depth | stage_extra_old | stage_extra_unclamped) != 0 || points) { return extra_stages(c, p, points, mask, t, vertex, fragment) }
+    return common_vertex(c, p, points, vertex) && common_fragment(c, p, mask, broadcast, fragment)
+}
+
+// A program's vertex stage, without or with gl_PointSize (`points`).
+@inline(.always)
+unsafe func common_vertex(_ c: *mut Context, _ p: *mut GlCode, _ points: Bool, _ vertex: *mut *mut target.ShaderHandle) -> Bool {
+    let device = device_of(c)
+    let v = if points { 1 } else { 0 }
+    if p.pointee.vertex_stages[v] == nil {
+        // A geometry program's vertex stage is its mesh function, one a vertex layout (record_draw: geometry_stage).
+        if p.pointee.between.count() > 0 { vertex.pointee = nil; return true }
+        var handle: *mut target.ShaderHandle = nil
+        if device.pointee.gl_shader(p.pointee.vertex_source.span(), p.pointee.fragment_source.span(), p.pointee.linked_names.span(),
+            p.pointee.linked_slots.span(), 1, u32(v), 0, &handle, language: p.pointee.language, between: p.pointee.between.span()) != 0 { return false }
+        p.pointee.vertex_stages[v] = handle
+    }
+    vertex.pointee = p.pointee.vertex_stages[v]
+    return true
+}
+
+// A program's fragment stage for sample mask `mask` (0 for none) and `broadcast` color slots.
+@inline(.always)
+unsafe func common_fragment(_ c: *mut Context, _ p: *mut GlCode, _ mask: u32, _ broadcast: u32, _ fragment: *mut *mut target.ShaderHandle) -> Bool {
+    let device = device_of(c)
+    let f = if mask != 0 { 1 + Int(mask & 15) } else { 0 }
+    // A core program writing gl_FragColor or gl_FragData to several slots: a variant writing each (GL 3.3, 4.2.1).
+    if broadcast > 1 && p.pointee.broadcasts { return wide_stage(c, p, mask, broadcast, f, fragment) }
+    if p.pointee.fragment_stages[f] == nil {
+        var handle: *mut target.ShaderHandle = nil
+        let variant: u32 = if mask != 0 { (u32(1) << 28) | ((mask & 15) << 24) } else { 0 }
+        if device.pointee.gl_shader(p.pointee.vertex_source.span(), p.pointee.fragment_source.span(), p.pointee.linked_names.span(),
+            p.pointee.linked_slots.span(), 2, 0, variant, &handle, language: p.pointee.language, between: p.pointee.between.span()) != 0 { return false }
+        p.pointee.fragment_stages[f] = handle
+    }
+    fragment.pointee = p.pointee.fragment_stages[f]
+    return true
+}
+
+// A points draw's size word for its vertex stage and pipeline key: 0 for the stage's gl_PointSize, else glPointSize's
+// size (clamped to the targets' range) as f32 bits, while core's GL_PROGRAM_POINT_SIZE is off.
+@inline(.always)
+unsafe func fixed_point_word(_ c: *mut Context) -> u32 {
+    if c.pointee.stage_extras & stage_extra_point_size == 0 { return 0 }
+    return point_size_bits(c)
+}
+
+@inline(.never)
+unsafe func point_size_bits(_ c: *mut Context) -> u32 {
+    // (Fixed function's program computes sizes the state attenuates or bounds: fixed.yugo.)
+    if fixed_current(c) && c.pointee.compat.pointee.fixed.key.words[0] & fixed_sized_points != 0 || half_sizes_points(c) { return 0 }
+    return core.bit_pattern32(core.min(core.max(c.pointee.core_state.point_size, 1), f32(max_point_size)))
+}
+
+// program_stages under the state's variants: the vertex stage writing the clip distances GL_CLIP_DISTANCEi enable
+// (a program naming gl_ClipDistance), a points draw's fixed size; the fragment stage taking gl_PointCoord from the lower
+// left (a points draw of a program naming it), run once a sample, or blending itself. Stages these leave as they are
+// are the common ones; others are the
+// program's extra stages, by their variant key.
+@inline(.never)
+unsafe func extra_stages(_ c: *mut Context, _ p: *mut GlCode, _ points: Bool, _ mask: u32, _ t: *Destination,
+    _ vertex: *mut *mut target.ShaderHandle, _ fragment: *mut *mut target.ShaderHandle) -> Bool {
+    let broadcast = t.pointee.broadcast
+    let clips = if p.pointee.writes_clip { c.pointee.state.caps >> clip_distance_shift } else { u32(0) }
+    let size = if points { fixed_point_word(c) } else { u32(0) }
+    // GL_ZERO_TO_ONE's vertex stage (GL 4.5): bit 8.
+    // ... and unclamped colors': bit 10.
+    let kept_depth: u32 = (if c.pointee.stage_extras & stage_extra_depth != 0 { 0x100 } else { 0 }) | (if c.pointee.stage_extras & stage_extra_unclamped != 0 { 0x400 } else { 0 })
+    if clips == 0 && size == 0 && kept_depth == 0 {
+        if !common_vertex(c, p, points, vertex) { return false }
+    } else if !extra_stage(c, p, 1, if size != 0 { size } else if points { 1 } else { 0 }, clips | kept_depth, vertex) {
+        return false
+    }
+    // The old state around a compatibility context's fragment shader.
+    let old = c.pointee.old_stage
+    let lower = points && (p.pointee.reads_point_coord || old & old_stage_replaced != 0) && c.pointee.stage_extras & stage_extra_origin != 0
+    // A fragment stage reading gl_ClipDistance takes the distances the vertex stage writes.
+    let read_clips = if p.pointee.reads_clip { clips & 0xff } else { u32(0) }
+    let each = c.pointee.stage_extras & stage_extra_samples != 0 && shades_samples(raw.as_const(&c.pointee.core_state), t.pointee.samples)
+    let blend = if c.pointee.stage_extras & stage_extra_blend != 0 { advanced_variant(c, t) } else { u32(0) }
+    let logic = if c.pointee.stage_extras & stage_extra_logic != 0 { logic_word(c, t) } else { u32(0) }
+    if !lower && read_clips == 0 && !each && blend == 0 && old == 0 && logic == 0 { return common_fragment(c, p, mask, broadcast, fragment) }
+    let outputs = if broadcast > 1 && p.pointee.broadcasts { broadcast } else { u32(1) }
+    let variant: u32 = (if mask != 0 { (u32(1) << 28) | ((mask & 15) << 24) } else { 0 }) | (if outputs > 1 { (outputs & 15) << 4 } else { 0 }) |
+        (if lower { 0x100 } else { 0 }) | (read_clips << 9) | (if each { 0x20000 } else { 0 }) | blend
+    if logic != 0 { return logic_stage(c, p, old, variant, logic, fragment) }
+    return extra_stage(c, p, 2, old, variant, fragment)
+}
+
+// A program's stage `stage` of points word `points` and variant `variant` (gl_shader's), from its extra stages or made.
+unsafe func extra_stage(_ c: *mut Context, _ p: *mut GlCode, _ stage: u32, _ points: u32, _ variant: u32, _ out: *mut *mut target.ShaderHandle) -> Bool {
+    // A geometry program's vertex stage is its mesh function (geometry_stage).
+    if stage == 1 && p.pointee.between.count() > 0 { out.pointee = nil; return true }
+    let key = (u64(stage) << 62) | (u64(variant) << 32) | u64(points)
+    if let found = p.pointee.extra_stages.get(key) { out.pointee = found.pointee; return true }
+    var handle: *mut target.ShaderHandle = nil
+    if device_of(c).pointee.gl_shader(p.pointee.vertex_source.span(), p.pointee.fragment_source.span(), p.pointee.linked_names.span(),
+        p.pointee.linked_slots.span(), stage, points, variant, &handle, language: p.pointee.language, between: p.pointee.between.span()) != 0 { return false }
+    if case .err(_) = p.pointee.extra_stages.try_insert(key, handle) { target.drop_box(handle); return false }
+    out.pointee = handle
+    return true
+}
+
+// A broadcasting program's fragment stage for `outputs` color slots (2 to 8) and sample mask variant `f`: the variant word's
+// bits 4-7 the color outputs gl_FragColor and gl_FragData write (rumi's GlslPolicy.color_outputs).
+@inline(.never)
+unsafe func wide_stage(_ c: *mut Context, _ p: *mut GlCode, _ mask: u32, _ outputs: u32, _ f: Int, _ fragment: *mut *mut target.ShaderHandle) -> Bool {
+    let at = f + 17 * Int(outputs - 2)
+    if p.pointee.wide_stages[at] == nil {
+        var handle: *mut target.ShaderHandle = nil
+        let variant: u32 = (if mask != 0 { (u32(1) << 28) | ((mask & 15) << 24) } else { 0 }) | ((outputs & 15) << 4)
+        if device_of(c).pointee.gl_shader(p.pointee.vertex_source.span(), p.pointee.fragment_source.span(), p.pointee.linked_names.span(),
+            p.pointee.linked_slots.span(), 2, 0, variant, &handle, language: p.pointee.language, between: p.pointee.between.span()) != 0 { return false }
+        p.pointee.wide_stages[at] = handle
+    }
+    fragment.pointee = p.pointee.wide_stages[at]
+    return true
+}
+
+// The sample coverage mask a draw applies: 0 for none, else 16 plus the mask of the samples covered (the
+// coverage value's share of them, the lowest; inverted, the others). Single-sampled destinations skip it.
+// `word`: core's sample mask word (Context.core_state's), read only while GL_SAMPLE_MASK is on.
+@inline(.always)
+unsafe func coverage_mask(_ s: *GlState, _ samples: u32, _ word: *u32) -> u32 {
+    if samples <= 1 || s.pointee.caps & (cap_sample_coverage | cap_sample_mask) == 0 { return 0 }
+    return coverage_bits(s, samples, word)
+}
+
+// coverage_mask's mask, outlined (multisampled destinations under sample coverage or a sample mask alone take it).
+@inline(.never)
+unsafe func coverage_bits(_ s: *GlState, _ samples: u32, _ word: *u32) -> u32 {
+    let all = (u32(1) << samples) - 1
+    var mask = all
+    if s.pointee.caps & cap_sample_coverage != 0 {
+        let n = u32(s.pointee.sample_coverage * f32(samples) + 0.5)
+        mask = (u32(1) << n) - 1
+        if s.pointee.sample_invert { mask = ~mask & all }
+    }
+    // Core's sample mask too.
+    if s.pointee.caps & cap_sample_mask != 0 { mask &= word.pointee }
+    return 16 | mask
+}
+
+// Interned ids for a context's vertex layouts and target formats (each never 0).
+// `mask` is the program's input locations, the only ones a layout built for it sets: the last draw's layout
+// matches when it had the same and they agree.
+@inline(.always)
+unsafe func layout_id(_ d: *mut DrawState, _ key: LayoutKey, _ mask: u32) -> u32 {
+    if d.pointee.last_layout_id != 0 && mask == d.pointee.last_layout_mask {
+        var same = true
+        var bits = mask
+        while bits != 0 {
+            let k = core.trailing_zeros(bits)
+            bits &= bits - 1
+            if key.formats[k] != d.pointee.last_layout.formats[k] || key.strides[k] != d.pointee.last_layout.strides[k] { same = false }
+        }
+        if same { return d.pointee.last_layout_id }
+    }
+    return intern_layout(d, key, mask)
+}
+
+@inline(.never)
+unsafe func intern_layout(_ d: *mut DrawState, _ key: LayoutKey, _ mask: u32) -> u32 {
+    var id: u32 = 0
+    if let found = d.pointee.layouts.get(key) { id = found.pointee } else {
+        id = u32(d.pointee.layouts.count() + 1)
+        if case .err(_) = d.pointee.layouts.try_insert(key, id) { return 0 }
+    }
+    d.pointee.last_layout = key
+    d.pointee.last_layout_mask = mask
+    d.pointee.last_layout_id = id
+    return id
+}
+
+// A target without alpha (`opaque`) keys apart: its destination-alpha factors read 1.
+@inline(.always)
+unsafe func formats_id(_ d: *mut DrawState, _ key: u64) -> u32 {
+    if d.pointee.last_formats_id != 0 && key == d.pointee.last_formats { return d.pointee.last_formats_id }
+    return intern_formats(d, key)
+}
+
+@inline(.never)
+unsafe func intern_formats(_ d: *mut DrawState, _ key: u64) -> u32 {
+    var id: u32 = 0
+    if let found = d.pointee.formats.get(key) { id = found.pointee } else {
+        id = u32(d.pointee.formats.count() + 1)
+        if case .err(_) = d.pointee.formats.try_insert(key, id) { return 0 }
+    }
+    d.pointee.last_formats = key
+    d.pointee.last_formats_id = id
+    return id
+}
+
+// A draw's pipeline key made again from the context's state (when it changed: record_draw keeps the last one otherwise).
+// Outlined: the draw path's own code stays short.
+@inline(.never)
+unsafe func pipeline_key(_ c: *mut Context, _ p: *mut GlCode, _ fragment: *mut target.ShaderHandle, _ t: *Destination, _ program_word: u64, _ targets: u32,
+    _ topology: u32) -> GlPipelineKey {
+    let s = raw.as_const(&c.pointee.state)
+    // Color slots no draw writes (bits 32-39): a masked clear's others, or the default framebuffer's one when its draw buffer
+    // is GL_NONE.
+    var off = u64(c.pointee.clear_slots_off)
+    if t.pointee.surface != nil && c.pointee.default_draw_buffer == GL_NONE { off |= 1 }
+    // Draw buffers' masks and blend enables that differ: bit 40, their set from bit 41.
+    let x = raw.as_const(&c.pointee.core_state)
+    let split: u64 = if x.pointee.masks_split { (u64(1) << 40) | (mask_set(c, x) << 41) } else { 0 }
+    // The stages' state: the enabled clip distances a program naming gl_ClipDistance writes (bits 20-27), a points
+    // draw's lower-left sprite origin for a program naming gl_PointCoord (bit 19).
+    var stages: u32 = 0
+    if p.pointee.writes_clip { stages |= ((s.pointee.caps >> clip_distance_shift) & 0xff) << 20 }
+    if topology == 0 && (p.pointee.reads_point_coord || c.pointee.old_stage & old_stage_replaced != 0) && x.pointee.point_origin == GL_LOWER_LEFT { stages |= u32(1) << 19 }
+    // An upper-left clip origin mirrors what is drawn, not which way it faces (GL 4.5, 14.6.1's f): the winding turned back.
+    if x.pointee.clip_upper { stages ^= 128 }
+    // Core's GL_LINE polygon mode for triangles: bit 28; its polygon offset GL_POLYGON_OFFSET_LINE's.
+    var depth = depth_word(s, t.pointee.bits[4], t.pointee.bits[5])
+    if shades_samples(x, t.pointee.samples) { depth |= depth_sample_shading }
+    if x.pointee.clip_zero_one { depth |= depth_zero_one }
+    depth |= (u64(c.pointee.old_stage) << depth_old_stage) | (if c.pointee.stage_extras & stage_extra_unclamped != 0 { depth_unclamped } else { 0 })
+    // (A geometry or tessellation program's triangles: the kind of what it emits.)
+    let filled = if p.pointee.between.count() > 0 { p.pointee.emitted == GL_TRIANGLE_STRIP } else { topology >= 3 }
+    if p.pointee.between.count() > 0 && generating(c) && c.pointee.display.pointee.metal {
+        stages |= raster_geometry_counted
+    }
+    if filled && x.pointee.polygon_mode == GL_LINE {
+        stages |= raster_polygon_lines
+        depth = (depth & ~(u64(1) << 30)) | (if s.pointee.caps & cap_polygon_offset_line != 0 { u64(1) << 30 } else { 0 })
+    }
+    return GlPipelineKey(program: program_word, layout: c.pointee.draw_state.vertex_layout_id, targets: targets, blend: blend_word(s, x) | (off << 32) | split,
+        depth: depth, raster: (raster_word(s, topology, t.pointee.samples, raw.as_const(&c.pointee.core_state.sample_mask_word)) ^ stages) | provoking_bit(c, p, fragment, topology) |
+            (if c.pointee.draw_checks & draw_check_feedback != 0 && capturing(c) && c.pointee.program == c.pointee.feedback.pointee.program &&
+                c.pointee.display.pointee.metal { raster_capture } else { 0 }))
+}
+
+// The state words a pipeline takes from the context's state.
+// Blend: the color mask (bits 0-3), blending (bit 4), its factors as VkBlendFactor (5 bits each from bit 5:
+// color source and destination, alpha source and destination) and equations as VkBlendOp (3 bits each from
+// bit 25: color, alpha).
+unsafe func blend_word(_ s: *GlState, _ x: *CoreState) -> u64 {
+    var w: u64 = 0
+    for k in 0..<4 { if s.pointee.color_mask[k] { w |= u64(1) << u64(k) } }
+    // A logic operation turns blending off: the fragment stage applies it. Its place in GL's order plus 16, from bit 5, and bit 31.
+    if s.pointee.caps & cap_color_logic_op != 0 { return w | (u64(1) << 31) | (u64(x.pointee.logic_op - GL_CLEAR + 16) << 5) }
+    // An advanced equation: the fragment stage blends, the pipeline does not. The equation, from bit 5, and bit 31.
+    let advanced = if x.pointee.advanced_seen { advanced_now(s, x) } else { u32(0) }
+    if advanced != 0 { return w | (u64(1) << 31) | (u64(advanced) << 5) }
+    // Per-buffer state: the factors for whichever buffers blend (make_pipeline reads the key's mask set).
+    let blends = if x.pointee.masks_split { x.pointee.blend_enables != 0 } else { s.pointee.caps & cap_blend != 0 }
+    if !blends { return w }
+    w |= 16
+    let shared = w | u64(packed_blend(s.pointee.blend_factors, s.pointee.blend_equations)) << 5
+    if !x.pointee.blends_split { return shared }
+    // The buffers' own (the set's): the key names a buffer's that reads the constant color, if one does (reads_constant).
+    for i in 0..<draw_buffer_masks {
+        if x.pointee.blend_enables & (u8(1) << u8(i)) == 0 { continue }
+        let own = w | u64(packed_blend(x.pointee.buffer_factors[i], x.pointee.buffer_equations[i])) << 5
+        if reads_constant(own) { return own }
+    }
+    return shared
+}
+
+// Depth and stencil: the depth test (bit 0) with its write (bit 1) and VkCompareOp (bits 2-4), while the
+// framebuffer has depth; the stencil test (bit 5) with each face's function, fail, depth-fail and pass
+// operations (3 bits each, front from bit 6, back from bit 18), while it has stencil; polygon offset (bit 30).
+let depth_zero_one: u64 = 0x1_0000_0000       // the vertex stage's GL_ZERO_TO_ONE variant (GL 4.5)
+let depth_old_stage: u64 = 33                 // the fragment stage's word of old state (Context.old_stage, 15 bits)
+let depth_unclamped: u64 = 0x1_0000_0000_0000   // GL_CLAMP_VERTEX_COLOR off (bit 48)
+let depth_sample_shading: u64 = 0x8000_0000   // each sample shaded, a pipeline's state on host Vulkan
+unsafe func depth_word(_ s: *GlState, _ depth_bits: i32, _ stencil_bits: i32) -> u64 {
+    var w: u64 = 0
+    if depth_bits > 0 && s.pointee.caps & cap_depth_test != 0 {
+        w |= 1 | (if s.pointee.depth_mask { u64(2) } else { 0 }) | (u64(compare_function(s.pointee.depth_func)) << 2)
+    }
+    if stencil_bits > 0 && s.pointee.caps & cap_stencil_test != 0 {
+        w |= 32
+        for k in 0..<2 {
+            let face = u64(compare_function(s.pointee.stencil_func[k])) | (u64(stencil_operation(s.pointee.stencil_ops[3 * k])) << 3) |
+                (u64(stencil_operation(s.pointee.stencil_ops[3 * k + 1])) << 6) | (u64(stencil_operation(s.pointee.stencil_ops[3 * k + 2])) << 9)
+            w |= face << u64(6 + 12 * k)
+        }
+    }
+    if s.pointee.caps & cap_polygon_offset_fill != 0 { w |= u64(1) << 30 }
+    return w
+}
+
+// Raster: the topology (bits 0-2), primitive restart for strips (bit 3), culling (bit 4) of the faces bits 5-6 name (1 front, 2 back), and
+// clockwise front faces (bit 7); with a multisampled destination (`samples` > 1), alpha to coverage (bit 8)
+// and the sample coverage mask (bit 9, its samples from bit 12), which single-sampled ones skip (GL ES 2.0,
+// 4.1.3).
+unsafe func raster_word(_ s: *GlState, _ topology: u32, _ samples: u32, _ mask_word: *u32) -> u32 {
+    // The topology's low 3 bits, bit 29 for the adjacency topologies past 7.
+    var w = (topology & 7) | (if topology >= 8 { raster_adjacency_high } else { 0 })
+    if (topology == 2 || topology == 4) && s.pointee.caps & (cap_primitive_restart_fixed | cap_primitive_restart) != 0 { w |= 8 }
+    if s.pointee.caps & cap_cull_face != 0 { w |= 16 | (u32(faces_of_enum(s.pointee.cull_mode)) << 5) }
+    if s.pointee.front_face == GL_CW { w |= 128 }
+    if samples > 1 && s.pointee.caps & cap_sample_alpha_to_coverage != 0 { w |= 256 }
+    // Core's alpha to one: bit 11.
+    if samples > 1 && s.pointee.caps & cap_sample_alpha_to_one != 0 { w |= raster_alpha_to_one }
+    let mask = coverage_mask(s, samples, mask_word)
+    if mask != 0 { w |= 512 | ((mask & 15) << 12) }
+    if s.pointee.caps & cap_rasterizer_discard != 0 { w |= raster_discard }
+    if s.pointee.caps & cap_depth_clamp != 0 { w |= raster_depth_clamp }
+    return w
+}
+
+// A VkBlendFactor with no second source: SRC1_COLOR and SRC1_ALPHA as ZERO, their ONE_MINUS forms as ONE.
+func without_second_source(_ f: u32) -> u32 { return if f == 15 || f == 17 { 0 } else if f == 16 || f == 18 { 1 } else { f } }
+
+// Raster word bits: the program's capture kernel attached (Metal, while transform feedback captures; feedback.yugo),
+// and rasterizer discard.
+let raster_capture: u32 = 0x1_0000
+let raster_alpha_to_one: u32 = 0x800
+let raster_discard: u32 = 0x2_0000
+// Depth clamped (bit 18); bit 19 and bits 20-27 are pipeline_key's (the stages' variants).
+let raster_depth_clamp: u32 = 0x4_0000
+let raster_polygon_lines: u32 = 0x1000_0000
+let raster_adjacency_high: u32 = 0x2000_0000
+// A geometry program's mesh function with each emitted primitive's last vertex provoking (geometry_stage): its pipelines
+// apart from the first-vertex one's.
+let raster_geometry_last: u32 = 0x4000_0000
+// A geometry program's pipeline while a primitives-generated query is active (queries.yugo's count segments): its capture
+// kernel attached, which counts what the geometry stage emits.
+let raster_geometry_counted: u32 = 0x8000_0000
+
+// GL's flat outputs take each primitive's last vertex (ES 3.0, 2.18; GL 3.3 core's glProvokingVertex may ask the first,
+// the targets' own). On Metal, a pipeline whose fragment stage reads a flat input (Rumi's outputs bit 25) takes the last
+// provoking vertex (PipelineDesc.provoking): Metal's replay rotates its draws before their pass, which its
+// begin_pass is marked for. That is a dispatch a draw, so most draws' indices are turned here instead (flat_order):
+// their pipeline takes the first vertex. Host Vulkan's (MoltenVK) has no VK_EXT_provoking_vertex: all of its are.
+// Raster word bit 10.
+let provoking_rotated: u32 = 1024
+
+@inline(.always)
+unsafe func provoking_bit(_ c: *mut Context, _ p: *mut GlCode, _ fragment: *mut target.ShaderHandle, _ topology: u32) -> u32 {
+    if !flat_drawn(c, p) || !c.pointee.display.pointee.metal || c.pointee.state.provoking != GL_LAST_VERTEX_CONVENTION { return 0 }
+    // A geometry program's draws are not rotated: its mesh function's variant orders what it emits (geometry_stage).
+    if p.pointee.between.count() > 0 { return raster_geometry_last }
+    if topology == 0 || c.pointee.draw_state.turned { return 0 }
+    return if fragment.pointee.summary().outputs & (u32(1) << 25) != 0 { provoking_rotated } else { 0 }
+}
+
+// How a draw's indices are rewritten for its provoking vertex (rewrite): 0 as they are; rewrite_rotated, each primitive
+// from its last vertex as lists (GL's last provoking vertex for programs naming `flat`); rewrite_fan_first, a
+// fan's triangles from their second vertex (GL's first vertex convention for fans, which is not the targets' first).
+let rewrite_rotated: u32 = 1
+let rewrite_fan_first: u32 = 2
+
+// Whether the program's draws may take a provoking vertex: its fragment shader names `flat`, or the shade model is flat.
+@inline(.always)
+unsafe func flat_drawn(_ c: *mut Context, _ p: *mut GlCode) -> Bool { return p.pointee.reads_flat || c.pointee.old_stage & rumi.gl_old_flat != 0 }
+
+@inline(.always)
+unsafe func rewrite_order(_ c: *mut Context, _ p: *mut GlCode, _ mode: GLenum) -> u32 {
+    if !flat_drawn(c, p) || mode == GL_POINTS { return 0 }
+    return flat_order(c, p, mode)
+}
+
+// (A geometry program's input primitives are drawn as they are: its mesh function orders what it emits, geometry_stage.)
+@inline(.never)
+unsafe func flat_order(_ c: *mut Context, _ p: *mut GlCode, _ mode: GLenum) -> u32 {
+    if p.pointee.between.count() > 0 { return 0 }
+    if c.pointee.state.provoking == GL_FIRST_VERTEX_CONVENTION { return if mode == GL_TRIANGLE_FAN { rewrite_fan_first } else { 0 } }
+    // Metal's replay turns the draws transform feedback captures (in their own order) and those turned_elements leaves it.
+    let replayed = c.pointee.display.pointee.metal && (c.pointee.draw_checks & draw_check_feedback != 0 || c.pointee.draw_state.replay_turns)
+    let d = &c.pointee.draw_state
+    if d.pointee.turned == replayed {
+        d.pointee.turned = !replayed
+        d.pointee.dirty |= dirty_pipeline
+    }
+    return if replayed { 0 } else { rewrite_rotated }
+}
+
+// Draws of at most this many indices are turned into the ring while their buffer has no turned copy: cheaper than a dispatch.
+let turned_small: u32 = 256
+// The indices drawn from a buffer's contents, past as many as it holds, before its turned copy is made: about what making a
+// buffer costs, so that a small one written for each draw keeps to the ring.
+let turned_copy_after: u64 = 2048
+// The vertices of the longest draw of arrays a kept pattern turns.
+let turned_pattern_most: u32 = 1 << 18
+
+// A pattern turning draws of arrays of `n` vertices of `mode` (triangle lists, strips and fans), as fan_pattern: indices
+// from the draw's first vertex, each triangle from its last one. Nil past turned_pattern_most, for lines, or without memory.
+unsafe func turned_pattern(_ c: *mut Context, _ mode: GLenum, _ n: u32) -> *mut Allocation {
+    if n > turned_pattern_most || (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP && mode != GL_TRIANGLE_FAN) { return nil }
+    let d = &c.pointee.draw_state
+    let which = if mode == GL_TRIANGLES { 0 } else if mode == GL_TRIANGLE_STRIP { 1 } else { 2 }
+    if n <= d.pointee.turned_vertices[which] { return d.pointee.turned_patterns[which] }
+    let vertices = core.min(core.max(n, core.max(2 * d.pointee.turned_vertices[which], 96)), turned_pattern_most)
+    let made = buffer_memory(device_of(c), u64(vertices) * 12)
+    if made == nil { return nil }
+    _ = rewrite_segment(raw.cast<u8, u32>(made.pointee.mapping), 0, mode, nil, GL_UNSIGNED_INT, 0, 0, Int(vertices), rewrite_rotated)
+    storage_release(d.pointee.turned_patterns[which])
+    d.pointee.turned_patterns[which] = made
+    d.pointee.turned_vertices[which] = vertices
+    return made
+}
+
+// Buffer `b`'s 16- or 32-bit indices with every triangle turned to start at its last vertex, for list draws of `n` from
+// byte `offset`: a copy of the whole buffer, each index at its own place, triangles counted from the draw's phase. Made
+// once draws of its contents took as many indices as it holds and turned_copy_after more, so its cost is no more than
+// theirs; nil until then (or without memory).
+unsafe func turned_copy(_ c: *mut Context, _ b: *mut GlBuffer, _ wide: Bool, _ offset: u64, _ n: u32) -> *mut Allocation {
+    if b.pointee.live { return nil }
+    let shift: u64 = if wide { 2 } else { 1 }
+    let phase = Int((offset >> shift) % 3)
+    let key = (u32(phase) << 1) | (if wide { 1 } else { 0 })
+    if b.pointee.turned_version != b.pointee.version || b.pointee.turned_key != key {
+        storage_release(b.pointee.turned)
+        b.pointee.turned = nil
+        b.pointee.turned_version = b.pointee.version
+        b.pointee.turned_key = key
+        b.pointee.turned_drawn = 0
+    }
+    if b.pointee.turned != nil { return b.pointee.turned }
+    b.pointee.turned_drawn += u64(n)
+    let count = Int(b.pointee.size >> shift)
+    if b.pointee.turned_drawn < u64(count) + turned_copy_after { return nil }
+    let made = buffer_memory(device_of(c), b.pointee.size)
+    if made == nil { return nil }
+    raw.copy_bytes(made.pointee.mapping, from: raw.as_const(b.pointee.storage.pointee.mapping), count: Int(b.pointee.size))
+    if wide { turn_triangles(raw.cast<u8, u32>(made.pointee.mapping), phase, count) }
+    else { turn_triangles(raw.cast<u8, u16>(made.pointee.mapping), phase, count) }
+    b.pointee.turned = made
+    return made
+}
+
+// Each whole triangle (a, b, c) from `first` below `count` made (c, a, b).
+unsafe func turn_triangles<T: Copyable>(_ words: *mut T, _ first: Int, _ count: Int) {
+    var at = first
+    while at + 3 <= count {
+        let x = raw.offset(words, by: at)
+        let last = raw.offset(x, by: 2).pointee
+        raw.offset(x, by: 2).pointee = raw.offset(x, by: 1).pointee
+        raw.offset(x, by: 1).pointee = x.pointee
+        x.pointee = last
+        at += 3
+    }
+}
+
+// The mode a rewritten draw takes: a rotated draw's primitives as lists.
+func rewritten_mode(_ mode: GLenum, _ order: u32) -> GLenum {
+    if order != rewrite_rotated { return mode }
+    return if mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN { GL_TRIANGLES } else if mode == GL_LINE_STRIP || mode == GL_LINE_LOOP { GL_LINES }
+        else { mode }
+}
+
+// glProvokingVertex (GL 3.3 core).
+public unsafe func provoking_vertex(_ c: *mut Context, _ mode: GLenum) {
+    if !desktop_api(c) { return }
+    if mode != GL_FIRST_VERTEX_CONVENTION && mode != GL_LAST_VERTEX_CONVENTION { record_error(c, GL_INVALID_ENUM); return }
+    c.pointee.state.provoking = mode
+    mark_draw(c, dirty_pipeline)
+}
+
+func opaque_factor(_ factor: u32) -> u32 { return if factor == 8 { 1 } else if factor == 9 || factor == 14 { 0 } else { factor } }
+
+// Whether a blend word's factors read the constant color.
+func reads_constant(_ blend: u64) -> Bool {
+    if blend & 16 == 0 { return false }
+    for k in 0..<4 {
+        let f = (blend >> u64(5 + 5 * k)) & 31
+        if f >= 10 && f <= 13 { return true }
+    }
+    return false
+}
+
+// Builds the pipeline for `key`: the program's stages, the vertex layout `layout`, and the state.
+@cold
+unsafe func make_pipeline(_ c: *mut Context, _ vertex: *mut target.ShaderHandle, _ fragment: *mut target.ShaderHandle, _ key: GlPipelineKey,
+    _ layout: LayoutKey, _ t: Destination, _ topology: u32) -> *mut target.ResourceHandle {
+    var desc = neutral.empty_pipeline()
+    for location in 0..<16 {
+        let format = layout.formats[location] & 0xff
+        if format == 0 { continue }
+        guard let read = neutral.vertex_format(format) else { return nil }
+        desc.inputs[location] = neutral.VertexInput(binding: u32(location), offset: 0, components: read.components, kind: read.kind, format: format)
+        let word = layout.strides[location]
+        let step = word >> 24
+        desc.bindings[location] = neutral.VertexBinding(stride: word & 0xff_ffff,
+            per_instance: if step == neutral.vertex_step_instance { neutral.instance_step(layout.formats[location] >> 8) } else { step })
+    }
+    var place = t
+    let slots = destination_slots(raw.as_const(&place))
+    // Attachments of another kind than the color outputs written there (converted_fragment).
+    let declared = fragment.pointee.summary().outputs >> 8
+    var kinds: u32 = 0
+    for i in 0..<Int(slots.count) {
+        if slots.formats[i] == 0 { continue }
+        let bit = u32(1) << u32(i)
+        let kind: u32 = if slots.integer & bit == 0 { 1 } else if slots.unsigned & bit == 0 { 2 } else { 3 }
+        let given = (declared >> u32(2 * i)) & 3
+        if given != 0 && given != kind { kinds |= kind << u32(2 * i) }
+        var color = neutral.empty_color_target()
+        color.format = slots.formats[i]
+        color.mask = u32(key.blend & 0xf)
+        // Draw buffers' own masks and blend enables: the key's set.
+        var blends = key.blend & 16 != 0
+        var blend = u32(truncating: key.blend >> 5)
+        if key.blend & (u64(1) << 40) != 0 {
+            let set = c.pointee.mask_sets.span()[Int((key.blend >> 41) & 0x7f_ffff)]
+            color.mask = u32((set.masks >> u64(4 * i)) & 15)
+            blends = blends && (set.masks >> u64(32 + i)) & 1 != 0
+            blend = set.blends[i]
+        }
+        // A slot a masked clear's draw leaves, or the default framebuffer's draw buffer GL_NONE (bits 32-39).
+        if (key.blend >> u64(32 + i)) & 1 != 0 { color.mask = 0 }
+        // A format without alpha keeps its alpha at 1 (RGB8 stored as RGBA8), so its destination alpha reads 1.
+        if slots.opaque & bit != 0 { color.mask &= 7 }
+        // Integer formats are not blended (GL ES 3.0, 4.1.7).
+        if blends && slots.integer & bit == 0 {
+            color.blend = 1
+            color.blend_color = [blend & 31, (blend >> 5) & 31, (blend >> 20) & 7]
+            color.blend_alpha = [(blend >> 10) & 31, (blend >> 15) & 31, (blend >> 23) & 7]
+            // A target without alpha reads its alpha as 1 (GL ES 2.0, 4.1.6): DST_ALPHA is ONE, ONE_MINUS_DST_ALPHA
+            // ZERO, SRC_ALPHA_SATURATE (min(As, 1 - Ad)) ZERO, whatever its stored alpha.
+            if slots.opaque & bit != 0 {
+                for f in 0..<2 {
+                    color.blend_color[f] = opaque_factor(color.blend_color[f])
+                    color.blend_alpha[f] = opaque_factor(color.blend_alpha[f])
+                }
+            }
+            // Dual-source factors with a program writing no second source read nothing: GL leaves the result undefined,
+            // and Metal refuses a pipeline reading a source its fragment stage lacks.
+            if c.pointee.program == nil || !c.pointee.program.pointee.dual_source {
+                for f in 0..<2 {
+                    color.blend_color[f] = without_second_source(color.blend_color[f])
+                    color.blend_alpha[f] = without_second_source(color.blend_alpha[f])
+                }
+            }
+            if reads_constant(key.blend) { desc.dynamic_states |= neutral.dynamic_blend_constants }
+        }
+        desc.colors[i] = color
+    }
+    desc.color_count = slots.count
+    desc.depth_format = t.depth_format
+    if key.depth & 1 != 0 {
+        desc.depth_test = 1
+        desc.depth_write = if key.depth & 2 != 0 { 1 } else { 0 }
+        desc.depth_compare = u32((key.depth >> 2) & 7)
+    }
+    if key.depth & 32 != 0 {
+        desc.stencil_test = 1
+        for k in 0..<2 {
+            let face = key.depth >> u64(6 + 12 * k)
+            desc.stencil[k] = neutral.StencilFace(fail: u32((face >> 3) & 7), pass: u32((face >> 9) & 7), depth_fail: u32((face >> 6) & 7),
+                compare: u32(face & 7), compare_mask: 0xff, write_mask: 0xff, reference: 0)
+        }
+        desc.dynamic_states |= neutral.dynamic_stencil_reference | neutral.dynamic_stencil_compare_mask | neutral.dynamic_stencil_write_mask
+    }
+    if key.depth & (u64(1) << 30) != 0 {
+        desc.depth_bias = 1
+        desc.dynamic_states |= neutral.dynamic_depth_bias
+    }
+    desc.samples = t.samples
+    if key.raster & 256 != 0 { desc.alpha_to_coverage = 1 }
+    if key.raster & raster_alpha_to_one != 0 { desc.alpha_to_one = 1 }
+    if key.depth & depth_sample_shading != 0 { desc.min_sample_shading = core.bit_pattern32(1) }
+    if key.raster & 512 != 0 { desc.sample_mask = (key.raster >> 12) & 0xf }
+    desc.topology = topology
+    if c.pointee.program != nil && c.pointee.program.pointee.picks_viewports { desc.viewports = u32(max_viewports) }
+    // GL's tessellation domain starts at the lower left.
+    if topology == 10 { desc.tessellation[2] = 0x8000_0000 }
+    desc.primitive_restart = (key.raster >> 3) & 1
+    // GL's last provoking vertex for a fragment stage reading flat inputs, on Metal (raster bit 10, provoking_bit).
+    desc.provoking = (key.raster >> 10) & 1
+    // GL's counter-clockwise front faces are the target's clockwise ones (GL's rows are the target's).
+    desc.cull = if key.raster & 16 != 0 { (key.raster >> 5) & 3 } else { 0 }
+    // Rasterizer discard: no fragments (Metal's discarding fragment function, host Vulkan's rasterizerDiscardEnable).
+    // A capturing one's vertex stage ran in its capture (Metal's, raster_capture): the draw runs none.
+    if key.raster & raster_discard != 0 { desc.cull = if key.raster & raster_capture != 0 { 5 } else { 4 } }
+    // Core's depth clamp and line polygon mode.
+    if key.raster & raster_depth_clamp != 0 { desc.depth_clamp = 1 }
+    if key.raster & raster_polygon_lines != 0 { desc.polygon_mode = 1 }
+    desc.counter_clockwise = if key.raster & 128 != 0 { 1 } else { 0 }
+    desc.vertex_push = vertex.pointee.summary().push_bytes
+    desc.fragment_push = fragment.pointee.summary().push_bytes
+    var layouts = [neutral.empty_set_layout(); 4]
+    let plain = plain_blocks(c.pointee.program)
+    let used = stage_layouts(vertex.pointee, &layouts, plain) | stage_layouts(fragment.pointee, &layouts, plain) |
+        block_layout(if c.pointee.program != nil { c.pointee.program.pointee.blocks.count() } else { 0 }, &layouts, plain)
+    // Drawn after its capture kernel wrote its storage: a vertex stage that does not write it again. (The sets' layouts are the
+    // stage's own, which the kernel reads.)
+    var drawn = vertex
+    if key.raster & (raster_capture | raster_discard) == raster_capture && c.pointee.program != nil && c.pointee.program.pointee.stores { drawn = captured_vertex(c, c.pointee.program, vertex) }
+    if drawn == nil { return nil }
+    var shading = fragment
+    if c.pointee.display.pointee.metal && c.pointee.program != nil && kinds != 0 {
+        shading = converted_fragment(c, c.pointee.program, fragment, kinds)
+        if shading == nil { return nil }
+    }
+    // Made in the background on Metal, the draw's submission waiting for it: a frame's new pipelines compile at once. One that takes
+    // a capture kernel is made here.
+    let captures = key.raster & (raster_capture | raster_geometry_counted) != 0
+    let pipeline = device_of(c).pointee.described_pipeline(drawn.pointee, shading, raw.as_const(&desc), raw.as_const(&layouts[0]), used,
+        nil, nil, nil, later: !captures)
+    if captures && pipeline != nil && !attach_capture_kernel(c, pipeline, layout) {
+        target.drop_box(pipeline)
+        return nil
+    }
+    return pipeline
+}
+
+// A layout's attributes as a stage pulling them reads them (each location its own binding, as make_pipeline binds them;
+// current values a constant step, divisors in the instance step): capture kernels and mesh functions.
+func layout_fetch(_ layout: LayoutKey) -> [rumi.SpirvFetch; 16] {
+    var fetch = rumi.no_fetch()
+    for location in 0..<16 {
+        let format = layout.formats[location] & 0xff
+        if format == 0 { continue }
+        let word = layout.strides[location]
+        let step = word >> 24
+        fetch[location] = rumi.SpirvFetch(binding: u32(location), offset: 0, format: format, stride: word & 0xff_ffff,
+            step: if step == neutral.vertex_step_instance { step | ((layout.formats[location] >> 8) << 8) } else { step })
+    }
+    return fetch
+}
+
+// A geometry program's vertex and geometry stages for vertex layout `layout` (Metal): one mesh function pulling its
+// attributes, each emitted primitive's last vertex provoking under GL's last vertex convention when the fragment stage
+// reads flat inputs (its input primitives drawn as they are: rewrite_order and provoking_bit leave geometry programs'),
+// made on first use. nil on failure. Share lock held.
+@inline(.never)
+unsafe func geometry_stage(_ c: *mut Context, _ p: *mut GlCode, _ layout: LayoutKey) -> *mut target.ShaderHandle {
+    let key = MeshKey(layout: layout, last: flat_drawn(c, p) && c.pointee.state.provoking == GL_LAST_VERTEX_CONVENTION,
+        patch: if p.pointee.drawn_input == GL_PATCHES { c.pointee.core_state.patch_vertices } else { 0 }, kept_depth: c.pointee.core_state.clip_zero_one,
+        clips: if p.pointee.writes_clip { c.pointee.state.caps >> clip_distance_shift } else { 0 })
+    if let found = p.pointee.mesh_stages.get(key) { return found.pointee }
+    var fetch = layout_fetch(layout)
+    var shader: *mut target.ShaderHandle = nil
+    if device_of(c).pointee.gl_mesh_shader(p.pointee.vertex_source.span(), p.pointee.fragment_source.span(), p.pointee.between.span(),
+        p.pointee.linked_names.span(), p.pointee.linked_slots.span(), raw.as_const(&fetch[0]), &shader, language: p.pointee.language,
+        provoking_last: key.last, patch_vertices: key.patch, kept_depth: key.kept_depth, clip_distances: key.clips) != 0 { return nil }
+    if case .err(_) = p.pointee.mesh_stages.try_insert(key, shader) { target.drop_box(shader); return nil }
+    return shader
+}
+
+// Fragment stage `fragment` of `p` writing attachments of other kinds than its outputs (`kinds`, 2 bits a slot: 1 float, 2 int,
+// 3 uint; 0 where they agree). GL leaves what they hold then undefined, without an error; Metal refuses the pipeline. nil on failure.
+@inline(.never)
+unsafe func converted_fragment(_ c: *mut Context, _ p: *mut GlCode, _ fragment: *mut target.ShaderHandle, _ kinds: u32) -> *mut target.ShaderHandle {
+    // The words it was made with (extra_stage's, common_fragment's or wide_stage's).
+    var word: u64 = 0
+    for f in 0..<17 {
+        let mask: u32 = if f != 0 { (u32(1) << 28) | (u32(f - 1) << 24) } else { 0 }
+        if p.pointee.fragment_stages[f] == fragment { word = u64(mask) << 32 }
+        for outputs in 2..<9 { if p.pointee.wide_stages[f + 17 * (outputs - 2)] == fragment { word = u64(mask | (u32(outputs) << 4)) << 32 } }
+    }
+    var cursor = p.pointee.extra_stages.make_cursor()
+    while let pair = p.pointee.extra_stages.next(&cursor) { if pair.pointee.1 == fragment { word = pair.pointee.0 } }
+    var out: *mut target.ShaderHandle = nil
+    return if extra_stage(c, p, 2, (u32(truncating: word) & 0xffff) | (kinds << 16), u32(truncating: word >> 32) & 0x3fff_ffff, &out) { out } else { nil }
+}
+
+// Vertex stage `vertex` of `p` for draws after a capture kernel ran it (gl_shader's variant bit 9): of the points word and
+// variant it was made with. nil on failure.
+@inline(.never)
+unsafe func captured_vertex(_ c: *mut Context, _ p: *mut GlCode, _ vertex: *mut target.ShaderHandle) -> *mut target.ShaderHandle {
+    if p.pointee.between.count() > 0 { return vertex }
+    var out: *mut target.ShaderHandle = nil
+    for v in 0..<2 {
+        if p.pointee.vertex_stages[v] == vertex { return if extra_stage(c, p, 1, u32(v), 0x200, &out) { out } else { nil } }
+    }
+    var word: u64 = 0
+    var cursor = p.pointee.extra_stages.make_cursor()
+    while let pair = p.pointee.extra_stages.next(&cursor) { if pair.pointee.1 == vertex { word = pair.pointee.0 } }
+    if word == 0 { return vertex }
+    return if extra_stage(c, p, 1, u32(truncating: word), (u32(truncating: word >> 32) & 0x3fff_ffff) | 0x200, &out) { out } else { nil }
+}
+
+// A capturing pipeline's capture kernel (Metal; feedback.yugo): the current program's vertex stage capturing its varyings,
+// pulling the layout's attributes (each location its own binding, as make_pipeline binds them). False on failure.
+@inline(.never)
+unsafe func attach_capture_kernel(_ c: *mut Context, _ pipeline: *mut target.ResourceHandle, _ layout: LayoutKey) -> Bool {
+    let p = c.pointee.program
+    // (A geometry program's without captures counts alone.)
+    if p == nil || (p.pointee.captures.count() == 0 && p.pointee.between.count() == 0) { return false }
+    let device = device_of(c)
+    // Tessellation stages alone, counted: Tezhip's tessellator counts them as it runs.
+    let patches = p.pointee.drawn_input == GL_PATCHES
+    if patches && p.pointee.geometry_invocations == 0 && p.pointee.captures.count() == 0 { return device.pointee.attach_tessellator(pipeline) }
+    var fetch = layout_fetch(layout)
+    var shader: *mut target.ShaderHandle = nil
+    if device.pointee.gl_capture_shader(p.pointee.vertex_source.span(), p.pointee.fragment_source.span(), p.pointee.linked_names.span(),
+        p.pointee.linked_slots.span(), p.pointee.linked_captures.span(), p.pointee.linked_separate, raw.as_const(&fetch[0]), &shader, language: p.pointee.language,
+        between: p.pointee.between.span(), patch_vertices: if patches { c.pointee.core_state.patch_vertices } else { 0 }) != 0 {
+        return false
+    }
+    let attached = device.pointee.attach_capture(pipeline, shader.pointee)
+    target.drop_box(shader)
+    return attached
+}
+
+func add_binding(_ layout: inout neutral.SetLayoutDesc, _ binding: u32, _ kind: u32) {
+    let b = Int(binding)
+    layout.bindings[b >> 6] |= u64(1) << u64(b & 63)
+    layout.kinds[b] = u8(kind)
+    layout.counts[b] = 1
+    if binding + 1 > layout.top { layout.top = binding + 1 }
+}
+
+// The draw destination: the last draw's while it was the same framebuffer object, unchanged since (GlFramebuffer.dirty),
+// or the same surface (its images, which a resize makes again, and draw buffer unchanged), and no image changed
+// (image_epoch, which surfaces' images move too); else found (framebuffers.yugo) into `scratch` and remembered. The GL
+// error, when there is none, in `error`.
+@inline(.always)
+unsafe func draw_destination(_ c: *mut Context, _ scratch: *mut Destination, _ error: *mut GLenum) -> *Destination {
+    let fb = c.pointee.framebuffer
+    let d = &c.pointee.draw_state
+    if d.pointee.drawn_epoch == image_epoch.load(ordering: .relaxed) {
+        if fb == nil {
+            if c.pointee.draw == d.pointee.drawn_surface && c.pointee.draw != nil { return raw.as_const(&d.pointee.drawn) }
+        } else if fb == d.pointee.drawn_framebuffer && !fb.pointee.dirty { return raw.as_const(&d.pointee.drawn) }
+    }
+    error.pointee = find_destination(c, scratch)
+    return raw.as_const(scratch)
+}
+
+@inline(.never)
+unsafe func find_destination(_ c: *mut Context, _ out: *mut Destination) -> GLenum {
+    let epoch = image_epoch.load(ordering: .relaxed)
+    let error = destination(c, false, out)
+    let d = &c.pointee.draw_state
+    d.pointee.drawn_framebuffer = nil
+    d.pointee.drawn_surface = nil
+    if error == 0 {
+        d.pointee.drawn = out.pointee
+        d.pointee.drawn_framebuffer = c.pointee.framebuffer
+        if c.pointee.framebuffer == nil { d.pointee.drawn_surface = c.pointee.draw }
+        d.pointee.drawn_epoch = epoch
+    }
+    return error
+}
+
+// A push-constant uniform block's values (at most rumi.gl_push_most bytes), 32 bytes a packet. A pass keeps them
+// across pipeline binds (the replays' push blocks); the bound pipeline reads them.
+@inline(.never)
+unsafe func push_block(_ stream: *mut recording.Stream, _ p: *mut GlCode) {
+    let bytes = p.pointee.shadow.count()
+    let base = raw.as_const(&p.pointee.shadow.mutable_span()[0])
+    var at = 0
+    while at < bytes {
+        let length = core.min(bytes - at, 32)
+        var packet = recording.Packet(op: recording.Opcode.push_constants.raw_value(), repeats: 1, first: nil, second: nil, offset: u64(at),
+            length: u64(length), values: [0; 8])
+        raw.copy_bytes(raw.cast<u32, u8>(&packet.values[0]), from: raw.offset_const(base, by: at), count: length)
+        stream.pointee.push_in_pass(packet)
+        at += length
+    }
+}
+
+// The pipeline for `key`, made when new, remembered as the last draw's. nil without memory.
+@inline(.never)
+unsafe func pipeline_for(_ c: *mut Context, _ vertex: *mut target.ShaderHandle, _ fragment: *mut target.ShaderHandle, _ key: GlPipelineKey,
+    _ layout: LayoutKey, _ t: Destination, _ topology: u32) -> *mut target.ResourceHandle {
+    let d = &c.pointee.draw_state
+    var pipeline: *mut target.ResourceHandle = nil
+    if let found = d.pointee.pipelines.get(key) { pipeline = found.pointee } else {
+        pipeline = make_pipeline(c, vertex, fragment, key, layout, t, topology)
+        if pipeline == nil { return nil }
+        if case .err(_) = d.pointee.pipelines.try_insert(key, pipeline) { target.drop_box(pipeline); return nil }
+    }
+    d.pointee.last_key = key
+    d.pointee.last_pipeline = pipeline
+    return pipeline
+}
+
+// The set layouts a stage's resources take (the uniform block a dynamic uniform buffer), and the sets used.
+func stage_layouts(_ stage: borrowing target.ShaderHandle, _ layouts: *mut [neutral.SetLayoutDesc; 4], _ plain_blocks: Bool = false) -> u32 {
+    var used: u32 = 0
+    unsafe {
+        for r in stage.resources() {
+            // Uniform buffers are dynamic: set 0's and (blocks.yugo) set 2's, but a program's of more blocks than dynamic
+            // offsets take.
+            // (Set 1's only one, the border colors' block, is not.)
+            let plain = (plain_blocks && r.set == 2) || r.set == 1
+            let kind = if r.kind == rumi.spirv_uniform_buffer && !plain { neutral.kind_uniform_buffer_dynamic } else { r.kind }
+            add_binding(&layouts.pointee[Int(r.set)], r.binding, kind)
+            used |= u32(1) << r.set
+        }
+    }
+    return used
+}
+
+// The vertex layout and bindings a draw reads, into the draw state: each attribute the program reads, from its
+// array (kept for the submission; client memory copied for this draw) or its current value. With client arrays,
+// vertices [`lo`, `hi`] are the ones the draw reads: each per-vertex client array copies them, every per-vertex array
+// is bound from `lo`, and the draw is rebased by it (`rebase_out`, 0 without client arrays or for a program reading
+// gl_VertexID, whose client arrays copy vertices [0, `hi`]). Per-instance arrays (a
+// divisor) read elements 0 to (`instances` - 1) / divisor: a client one copies them. Each location's format feeds the
+// kind of the shader's input (signed_inputs, unsigned_inputs); an array of another converts. 0, or the GL error.
+@inline(.never)
+unsafe func gather_vertices(_ c: *mut Context, _ p: *mut GlCode, _ lo: u32, _ hi: u32, _ instances: u32, _ rebase_out: *mut u32) -> GLenum {
+    let d = &c.pointee.draw_state
+    var layout = LayoutKey(formats: [0; 16], strides: [0; 16])
+    var handles: [*mut target.ResourceHandle; 16] = [nil; 16]
+    var offsets: [u64; 16] = [0; 16]
+    let client = client_arrays(c, p)
+    // A program reading gl_VertexID sees the vertices' own numbers: its client arrays are copied from vertex 0.
+    let rebase: u32 = if client && !p.pointee.reads_vertex_id { lo } else { 0 }
+    // (A program of a compatibility context: each location's own, old_arrays.yugo.)
+    let mapped = p.pointee.maps_inputs
+    let arrays = if mapped { &c.pointee.compat.pointee.arrays.arrays } else { &c.pointee.vertex_array.pointee.attribs }
+    // Every location the program reads (a matrix attribute's columns each their own).
+    var inputs = p.pointee.input_mask
+    while inputs != 0 {
+        let location = core.trailing_zeros(inputs)
+        inputs &= inputs - 1
+        let bit = u32(1) << u32(location)
+        let kind: u32 = if p.pointee.signed_inputs & bit != 0 { 1 } else if p.pointee.unsigned_inputs & bit != 0 { 2 } else { 0 }
+        let long = p.pointee.double_inputs & bit != 0
+        var array = arrays.pointee[location]
+        if long { take_long_array(c, p, location, &array) }
+        if array.enabled {
+            // A mapped buffer is not drawn from (mapping it moved buffer_epoch, so the arrays are gathered again).
+            if array.buffer != nil {
+                if array.buffer.pointee.mapped { return GL_INVALID_OPERATION }
+                if array.buffer.pointee.read_as & read_as_vertices == 0 { array.buffer.pointee.read_as |= read_as_vertices }
+            }
+            let element = element_bytes(array)
+            // A binding point's stride of 0 (vertex_bindings.yugo): every vertex and instance reads the first element.
+            let still = array.stride < 0
+            let stride = if array.stride > 0 { u32(array.stride) } else { element }
+            // Per-instance arrays step by instance from the base instance's element, whatever their divisor; a divisor past
+            // the target's is refused (both targets here take 2^24 - 1).
+            let divisor = array.divisor
+            if divisor > c.pointee.display.pointee.max_divisor { return GL_INVALID_OPERATION }
+            let skip: u32 = if still { 0 } else if divisor != 0 { c.pointee.base_instance } else { rebase }
+            let count: u32 = if divisor != 0 { (instances - 1) / divisor + 1 } else { hi - rebase + 1 }
+            let step: u32 = if still { neutral.vertex_step_constant << 24 } else if divisor != 0 { (neutral.vertex_step_instance << 24) } else { 0 }
+            let format = attrib_format(array)
+            // Elements that overlap (a stride shorter than one) are converted on host Vulkan, where MoltenVK reads a narrower format.
+            let overlaps = stride < element && !c.pointee.display.pointee.metal
+            if overlaps || needs_conversion(array, format, kind, stride, u64(array.pointer) + u64(skip) * u64(stride)) {
+                // Fetched as 32-bit components of the input's kind (conversions.yugo): a client array's elements as they
+                // are copied, a buffer array's whole buffer once.
+                let words = u32(array.size) * 4
+                layout.formats[location] = converted_format(array.size, kind) | (if still { 0 } else { divisor << 8 })
+                layout.strides[location] = if still { step } else { words | step }
+                if array.buffer == nil {
+                    if array.pointer == 0 || !c.pointee.vertex_array.pointee.client { return GL_INVALID_OPERATION }
+                    var anchor: u8 = 0
+                    let source = raw.as_const(raw.with_address(&anchor, array.pointer + UInt(skip) * UInt(stride)))
+                    if !converted_copy(c, source, Int(count), array, stride, kind, &handles[location], &offsets[location]) { return GL_OUT_OF_MEMORY }
+                    continue
+                }
+                let made = converted_buffer(c, array, stride, kind)
+                if made == nil { return GL_INVALID_OPERATION }
+                if !c.pointee.recorder.keep_allocation(made) { return GL_OUT_OF_MEMORY }
+                handles[location] = made.pointee.handle
+                offsets[location] = u64(skip) * u64(words)
+                continue
+            }
+            layout.formats[location] = format | (if still { 0 } else { divisor << 8 })
+            layout.strides[location] = if still { step } else { stride | step }
+            if array.buffer == nil {
+                // A stippled strip's counts (old_lines.yugo).
+                if mapped && c.pointee.compat.pointee.lines.dash_location == location {
+                    handles[location] = c.pointee.compat.pointee.lines.dash_storage
+                    offsets[location] = c.pointee.compat.pointee.lines.dash_base + 4 * u64(rebase)
+                    continue
+                }
+                // glBegin's vertices are in the ring already.
+                if mapped && c.pointee.compat.pointee.immediate.drawing {
+                    handles[location] = c.pointee.compat.pointee.immediate.storage
+                    offsets[location] = c.pointee.compat.pointee.immediate.base + u64(array.pointer)
+                    continue
+                }
+                // Client memory: its elements copied for this draw.
+                if array.pointer == 0 || !c.pointee.vertex_array.pointee.client { return GL_INVALID_OPERATION }
+                let bytes = u64(count - 1) * u64(stride) + u64(element)
+                var anchor: u8 = 0
+                let source = raw.as_const(raw.with_address(&anchor, array.pointer + UInt(skip) * UInt(stride)))
+                if !client_copy(c, source, bytes, &handles[location], &offsets[location]) { return GL_OUT_OF_MEMORY }
+                continue
+            }
+            if array.buffer.pointee.storage == nil { return GL_INVALID_OPERATION }
+            let storage = drawn_storage(c, array.buffer)
+            if !c.pointee.recorder.keep_allocation(storage) { return GL_OUT_OF_MEMORY }
+            handles[location] = storage.pointee.handle
+            offsets[location] = u64(array.pointer) + u64(skip) * u64(stride)
+        } else {
+            // The current value: four components every vertex reads (a constant step) as the input's kind, bound again
+            // only when it changed since this pass bound it.
+            layout.formats[location] = converted_format(4, kind)
+            layout.strides[location] = neutral.vertex_step_constant << 24
+            let k = 4 * location
+            let all = &c.pointee.current_attribs
+            var v: [u32; 4] = [all.pointee[k], all.pointee[k + 1], all.pointee[k + 2], all.pointee[k + 3]]
+            if mapped { mapped_values(c, k, &v) }
+            if long { long_values(c, p, location, &v) }
+            let held = d.pointee.constants
+            if d.pointee.bound_pass == c.pointee.passes && c.pointee.pass != nil && d.pointee.buffers[location] != nil &&
+                d.pointee.offsets[location] & constant_offset_mark != 0 && held[k] == v[0] && held[k + 1] == v[1] && held[k + 2] == v[2] &&
+                held[k + 3] == v[3] {
+                handles[location] = d.pointee.buffers[location]
+                offsets[location] = d.pointee.offsets[location]
+                continue
+            }
+            guard let slice = ring_slice(c, 16) else { return GL_OUT_OF_MEMORY }
+            raw.copy_bytes(slice.mapping, from: raw.cast_const<u32, u8>(raw.as_const(&v[0])), count: 16)
+            for j in 0..<4 { d.pointee.constants[k + j] = v[j] }
+            handles[location] = slice.storage
+            offsets[location] = slice.base | constant_offset_mark
+        }
+    }
+    let id = layout_id(d, layout, p.pointee.input_mask)
+    if id == 0 { return GL_OUT_OF_MEMORY }
+    d.pointee.vertex_handles = handles
+    d.pointee.vertex_offsets = offsets
+    d.pointee.vertex_layout_id = id
+    d.pointee.vertex_client = client
+    rebase_out.pointee = rebase
+    return 0
+}
+
+// What a draw binds, then its draw: 0, or the GL error. `index_buffer` (wide: 32-bit indices) makes it an indexed draw
+// of `count` indices from index `first`, each offset by `base` (base vertex); else `count` vertices from `first`.
+// `instances` of it (ES 3.0's instanced draws). Vertices [`lo`, `hi`] are the ones it reads (for client arrays).
+// Share lock held.
+unsafe func record_draw(_ c: *mut Context, _ mode: GLenum, _ first: u32, _ count: u32, _ index_buffer: *mut target.ResourceHandle, _ index_offset: u64,
+    _ wide: Bool, _ lo: u32, _ hi: u32, base: i32 = 0, instances: u32 = 1) -> GLenum {
+    let error = record_draw_of<0>(c, mode, first, count, index_buffer, index_offset, wide, lo, hi, base, instances, nil, 0)
+    // Its program changed its stages for a border color (sampling.yugo's border_program): once a program.
+    return if error == draw_again { record_draw(c, mode, first, count, index_buffer, index_offset, wide, lo, hi, base: base, instances: instances) } else { error }
+}
+
+// record_draw with the draw's parameters at byte `offset` of `arguments` when the GPU runs it (indirect.yugo), which the
+// caller keeps for the submission. No client arrays.
+@inline(.never)
+unsafe func record_draw_indirect(_ c: *mut Context, _ mode: GLenum, _ index_buffer: *mut target.ResourceHandle, _ wide: Bool,
+    _ arguments: *mut target.ResourceHandle, _ offset: u64) -> GLenum {
+    let error = record_draw_of<1>(c, mode, 0, 0, index_buffer, 0, wide, 0, 0, 0, 1, arguments, offset)
+    return if error == draw_again { record_draw_indirect(c, mode, index_buffer, wide, arguments, offset) } else { error }
+}
+
+// record_draw of `instances` instances of the vertices a transform feedback session captured: the bytes the word at `offset`
+// of `counter` holds when the GPU runs it, over `stride` (glDrawTransformFeedback's, feedback.yugo).
+@inline(.never)
+unsafe func record_draw_captured(_ c: *mut Context, _ mode: GLenum, _ counter: *mut target.ResourceHandle, _ offset: u64, _ stride: u32, _ instances: u32) -> GLenum {
+    let error = record_draw_of<1>(c, mode, 0, stride, nil, 0, false, 0, 0, 0, instances, counter, offset)
+    return if error == draw_again { record_draw_captured(c, mode, counter, offset, stride, instances) } else { error }
+}
+
+@inline(.always)
+unsafe func record_draw_of<const Indirect: Int>(_ c: *mut Context, _ mode: GLenum, _ first: u32, _ count: u32, _ index_buffer: *mut target.ResourceHandle,
+    _ index_offset: u64, _ wide: Bool, _ lo: u32, _ hi: u32, _ base: i32, _ instances: u32, _ arguments: *mut target.ResourceHandle,
+    _ arguments_offset: u64) -> GLenum {
+    let p = c.pointee.program
+    const if Indirect == 0 {
+        if repeats(c, p, mode) {
+            let recorded = record_repeat(c, p, first, count, index_buffer, index_offset, wide, base, instances)
+            if recorded != draw_again { return recorded }
+        }
+    }
+    var found = no_destination()
+    var error: GLenum = 0
+    let t = draw_destination(c, &found, &error)
+    if error != 0 { return error }
+    if t.pointee.binding == nil { return 0 }
+    let points = mode == GL_POINTS
+    // Metal applies a static sample mask in the fragment stage: a stage variant for it.
+    let mask = if c.pointee.display.pointee.metal { coverage_mask(raw.as_const(&c.pointee.state), t.pointee.samples,
+        raw.as_const(&c.pointee.core_state.sample_mask_word)) } else { u32(0) }
+    var vertex_stage: *mut target.ShaderHandle = nil
+    var fragment_stage: *mut target.ShaderHandle = nil
+    if !program_stages(c, p, points, mask, t, &vertex_stage, &fragment_stage) { return GL_OUT_OF_MEMORY }
+    // The vertex layout: each attribute the program reads, from its array or its current value.
+    let d = &c.pointee.draw_state
+    // The vertex layout and bindings: the last draw's while this pass, the program and every vertex array and buffer
+    // stay as they were (dirty_vertex, buffer_epoch) and it read no client memory; else gathered again.
+    let epoch = buffer_epoch.load(ordering: .relaxed)
+    let reused = d.pointee.dirty & dirty_vertex == 0 && d.pointee.vertex_pass == c.pointee.passes && c.pointee.pass != nil &&
+        c.pointee.pass_surface == t.pointee.surface && c.pointee.pass_framebuffer == t.pointee.framebuffer &&
+        d.pointee.vertex_program == p.pointee.executable_id && d.pointee.vertex_epoch == epoch
+    var rebase: u32 = 0
+    if !reused {
+        let gathered = gather_vertices(c, p, lo, hi, instances, &rebase)
+        if gathered != 0 { return gathered }
+    }
+    // A geometry program's mesh function for the layout (Metal).
+    // (Its mode checked again here: a share group's other context may have relinked it since draw_checks' bit was set.)
+    if vertex_stage == nil {
+        if geometry_input_of(mode) != p.pointee.drawn_input { return GL_INVALID_OPERATION }
+        vertex_stage = geometry_stage(c, p, d.pointee.last_layout)
+        if vertex_stage == nil { return GL_OUT_OF_MEMORY }
+    }
+    // The pipeline key: the last draw's while pipeline state (dirty_pipeline), the program, the layout, the target
+    // formats and the topology stay as they were; else its state words made again.
+    let topology = topology_of(mode)
+    let s = &c.pointee.state
+    let targets = formats_id(d, t.pointee.targets)
+    // The program and, drawing points, the size word (bits 1-32: core's glPointSize, fixed_point_word), or a patch's vertices.
+    let program_word = (p.pointee.executable_id << 33) | (if points { (u64(fixed_point_word(c)) << 1) | 1 }
+        else if mode == GL_PATCHES { u64(c.pointee.core_state.patch_vertices) << 1 } else { 0 })
+    var key = d.pointee.last_key
+    if d.pointee.dirty & dirty_pipeline != 0 || d.pointee.last_pipeline == nil || key.program != program_word || key.layout != d.pointee.vertex_layout_id ||
+        key.targets != targets || key.raster & 7 != topology & 7 {
+        key = pipeline_key(c, p, fragment_stage, t, program_word, targets, topology)
+    }
+    if key.layout == 0 || key.targets == 0 { return GL_OUT_OF_MEMORY }
+    // Images that record copies or clears part the pass first, before anything counts on what it has bound (images.yugo): before the
+    // samplers' set too, whose textures may be the ones an image unit has made again.
+    if p.pointee.stores && p.pointee.image_units.count() != 0 && images_part_pass(c, p) { end_pass(c) }
+    // The samplers' set: a recent one for the same textures, unchanged, or one resolved (and made) before the pass,
+    // as making one may record or wait (sampling.yugo).
+    var table = -1
+    if p.pointee.units.count() > 0 {
+        table = recent_table(c, p)
+        if table < 0 {
+            var error: GLenum = 0
+            table = resolve_table(c, p, vertex_stage, fragment_stage, &error)
+            if table < 0 { return error }
+        }
+        if may_loop(c, table) {
+            var error: GLenum = draw_again
+            if part_loops(c, p, &error) { return error }
+        }
+    }
+    // The uniform blocks' set 2 (blocks.yugo), resolved before the pass as the samplers' set is, unless the last bind
+    // stands (blocks_due).
+    var blocks_bind = false
+    if p.pointee.blocks.count() != 0 {
+        let resolved = prepare_blocks(c, p, t, vertex_stage, fragment_stage, &blocks_bind)
+        if resolved != 0 { return resolved }
+    } else if c.pointee.blocks.bound_executable != 0 {
+        c.pointee.blocks.bound_executable = 0
+    }
+    // ES 3.1's storage, set 3 (compute.yugo).
+    var storage: *mut Void = nil
+    if p.pointee.stores {
+        let resolved = resolve_storage(c, p, vertex_stage, fragment_stage, &storage)
+        if resolved != 0 { return resolved }
+    }
+    // The pass, its state bound again when it is a new one.
+    if c.pointee.pass == nil || c.pointee.pass_surface != t.pointee.surface || c.pointee.pass_framebuffer != t.pointee.framebuffer {
+        if !begin_destination_pass(c, t, 0) { return GL_OUT_OF_MEMORY }
+    }
+    let fresh_pass = d.pointee.bound_pass != c.pointee.passes
+    if fresh_pass {
+        d.pointee.bound_pass = c.pointee.passes
+        d.pointee.pipeline = nil
+        d.pointee.buffers = [nil; 16]
+        d.pointee.index_buffer = nil
+        d.pointee.dirty = dirty_all
+    }
+    var pipeline = d.pointee.last_pipeline
+    if pipeline == nil || !key.equals(d.pointee.last_key) {
+        pipeline = pipeline_for(c, vertex_stage, fragment_stage, key, d.pointee.last_layout, t.pointee, topology)
+        if pipeline == nil { return GL_OUT_OF_MEMORY }
+    }
+    let stream = c.pointee.recorder.stream
+    let pipeline_changed = pipeline != d.pointee.pipeline
+    // The context's pipelines live until it goes, which waits for its work (context.yugo's free_context): a bind
+    // holds nothing.
+    if pipeline_changed {
+        // A pipeline Metal rotates the draws of (provoking_bit) prepares them before its pass.
+        // So does a tessellation pipeline: its kernel runs there.
+        if key.raster & provoking_rotated != 0 || p.pointee.drawn_input == GL_PATCHES { stream.pointee.mark_prepares(c.pointee.pass_packet) }
+        stream.pointee.bind(.bind_pipeline, pipeline.pointee.packet(), 0, 0)
+        d.pointee.pipeline = pipeline
+        if key.raster & raster_discard == 0 { c.pointee.pass_rasterizes = true }
+        // A pipeline takes the dynamic state it reads again.
+        d.pointee.dirty |= dirty_blend_color | dirty_stencil | dirty_bias
+        // One whose geometry stage picks viewports takes them all (viewports.yugo).
+        if p.pointee.picks_viewports { d.pointee.dirty |= dirty_viewport | dirty_scissor }
+        // A capturing pipeline's pass captures in a session of its own (feedback.yugo): a pass's first draw binds its
+        // pipeline, and closing a session lets the bound pipeline go, so the next capturing draw opens one.
+        if key.raster & raster_capture != 0 && !c.pointee.capture_open && !open_capture(c) { return GL_OUT_OF_MEMORY }
+    }
+    if !reused {
+        var bound = p.pointee.input_mask
+        while bound != 0 {
+            let location = core.trailing_zeros(bound)
+            bound &= bound - 1
+            let h = d.pointee.vertex_handles[location]
+            let offset = d.pointee.vertex_offsets[location]
+            if h == nil || (h == d.pointee.buffers[location] && offset == d.pointee.offsets[location]) { continue }
+            stream.pointee.bind(.vertex, h.pointee.packet(), u32(location), offset & ~constant_offset_mark)
+            d.pointee.buffers[location] = h
+            d.pointee.offsets[location] = offset
+        }
+        d.pointee.vertex_pass = if d.pointee.vertex_client { 0 } else { c.pointee.passes }
+        d.pointee.vertex_program = p.pointee.executable_id
+        d.pointee.vertex_epoch = epoch
+    }
+    if d.pointee.dirty & (dirty_viewport | dirty_scissor) != 0 && p.pointee.picks_viewports {
+        set_views(c, stream, t.pointee.width, t.pointee.height)
+        d.pointee.dirty &= ~(dirty_viewport | dirty_scissor)
+    }
+    if d.pointee.dirty & dirty_viewport != 0 {
+        // Back to one viewport: to one scissor box too, as Metal's counts agree.
+        if c.pointee.views.apart & views_sent != 0 { c.pointee.views.apart &= ~views_sent; d.pointee.dirty |= dirty_scissor }
+        // GL's viewport and depth range as they are: GL's rows are the target's.
+        let v = window_viewport(c, s.pointee.viewport)
+        stream.pointee.set_viewport(recording.Viewport(x: f32(v[0]), y: f32(v[1]), width: f32(v[2]), height: f32(v[3]), min_depth: f32(s.pointee.depth_range[0]),
+            max_depth: f32(s.pointee.depth_range[1])))
+    }
+    if d.pointee.dirty & dirty_scissor != 0 {
+        send_scissor(raw.as_const(s), stream, t.pointee.width, t.pointee.height)
+    }
+    if d.pointee.dirty & dirty_blend_color != 0 && reads_constant(key.blend) {
+        let k = s.pointee.blend_color
+        stream.pointee.set_state(.blend_constants, [core.bit_pattern32(k[0]), core.bit_pattern32(k[1]), core.bit_pattern32(k[2]),
+            core.bit_pattern32(k[3]), 0, 0, 0, 0])
+    }
+    if d.pointee.dirty & dirty_stencil != 0 && key.depth & 32 != 0 {
+        // References clamp to the stencil's range (GL ES 2.0, 4.1.5); masks take its 8 bits.
+        let front = u32(core.min(core.max(s.pointee.stencil_ref[0], 0), 255))
+        let back = u32(core.min(core.max(s.pointee.stencil_ref[1], 0), 255))
+        stream.pointee.set_state(.stencil_reference, [front, back, 0, 0, 0, 0, 0, 0])
+        stream.pointee.set_state(.stencil_masks, [s.pointee.stencil_value_mask[0] & 0xff, s.pointee.stencil_value_mask[1] & 0xff, s.pointee.stencil_mask[0] & 0xff,
+            s.pointee.stencil_mask[1] & 0xff, 3, 0, 0, 0])
+    }
+    if d.pointee.dirty & dirty_bias != 0 && key.depth & (u64(1) << 30) != 0 {
+        // Polygon offset: GL's units are the constant factor and its factor the slope, as Vulkan's are. The
+        // 24-bit depths are stored as 32-bit floats, whose resolvable difference varies with depth.
+        stream.pointee.set_state(.depth_bias, [core.bit_pattern32(s.pointee.polygon_offset[1]), core.bit_pattern32(c.pointee.core_state.offset_clamp), core.bit_pattern32(s.pointee.polygon_offset[0]), 0, 0, 0, 0, 0])
+    }
+    d.pointee.dirty = 0
+    d.pointee.repeat_program = 0
+    // gl_DepthRange's values, and the drawable's height (origin_upper_left's), written when the program reads them.
+    if p.pointee.depth_range >= 0 { hidden_uniforms(c, p, t.pointee.height, t.pointee.samples) }
+    if !bind_uniforms(c, p, fresh_pass) { return GL_OUT_OF_MEMORY }
+    if table >= 0 && !bind_table(c, table, fresh_pass || pipeline_changed) { return GL_OUT_OF_MEMORY }
+    if blocks_bind && !bind_blocks(c, p, raw.as_const(&c.pointee.blocks.pending)) { return GL_OUT_OF_MEMORY }
+    if storage != nil {
+        stream.pointee.bind(.bind_set, storage, 3, 0)
+        c.pointee.compute.stored_pass = c.pointee.passes
+    }
+    // Points' and patches' state words and what a stage's storage and images need are looked at every draw.
+    d.pointee.repeat_program = if points || mode == GL_PATCHES || p.pointee.stores || p.pointee.picks_viewports { 0 }
+        else { p.pointee.executable_id }
+    d.pointee.repeat_mode = mode
+    return issue_draw<Indirect>(c, first, count, index_buffer, index_offset, wide, base, instances, rebase, arguments, arguments_offset)
+}
+
+// The scissor box: GL's, cut to a destination of `width` by `height`, or all of it.
+@inline(.always)
+unsafe func send_scissor(_ s: *GlState, _ stream: *mut recording.Stream, _ width: u32, _ height: u32) {
+    let box = if s.pointee.caps & cap_scissor_test != 0 { clip_to(s.pointee.scissor, width, height) } else { [0, 0, i32(width), i32(height)] }
+    stream.pointee.set_scissor(box[0], box[1], box[0] + box[2], box[1] + box[3])
+}
+
+// Whether a draw of `mode` stands on the last one recorded in full: the same program and pass, on the same destination, no state
+// but the scissor, vertex array, buffer or image changed since. Its textures, uniforms, blocks and indices may have too: record_repeat
+// looks at those.
+@inline(.always)
+unsafe func repeats(_ c: *mut Context, _ p: *mut GlCode, _ mode: GLenum) -> Bool {
+    let d = &c.pointee.draw_state
+    if d.pointee.repeat_program != p.pointee.executable_id || d.pointee.repeat_mode != mode || d.pointee.dirty & ~dirty_scissor != 0 { return false }
+    let passes = c.pointee.passes
+    if c.pointee.pass == nil || d.pointee.bound_pass != passes || d.pointee.vertex_pass != passes || d.pointee.vertex_program != p.pointee.executable_id ||
+        d.pointee.vertex_epoch != buffer_epoch.load(ordering: .relaxed) || d.pointee.drawn_epoch != image_epoch.load(ordering: .relaxed) ||
+        d.pointee.pipeline == nil || d.pointee.pipeline != d.pointee.last_pipeline { return false }
+    let fb = c.pointee.framebuffer
+    return if fb == nil { c.pointee.draw == d.pointee.drawn_surface && c.pointee.pass_surface == c.pointee.draw && c.pointee.pass_framebuffer == nil }
+        else { fb == d.pointee.drawn_framebuffer && c.pointee.pass_framebuffer == fb && !fb.pointee.dirty }
+}
+
+// A draw that repeats: what may differ from the last one's bound, then the draw. draw_again, with nothing recorded, when its
+// textures' set is not a recent one or its blocks need another (record_draw_of resolves them).
+@inline(.always)
+unsafe func record_repeat(_ c: *mut Context, _ p: *mut GlCode, _ first: u32, _ count: u32, _ index_buffer: *mut target.ResourceHandle, _ index_offset: u64,
+    _ wide: Bool, _ base: i32, _ instances: u32) -> GLenum {
+    var table = -1
+    if p.pointee.units.count() > 0 {
+        table = recent_table(c, p)
+        if table < 0 || may_loop(c, table) { return draw_again }
+    }
+    let blocks = p.pointee.blocks.count() != 0 && (c.pointee.blocks.bound_executable != p.pointee.executable_id ||
+        c.pointee.blocks.bound_epoch != block_epoch.load(ordering: .relaxed))
+    if blocks && !repeat_blocks(c, p) { return draw_again }
+    let d = &c.pointee.draw_state
+    if d.pointee.dirty != 0 {
+        // The scissor alone, of a program that takes one (repeats).
+        send_scissor(raw.as_const(&c.pointee.state), c.pointee.recorder.stream, d.pointee.drawn.width, d.pointee.drawn.height)
+        d.pointee.dirty = 0
+    }
+    if p.pointee.depth_range >= 0 { hidden_uniforms(c, p, d.pointee.drawn.height, d.pointee.drawn.samples) }
+    if !bind_uniforms(c, p, false) { return GL_OUT_OF_MEMORY }
+    if table >= 0 && !bind_table(c, table, false) { return GL_OUT_OF_MEMORY }
+    if blocks && !bind_blocks(c, p, raw.as_const(&c.pointee.blocks.pending)) { return GL_OUT_OF_MEMORY }
+    return issue_draw<0>(c, first, count, index_buffer, index_offset, wide, base, instances, 0, nil, 0)
+}
+
+// The program's uniform block, pushed (a small one, rumi.gl_pushes) or copied into the ring when this pass has not bound its
+// current values. False without memory.
+@inline(.always)
+unsafe func bind_uniforms(_ c: *mut Context, _ p: *mut GlCode, _ fresh_pass: Bool) -> Bool {
+    let d = &c.pointee.draw_state
+    let stream = c.pointee.recorder.stream
+    let block_stale = p.pointee.shadow.count() > 0 && (d.pointee.block_executable != p.pointee.executable_id ||
+        d.pointee.block_version != p.pointee.uniform_version || fresh_pass)
+    if block_stale && p.pointee.push {
+        push_block(stream, p)
+        d.pointee.block_executable = p.pointee.executable_id
+        d.pointee.block_version = p.pointee.uniform_version
+    } else if block_stale {
+        let bytes = u32(p.pointee.shadow.count())
+        guard let slice = ring_slice(c, u64(bytes)) else { return false }
+        raw.copy_bytes(slice.mapping, from: raw.as_const(&p.pointee.shadow.mutable_span()[0]), count: Int(bytes))
+        let view = d.pointee.ring.view(raw.as_const(device_of(c)), slice, bytes)
+        if view == nil { return false }
+        stream.pointee.bind(.bind_set, view.pointee.packet(), 0, slice.base)
+        d.pointee.block_executable = p.pointee.executable_id
+        d.pointee.block_version = p.pointee.uniform_version
+    }
+    return true
+}
+
+// Binds the indices, unless they are bound, and records the draw (record_draw_of's parameters; `rebase` the first vertex
+// client arrays were copied from).
+@inline(.always)
+unsafe func issue_draw<const Indirect: Int>(_ c: *mut Context, _ first: u32, _ count: u32, _ index_buffer: *mut target.ResourceHandle, _ index_offset: u64,
+    _ wide: Bool, _ base: i32, _ instances: u32, _ rebase: u32, _ arguments: *mut target.ResourceHandle, _ arguments_offset: u64) -> GLenum {
+    let d = &c.pointee.draw_state
+    let stream = c.pointee.recorder.stream
+    if index_buffer != nil {
+        if index_buffer != d.pointee.index_buffer || index_offset != d.pointee.index_offset || wide != d.pointee.index_wide {
+            stream.pointee.bind(.index, index_buffer.pointee.packet(), if wide { 1 } else { 0 }, index_offset)
+            d.pointee.index_buffer = index_buffer
+            d.pointee.index_offset = index_offset
+            d.pointee.index_wide = wide
+        }
+        const if Indirect != 0 {
+            stream.pointee.indirect(.draw_indexed_indirect, arguments.pointee.packet(), arguments_offset, 1, u32(recording.indirect_indexed_bytes))
+            c.pointee.recorder.draws += 1
+            return 0
+        }
+        stream.pointee.draw_indexed(recording.Draw(indices: count, instances: instances, first_index: first, base_vertex: base &- i32(truncating: rebase),
+            first_instance: 0))
+    } else {
+        const if Indirect != 0 {
+            if count != 0 {
+                // From a counter: its draw's arguments are made before the pass.
+                stream.pointee.mark_prepares(c.pointee.pass_packet)
+                stream.pointee.draw_from_counter(arguments.pointee.packet(), arguments_offset, instances, 0, 0, count)
+                c.pointee.recorder.draws += 1
+                return 0
+            }
+            stream.pointee.indirect(.draw_indirect, arguments.pointee.packet(), arguments_offset, 1, u32(recording.indirect_draw_bytes))
+            c.pointee.recorder.draws += 1
+            return 0
+        }
+        stream.pointee.draw_vertices(count, instances, first - rebase, 0)
+    }
+    c.pointee.recorder.draws += 1
+    return 0
+}
+
+// gl_DepthRange (near, far, diff) in the program's shadow from this context's depth range, its version moved when
+// they changed (GL ES 2.0, 7.5: the uniform follows glDepthRangef).
+// The hidden uniforms a program's draws write: gl_DepthRange's values, the drawable's height and its samples.
+@inline(.never)
+unsafe func hidden_uniforms(_ c: *mut Context, _ p: *mut GlCode, _ height: u32, _ samples: u32) {
+    if p.pointee.depth_range_at >= 0 { depth_range_uniform(c, p) }
+    if p.pointee.drawable_height >= 0 { drawable_uniforms(p, height, samples) }
+    if p.pointee.lod_bias_at >= 0 { lod_bias_uniforms(c, p) }
+    if p.pointee.draw_parameters_at >= 0 { draw_parameter_uniforms(c, p) }
+    if p.pointee.subroutine_uniforms.count() > 0 { write_subroutines(c, p) }
+    if p.pointee.patch_levels_at >= 0 { patch_level_uniforms(c, p) }
+}
+
+// glPatchParameterfv's levels in the shadow of a program with no control stage of its own: the outer four, then the inner two.
+unsafe func patch_level_uniforms(_ c: *mut Context, _ p: *mut GlCode) {
+    let at = Int(p.pointee.patch_levels_at)
+    let shadow = p.pointee.shadow.mutable_span()
+    if at + 24 > shadow.count { return }
+    var changed = false
+    for k in 0..<6 {
+        let bits = core.bit_pattern32(c.pointee.core_state.patch_levels[k])
+        for b in 0..<4 {
+            let byte = u8(truncating: bits >> u32(8 * b))
+            if shadow[at + 4 * k + b] != byte { shadow[at + 4 * k + b] = byte; changed = true }
+        }
+    }
+    if changed { p.pointee.uniform_version += 1 }
+}
+
+// GL_MAX_TEXTURE_LOD_BIAS.
+let max_lod_bias: f32 = 16
+
+// Each sampler binding's LOD bias in the program's shadow (Rumi's lowering adds it to the binding's lookups): its
+// unit's sampler object's GL_TEXTURE_LOD_BIAS, else its texture's, clamped to GL_MAX_TEXTURE_LOD_BIAS; the version
+// moved when one changed. Share lock held.
+unsafe func lod_bias_uniforms(_ c: *mut Context, _ p: *mut GlCode) {
+    let at = Int(p.pointee.lod_bias_at)
+    let count = p.pointee.units.count()
+    let shadow = p.pointee.shadow.mutable_span()
+    if at + 4 * count > shadow.count { return }
+    var changed = false
+    for b in 0..<count {
+        let unit = Int(p.pointee.units.span()[b])
+        if unit < 0 || unit >= texture_units { continue }
+        let kind = p.pointee.sampler_kinds.span()[b]
+        let object = c.pointee.sampler_units[unit]
+        let bias = if object != nil { object.pointee.params.lod_bias } else { unit_texture(c, u32(kind & 15) + 1, unit).pointee.params.lod_bias }
+        let bits = core.bit_pattern32(core.min(core.max(bias, -max_lod_bias), max_lod_bias))
+        for k in 0..<4 {
+            let byte = u8(truncating: bits >> u32(8 * k))
+            if shadow[at + 4 * b + k] != byte { shadow[at + 4 * b + k] = byte; changed = true }
+        }
+    }
+    if changed { p.pointee.uniform_version += 1 }
+}
+
+// The drawable's height (origin_upper_left's) and samples (gl_NumSamples) in the program's shadow, its version moved
+// when they changed.
+unsafe func drawable_uniforms(_ p: *mut GlCode, _ height: u32, _ samples: u32) {
+    let at = Int(p.pointee.drawable_height)
+    let shadow = p.pointee.shadow.mutable_span()
+    if at + 8 > shadow.count { return }
+    let bits = u64(core.bit_pattern32(f32(height))) | (u64(core.max(samples, 1)) << 32)
+    var changed = false
+    for b in 0..<8 {
+        let byte = u8(truncating: bits >> u64(8 * b))
+        if shadow[at + b] != byte { shadow[at + b] = byte; changed = true }
+    }
+    if changed { p.pointee.uniform_version += 1 }
+}
+
+// gl_BaseVertex, gl_BaseInstance and gl_DrawID (GL 4.6) in the program's shadow, its version moved when they changed.
+unsafe func draw_parameter_uniforms(_ c: *mut Context, _ p: *mut GlCode) {
+    let at = Int(p.pointee.draw_parameters_at)
+    let shadow = p.pointee.shadow.mutable_span()
+    if at + 12 > shadow.count { return }
+    let words: [u32; 3] = [u32(truncating: c.pointee.base_vertex), c.pointee.base_instance, u32(truncating: c.pointee.draw_id)]
+    var changed = false
+    for b in 0..<12 {
+        let byte = u8(truncating: words[b / 4] >> u32(8 * (b % 4)))
+        if shadow[at + b] != byte { shadow[at + b] = byte; changed = true }
+    }
+    if changed { p.pointee.uniform_version += 1 }
+}
+
+unsafe func depth_range_uniform(_ c: *mut Context, _ p: *mut GlCode) {
+    let range = c.pointee.state.depth_range
+    let values: [f32; 3] = [f32(range[0]), f32(range[1]), f32(range[1] - range[0])]
+    let at = Int(p.pointee.depth_range_at)
+    let shadow = p.pointee.shadow.mutable_span()
+    if at + 12 > shadow.count { return }
+    var changed = false
+    for k in 0..<3 {
+        let bits = core.bit_pattern32(values[k])
+        for b in 0..<4 {
+            let byte = u8(truncating: bits >> u32(8 * b))
+            if shadow[at + 4 * k + b] != byte { shadow[at + 4 * k + b] = byte; changed = true }
+        }
+    }
+    if changed { p.pointee.uniform_version += 1 }
+}
+
+// Whether the program reads an enabled array from client memory (Context.client_mask). Every indexed draw asks it: inlined.
+@inline(.always)
+unsafe func client_arrays(_ c: *mut Context, _ p: *mut GlCode) -> Bool {
+    return c.pointee.client_mask & p.pointee.input_mask != 0
+}
+
+// `bytes` of client memory for this draw: a ring slice, or past the ring's 1 MiB a buffer of their own (held
+// for the submission). False without memory.
+unsafe func client_copy(_ c: *mut Context, _ source: *u8, _ bytes: u64, _ handle: *mut *mut target.ResourceHandle, _ offset: *mut u64) -> Bool {
+    if bytes <= 1024 * 1024 {
+        guard let slice = ring_slice(c, bytes) else { return false }
+        raw.copy_bytes(slice.mapping, from: source, count: Int(bytes))
+        handle.pointee = slice.storage
+        offset.pointee = slice.base
+        return true
+    }
+    if bytes > u64(u32.max_value) { return false }
+    let own = device_of(c).pointee.buffer(u32(bytes))
+    if own == nil { return false }
+    raw.copy_bytes(raw.from_void<u8>(own.pointee.mapping()), from: source, count: Int(bytes))
+    let held = c.pointee.recorder.hold(own)
+    handle.pointee = own
+    offset.pointee = 0
+    // The recording holds a copy of the handle; the box goes once bound (vertex binds name the native buffer).
+    c.pointee.draw_state.client_buffers.append(own)
+    return held
+}
+
+// A client array's `count` elements converted to 32-bit components of `kind` for this draw (client_copy's places). False
+// without memory.
+unsafe func converted_copy(_ c: *mut Context, _ source: *u8, _ count: Int, _ array: AttribArray, _ stride: u32, _ kind: u32,
+    _ handle: *mut *mut target.ResourceHandle, _ offset: *mut u64) -> Bool {
+    let bytes = u64(count) * u64(array.size) * 4
+    if bytes <= 1024 * 1024 {
+        guard let slice = ring_slice(c, bytes) else { return false }
+        convert_vertices(slice.mapping, source, count, array, stride, kind)
+        handle.pointee = slice.storage
+        offset.pointee = slice.base
+        return true
+    }
+    if bytes > u64(u32.max_value) { return false }
+    let own = device_of(c).pointee.buffer(u32(bytes))
+    if own == nil { return false }
+    convert_vertices(raw.from_void<u8>(own.pointee.mapping()), source, count, array, stride, kind)
+    let held = c.pointee.recorder.hold(own)
+    handle.pointee = own
+    offset.pointee = 0
+    c.pointee.draw_state.client_buffers.append(own)
+    return held
+}
+
+func mode_valid(_ mode: GLenum) -> Bool { return mode <= GL_TRIANGLE_FAN }
+
+// The vertices (or indices) a mode draws of `count`: whole primitives only.
+func drawn(_ mode: GLenum, _ count: u32) -> u32 {
+    switch mode {
+        case GL_LINES: return count & ~u32(1)
+        case GL_LINE_STRIP, GL_LINE_LOOP: return if count >= 2 { count } else { 0 }
+        case GL_TRIANGLES: return count - count % 3
+        case GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN: return if count >= 3 { count } else { 0 }
+        case GL_LINES_ADJACENCY: return count - count % 4
+        case GL_LINE_STRIP_ADJACENCY: return if count >= 4 { count } else { 0 }
+        case GL_TRIANGLES_ADJACENCY: return count - count % 6
+        case GL_TRIANGLE_STRIP_ADJACENCY: return if count >= 6 { count & ~u32(1) } else { 0 }
+        default: return count
+    }
+}
+
+// The context's fan pattern for fans of at least `n` vertices, grown (by doubling, from 64) when shorter: work recorded
+// with the one it replaces keeps that one. nil without memory.
+unsafe func fan_pattern(_ c: *mut Context, _ n: u32) -> *mut Allocation {
+    let d = &c.pointee.draw_state
+    if n <= d.pointee.fan_vertices { return d.pointee.fan_pattern }
+    return grow_fan_pattern(c, n)
+}
+
+@inline(.never)
+unsafe func grow_fan_pattern(_ c: *mut Context, _ n: u32) -> *mut Allocation {
+    let d = &c.pointee.draw_state
+    let vertices = core.max(n, core.max(2 * d.pointee.fan_vertices, 64))
+    if u64(vertices) * 12 > u64(u32.max_value) { return nil }
+    let made = buffer_memory(device_of(c), u64(vertices - 2) * 12)
+    if made == nil { return nil }
+    let out = raw.cast<u8, u32>(made.pointee.mapping)
+    for k in 2..<Int(vertices) {
+        let at = 3 * (k - 2)
+        raw.offset(out, by: at).pointee = 0
+        raw.offset(out, by: at + 1).pointee = u32(k - 1)
+        raw.offset(out, by: at + 2).pointee = u32(k)
+    }
+    storage_release(d.pointee.fan_pattern)
+    d.pointee.fan_pattern = made
+    d.pointee.fan_vertices = vertices
+    return made
+}
+
+// Rewritten indices for `count` of `source(k)` (rewrite_segment): a fan's triangles (its first, k - 1, k), a loop's lines
+// (its strip's and the closing one), and other modes' indices as they are, as 32-bit indices in the ring; `order`
+// (rewrite_order) turns each primitive to start at its provoking vertex, strips as lists. With
+// `restart` (an index's value; u64.max for none, as for draws without indices), each restart index begins a new
+// primitive (ES 3.0, 2.9.2): a strip keeps it as the targets' own (all ones), and fans, loops, lists and points begin
+// again, a list's unfinished primitive dropped. The slice and the count, or .none without memory.
+unsafe func rewrite(_ c: *mut Context, _ mode: GLenum, _ count: u32, _ source: *Void, _ type_: GLenum, _ base: u32,
+    _ restart: u64 = u64.max_value, order: u32 = 0) -> Optional<(target.RingSlice, u32)> {
+    let flatten = flat_adjacency(c, mode)
+    let bound = if mode == GL_TRIANGLE_FAN || order == rewrite_rotated { 3 * count } else if mode == GL_LINE_LOOP || flatten { 2 * count } else { count }
+    guard let slice = ring_slice(c, u64(core.max(bound, 1)) * 4) else { return .none }
+    let out = raw.cast<u8, u32>(slice.mapping)
+    let strip = (mode == GL_LINE_STRIP || mode == GL_TRIANGLE_STRIP) && order != rewrite_rotated
+    var n = 0
+    var from = 0
+    for k in 0...Int(count) {
+        if k < Int(count) && (restart == u64.max_value || u64(source_index(source, type_, base, k)) != restart) { continue }
+        n = if flatten { adjacency_segment(out, n, mode, source, type_, base, from, k, order) } else { rewrite_segment(out, n, mode, source, type_, base, from, k, order) }
+        if k < Int(count) && strip {
+            raw.offset(out, by: n).pointee = u32.max_value
+            n += 1
+        }
+        from = k + 1
+    }
+    return .some((slice, u32(n)))
+}
+
+// One run of a draw's indices, [`from`, `to`), as rewrite writes it at `out` + `n`: the count written then. Rotated
+// (rewrite_rotated), each primitive starts at its last vertex in the targets' order turned, which keeps its winding: a
+// list's triangle (a, b, c) as (c, a, b), a strip's even triangle the same and its odd one, the targets' (t, t + 2,
+// t + 1), as (t + 2, t + 1, t), a fan's (first, k - 1, k) as (k, first, k - 1); lines reversed (rotation).
+// rewrite_fan_first writes a fan's as (k - 1, k, first).
+unsafe func rewrite_segment(_ out: *mut u32, _ n: Int, _ mode: GLenum, _ source: *Void, _ type_: GLenum, _ base: u32, _ from: Int, _ to: Int,
+    _ order: u32) -> Int {
+    var at = n
+    let length = to - from
+    if mode == GL_TRIANGLE_FAN {
+        if length < 3 { return at }
+        let center = source_index(source, type_, base, from)
+        for k in (from + 2)..<to {
+            let b = source_index(source, type_, base, k - 1)
+            let c = source_index(source, type_, base, k)
+            let (x, y, z) = if order == rewrite_rotated { (c, center, b) } else if order == rewrite_fan_first { (b, c, center) } else { (center, b, c) }
+            raw.offset(out, by: at).pointee = x
+            raw.offset(out, by: at + 1).pointee = y
+            raw.offset(out, by: at + 2).pointee = z
+            at += 3
+        }
+        return at
+    }
+    if mode == GL_LINE_LOOP {
+        if length < 2 { return at }
+        for k in from..<to {
+            let a = source_index(source, type_, base, k)
+            let b = source_index(source, type_, base, if k + 1 < to { k + 1 } else { from })
+            raw.offset(out, by: at).pointee = if order == rewrite_rotated { b } else { a }
+            raw.offset(out, by: at + 1).pointee = if order == rewrite_rotated { a } else { b }
+            at += 2
+        }
+        return at
+    }
+    if order == rewrite_rotated && mode != GL_POINTS { return rotated_segment(out, at, mode, source, type_, base, from, to) }
+    let whole = if mode == GL_TRIANGLES { length - length % 3 } else if mode == GL_LINES { length & ~1 } else { length }
+    for k in from..<(from + whole) {
+        raw.offset(out, by: at).pointee = source_index(source, type_, base, k)
+        at += 1
+    }
+    return at
+}
+
+// One run [`from`, `to`) of an adjacency draw without a geometry stage, its primitives' own vertices as lists at `out` +
+// `n` (GL 3.3's 2.6.1): lines with adjacency (a, b, c, d) as (b, c); a strip's segments but its ends; triangles with
+// adjacency (0, ..., 5) as (0, 2, 4); a strip's triangle i as (2i, 2i + 2, 2i + 4), odd ones (2i + 2, 2i, 2i + 4).
+// Rotated (rewrite_rotated), each starts at its last vertex, GL's provoking one. The count written then.
+unsafe func adjacency_segment(_ out: *mut u32, _ n: Int, _ mode: GLenum, _ source: *Void, _ type_: GLenum, _ base: u32, _ from: Int, _ to: Int,
+    _ order: u32) -> Int {
+    var at = n
+    let length = to - from
+    let rotated = order == rewrite_rotated
+    if mode == GL_LINES_ADJACENCY || mode == GL_LINE_STRIP_ADJACENCY {
+        let segments = if mode == GL_LINES_ADJACENCY { length / 4 } else if length >= 4 { length - 3 } else { 0 }
+        for k in 0..<segments {
+            let first = if mode == GL_LINES_ADJACENCY { from + 4 * k + 1 } else { from + k + 1 }
+            let a = source_index(source, type_, base, first)
+            let b = source_index(source, type_, base, first + 1)
+            raw.offset(out, by: at).pointee = if rotated { b } else { a }
+            raw.offset(out, by: at + 1).pointee = if rotated { a } else { b }
+            at += 2
+        }
+        return at
+    }
+    let triangles = if mode == GL_TRIANGLES_ADJACENCY { length / 6 } else if length >= 6 { (length - 4) / 2 } else { 0 }
+    for k in 0..<triangles {
+        let (i0, i1, i2) = if mode == GL_TRIANGLES_ADJACENCY { (6 * k, 6 * k + 2, 6 * k + 4) }
+            else if k & 1 == 0 { (2 * k, 2 * k + 2, 2 * k + 4) } else { (2 * k + 2, 2 * k, 2 * k + 4) }
+        let x = source_index(source, type_, base, from + i0)
+        let y = source_index(source, type_, base, from + i1)
+        let z = source_index(source, type_, base, from + i2)
+        raw.offset(out, by: at).pointee = if rotated { z } else { x }
+        raw.offset(out, by: at + 1).pointee = if rotated { x } else { y }
+        raw.offset(out, by: at + 2).pointee = if rotated { y } else { z }
+        at += 3
+    }
+    return at
+}
+
+// A run of lists or strips rotated (rewrite_segment) as lists.
+unsafe func rotated_segment(_ out: *mut u32, _ n: Int, _ mode: GLenum, _ source: *Void, _ type_: GLenum, _ base: u32, _ from: Int, _ to: Int) -> Int {
+    var at = n
+    let length = to - from
+    let triangles = mode == GL_TRIANGLES || mode == GL_TRIANGLE_STRIP
+    let strip = mode == GL_TRIANGLE_STRIP || mode == GL_LINE_STRIP
+    let corners = if triangles { 3 } else { 2 }
+    let primitives = if strip { core.max(length - corners + 1, 0) } else { length / corners }
+    for t in 0..<primitives {
+        let first = from + (if strip { t } else { corners * t })
+        let a = source_index(source, type_, base, first)
+        let b = source_index(source, type_, base, first + 1)
+        if !triangles {
+            raw.offset(out, by: at).pointee = b
+            raw.offset(out, by: at + 1).pointee = a
+            at += 2
+            continue
+        }
+        let c = source_index(source, type_, base, first + 2)
+        let odd = strip && t % 2 == 1
+        raw.offset(out, by: at).pointee = c
+        raw.offset(out, by: at + 1).pointee = if odd { b } else { a }
+        raw.offset(out, by: at + 2).pointee = if odd { a } else { b }
+        at += 3
+    }
+    return at
+}
+
+// Index `k` of a draw: from `source` (8-, 16- or 32-bit), or `base` + k without one.
+unsafe func source_index(_ source: *Void, _ type_: GLenum, _ base: u32, _ k: Int) -> u32 {
+    if source == nil { return base + u32(k) }
+    if type_ == GL_UNSIGNED_BYTE { return u32(raw.offset_const(raw.cast_const<Void, u8>(source), by: k).pointee) }
+    if type_ == GL_UNSIGNED_SHORT { return u32(raw.offset_const(raw.cast_const<Void, u16>(source), by: k).pointee) }
+    return raw.offset_const(raw.cast_const<Void, u32>(source), by: k).pointee
+}
+
+// A recording of its bound's draws (submission_draws, lowered for heavy draws: adapt_bound) submitted, before a
+// draw carves ring slices or keeps objects for the next. False, the error recorded, when it cannot be submitted.
+@inline(.always)
+unsafe func full_recording(_ c: *mut Context) -> Bool {
+    if c.pointee.recorder.draws < c.pointee.recorder.bound { return true }
+    return submit_full(c)
+}
+
+@inline(.never)
+unsafe func submit_full(_ c: *mut Context) -> Bool {
+    let status = flush_context(c)
+    if status != 0 { draw_failed(c, status) }
+    return status == 0
+}
+
+unsafe func undrawn(_ c: *mut Context) {
+    let fb = c.pointee.framebuffer
+    if fb == nil {
+        if c.pointee.draw == nil { record_error(c, GL_INVALID_FRAMEBUFFER_OPERATION) }
+        return
+    }
+    let g = c.pointee.share
+    lock_share(g)
+    let status = framebuffer_status(c, fb)
+    unlock_share(g)
+    if status != GL_FRAMEBUFFER_COMPLETE { record_error(c, GL_INVALID_FRAMEBUFFER_OPERATION) }
+}
+
+// Whether a draw may read the context's vertex arrays: GL 3.3 core draws only with a vertex array object bound
+// (GL_INVALID_OPERATION, recorded, otherwise).
+// A conditional render discarding draws (draw_check_skip, queries.yugo) leaves it undrawn, without an error; transform
+// feedback's rules (draw_check_feedback, feedback.yugo) refuse some draws of `count` vertices of `mode`. (An indexed draw's
+// `type_` and `indices`: its primitives are counted between its restarts.)
+@inline(.always)
+unsafe func arrays_drawable(_ c: *mut Context, _ mode: GLenum, _ count: GLsizei, _ instances: GLsizei, _ indexed: Bool, _ type_: GLenum, _ indices: *Void, whole: Bool = false) -> GLenum {
+    let checks = c.pointee.draw_checks & (draw_check_core | draw_check_skip | draw_check_feedback | draw_check_point_fill | draw_check_geometry |
+        draw_check_compute | draw_check_pipeline | draw_check_advanced | draw_check_compat)
+    if checks == 0 || (checks == draw_check_core && c.pointee.vertex_array != &c.pointee.default_vertex_array) { return mode }
+    return draw_checked(c, mode, count, instances, indexed, type_, indices, whole)
+}
+
+// A mode past mode_valid's: core's adjacency modes, drawn by a geometry program (one taking adjacency, draw_checked
+// says) or, without one, as their own vertices' lines and triangles (flat_adjacency). GL_INVALID_ENUM for others.
+@inline(.never)
+unsafe func adjacency_drawable(_ c: *mut Context, _ mode: GLenum) -> Bool {
+    if mode == GL_PATCHES && tessellation_api(c) {
+        // Patches are tessellation programs' alone (ES 3.2, 10.1), a bound program pipeline's found first; none draws nothing.
+        if c.pointee.draw_checks & draw_check_pipeline != 0 && !pipeline_drawable(c) { return false }
+        if c.pointee.program == nil || c.pointee.program.pointee.drawn_input == GL_PATCHES { return true }
+        record_error(c, GL_INVALID_OPERATION)
+        return false
+    }
+    if !geometry_api(c) || mode < GL_LINES_ADJACENCY || mode > GL_TRIANGLE_STRIP_ADJACENCY { record_error(c, GL_INVALID_ENUM); return false }
+    return true
+}
+
+// Whether a draw of `mode` is adjacency drawn without a geometry stage: GL ignores the adjacent vertices (GL 3.3,
+// 2.6.1), so rewrite writes the primitives' own as lists (KHR-GL33's primitive_restart draws them).
+@inline(.always)
+unsafe func flat_adjacency(_ c: *mut Context, _ mode: GLenum) -> Bool {
+    if mode < GL_LINES_ADJACENCY || mode > GL_TRIANGLE_STRIP_ADJACENCY { return false }
+    let p = c.pointee.program
+    return p == nil || p.pointee.between.count() == 0
+}
+
+// The list an adjacency mode's own vertices make.
+func adjacency_list(_ mode: GLenum) -> GLenum { return if mode == GL_LINES_ADJACENCY || mode == GL_LINE_STRIP_ADJACENCY { GL_LINES } else { GL_TRIANGLES } }
+
+// The geometry input primitive a draw of `mode` gives (GL's enums).
+func geometry_input_of(_ mode: GLenum) -> GLenum {
+    switch mode {
+        case GL_POINTS: return GL_POINTS
+        case GL_LINES, GL_LINE_STRIP, GL_LINE_LOOP: return GL_LINES
+        case GL_LINES_ADJACENCY, GL_LINE_STRIP_ADJACENCY: return GL_LINES_ADJACENCY
+        case GL_TRIANGLES_ADJACENCY, GL_TRIANGLE_STRIP_ADJACENCY: return GL_TRIANGLES_ADJACENCY
+        case GL_PATCHES: return GL_PATCHES
+        default: return GL_TRIANGLES
+    }
+}
+
+// arrays_drawable's answer for a draw not made.
+let no_draw: GLenum = 0xffff_ffff
+
+// arrays_drawable's other cases: the mode drawn, or no_draw.
+@inline(.never)
+unsafe func draw_checked(_ c: *mut Context, _ mode: GLenum, _ count: GLsizei, _ instances: GLsizei, _ indexed: Bool, _ type_: GLenum, _ indices: *Void, _ whole: Bool) -> GLenum {
+    // Lines and polygons past what the targets rasterize (old_lines.yugo), for a caller that hands them over.
+    if whole && c.pointee.draw_checks & draw_check_compat != 0 && special_wanted(c, c.pointee.compat, mode) { return special_mode }
+    // (Selection and feedback have no draw whose vertices are the GPU's to know: an indirect one's, say.)
+    if c.pointee.draw_checks & draw_check_select != 0 { return no_draw }
+    // A bound program pipeline's programs, before the checks that ask what the program is (pipelines.yugo).
+    if c.pointee.draw_checks & draw_check_pipeline != 0 && !pipeline_drawable(c) { return no_draw }
+    // A compatibility context's old state and arrays, and fixed function's program where there is none (compat.yugo).
+    if c.pointee.draw_checks & draw_check_compat != 0 && !compat_drawable(c, mode) { undrawn(c); return no_draw }
+    let checks = c.pointee.draw_checks
+    if checks & draw_check_core != 0 && c.pointee.vertex_array == &c.pointee.default_vertex_array { record_error(c, GL_INVALID_OPERATION); return no_draw }
+    if checks & draw_check_feedback != 0 && !feedback_drawable(c, mode, u32(count), u32(instances), indexed) { return no_draw }
+    // A compute program has no stage a draw runs (ES 3.1, 7.4.1).
+    if checks & draw_check_compute != 0 { record_error(c, GL_INVALID_OPERATION); return no_draw }
+    // A geometry program draws primitives of its input's kind, a tessellation program patches.
+    if checks & draw_check_geometry != 0 && c.pointee.program != nil && geometry_input_of(mode) != c.pointee.program.pointee.drawn_input {
+        record_error(c, GL_INVALID_OPERATION)
+        return no_draw
+    }
+    if checks & draw_check_advanced != 0 && !advanced_drawable(c) { record_error(c, GL_INVALID_OPERATION); return no_draw }
+    if checks & draw_check_skip != 0 { return no_draw }
+    // Counted as it is drawn (feedback.yugo); a draw that then fails takes its counts back (feedback_undrawn).
+    if checks & draw_check_feedback != 0 && c.pointee.program != nil {
+        var vertices = u32(count)
+        let primitives = drawn_primitives(c, mode, &vertices, type_, indices)
+        feedback_drawn(c, mode, vertices, u32(instances), primitives)
+    }
+    // Core's GL_POINT polygon mode: a triangle draw's vertices drawn as points, as D3D9's point fill draws them
+    // (each vertex as the draw names it; culling not applied).
+    // (Not a geometry program's input: its outputs are drawn filled, a recorded deviation.)
+    if checks & draw_check_point_fill != 0 && checks & draw_check_geometry == 0 && (mode == GL_TRIANGLES || mode == GL_TRIANGLE_STRIP ||
+        mode == GL_TRIANGLE_FAN) { return GL_POINTS }
+    return mode
+}
+
+// A draw of arrays with its primitives turned to their provoking vertex (rewrite_order).
+@inline(.never)
+unsafe func turned_arrays(_ c: *mut Context, _ mode: GLenum, _ first: u32, _ n: u32, _ instances: u32, _ order: u32) -> GLenum {
+    if order == rewrite_rotated {
+        let pattern = turned_pattern(c, mode, n)
+        if pattern != nil {
+            if !c.pointee.recorder.keep_allocation(pattern) { return GL_OUT_OF_MEMORY }
+            let count = if mode == GL_TRIANGLES { n } else { 3 * (n - 2) }
+            return record_draw(c, GL_TRIANGLES, 0, count, pattern.pointee.handle, 0, true, first, first + n - 1, base: i32(first), instances: instances)
+        }
+    }
+    guard let made = rewrite(c, mode, n, nil, GL_UNSIGNED_INT, first, order: order) else { return GL_OUT_OF_MEMORY }
+    let (slice, total) = made
+    if total == 0 { return 0 }
+    return record_draw(c, rewritten_mode(mode, order), u32(slice.base / 4), total, slice.storage, 0, true, first, first + n - 1, instances: instances)
+}
+
+// glDrawArrays and glDrawArraysInstanced (ES 3.0).
+// A draw that draws nothing (no program, too few vertices for one primitive, or no instances) still reports what the
+// framebuffer check would: GL_INVALID_FRAMEBUFFER_OPERATION for an incomplete framebuffer object or no default
+// framebuffer (GL ES 2.0, 4.4.5, which precedes drawing).
+@inline(.always)
+unsafe func arrays_draw(_ c: *mut Context, _ mode: GLenum, _ first: GLint, _ count: GLsizei, _ instances: GLsizei) {
+    if !mode_valid(mode) {
+        if old_mode(c, mode) { old_arrays(c, mode, first, count, instances); return }
+        if !adjacency_drawable(c, mode) { return }
+    }
+    if first < 0 || count < 0 || instances < 0 { record_error(c, GL_INVALID_VALUE); return }
+    // The mode drawn: the call's, or GL_POINTS for a triangle draw under core's GL_POINT polygon mode.
+    let m = arrays_drawable(c, mode, count, instances, false, 0, nil, whole: true)
+    if m >= special_mode { if m == special_mode { special_arrays(c, mode, first, count, instances) }; return }
+    let n = drawn(m, u32(count))
+    if c.pointee.program == nil || n == 0 || instances == 0 { undrawn(c); return }
+    if !full_recording(c) { return }
+    let g = c.pointee.share
+    lock_share(g)
+    var error: GLenum = 0
+    let times = u32(instances)
+    let order = rewrite_order(c, c.pointee.program, m)
+    if flat_adjacency(c, m) {
+        if let made = rewrite(c, m, n, nil, GL_UNSIGNED_INT, u32(first), order: order) {
+            let (slice, total) = made
+            if total > 0 {
+                error = record_draw(c, adjacency_list(m), u32(slice.base / 4), total, slice.storage, 0, true, u32(first), u32(first) + n - 1, instances: times)
+            }
+        } else { error = GL_OUT_OF_MEMORY }
+    } else if order != 0 && (order == rewrite_rotated || m == GL_TRIANGLE_FAN) {
+        error = turned_arrays(c, m, u32(first), n, times, order)
+    } else if m == GL_TRIANGLE_FAN {
+        // The context's fan pattern from the fan's first vertex: the same indices, bound once, for every fan.
+        let pattern = fan_pattern(c, n)
+        if pattern == nil || !c.pointee.recorder.keep_allocation(pattern) { error = GL_OUT_OF_MEMORY } else {
+            error = record_draw(c, m, 0, 3 * (n - 2), pattern.pointee.handle, 0, true, u32(first), u32(first) + n - 1, base: first, instances: times)
+        }
+    } else if m == GL_LINE_LOOP {
+        if let made = rewrite(c, m, n, nil, GL_UNSIGNED_INT, u32(first)) {
+            let (slice, total) = made
+            error = record_draw(c, m, u32(slice.base / 4), total, slice.storage, 0, true, u32(first), u32(first) + n - 1, instances: times)
+        } else { error = GL_OUT_OF_MEMORY }
+    } else {
+        error = record_draw(c, m, u32(first), n, nil, 0, false, u32(first), u32(first) + n - 1, instances: times)
+    }
+    drop_client_buffers(c)
+    unlock_share(g)
+    if error != 0 { draw_failed(c, error) }
+}
+
+public unsafe func draw_arrays(_ c: *mut Context, _ mode: GLenum, _ first: GLint, _ count: GLsizei) { arrays_draw(c, mode, first, count, 1) }
+
+// arrays_draw for the calls but glDrawArrays: one outlined copy.
+@inline(.never)
+unsafe func arrays_draw_shared(_ c: *mut Context, _ mode: GLenum, _ first: GLint, _ count: GLsizei, _ instances: GLsizei) {
+    arrays_draw(c, mode, first, count, instances)
+}
+
+public unsafe func draw_arrays_instanced(_ c: *mut Context, _ mode: GLenum, _ first: GLint, _ count: GLsizei, _ instances: GLsizei) {
+    if !newer_api(c) { return }
+    arrays_draw_shared(c, mode, first, count, instances)
+}
+
+// glMultiDrawArrays (GL 3.3 core): each draw as glDrawArrays draws it.
+public unsafe func multi_draw_arrays(_ c: *mut Context, _ mode: GLenum, _ first: *GLint, _ count: *GLsizei, _ draws: GLsizei) {
+    if !desktop_api(c) { return }
+    if draws < 0 { record_error(c, GL_INVALID_VALUE); return }
+    if first == nil || count == nil { return }
+    for k in 0..<Int(draws) {
+        c.pointee.draw_id = i32(k)
+        arrays_draw_shared(c, mode, raw.offset_const(first, by: k).pointee, raw.offset_const(count, by: k).pointee, 1)
+    }
+    c.pointee.draw_id = 0
+}
+
+unsafe func drop_client_buffers(_ c: *mut Context) {
+    let d = &c.pointee.draw_state
+    for h in d.pointee.client_buffers.span() {
+        // A buffer bound at a slot stays the slot's until rebound; forget it so a later box at its address rebinds.
+        for k in 0..<16 { if d.pointee.buffers[k] == h { d.pointee.buffers[k] = nil } }
+        target.drop_box(h)
+    }
+    d.pointee.client_buffers.clear()
+}
+
+// An index type's bytes (type_bytes' for indices, which every indexed draw asks: inlined).
+@inline(.always)
+func index_bytes(_ type_: GLenum) -> u32 { return if type_ == GL_UNSIGNED_BYTE { 1 } else if type_ == GL_UNSIGNED_SHORT { 2 } else { 4 } }
+
+// The index types glDrawElements takes: ES 2.0's bytes and shorts, and 32-bit indices (ES 3.0, GL 3.3).
+@inline(.always)
+func index_type_valid(_ type_: GLenum, _ api: u32) -> Bool {
+    return type_ == GL_UNSIGNED_BYTE || type_ == GL_UNSIGNED_SHORT || (type_ == GL_UNSIGNED_INT && api != api_es2)
+}
+
+// glDrawElements and its kin: indices from the element buffer at offset `indices`, or from client memory there, each
+// offset by `base` (GL 3.2's base vertex). With primitive restart (draw_indexed), a restarted primitive is whole or
+// not drawn; without, the count's whole primitives are.
+@inline(.always)
+unsafe func elements_draw(_ c: *mut Context, _ mode: GLenum, _ count: GLsizei, _ type_: GLenum, _ indices: *Void, _ instances: GLsizei, _ base: GLint) {
+    if !index_type_valid(type_, c.pointee.api) { record_error(c, GL_INVALID_ENUM); return }
+    if !mode_valid(mode) {
+        if old_mode(c, mode) { old_elements(c, mode, count, type_, indices, instances, base); return }
+        if !adjacency_drawable(c, mode) { return }
+    }
+    if count < 0 || instances < 0 { record_error(c, GL_INVALID_VALUE); return }
+    // The mode drawn: the call's, or GL_POINTS for a triangle draw under core's GL_POINT polygon mode.
+    let m = arrays_drawable(c, mode, count, instances, true, type_, indices, whole: true)
+    if m >= special_mode { if m == special_mode { special_elements(c, mode, count, type_, indices, instances, base) }; return }
+    // (Patches restart nowhere: GL_PRIMITIVE_RESTART_FOR_PATCHES_SUPPORTED is false.)
+    let restarts = c.pointee.draw_checks & draw_check_restart != 0 && m != GL_PATCHES
+    let n = if restarts { u32(count) } else { drawn(m, u32(count)) }
+    if c.pointee.program == nil || n == 0 || instances == 0 { undrawn(c); return }
+    if !full_recording(c) { return }
+    let g = c.pointee.share
+    lock_share(g)
+    let error = draw_indexed(c, m, n, type_, indices, u32(instances), base, restarts)
+    drop_client_buffers(c)
+    unlock_share(g)
+    if error != 0 { draw_failed(c, error) }
+}
+
+// A draw's error recorded, the transform feedback counts it took back.
+@inline(.never)
+unsafe func draw_failed(_ c: *mut Context, _ error: GLenum) {
+    record_error(c, error)
+    if c.pointee.draw_checks & draw_check_feedback != 0 { feedback_undrawn(c) }
+}
+
+public unsafe func draw_elements(_ c: *mut Context, _ mode: GLenum, _ count: GLsizei, _ type_: GLenum, _ indices: *Void) {
+    elements_draw(c, mode, count, type_, indices, 1, 0)
+}
+
+// elements_draw for the calls but glDrawElements: one outlined copy.
+@inline(.never)
+unsafe func elements_draw_shared(_ c: *mut Context, _ mode: GLenum, _ count: GLsizei, _ type_: GLenum, _ indices: *Void, _ instances: GLsizei, _ base: GLint) {
+    c.pointee.base_vertex = base
+    elements_draw(c, mode, count, type_, indices, instances, base)
+    c.pointee.base_vertex = 0
+}
+
+public unsafe func draw_elements_instanced(_ c: *mut Context, _ mode: GLenum, _ count: GLsizei, _ type_: GLenum, _ indices: *Void, _ instances: GLsizei) {
+    if !newer_api(c) { return }
+    elements_draw_shared(c, mode, count, type_, indices, instances, 0)
+}
+
+// glDrawRangeElements (ES 3.0): the range is a hint (indices outside it are GL's undefined); the vertices read are
+// found from the indices, as glDrawElements finds them.
+public unsafe func draw_range_elements(_ c: *mut Context, _ mode: GLenum, _ start: GLuint, _ end: GLuint, _ count: GLsizei, _ type_: GLenum,
+    _ indices: *Void) {
+    if !newer_api(c) { return }
+    if end < start { record_error(c, GL_INVALID_VALUE); return }
+    elements_draw_shared(c, mode, count, type_, indices, 1, 0)
+}
+
+// GL 3.2's base-vertex draws (GL 3.3 core, and ES 3.2's offered to ES 3.1).
+public unsafe func draw_elements_base_vertex(_ c: *mut Context, _ mode: GLenum, _ count: GLsizei, _ type_: GLenum, _ indices: *Void, _ base: GLint) {
+    if !indexed_api(c) { return }
+    elements_draw_shared(c, mode, count, type_, indices, 1, base)
+}
+
+public unsafe func draw_range_elements_base_vertex(_ c: *mut Context, _ mode: GLenum, _ start: GLuint, _ end: GLuint, _ count: GLsizei,
+    _ type_: GLenum, _ indices: *Void, _ base: GLint) {
+    if !indexed_api(c) { return }
+    if end < start { record_error(c, GL_INVALID_VALUE); return }
+    elements_draw_shared(c, mode, count, type_, indices, 1, base)
+}
+
+public unsafe func draw_elements_instanced_base_vertex(_ c: *mut Context, _ mode: GLenum, _ count: GLsizei, _ type_: GLenum, _ indices: *Void,
+    _ instances: GLsizei, _ base: GLint) {
+    if !indexed_api(c) { return }
+    elements_draw_shared(c, mode, count, type_, indices, instances, base)
+}
+
+// glMultiDrawElements and glMultiDrawElementsBaseVertex (GL 3.3 core): each draw as glDrawElements draws it.
+public unsafe func multi_draw_elements_base_vertex(_ c: *mut Context, _ mode: GLenum, _ count: *GLsizei, _ type_: GLenum, _ indices: **Void,
+    _ draws: GLsizei, _ base: *GLint) {
+    if !desktop_api(c) { return }
+    if draws < 0 { record_error(c, GL_INVALID_VALUE); return }
+    if count == nil || indices == nil { return }
+    for k in 0..<Int(draws) {
+        c.pointee.draw_id = i32(k)
+        elements_draw_shared(c, mode, raw.offset_const(count, by: k).pointee, type_, raw.offset_const(indices, by: k).pointee, 1,
+            if base != nil { raw.offset_const(base, by: k).pointee } else { 0 })
+    }
+    c.pointee.draw_id = 0
+}
+
+public unsafe func multi_draw_elements(_ c: *mut Context, _ mode: GLenum, _ count: *GLsizei, _ type_: GLenum, _ indices: **Void, _ draws: GLsizei) {
+    multi_draw_elements_base_vertex(c, mode, count, type_, indices, draws, nil)
+}
+
+// glPrimitiveRestartIndex (GL 3.3 core).
+public unsafe func primitive_restart_index(_ c: *mut Context, _ index: GLuint) {
+    if !desktop_api(c) { return }
+    c.pointee.state.restart_index = index
+}
+
+// The index value a draw's indices of `type_` restart at: all ones for ES 3.0's GL_PRIMITIVE_RESTART_FIXED_INDEX,
+// glPrimitiveRestartIndex's for GL 3.3 core's GL_PRIMITIVE_RESTART; u64.max (which no index is) without restart.
+@inline(.always)
+unsafe func restart_value(_ c: *mut Context, _ type_: GLenum) -> u64 {
+    let caps = c.pointee.state.caps
+    if caps & cap_primitive_restart_fixed != 0 { return all_ones(type_) }
+    if caps & cap_primitive_restart != 0 { return u64(c.pointee.state.restart_index) }
+    return u64.max_value
+}
+
+func all_ones(_ type_: GLenum) -> u64 { return if type_ == GL_UNSIGNED_BYTE { 0xff } else if type_ == GL_UNSIGNED_SHORT { 0xffff } else { 0xffff_ffff } }
+
+// An indexed draw of `n` indices (as elements_draw counted them), `instances` times, each index offset by `base`.
+// Bytes are widened, fans and loops rewritten, client indices copied (rewrite). A buffer's 16- and 32-bit indices bind
+// as they are, but where the targets' restart (strips restart at all ones on Metal always, and on Vulkan with
+// restart on) would differ from GL's: without restart, a 16-bit strip's 0xFFFF widened to 32 bits; with restart, a
+// list's restart indices and those but all ones rewritten (rewrite).
+// Inlined into glDrawElements (whose draws take its first path) and elements_draw_shared; the rest is outlined.
+@inline(.always)
+unsafe func draw_indexed(_ c: *mut Context, _ mode: GLenum, _ n: u32, _ type_: GLenum, _ indices: *Void, _ instances: u32, _ base: i32,
+    _ restarts: Bool) -> GLenum {
+    let b = c.pointee.element_buffer
+    let size = index_bytes(type_)
+    var source: *Void = indices
+    var offset: u64 = 0
+    if b != nil {
+        offset = u64(raw.distance(raw.cast_const<Void, u8>(indices), from: nil))
+        if b.pointee.storage == nil || offset + u64(n) * u64(size) > b.pointee.size || b.pointee.mapped { return GL_INVALID_OPERATION }
+        // Indices transform feedback wrote are read once its captures landed.
+        if b.pointee.captured && !settle_captured(c, b) { return GL_OUT_OF_MEMORY }
+        source = raw.cast_const<u8, Void>(raw.offset_const(raw.as_const(b.pointee.storage.pointee.mapping), by: Int(offset)))
+    }
+    if source == nil { return GL_INVALID_OPERATION }
+    let restart = if restarts { restart_value(c, type_) } else { u64.max_value }
+    // With client arrays, the vertices the indices name (restarts aside, base vertex added).
+    var lo: u32 = 0
+    var hi: u32 = 0
+    if client_arrays(c, c.pointee.program) {
+        let found = index_range(source, type_, n, restart, base, &lo, &hi)
+        if found != 0 { return if found == no_vertices { 0 } else { found } }
+    }
+    let strip = mode == GL_TRIANGLE_STRIP || mode == GL_LINE_STRIP
+    let order = rewrite_order(c, c.pointee.program, mode)
+    if order == rewrite_rotated { return turned_elements(c, mode, n, type_, indices, source, offset, restart, restarts, lo, hi, base, instances) }
+    var rewritten = mode == GL_TRIANGLE_FAN || mode == GL_LINE_LOOP || type_ == GL_UNSIGNED_BYTE || b == nil || flat_adjacency(c, mode)
+    var count = n
+    if !rewritten {
+        if restart == u64.max_value {
+            // A buffer without 0xFFFF anywhere (found once, until it is written) needs no look at the indices drawn.
+            if strip && type_ == GL_UNSIGNED_SHORT && holds_all_ones(b, false) { rewritten = holds_index(source, type_, n, 0xffff) }
+        } else if !(strip && restart == all_ones(type_)) {
+            rewritten = restart_rewrites(b, mode, source, type_, n, restart, &count)
+        }
+    }
+    if !rewritten {
+        if count == 0 { return 0 }
+        let storage = drawn_storage(c, b)
+        if !c.pointee.recorder.keep_allocation(storage) { return GL_OUT_OF_MEMORY }
+        // 16- or 32-bit indices here (bytes are rewritten): a shift, not a division, every draw.
+        let wide = type_ == GL_UNSIGNED_INT
+        let shift: u64 = if wide { 2 } else { 1 }
+        if offset & ((u64(1) << shift) - 1) != 0 { return GL_INVALID_OPERATION }
+        return record_draw(c, mode, u32(truncating: offset >> shift), count, storage.pointee.handle, 0, wide, lo, hi, base: base, instances: instances)
+    }
+    return rewritten_draw(c, mode, n, source, type_, restart, order, lo, hi, base, instances)
+}
+
+// draw_indexed's draws turned to their last vertex (rewrite_rotated; `offset` the first index's byte in its buffer): a
+// list's indices from its buffer's turned copy once there is one (turned_copy); until then, and for other draws, into the
+// ring, but those of more than turned_small of a buffer's indices by Metal's replay.
+@inline(.never)
+unsafe func turned_elements(_ c: *mut Context, _ mode: GLenum, _ n: u32, _ type_: GLenum, _ indices: *Void, _ source: *Void, _ offset: u64, _ restart: u64,
+    _ restarts: Bool, _ lo: u32, _ hi: u32, _ base: i32, _ instances: u32) -> GLenum {
+    let b = c.pointee.element_buffer
+    if b != nil && type_ != GL_UNSIGNED_BYTE && mode <= GL_TRIANGLE_STRIP && mode != GL_LINE_LOOP {
+        let wide = type_ == GL_UNSIGNED_INT
+        let shift: u64 = if wide { 2 } else { 1 }
+        if offset & ((u64(1) << shift) - 1) != 0 { return GL_INVALID_OPERATION }
+        if mode == GL_TRIANGLES && restart == u64.max_value {
+            let copy = turned_copy(c, b, wide, offset, n)
+            if copy != nil {
+                if !c.pointee.recorder.keep_allocation(copy) { return GL_OUT_OF_MEMORY }
+                return record_draw(c, mode, u32(truncating: offset >> shift), n, copy.pointee.handle, 0, wide, lo, hi, base: base, instances: instances)
+            }
+        }
+        if n > turned_small && c.pointee.display.pointee.metal {
+            c.pointee.draw_state.replay_turns = true
+            let error = draw_indexed_again(c, mode, n, type_, indices, instances, base, restarts)
+            c.pointee.draw_state.replay_turns = false
+            return error
+        }
+    }
+    return rewritten_draw(c, mode, n, source, type_, restart, rewrite_rotated, lo, hi, base, instances)
+}
+
+@inline(.never)
+unsafe func draw_indexed_again(_ c: *mut Context, _ mode: GLenum, _ n: u32, _ type_: GLenum, _ indices: *Void, _ instances: u32, _ base: i32,
+    _ restarts: Bool) -> GLenum {
+    return draw_indexed(c, mode, n, type_, indices, instances, base, restarts)
+}
+
+// draw_indexed's rewritten draws (rewrite).
+@inline(.never)
+unsafe func rewritten_draw(_ c: *mut Context, _ mode: GLenum, _ n: u32, _ source: *Void, _ type_: GLenum, _ restart: u64, _ order: u32, _ lo: u32,
+    _ hi: u32, _ base: i32, _ instances: u32) -> GLenum {
+    guard let made = rewrite(c, mode, n, source, type_, 0, restart, order: order) else { return GL_OUT_OF_MEMORY }
+    let (slice, total) = made
+    if total == 0 { return 0 }
+    let drawn_mode = if flat_adjacency(c, mode) { adjacency_list(mode) } else { rewritten_mode(mode, order) }
+    return record_draw(c, drawn_mode, u32(slice.base / 4), total, slice.storage, 0, true, lo, hi, base: base, instances: instances)
+}
+
+// index_range's answer when every index restarts: nothing is drawn (no GL error has this value).
+let no_vertices: GLenum = 0xffff_ffff
+
+// The vertices `n` indices name, restarts aside and `base` added, into `lo` and `hi`: 0, no_vertices when every
+// index restarts, or GL_INVALID_OPERATION for vertices outside 32 bits.
+@inline(.never)
+unsafe func index_range(_ source: *Void, _ type_: GLenum, _ n: u32, _ restart: u64, _ base: i32, _ lo: *mut u32, _ hi: *mut u32) -> GLenum {
+    var low: i64 = i64.max_value
+    var high: i64 = -1
+    for k in 0..<Int(n) {
+        let index = source_index(source, type_, 0, k)
+        if u64(index) == restart { continue }
+        let vertex = i64(index) + i64(base)
+        low = core.min(low, vertex)
+        high = core.max(high, vertex)
+    }
+    if high < 0 { return no_vertices }
+    if low < 0 || high > i64(u32.max_value) { return GL_INVALID_OPERATION }
+    lo.pointee = u32(low)
+    hi.pointee = u32(high)
+    return 0
+}
+
+// Whether a draw of `n` indices from buffer `b` with restart at `restart` (a list's, or a strip's at an index but all ones)
+// is rewritten: when its drawn indices hold the restart index (all ones looked for once a buffer), or a 16-bit strip's
+// hold 0xFFFF (the targets' own restart). A list without restarts drawn takes its whole primitives (`count`).
+@inline(.never)
+unsafe func restart_rewrites(_ b: *mut GlBuffer, _ mode: GLenum, _ source: *Void, _ type_: GLenum, _ n: u32, _ restart: u64, _ count: *mut u32) -> Bool {
+    let strip = mode == GL_TRIANGLE_STRIP || mode == GL_LINE_STRIP
+    let maybe = restart != all_ones(type_) || holds_all_ones(b, type_ == GL_UNSIGNED_INT)
+    let rewritten = maybe && (holds_index(source, type_, n, restart) ||
+        (strip && type_ == GL_UNSIGNED_SHORT && holds_all_ones(b, false) && holds_index(source, type_, n, 0xffff)))
+    if !rewritten { count.pointee = drawn(mode, n) }
+    return rewritten
+}
+
+// Whether `n` indices of `type_` at `source` hold `value`.
+unsafe func holds_index(_ source: *Void, _ type_: GLenum, _ n: u32, _ value: u64) -> Bool {
+    for k in 0..<Int(n) { if u64(source_index(source, type_, 0, k)) == value { return true } }
+    return false
+}
+
+// Whether `b`'s memory may hold all ones as a 16-bit index (or, `wide`, a 32-bit one): scanned once, remembered until
+// the buffer is written (GlBuffer.restart). One the application may be writing now may always.
+unsafe func holds_all_ones(_ b: *mut GlBuffer, _ wide: Bool) -> Bool {
+    if b.pointee.live { return true }
+    let scanned: u8 = if wide { 4 } else { 1 }
+    if b.pointee.restart & scanned == 0 {
+        b.pointee.restart |= scanned
+        let base = raw.as_const(b.pointee.storage.pointee.mapping)
+        if wide {
+            let words = raw.cast_const<u8, u32>(base)
+            for k in 0..<Int(b.pointee.size / 4) { if raw.offset_const(words, by: k).pointee == u32.max_value { b.pointee.restart |= 8; break } }
+        } else {
+            let words = raw.cast_const<u8, u16>(base)
+            for k in 0..<Int(b.pointee.size / 2) { if raw.offset_const(words, by: k).pointee == 0xffff { b.pointee.restart |= 2; break } }
+        }
+    }
+    return b.pointee.restart & (scanned << 1) != 0
+}

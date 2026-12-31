@@ -1,0 +1,218 @@
+import conversion.neutral
+import conversion.target
+import core
+import d3d11_api as dx
+import raw
+import recording
+
+// UAV clears and structure counts, outside passes.
+//
+// ClearUnorderedAccessViewUint copies each value's low bits into its channel, whatever the
+// channel's type; ClearUnorderedAccessViewFloat converts each value to its channel (integer
+// channels truncate). Raw and structured buffers clear to the first value's word. A typed
+// buffer's range is filled from its packed texel, uploaded; a texture's level and layers are
+// cleared as colours (recording.Opcode.clear_image), whose words are floats for every channel
+// type but the integer ones.
+
+// The channels of a format UAVs take (VkFormat numbering): their count, each one's bits, its
+// type (neutral.numbers_*), and whether red and blue swap (B8G8R8A8); count 0 for a format clears
+// do not take.
+struct UavChannels {
+    let count: u32
+    let bits: [u32; 4]
+    let numbers: u32
+    let swapped: Bool
+}
+
+func uav_channels(_ format: u32) -> UavChannels {
+    let none = UavChannels(count: 0, bits: [0, 0, 0, 0], numbers: 0, swapped: false)
+    guard let entry = neutral.color_format(format) else { return none }
+    let n = entry.numbers
+    if format >= 9 && format <= 14 { return UavChannels(count: 1, bits: [8, 0, 0, 0], numbers: n, swapped: false) }
+    if format >= 16 && format <= 21 { return UavChannels(count: 2, bits: [8, 8, 0, 0], numbers: n, swapped: false) }
+    if format >= 37 && format <= 43 { return UavChannels(count: 4, bits: [8, 8, 8, 8], numbers: n, swapped: false) }
+    if format == 44 { return UavChannels(count: 4, bits: [8, 8, 8, 8], numbers: n, swapped: true) }
+    if format == 64 || format == 68 { return UavChannels(count: 4, bits: [10, 10, 10, 2], numbers: n, swapped: false) }
+    if format >= 70 && format <= 76 { return UavChannels(count: 1, bits: [16, 0, 0, 0], numbers: n, swapped: false) }
+    if format >= 77 && format <= 83 { return UavChannels(count: 2, bits: [16, 16, 0, 0], numbers: n, swapped: false) }
+    if format >= 91 && format <= 97 { return UavChannels(count: 4, bits: [16, 16, 16, 16], numbers: n, swapped: false) }
+    if format >= 98 && format <= 100 { return UavChannels(count: 1, bits: [32, 0, 0, 0], numbers: n, swapped: false) }
+    if format >= 101 && format <= 103 { return UavChannels(count: 2, bits: [32, 32, 0, 0], numbers: n, swapped: false) }
+    if format >= 107 && format <= 109 { return UavChannels(count: 4, bits: [32, 32, 32, 32], numbers: n, swapped: false) }
+    // R11G11B10_FLOAT: unsigned 11- and 10-bit floats (no sign, f16's exponent).
+    if format == 122 { return UavChannels(count: 3, bits: [11, 11, 10, 0], numbers: n, swapped: false) }
+    return none
+}
+
+func low_bits(_ bits: u32) -> u64 { return (u64(1) << u64(bits)) - 1 }
+
+func float_channel(_ value: f32, _ bits: u32, _ numbers: u32) -> u64 {
+    let mask = low_bits(bits)
+    let v: f32 = if value == value { value } else { 0 }
+    if numbers == neutral.numbers_float {
+        if bits == 32 { return u64(core.bit_pattern32(v)) }
+        if bits == 16 { return u64(core.bit_pattern_f16(f16(v))) }
+        // An unsigned small float: f16's exponent and the top of its mantissa (f16 less its sign
+        // and 15 - bits low bits), negatives 0.
+        if v <= 0 { return 0 }
+        return (u64(core.bit_pattern_f16(f16(v))) >> u64(15 - bits)) & mask
+    }
+    if numbers == neutral.numbers_unorm || numbers == neutral.numbers_srgb {
+        let c: f32 = if v < 0 { 0 } else if v > 1 { 1 } else { v }
+        return u64(c * f32(mask) + 0.5) & mask
+    }
+    if numbers == neutral.numbers_snorm {
+        let top = f32(mask >> 1)
+        let c: f32 = if v < -1 { -1 } else if v > 1 { 1 } else { v }
+        let scaled = c * top
+        let rounded: i64 = if scaled >= 0 { i64(scaled + 0.5) } else { -i64(0.5 - scaled) }
+        return u64(truncating: rounded) & mask
+    }
+    if numbers == neutral.numbers_sint {
+        return u64(truncating: i64(v)) & mask
+    }
+    return (if v <= 0 { u64(0) } else { u64(v) }) & mask
+}
+
+// A channel's bits as a clear_image word: integers for integer channels, else the float they
+// stand for.
+func clear_word(_ bits: u64, _ width: u32, _ numbers: u32) -> u32 {
+    let mask = low_bits(width)
+    if numbers == neutral.numbers_uint { return u32(truncating: bits) }
+    if numbers == neutral.numbers_sint {
+        let shift = u64(64 - width)
+        return u32(truncating: u64(truncating: (i64(truncating: bits << shift)) >> i64(shift)))
+    }
+    if numbers == neutral.numbers_float {
+        if width == 32 { return u32(truncating: bits) }
+        // A 16-bit float, or an unsigned 11- or 10-bit one as the f16 it widens to.
+        let half = if width == 16 { bits } else { (bits & mask) << u64(15 - width) }
+        return core.bit_pattern32(f32(core.f16_from_bits(u16(truncating: half))))
+    }
+    if numbers == neutral.numbers_snorm {
+        let shift = u64(64 - width)
+        let signed = i64(truncating: bits << shift) >> i64(shift)
+        let v = f32(signed) / f32(mask >> 1)
+        return core.bit_pattern32(if v < -1 { -1 } else { v })
+    }
+    return core.bit_pattern32(f32(bits) / f32(mask))
+}
+
+// A typed UAV's texel for the clear values, packed as the format lays it out (little-endian
+// channels in order); its bytes in `bytes`. With `floats`, the values are f32 bits to convert.
+func packed_texel(_ channels: UavChannels, _ values: [u32; 4], _ floats: Bool, _ bytes: *mut [u8; 16]) -> u32 {
+    var at: u32 = 0
+    var word: u64 = 0
+    var length: u32 = 0
+    for c in 0..<Int(channels.count) {
+        let source = if channels.swapped && c != 3 { 2 - c } else { c }
+        let width = channels.bits[c]
+        let v = if floats { float_channel(core.f32_from_bits(values[source]), width, channels.numbers) }
+            else { u64(values[source]) & low_bits(width) }
+        word |= v << u64(at)
+        at += width
+        while at >= 8 {
+            unsafe { bytes.pointee[Int(length)] = u8(truncating: word) }
+            word >>= 8
+            at -= 8
+            length += 1
+        }
+    }
+    return length
+}
+
+extension ImmediateBindings {
+    // Clears a UAV to `values` (f32 bits with `floats`), outside passes.
+    public unsafe mutating func clear_uav(_ owner: *mut dx.ID3D11Device, _ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream,
+        _ device: *target.Device, _ input: *mut dx.ID3D11UnorderedAccessView, _ given: *u32, _ floats: Bool) {
+        let view: *mut UnorderedView = local_child<dx.ID3D11UnorderedAccessView, View<dx.D3D11_UNORDERED_ACCESS_VIEW_DESC>,
+            dx.ID3D11UnorderedAccessViewVtbl>(input, owner, unordered_view_vtable())
+        if view == nil || given == nil || self.prepare(queue, stream, device) != 0 { return }
+        var values: [u32; 4] = [0; 4]
+        for k in 0..<4 { values[k] = raw.offset_const(given, by: k).pointee }
+        self.end_pass(stream)
+        if view.pointee.data.buffer != nil {
+            let data = buffer_data(view.pointee.data.buffer)
+            if data.pointee.mapped { return }
+            let into = data.pointee.base + view.pointee.data.first
+            if view.pointee.data.format == 0 {
+                // Raw and structured buffers take the first value's word.
+                if floats { return }
+                if !data.pointee.hold(queue, false) { queue.pointee.lost = true; return }
+                stream.pointee.push(recording.Packet(op: recording.Opcode.fill_buffer.raw_value(), repeats: 1,
+                    first: data.pointee.backing().pointee.packet(), second: nil, offset: into, length: view.pointee.data.bytes,
+                    values: [values[0], 0, 0, 0, 0, 0, 0, 0]))
+                return
+            }
+            let channels = uav_channels(view.pointee.data.format)
+            if channels.count == 0 { return }
+            var texel: [u8; 16] = [0; 16]
+            let size = packed_texel(channels, values, floats, &texel)
+            if size == 0 { return }
+            let staged = open_staging(queue, device, view.pointee.data.bytes)
+            if staged.handle == nil { return }
+            defer { staged.close() }
+            for i in 0..<Int(view.pointee.data.bytes) { raw.offset(staged.mapping, by: i).pointee = texel[i % Int(size)] }
+            let target_desc = BufferDesc(bytes: u32(truncating: into + view.pointee.data.bytes), usage: 0, bind: 0, cpu: 0, misc: 0, stride: 0)
+            let source_desc = BufferDesc(bytes: u32(truncating: view.pointee.data.bytes), usage: 0, bind: 0, cpu: 0, misc: 0, stride: 0)
+            if queue.pointee.copy(stream, target_desc, source_desc, Location(handle: data.pointee.backing(), base: 0),
+                Location(handle: staged.handle, base: staged.base), u32(truncating: into), 0, u32(truncating: view.pointee.data.bytes)) == 0 &&
+                data.pointee.chunk != nil {
+                data.pointee.slice_use = queue.pointee.serial
+            }
+            return
+        }
+        // A texture's level and layers, as colours.
+        let texture = texture_data(view.pointee.data.texture)
+        let plan = view.pointee.data.plan
+        let format = if plan.format != 0 { plan.format } else { texture.pointee.native }
+        let channels = uav_channels(format)
+        if channels.count == 0 { return }
+        var words: [u32; 4] = [0, 0, 0, 0]
+        for c in 0..<Int(channels.count) {
+            let source = if channels.swapped && c != 3 { 2 - c } else { c }
+            let width = channels.bits[c]
+            let bits = if floats { float_channel(core.f32_from_bits(values[source]), width, channels.numbers) }
+                else { u64(values[source]) & low_bits(width) }
+            words[source] = clear_word(bits, width, channels.numbers)
+        }
+        if !queue.pointee.keep(texture.pointee.resource) { queue.pointee.lost = true; return }
+        // A 3D texture's view covers depth slices, which clear_image packets name as layers.
+        var first = plan.base_layer
+        var count = plan.layers
+        if texture.pointee.shape.dims == 3 {
+            let slices = view.pointee.data.desc.anonymous_2.Texture3D
+            first = slices.FirstWSlice
+            count = slices.WSize
+        }
+        for layer in first..<(first + count) {
+            stream.pointee.push(recording.Packet(op: recording.Opcode.clear_image.raw_value(), repeats: 1,
+                first: texture.pointee.resource.pointee.packet(), second: nil, offset: 0, length: 0,
+                values: [words[0], words[1], words[2], words[3], plan.base_mip, layer, 0, 0]))
+        }
+    }
+
+    // Copies a UAV's hidden counter to byte `offset` of `buffer`, a multiple of 4.
+    public unsafe mutating func copy_structure_count(_ owner: *mut dx.ID3D11Device, _ queue: *mut ImmediateQueue,
+        _ stream: *mut recording.Stream, _ device: *target.Device, _ destination: *mut dx.ID3D11Buffer, _ offset: u32,
+        _ input: *mut dx.ID3D11UnorderedAccessView) {
+        let view: *mut UnorderedView = local_child<dx.ID3D11UnorderedAccessView, View<dx.D3D11_UNORDERED_ACCESS_VIEW_DESC>,
+            dx.ID3D11UnorderedAccessViewVtbl>(input, owner, unordered_view_vtable())
+        let target_buffer = resolve_buffer(raw.cast<dx.ID3D11Buffer, dx.ID3D11Resource>(destination), owner)
+        if view == nil || view.pointee.data.counter == nil || target_buffer == nil || offset % 4 != 0 ||
+            u64(offset) + 4 > u64(target_buffer.pointee.desc.bytes) || target_buffer.pointee.mapped ||
+            self.prepare(queue, stream, device) != 0 { return }
+        self.end_pass(stream)
+        if target_buffer.pointee.version != no_version {
+            var failed = false
+            if target_buffer.pointee.leave_lent(queue, device, true, &failed) { self.renamed_buffer(target_buffer) }
+            if failed { return }
+        }
+        let counter = BufferDesc(bytes: 4, usage: 0, bind: 0, cpu: 0, misc: 0, stride: 0)
+        if queue.pointee.copy(stream, target_buffer.pointee.desc, counter, Location(handle: target_buffer.pointee.backing(),
+            base: target_buffer.pointee.base), Location(handle: view.pointee.data.counter, base: 0), offset, 0, 4) == 0 &&
+            target_buffer.pointee.chunk != nil {
+            target_buffer.pointee.slice_use = queue.pointee.serial
+        }
+    }
+}

@@ -1,0 +1,453 @@
+import conversion.neutral
+import core
+import raw
+import sync
+import vk
+
+// What Tezhip's devices share with each other over host Vulkan (Direct3D's shared resources). Each has a
+// VkDevice of its own, so an image's or buffer's memory and a device's timeline semaphore cross as opaque file
+// descriptors (VK_KHR_external_memory_fd, VK_KHR_external_semaphore_fd), or Windows handles under Wine (system.windows.yugo), which another device of the same GPU and driver
+// imports.
+// - A record (ExternalRecord) names one: its handle and what the importer creates it again with. Every frontend's library
+//   compiles this layer in, so records are plain memory of the C library's, counted, which any of them frees.
+// - A shared image rests in the general layout between submissions (Encoder.rest_images), where the other device finds it:
+//   neither sees the other's tracked layouts. Record's image has left the undefined layout before it is handed out (settle).
+// - Order is the timelines': a submission waits for the last one of another device that used the resource (submit's
+//   `events`), which also makes that one's writes visible.
+// - Queue family ownership is not transferred: both devices use one queue family of one driver.
+
+@extern("C", name: "malloc") public unsafe func c_allocate(_ bytes: UInt) -> *mut Void
+@extern("C", name: "free") public unsafe func c_free(_ address: *mut Void)
+
+@repr(ordered) public struct ExternalRecord {
+    let refs: sync.Atomic<u32>
+    var handle: Int
+    // The GPU's and driver's identities (VkPhysicalDeviceIDProperties), which an importer's must equal.
+    var device_id: [u8; 16]
+    var driver_id: [u8; 16]
+    // The memory's size and type, whether it is this resource's alone (a dedicated allocation), and where in it that lies.
+    var alone: Bool
+    var offset: u64
+    var bytes: u64
+    var memory_type: u32
+    // A buffer's length, or an image's description (make_image's).
+    var length: u64
+    var width: u32
+    var height: u32
+    var format: u32
+    var color: Bool
+    var sampled: Bool
+    var shape: neutral.ImageShape
+}
+
+// Another device's timeline, imported: the record that names it (retained), and this device's own timeline value once
+// the last submission that waited for it completes.
+struct Foreign {
+    let record: *mut ExternalRecord
+    let semaphore: vk.VkSemaphore
+    var used: u64
+}
+// Other devices a submission waits for on the GPU; more are waited for by the CPU.
+const foreign_waits = 8
+// Imported timelines a device keeps before it looks for those of devices gone.
+const foreign_kept = 16
+
+public unsafe func retain_shared(_ record: *mut ExternalRecord) -> *mut ExternalRecord {
+    if record != nil { let _ = record.pointee.refs.fetch_add(1, ordering: .relaxed) }
+    return record
+}
+public unsafe func drop_shared(_ record: *mut ExternalRecord) {
+    if record == nil || record.pointee.refs.fetch_subtract(1, ordering: .acquiring_and_releasing) != 1 { return }
+    close_handle(record.pointee.handle)
+    c_free(raw.erase(record))
+}
+
+// Whether `target` shares with other devices.
+public unsafe func shares(_ target: *mut Device) -> Bool { return if case .some(_) = target.pointee.external { true } else { false } }
+
+// A record with one reference, taking `handle` over; nil (the handle closed) without memory.
+unsafe func new_record(_ target: *mut Device, _ handle: Int) -> *mut ExternalRecord {
+    let place = c_allocate(UInt(raw.size_of<ExternalRecord>()))
+    if place == nil { close_handle(handle); return nil }
+    let record = raw.from_void<ExternalRecord>(place)
+    raw.initialize(record, to: ExternalRecord(refs: sync.atomic(u32(1)), handle: handle, device_id: target.pointee.device_id,
+        driver_id: target.pointee.driver_id, alone: true, offset: 0, bytes: 0, memory_type: 0, length: 0, width: 0, height: 0, format: 0, color: false, sampled: false,
+        shape: neutral.single_image()))
+    return record
+}
+
+unsafe func same_gpu(_ target: *mut Device, _ record: *mut ExternalRecord) -> Bool {
+    for i in 0..<16 {
+        if target.pointee.device_id[i] != record.pointee.device_id[i] || target.pointee.driver_id[i] != record.pointee.driver_id[i] { return false }
+    }
+    return true
+}
+
+// Memory of `bytes` for `image` or `buffer` alone: new, exported in the record it returns, when `from` is nil; else
+// `from`'s, whose reference it returns. Nil when the driver refuses.
+unsafe func external_memory(_ target: *mut Device, _ from: *mut ExternalRecord, _ image: vk.VkImage, _ buffer: vk.VkBuffer, _ bytes: u64, _ kind: u32,
+    _ memory: *mut vk.VkDeviceMemory) -> *mut ExternalRecord {
+    if !shares(target) { return nil }
+    let device = target.pointee.handle
+    let fns = raw.as_const(&target.pointee.fns)
+    var alone = zero<vk.VkMemoryDedicatedAllocateInfo>()
+    alone.sType = vk.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO
+    alone.image = image
+    alone.buffer = buffer
+    var flags = address_flags()
+    if buffer != nil && has_addresses(target) { alone.pNext = raw.as_const(raw.erase(&flags)) }
+    var info = zero<vk.VkMemoryAllocateInfo>()
+    info.sType = vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO
+    if from != nil {
+        let handle = lend_handle(from.pointee.handle)
+        if handle < 0 { return nil }
+        var source = memory_import(handle, if from.pointee.alone { raw.as_const(raw.erase(&alone)) } else { alone.pNext })
+        info.pNext = raw.as_const(raw.erase(&source))
+        info.allocationSize = UInt(from.pointee.bytes)
+        info.memoryTypeIndex = from.pointee.memory_type
+        if fns.pointee.vkAllocateMemory(device, raw.as_const(&info), nil, memory) != vk.VK_SUCCESS {
+            unlend_handle(handle)
+            return nil
+        }
+        return retain_shared(from)
+    }
+    var exported = export_info(raw.as_const(raw.erase(&alone)))
+    info.pNext = raw.as_const(raw.erase(&exported))
+    info.allocationSize = UInt(bytes)
+    info.memoryTypeIndex = kind
+    if fns.pointee.vkAllocateMemory(device, raw.as_const(&info), nil, memory) != vk.VK_SUCCESS { return nil }
+    return memory_record(target, memory.pointee, bytes, kind)
+}
+
+// A record of exported `memory`, an allocation of `bytes` of type `kind`; nil when the driver refuses.
+unsafe func memory_record(_ target: *mut Device, _ memory: vk.VkDeviceMemory, _ bytes: u64, _ kind: u32) -> *mut ExternalRecord {
+    guard case .some(let calls) = target.pointee.external else { return nil }
+    var get = zero<vk.VkMemoryGetFdInfoKHR>()
+    get.sType = memory_get_type
+    get.memory = memory
+    get.handleType = opaque_handle
+    // A descriptor fills its low half.
+    var handle: Int = 0
+    if calls.vkGetMemoryFdKHR(target.pointee.handle, raw.as_const(&get), raw.cast<Int, i32>(&handle)) != vk.VK_SUCCESS { return nil }
+    let record = new_record(target, handle)
+    if record == nil { return nil }
+    record.pointee.bytes = bytes
+    record.pointee.memory_type = kind
+    return record
+}
+
+// Direct3D 11 on 12 wraps resources that nothing said would be shared. So once it may (Direct3D 11's library is loaded), a
+// device's frontend memory is all exported (allocate_memory), blocks of small resources too, and a resource's record is made when it
+// is first wrapped: a descriptor of the whole allocation and the resource's place in it.
+public unsafe func export_all(_ target: *mut Device) { if shares(target) { target.pointee.exports.store(1, ordering: .relaxed) } }
+unsafe func exporting(_ target: *mut Device) -> Bool { return target.pointee.exports.load(ordering: .relaxed) != 0 }
+
+// A resource's place in exported memory: `offset` bytes into an allocation of `bytes` of type `kind`.
+struct Home {
+    let memory: vk.VkDeviceMemory
+    let offset: u64
+    let bytes: u64
+    let kind: u32
+}
+unsafe func home_of(_ memory: *Memory, _ offset: u64) -> Home {
+    return Home(memory: memory.pointee.handle, offset: memory.pointee.base + offset, bytes: memory.pointee.exported, kind: memory.pointee.kind)
+}
+unsafe func home_record(_ target: *mut Device, _ home: Home) -> *mut ExternalRecord {
+    let record = memory_record(target, home.memory, home.bytes, home.kind)
+    if record != nil {
+        record.pointee.alone = false
+        record.pointee.offset = home.offset
+    }
+    return record
+}
+
+func export_info(_ next: *Void) -> vk.VkExportMemoryAllocateInfo {
+    return vk.VkExportMemoryAllocateInfo(sType: vk.VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, pNext: next, handleTypes: opaque_handle)
+}
+func external_buffer_info() -> vk.VkExternalMemoryBufferCreateInfo {
+    return vk.VkExternalMemoryBufferCreateInfo(sType: vk.VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, pNext: nil, handleTypes: opaque_handle)
+}
+func external_image_info() -> vk.VkExternalMemoryImageCreateInfo {
+    return vk.VkExternalMemoryImageCreateInfo(sType: vk.VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, pNext: nil, handleTypes: opaque_handle)
+}
+
+unsafe func describe_image(_ record: *mut ExternalRecord, _ width: u32, _ height: u32, _ format: u32, _ color: Bool, _ sampled: Bool,
+    _ shape: neutral.ImageShape) {
+    record.pointee.width = width
+    record.pointee.height = height
+    record.pointee.format = format
+    record.pointee.color = color
+    record.pointee.sampled = sampled
+    record.pointee.shape = shape
+}
+
+// An image other devices may open (share_image), as placed_image makes one but in memory of its own.
+public unsafe func shared_image(_ target: *mut Device, _ width: u32, _ height: u32, _ format: u32, _ color: Bool, _ sampled: Bool,
+    _ shape: neutral.ImageShape) -> *mut Image {
+    if !shares(target) { return nil }
+    return make_image(target, nil, 0, width, height, format, color, sampled, shape, nil, false)
+}
+
+// An image of `target`'s over the memory `record` names, another device's image.
+public unsafe func open_image(_ target: *mut Device, _ record: *mut ExternalRecord) -> *mut Image {
+    if !shares(target) || record == nil || record.pointee.width == 0 || !same_gpu(target, record) { return nil }
+    let r = record.pointee.shape
+    let image = make_image(target, nil, 0, record.pointee.width, record.pointee.height, record.pointee.format, record.pointee.color,
+        record.pointee.sampled, r, record, false)
+    if image != nil { image.pointee.last = resting }
+    return image
+}
+
+let resting: ImageAccess = ImageAccess(layout: vk.VK_IMAGE_LAYOUT_GENERAL, stages: vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+    access: vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT)
+
+// A shared image's record, retained, its image in the general layout; nil for another image. The caller serializes it with
+// the device's submissions.
+public unsafe func share_image(_ target: *mut Device, _ image: *mut Image) -> *mut ExternalRecord {
+    if image.pointee.record == nil {
+        guard case (.some(let home), .some(let shape)) = (image.pointee.home, image.pointee.shape) else { return nil }
+        let made = home_record(target, home)
+        if made == nil { return nil }
+        describe_image(made, image.pointee.width, image.pointee.height, image.pointee.format, image.pointee.color, image.pointee.sampled, shape)
+        image.pointee.record = made
+    }
+    if !settle(target, image) { return nil }
+    return retain_shared(image.pointee.record)
+}
+
+// Takes a new shared image out of the undefined layout, whose next transition would discard what another device wrote.
+unsafe func settle(_ target: *mut Device, _ image: *mut Image) -> Bool {
+    if image.pointee.last.layout != vk.VK_IMAGE_LAYOUT_UNDEFINED { return true }
+    let d = target.pointee.handle
+    let fns = raw.as_const(&target.pointee.fns)
+    var command: vk.VkCommandBuffer = nil
+    var fence: vk.VkFence = nil
+    var allocate = zero<vk.VkCommandBufferAllocateInfo>()
+    allocate.sType = vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO
+    allocate.commandPool = target.pointee.pool
+    allocate.commandBufferCount = 1
+    if fns.pointee.vkAllocateCommandBuffers(d, raw.as_const(&allocate), &command) != vk.VK_SUCCESS { return false }
+    let made = vk.VkFenceCreateInfo(sType: vk.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, pNext: nil, flags: 0)
+    var begin = zero<vk.VkCommandBufferBeginInfo>()
+    begin.sType = vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
+    begin.flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    var done = false
+    if fns.pointee.vkCreateFence(d, &made, nil, &fence) == vk.VK_SUCCESS &&
+        fns.pointee.vkBeginCommandBuffer(command, raw.as_const(&begin)) == vk.VK_SUCCESS {
+        let barrier = vk.VkImageMemoryBarrier(sType: vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, pNext: nil, srcAccessMask: 0,
+            dstAccessMask: resting.access, oldLayout: vk.VK_IMAGE_LAYOUT_UNDEFINED, newLayout: vk.VK_IMAGE_LAYOUT_GENERAL,
+            srcQueueFamilyIndex: vk.VK_QUEUE_FAMILY_IGNORED, dstQueueFamilyIndex: vk.VK_QUEUE_FAMILY_IGNORED, image: image.pointee.handle,
+            subresourceRange: whole_range(raw.as_const(image)))
+        fns.pointee.vkCmdPipelineBarrier(command, vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, resting.stages, 0, 0, nil, 0, nil, 1, &barrier)
+        var info = zero<vk.VkSubmitInfo>()
+        info.sType = vk.VK_STRUCTURE_TYPE_SUBMIT_INFO
+        info.commandBufferCount = 1
+        info.pCommandBuffers = raw.as_const(&command)
+        finish_sends(target)
+        if fns.pointee.vkEndCommandBuffer(command) == vk.VK_SUCCESS &&
+            fns.pointee.vkQueueSubmit(target.pointee.queue, 1, raw.as_const(&info), fence) == vk.VK_SUCCESS {
+            target.pointee.tiles_idle = false
+            done = fns.pointee.vkWaitForFences(d, 1, raw.as_const(&fence), vk.VK_TRUE, UInt.max_value) == vk.VK_SUCCESS
+        }
+    }
+    if fence != nil { fns.pointee.vkDestroyFence(d, fence, nil) }
+    fns.pointee.vkFreeCommandBuffers(d, target.pointee.pool, 1, raw.as_const(&command))
+    if done {
+        image.pointee.last = resting
+        target.pointee.moves += 1
+    }
+    return done
+}
+
+// A buffer other devices may open (share_buffer), mapped, in video memory while there is some (take_video).
+public unsafe func shared_buffer(_ target: *mut Device, _ bytes: u64) -> *mut Buffer {
+    if !shares(target) || bytes == 0 { return nil }
+    return external_buffer(target, bytes, nil)
+}
+// A buffer of `target`'s over the memory `record` names, another device's buffer, which the CPU does not see.
+public unsafe func open_buffer(_ target: *mut Device, _ record: *mut ExternalRecord) -> *mut Buffer {
+    if !shares(target) || record == nil || record.pointee.length == 0 || !same_gpu(target, record) { return nil }
+    return external_buffer(target, record.pointee.length, record)
+}
+public unsafe func share_buffer(_ target: *mut Device, _ buffer: *mut Buffer) -> *mut ExternalRecord {
+    if buffer.pointee.record == nil {
+        guard case .some(let home) = buffer.pointee.home else { return nil }
+        buffer.pointee.record = home_record(target, home)
+        if buffer.pointee.record != nil { buffer.pointee.record.pointee.length = buffer.pointee.size }
+    }
+    return retain_shared(buffer.pointee.record)
+}
+
+unsafe func external_buffer(_ target: *mut Device, _ length: u64, _ from: *mut ExternalRecord) -> *mut Buffer {
+    let device = target.pointee.handle
+    let fns = raw.as_const(&target.pointee.fns)
+    var result = Buffer(device: device, fns: fns, handle: nil, memory: nil, placement: nil, slot: no_slot(), owner: nil,
+        mapping: nil, size: length, record: nil, tiles: nil)
+    var outside = external_buffer_info()
+    var info = buffer_info(buffer_usage(target), length)
+    info.pNext = raw.as_const(raw.erase(&outside))
+    if fns.pointee.vkCreateBuffer(device, raw.as_const(&info), nil, &result.handle) != vk.VK_SUCCESS { return nil }
+    var req = zero<vk.VkMemoryRequirements>()
+    fns.pointee.vkGetBufferMemoryRequirements(device, result.handle, &req)
+    let bytes = u64(req.size)
+    if from == nil && target.pointee.video_limit != 0 && req.memoryTypeBits & (u32(1) << target.pointee.video_type) != 0 && take_video(target, bytes) {
+        result.owner = target
+        result.video = bytes
+        result.record = external_memory(target, nil, nil, result.handle, bytes, target.pointee.video_type, &result.memory)
+        if result.record == nil {
+            // What was allocated is freed here, and system memory tried.
+            if result.memory != nil { fns.pointee.vkFreeMemory(device, result.memory, nil); result.memory = nil }
+            return_video(target, bytes)
+            result.video = 0
+        }
+    }
+    if result.record == nil {
+        if from == nil && req.memoryTypeBits & (u32(1) << target.pointee.buffer_type) == 0 { return nil }
+        result.record = external_memory(target, from, nil, result.handle, bytes, target.pointee.buffer_type, &result.memory)
+    }
+    if result.record == nil || fns.pointee.vkBindBufferMemory(device, result.handle, result.memory, UInt(result.record.pointee.offset)) != vk.VK_SUCCESS { return nil }
+    if from == nil {
+        result.record.pointee.length = length
+        if fns.pointee.vkMapMemory(device, result.memory, 0, UInt(length), 0, &result.mapping) != vk.VK_SUCCESS { return nil }
+        raw.fill_bytes(raw.from_void<u8>(result.mapping), with: 0, count: Int(length))
+    }
+    return host_object(consume result)
+}
+
+// The device's timeline as a record, retained: one a device, so that its address tells devices apart. Nil where it shares
+// nothing. Callers serialize it with the device's submissions.
+public unsafe func timeline_record(_ target: *mut Device) -> *mut ExternalRecord {
+    guard case .some(let calls) = target.pointee.external else { return nil }
+    if target.pointee.timeline == nil { return nil }
+    if target.pointee.timeline_shared == nil {
+        var get = zero<vk.VkSemaphoreGetFdInfoKHR>()
+        get.sType = semaphore_get_type
+        get.semaphore = target.pointee.timeline
+        get.handleType = opaque_handle
+        var handle: Int = 0
+        if calls.vkGetSemaphoreFdKHR(target.pointee.handle, raw.as_const(&get), raw.cast<Int, i32>(&handle)) != vk.VK_SUCCESS { return nil }
+        target.pointee.timeline_shared = new_record(target, handle)
+    }
+    return retain_shared(target.pointee.timeline_shared)
+}
+
+// Whether `target`'s timeline can be imported: here, by itself.
+unsafe func opens_timelines(_ target: borrowing Device) -> Bool {
+    guard case .some(let calls) = target.external else { return true }
+    var get = zero<vk.VkSemaphoreGetFdInfoKHR>()
+    get.sType = semaphore_get_type
+    get.semaphore = target.timeline
+    get.handleType = opaque_handle
+    var handle: Int = 0
+    if calls.vkGetSemaphoreFdKHR(target.handle, raw.as_const(&get), raw.cast<Int, i32>(&handle)) != vk.VK_SUCCESS { return false }
+    let semaphore = new_timeline(target.fns, target.handle, false)
+    var opened = false
+    if semaphore != nil {
+        let lent = lend_handle(handle)
+        var source = semaphore_import(lent, semaphore)
+        opened = lent >= 0 && calls.vkImportSemaphoreFdKHR(target.handle,
+            raw.cast_const<SemaphoreImport, vk.VkImportSemaphoreFdInfoKHR>(raw.as_const(&source))) == vk.VK_SUCCESS
+        if !opened && lent >= 0 { unlend_handle(lent) }
+        target.fns.vkDestroySemaphore(target.handle, semaphore, nil)
+    }
+    close_handle(handle)
+    return opened
+}
+
+// Whether `semaphore` reached `value`, waiting up to `timeout` nanoseconds.
+unsafe func reached(_ target: *mut Device, _ semaphore: vk.VkSemaphore, _ value: u64, _ timeout: UInt) -> Bool {
+    var info = zero<vk.VkSemaphoreWaitInfo>()
+    info.sType = vk.VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO
+    info.semaphoreCount = 1
+    info.pSemaphores = &semaphore
+    info.pValues = &value
+    return target.pointee.waits.vkWaitSemaphoresKHR(target.pointee.handle, raw.as_const(&info), timeout) == vk.VK_SUCCESS
+}
+
+// This device's semaphore over another's timeline, imported the first time, for a submission signaling `signal`; nil when it
+// cannot be.
+unsafe func foreign_timeline(_ target: *mut Device, _ record: *mut ExternalRecord, _ signal: u64) -> vk.VkSemaphore {
+    guard case .some(let calls) = target.pointee.external else { return nil }
+    for k in 0..<target.pointee.foreign.count() {
+        if target.pointee.foreign.span()[k].record != record { continue }
+        target.pointee.foreign.mutable_span()[k].used = signal
+        return target.pointee.foreign.span()[k].semaphore
+    }
+    // Those nothing else names are of devices gone; the submissions that waited for them must be over too.
+    var k = 0
+    while target.pointee.foreign.count() >= foreign_kept && k < target.pointee.foreign.count() {
+        let entry = target.pointee.foreign.span()[k]
+        if entry.record.pointee.refs.load(ordering: .acquiring) != 1 || !reached(target, target.pointee.timeline, entry.used, 0) { k += 1; continue }
+        target.pointee.fns.vkDestroySemaphore(target.pointee.handle, entry.semaphore, nil)
+        drop_shared(entry.record)
+        let last = target.pointee.foreign.count() - 1
+        if k != last { let moved = target.pointee.foreign.span()[last]; target.pointee.foreign.mutable_span()[k] = moved }
+        let _ = target.pointee.foreign.pop()
+    }
+    if !same_gpu(target, record) { return nil }
+    let semaphore = new_timeline(target.pointee.fns, target.pointee.handle, false)
+    if semaphore == nil { return nil }
+    let handle = lend_handle(record.pointee.handle)
+    var source = semaphore_import(handle, semaphore)
+    let imported = handle >= 0 && calls.vkImportSemaphoreFdKHR(target.pointee.handle,
+        raw.cast_const<SemaphoreImport, vk.VkImportSemaphoreFdInfoKHR>(raw.as_const(&source))) == vk.VK_SUCCESS
+    if !imported && handle >= 0 { unlend_handle(handle) }
+    if imported {
+        if case .ok(_) = target.pointee.foreign.try_append(Foreign(record: record, semaphore: semaphore, used: signal)) {
+            let _ = retain_shared(record)
+            return semaphore
+        }
+    }
+    target.pointee.fns.vkDestroySemaphore(target.pointee.handle, semaphore, nil)
+    return nil
+}
+
+// A timeline semaphore at 0, which others may import when `exported`; nil when refused.
+unsafe func new_timeline(_ fns: borrowing vk.TezhipHostDevice, _ device: vk.VkDevice, _ exported: Bool) -> vk.VkSemaphore {
+    var outside = zero<vk.VkExportSemaphoreCreateInfo>()
+    outside.sType = vk.VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO
+    outside.handleTypes = opaque_handle
+    var kind = zero<vk.VkSemaphoreTypeCreateInfo>()
+    kind.sType = vk.VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO
+    kind.semaphoreType = vk.VK_SEMAPHORE_TYPE_TIMELINE
+    if exported { kind.pNext = raw.as_const(raw.erase(&outside)) }
+    var create = zero<vk.VkSemaphoreCreateInfo>()
+    create.sType = vk.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO
+    create.pNext = raw.as_const(raw.erase(&kind))
+    var semaphore: vk.VkSemaphore = nil
+    if fns.vkCreateSemaphore(device, raw.as_const(&create), nil, &semaphore) != vk.VK_SUCCESS { return nil }
+    return semaphore
+}
+
+// The other devices' timeline points a submission waits for: each device's once, at its highest.
+struct ForeignWaits {
+    var semaphores: [vk.VkSemaphore; foreign_waits]
+    var values: [u64; foreign_waits]
+    var count: Int
+
+    // False when one cannot be waited for.
+    @inline(.never)
+    unsafe mutating func gather(_ target: *mut Device, _ events: **mut Void, _ points: *u64, _ given: u32, _ signal: u64) -> Bool {
+        for k in 0..<Int(given) {
+            let record = raw.from_void<ExternalRecord>(raw.offset_const(events, by: k).pointee)
+            let point = raw.offset_const(points, by: k).pointee
+            let semaphore = foreign_timeline(target, record, signal)
+            if semaphore == nil { return false }
+            var known = false
+            for i in 0..<self.count {
+                if self.semaphores[i] != semaphore { continue }
+                self.values[i] = core.max(self.values[i], point)
+                known = true
+            }
+            if known { continue }
+            if self.count == foreign_waits {
+                if !reached(target, semaphore, point, UInt.max_value) { return false }
+                continue
+            }
+            self.semaphores[self.count] = semaphore
+            self.values[self.count] = point
+            self.count += 1
+        }
+        return true
+    }
+}

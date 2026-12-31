@@ -1,0 +1,193 @@
+import d3d10_api as d10
+import raw
+import sync
+
+// d3d10.dll's blobs and shader signatures:
+// - ID3D10Blob (D3D10CreateBlob, and every blob Tezhip's Direct3D 10 functions answer): a buffer of the size asked,
+//   zeroed;
+// - D3D10GetInputSignatureBlob, D3D10GetOutputSignatureBlob and D3D10GetInputAndOutputSignatureBlob: a DXBC
+//   container of the shader's signature chunks alone, as d3dcompiler's D3DGetBlobPart writes it (Wine's d3d10.dll
+//   calls that): ISGN for inputs; OSGN or OSG5 for outputs; with its own checksum (libtezhip_d3d11's, rumi.dxbc's).
+// The shader is untrusted: its container is read within the size given (dxbc_chunks).
+
+// D3DERR_INVALIDCALL, which d3dcompiler's blob functions answer for a missing argument.
+public let invalid_call: i32 = i32(truncating: u32(0x8876_086c))
+public let e_fail: i32 = i32(truncating: u32(0x8000_4005))
+
+@repr(ordered) struct BlobObject {
+    var lpVtbl: *d10.ID3D10BlobVtbl
+    var refs: sync.Atomic<u32>
+    var size: UInt
+    var bytes: *mut u8
+}
+
+unsafe func blob_of(_ object: *mut d10.ID3D10Blob) -> *mut BlobObject { return raw.cast<d10.ID3D10Blob, BlobObject>(object) }
+let blob_iid: d10.GUID = d10.GUID(Data1: 0x8ba5fb08, Data2: 0x5195, Data3: 0x40e2, Data4: [0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02])
+unsafe func blob_query(_ object: *mut d10.ID3D10Blob, _ id: *d10.GUID, _ output: *mut *mut Void) -> i32 {
+    if output == nil { return d10.E_POINTER }
+    if id != nil && (same_guid(id.pointee, blob_iid) || same_guid(id.pointee, unknown_iid)) {
+        let _ = blob_add_ref(object)
+        output.pointee = raw.erase(object)
+        return 0
+    }
+    output.pointee = nil
+    return d10.E_NOINTERFACE
+}
+unsafe func blob_add_ref(_ object: *mut d10.ID3D10Blob) -> u32 { return blob_of(object).pointee.refs.fetch_add(1, ordering: .relaxed) + 1 }
+unsafe func blob_release(_ object: *mut d10.ID3D10Blob) -> u32 {
+    let blob = blob_of(object)
+    let left = blob.pointee.refs.fetch_subtract(1, ordering: .acquiring_and_releasing) - 1
+    if left == 0 {
+        let size = blob.pointee.size
+        free(blob.pointee.bytes, Int(if size == 0 { UInt(1) } else { size }))
+        raw.destroy(blob)
+        free(blob, 1)
+    }
+    return left
+}
+unsafe func blob_pointer(_ object: *mut d10.ID3D10Blob) -> *mut Void { return raw.erase(blob_of(object).pointee.bytes) }
+unsafe func blob_size(_ object: *mut d10.ID3D10Blob) -> UInt { return blob_of(object).pointee.size }
+static let blob_methods: d10.ID3D10BlobVtbl = d10.ID3D10BlobVtbl(QueryInterface: blob_query, AddRef: blob_add_ref, Release: blob_release,
+    GetBufferPointer: blob_pointer, GetBufferSize: blob_size)
+
+// A blob of `size` zeroed bytes (one byte behind an empty blob's pointer), or nil without memory.
+public unsafe func make_blob(_ size: UInt) -> *mut d10.ID3D10Blob {
+    let room = Int(if size == 0 { UInt(1) } else { size })
+    let bytes = allocate<u8>(room)
+    if bytes == nil { return nil }
+    raw.fill_bytes(bytes, with: 0, count: room)
+    let blob = allocate<BlobObject>(1)
+    if blob == nil {
+        free(bytes, room)
+        return nil
+    }
+    raw.initialize(blob, to: BlobObject(lpVtbl: &blob_methods, refs: sync.atomic(u32(1)), size: size, bytes: bytes))
+    return raw.cast<BlobObject, d10.ID3D10Blob>(blob)
+}
+
+public unsafe func create_blob(_ size: UInt, _ output: *mut *mut d10.ID3D10Blob) -> i32 {
+    if output == nil { return invalid_call }
+    output.pointee = make_blob(size)
+    return if output.pointee == nil { d10.E_OUTOFMEMORY } else { 0 }
+}
+
+// DXBC containers: "DXBC", a 16-byte checksum, version 1, the container's size, the chunk count, then each chunk's
+// offset; each chunk a tag and its data's size, then the data.
+public let tag_isgn: u32 = 0x4e475349
+public let tag_osgn: u32 = 0x4e47534f
+public let tag_osg5: u32 = 0x3547534f
+public let tag_rdef: u32 = 0x46454452
+public let tag_stat: u32 = 0x54415453
+public let tag_shdr: u32 = 0x52444853
+public let tag_shex: u32 = 0x58454853
+public let tag_fx10: u32 = 0x30315846
+let dxbc_magic: u32 = 0x43425844
+let max_chunks: Int = 64
+
+// A chunk's tag and its data's place in the container.
+public struct Chunk { public let tag: u32; public let offset: Int; public let size: Int }
+public struct Chunks {
+    public var count: Int
+    public var list: [Chunk; 64]
+}
+
+public func word_at(_ bytes: ReadSpan<u8>, _ at: Int) -> u32? {
+    if at < 0 || at > bytes.count - 4 { return nil }
+    return .some(u32(bytes[at]) | (u32(bytes[at + 1]) << 8) | (u32(bytes[at + 2]) << 16) | (u32(bytes[at + 3]) << 24))
+}
+
+// The chunks of a DXBC container of `bytes`, or nil for one that is not whole within them.
+public func dxbc_chunks(_ bytes: ReadSpan<u8>) -> Chunks? {
+    guard let magic = word_at(bytes, 0), let total = word_at(bytes, 24), let count = word_at(bytes, 28) else { return nil }
+    if magic != dxbc_magic || Int(total) > bytes.count || Int(total) < 32 || Int(count) > max_chunks { return nil }
+    let size = Int(total)
+    var found = Chunks(count: 0, list: [Chunk(tag: 0, offset: 0, size: 0); 64])
+    for k in 0..<Int(count) {
+        guard let place = word_at(bytes, 32 + 4 * k) else { return nil }
+        let at = Int(place)
+        guard let tag = word_at(bytes, at), let length = word_at(bytes, at + 4) else { return nil }
+        if at < 32 + 4 * Int(count) || at + 8 > size || Int(length) > size - at - 8 { return nil }
+        found.list[found.count] = Chunk(tag: tag, offset: at + 8, size: Int(length))
+        found.count += 1
+    }
+    return .some(found)
+}
+
+// A chunk's index among `chunks` by tag, or nil.
+public func chunk_index(_ chunks: borrowing Chunks, _ tag: u32) -> Int? {
+    for k in 0..<chunks.count { if chunks.list[k].tag == tag { return .some(k) } }
+    return nil
+}
+
+@extern("C", name: "tezhip_d3d11_dxbc_checksum")
+unsafe func dxbc_checksum(_ bytes: *u8, _ count: UInt, _ output: *mut u32)
+
+unsafe func put_word(_ at: *mut u8, _ value: u32) {
+    for i in 0..<4 { raw.offset(at, by: i).pointee = u8(truncating: value >> u32(8 * i)) }
+}
+
+// A signature blob: which = 1 inputs, 2 outputs, 3 both. E_FAIL for a shader that is not a whole container or has
+// no such chunk.
+public unsafe func signature_blob(_ shader: *Void, _ size: UInt, _ which: u32, _ output: *mut *mut d10.ID3D10Blob) -> i32 {
+    if output == nil { return invalid_call }
+    output.pointee = nil
+    if shader == nil || size == 0 { return invalid_call }
+    let source = raw.cast_const<Void, u8>(shader)
+    let bytes = raw.anchored_read_span(source, anchor: source, count: Int(size))
+    guard let chunks = dxbc_chunks(bytes) else { return e_fail }
+    var picked: [Int; 2] = [0, 0]
+    var count = 0
+    var payload = 0
+    for k in 0..<chunks.count {
+        let tag = chunks.list[k].tag
+        let wanted = (which & 1 != 0 && tag == tag_isgn) || (which & 2 != 0 && (tag == tag_osgn || tag == tag_osg5))
+        if wanted && count < 2 {
+            picked[count] = k
+            count += 1
+            payload += 8 + chunks.list[k].size
+        }
+    }
+    if count == 0 { return e_fail }
+    let header = 32 + 4 * count
+    let total = header + payload
+    let blob = make_blob(UInt(total))
+    if blob == nil { return d10.E_OUTOFMEMORY }
+    let out = raw.cast<Void, u8>(blob.pointee.lpVtbl.pointee.GetBufferPointer(blob))
+    put_word(out, dxbc_magic)
+    put_word(raw.offset(out, by: 20), 1)
+    put_word(raw.offset(out, by: 24), u32(total))
+    put_word(raw.offset(out, by: 28), u32(count))
+    var at = header
+    for i in 0..<count {
+        let chunk = chunks.list[picked[i]]
+        put_word(raw.offset(out, by: 32 + 4 * i), u32(at))
+        put_word(raw.offset(out, by: at), chunk.tag)
+        put_word(raw.offset(out, by: at + 4), u32(chunk.size))
+        raw.copy_bytes(raw.offset(out, by: at + 8), from: raw.offset_const(source, by: chunk.offset), count: chunk.size)
+        at += 8 + chunk.size
+    }
+    // The checksum of the container (it covers every byte from 20 on).
+    var sum: [u32; 4] = [0, 0, 0, 0]
+    dxbc_checksum(raw.as_const(out), UInt(total), raw.cast<[u32; 4], u32>(&sum))
+    for i in 0..<4 { put_word(raw.offset(out, by: 4 + 4 * i), sum[i]) }
+    output.pointee = blob
+    return 0
+}
+
+// Whether a device is at, or stands for, 10_1: for one of Tezhip's at its private level, the level it stands for
+// (libtezhip_d3d11's tezhip_d3d11_d3d10_level); for another, the feature level its ID3D10Device1 answers.
+@extern("C", name: "tezhip_d3d11_d3d10_level")
+unsafe func d3d11_d3d10_level(_ device: *mut d10.ID3D10Device) -> u32
+public let device1_iid: d10.GUID = d10.GUID(Data1: 0x9b7e4c8f, Data2: 0x342c, Data3: 0x4106, Data4: [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0])
+public unsafe func at_10_1(_ device: *mut d10.ID3D10Device) -> Bool {
+    if device == nil { return false }
+    let level = d3d11_d3d10_level(device)
+    if level != 0 { return level == 0xa100 }
+    var device1: *mut Void = nil
+    var wanted = device1_iid
+    if device.pointee.lpVtbl.pointee.QueryInterface(device, raw.as_const(&wanted), &device1) != 0 || device1 == nil { return false }
+    let d1 = raw.from_void<d10.ID3D10Device1>(device1)
+    let answered = d1.pointee.lpVtbl.pointee.GetFeatureLevel(d1)
+    let _ = d1.pointee.lpVtbl.pointee.Release(d1)
+    return answered == 0xa100
+}

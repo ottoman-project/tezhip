@@ -1,0 +1,189 @@
+import conversion.neutral
+import core
+import conversion.target
+import sync
+import rumi
+
+// What a draw reads of a shader, worked out once when it is made: its constant buffers, and its
+// table's layout and the register that feeds each of the table's bindings
+// (rumi.d3d_layout_stage's layout).
+
+// Constant buffer, shader resource and sampler registers a stage has.
+public const constant_registers = 14
+public const view_registers = 128
+public const sampler_registers = 16
+// UAV registers the output merger and compute stage have: 11_1's 64, of which devices below it
+// bind 8 (uav_slots).
+public const uav_registers = 64
+
+// The UAV slots a device's output merger and compute stage bind (`rules`, DeviceObject.rules): 64 at 11_1, else 8.
+func uav_slots(_ rules: u32) -> u32 { return if rules >= 0xb100 { 64 } else { 8 } }
+// Shaders' serials (ShaderData.serial).
+let next_shader_serial: sync.Atomic<u64> = sync.atomic(u64(1))
+// Rumi reserves eight dynamic offsets per stage. The remaining constant buffers bind
+// their slices directly in the set, at the same dense indices Rumi gave them.
+func constant_kind(_ binding: u32) -> u32 {
+    return if binding < u32(rumi.d3d_dynamic_constants) { neutral.kind_uniform_buffer_dynamic } else { neutral.kind_uniform_buffer }
+}
+
+func constant_offsets_count(_ count: u32) -> u32 { return core.min(count, u32(rumi.d3d_dynamic_constants)) }
+
+// The register a table binding reads, and its neutral descriptor kind; in a side table
+// (side.yugo), the stage whose register it is.
+public struct TableSource {
+    public let class_: u32     // rumi.d3d_resources, d3d_samplers or d3d_uavs; d3d_constants in a side table
+    public let register: u32
+    public let kind: u32
+    public var stage: u32 = 0
+}
+
+public struct StagePlan {
+    // The constant buffers the stage reads, one bit a register (b0 to b13), at bindings from 0 in
+    // register order: `constant_count` of them, the first in `first_constant`.
+    public var constants: u32
+    public var constant_count: u32
+    public var first_constant: u32
+    // The constant buffers' set when the stage reads several, and its key.
+    public var constant_layout: neutral.SetLayoutDesc
+    public var constant_key: u64
+    // The shader resource and sampler registers the stage reads, one bit a register.
+    public var views: [u64; 2]
+    public var samplers: u32
+    // The UAV registers the stage reads or writes, and those whose hidden counters it reads.
+    public var uavs: u64
+    public var counters: u64
+    // Its table: the layout, the layout's key (neutral.SetLayoutDesc.key), and each binding's source.
+    public var table: neutral.SetLayoutDesc
+    public var table_key: u64
+    public var table_count: u32
+    public var sources: [TableSource; table_limit]
+    // Whether a draw can bind what the stage reads: false for a stage reading registers past
+    // what tables hold (table_limit) or past the stage's constant registers.
+    public var bindable: Bool
+    // The bytes of the draw's id bases a vertex stage reads as push constants (d3d_layout_stage).
+    public var push: u32
+    // Whether the stage is robust (Metal's): its constant buffers then bind through sets, never
+    // directly, and a vertex stage pulls its attributes, compiled again for each pipeline.
+    public var robust: Bool = false
+
+    public func reads_view(_ register: u32) -> Bool { return self.views[Int(register >> 6)] & (u64(1) << u64(register & 63)) != 0 }
+}
+
+public struct ShaderData {
+    public let handle: *mut target.ShaderHandle
+    public let plan: StagePlan
+    // A compute shader's pipeline, made when it first dispatches.
+    public var compute: *mut target.ResourceHandle
+    // A robust vertex stage's bytecode, which each pipeline compiles again with its attributes, and a
+    // Metal pixel stage's, compiled again for vertex stages writing wider outputs than it reads.
+    public let code: core.Buffer<u8>
+    // An id no other shader of the process has, which side layouts (side.yugo) are keyed by.
+    public let serial: u64
+    // A pixel shader reading SV_ViewportArrayIndex, whose pipelines take the number of viewports set
+    // (widen_pixel: it reads 0 past them, as D3D11 draws such primitives in viewport 0).
+    public var reads_viewport: Bool = false
+    // A vertex, geometry or domain shader's cull distances (SV_CullDistance's components in its output signature), which
+    // a pipeline whose rasterized stage it is tests in its pixel stage on Metal (widen_pixel).
+    public var culls: u32 = 0
+    // A host Vulkan vertex shader's location for its cull distances' kept flags (rumi.kir_cull_flags: one past its
+    // output registers), -1 for none.
+    public var cull_location: Int = -1
+    // A geometry shader made with a stream output declaration (stream_output.yugo), which its pipelines capture; of
+    // vertex shader bytecode, the vertex stage's outputs.
+    public var stream_output: *mut StreamOutput
+
+    deinit {
+        unsafe {
+            target.drop_box(self.compute)
+            target.drop_box(self.handle)
+            target.drop_box(self.stream_output)
+        }
+    }
+}
+
+// The plan of a stage translated with its constant buffers in set `constants` and table in set `table`.
+public unsafe func stage_plan(_ shader: borrowing target.ShaderHandle, _ constants: u32, _ table: u32) -> StagePlan {
+    return stage_plan_of(shader.resources(), shader.bindings(), shader.summary().push_bytes, constants, table)
+}
+
+// The little-endian word at `at` of `bytes`, 0 past them.
+func dxbc_word(_ bytes: ReadSpan<u8>, _ at: Int) -> u32 {
+    if at < 0 || at > bytes.count - 4 { return 0 }
+    return u32(bytes[at]) | (u32(bytes[at + 1]) << 8) | (u32(bytes[at + 2]) << 16) | (u32(bytes[at + 3]) << 24)
+}
+
+// Whether DXBC `bytes`' output signature (OSGN, OSG5 or OSG1) has SV_RenderTargetArrayIndex or
+// SV_ViewportArrayIndex (D3D_NAME 4 and 5); false for a container it cannot read, which the
+// translation refuses.
+public func writes_layer_or_viewport(_ bytes: ReadSpan<u8>) -> Bool {
+    if bytes.count < 32 || dxbc_word(bytes, 0) != 0x43425844 { return false }
+    let chunks = Int(dxbc_word(bytes, 28))
+    if chunks > 64 { return false }
+    for k in 0..<chunks {
+        let at = Int(dxbc_word(bytes, 32 + 4 * k))
+        let tag = dxbc_word(bytes, at)
+        let stride = if tag == 0x4e47534f { 24 } else if tag == 0x3547534f { 28 } else if tag == 0x3147534f { 32 } else { 0 }
+        if stride == 0 { continue }
+        let start = at + 8
+        let size = Int(dxbc_word(bytes, at + 4))
+        let count = Int(dxbc_word(bytes, start))
+        let header = Int(dxbc_word(bytes, start + 4))
+        if size > bytes.count - start || count > 128 || header > size || count * stride > size - header { return false }
+        // The system value follows the name offset and semantic index (and a leading stream).
+        let skip = if stride == 24 { 8 } else { 12 }
+        for e in 0..<count {
+            let name = dxbc_word(bytes, start + header + e * stride + skip)
+            if name == 4 || name == 5 { return true }
+        }
+    }
+    return false
+}
+
+// The plan of a stage's resources (rumi.D3DLayoutStage's, or a ShaderHandle's) and registers.
+public unsafe func stage_plan_of(_ resources: ReadSpan<rumi.SpirvResource>, _ registers: ReadSpan<rumi.StageBinding>, _ push: u32,
+    _ constants: u32, _ table: u32) -> StagePlan {
+    var plan = StagePlan(constants: 0, constant_count: 0, first_constant: 0, constant_layout: neutral.empty_set_layout(),
+        constant_key: 0, views: [0, 0], samplers: 0, uavs: 0, counters: 0, table: neutral.empty_set_layout(), table_key: 0, table_count: 0,
+        sources: [TableSource(class_: 0, register: 0, kind: 0); table_limit], bindable: true, push: push)
+    for k in 0..<resources.count {
+        let r = resources[k]
+        let register = registers[k]
+        if r.set == constants {
+            if register.binding >= u32(constant_registers) || r.binding >= u32(constant_registers) {
+                plan.bindable = false
+                continue
+            }
+            plan.constants |= u32(1) << register.binding
+            add_binding(&plan.constant_layout, r.binding, constant_kind(r.binding))
+        } else if r.set == table && Int(r.binding) < table_limit {
+            add_binding(&plan.table, r.binding, r.kind)
+            plan.sources[Int(r.binding)] = TableSource(class_: register.set, register: register.binding, kind: r.kind)
+            if r.binding + 1 > plan.table_count { plan.table_count = r.binding + 1 }
+            if register.set == rumi.d3d_resources && register.binding < u32(view_registers) {
+                plan.views[Int(register.binding >> 6)] |= u64(1) << u64(register.binding & 63)
+            } else if register.set == rumi.d3d_samplers && register.binding < u32(sampler_registers) {
+                plan.samplers |= u32(1) << register.binding
+            } else if register.set == rumi.d3d_uavs && register.binding < u32(uav_registers) {
+                plan.uavs |= u64(1) << u64(register.binding)
+            } else if register.set == rumi.d3d_uavs && register.binding >= rumi.d3d_counter_register &&
+                register.binding - rumi.d3d_counter_register < u32(uav_registers) {
+                plan.counters |= u64(1) << u64(register.binding - rumi.d3d_counter_register)
+            } else {
+                plan.bindable = false
+            }
+        } else {
+            plan.bindable = false
+        }
+    }
+    var count: u32 = 0
+    for b in 0..<constant_registers { if plan.constants & (u32(1) << u32(b)) != 0 { count += 1 } }
+    plan.constant_count = count
+    if plan.constants != 0 {
+        var first: u32 = 0
+        while plan.constants & (u32(1) << first) == 0 { first += 1 }
+        plan.first_constant = first
+    }
+    plan.constant_key = plan.constant_layout.key()
+    plan.table_key = plan.table.key()
+    return plan
+}

@@ -1,0 +1,247 @@
+import conversion.d3d
+import conversion.neutral
+import conversion.target
+import core
+import d3d12_api as dx
+import raw
+import sync
+
+// Memory heaps: CreateHeap's heaps, at resource heap tier 1. A heap holds one
+// category of resources, as its flags say (buffers, render target and depth-stencil textures, or
+// other textures), so each is one kind of the target's memory: buffers' host-visible memory,
+// textures' image memory. CreatePlacedResource places a resource in it at an offset; the resource's
+// allocation keeps the memory alive, and its object a hold on the heap's object, which lives while
+// either its references or its resources do (as vkd3d's tests expect a released heap to take new
+// resources while others remain). Aliasing resources share memory; Tezhip does not order their uses.
+
+let default_alignment: u64 = 65536
+let small_alignment: u64 = 4096
+let msaa_alignment: u64 = 4194304
+
+// D3D12_HEAP_FLAG_DENY_BUFFERS, _DENY_RT_DS_TEXTURES and _DENY_NON_RT_DS_TEXTURES; a tier 1 heap
+// denies two of them.
+let deny_buffers: u32 = 0x4
+let deny_rt_ds: u32 = 0x40
+let deny_non_rt_ds: u32 = 0x80
+let deny_mask: u32 = 0xc4
+let allow_display: u32 = 0x8
+
+struct MemoryHeap {
+    let desc: dx.D3D12_HEAP_DESC
+    let memory: *mut target.ResourceHandle
+    // Whether reserved resources may map its tiles (memory of tiles, tiles.yugo): a device's DEFAULT
+    // heaps where it reports tiled resources (the host maps none of them).
+    let tiles: Bool
+
+    deinit { unsafe { target.drop_box(self.memory) } }
+}
+
+public struct PublishedMemoryHeap {
+    let heap: sync.Shared<MemoryHeap>
+    // One for the object's references (while any remain), one for each placed resource's object.
+    let holds: sync.Atomic<u32>
+}
+
+typealias MemoryHeapObject = ChildObject<dx.ID3D12Heap, PublishedMemoryHeap>
+
+unsafe func memory_heap_query(_ interface: *mut dx.ID3D12Heap, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return child_query<dx.ID3D12Heap, PublishedMemoryHeap>(interface, id, output, dx.IID_ID3D12Heap, dx.IID_ID3D12Pageable)
+}
+
+// A first reference (again: vkd3d's tests count a released heap's references) takes the references'
+// hold back; its last gives it up.
+unsafe func memory_heap_add_ref(_ interface: *mut dx.ID3D12Heap) -> u32 {
+    let object = child<dx.ID3D12Heap, PublishedMemoryHeap>(interface)
+    let count = object.pointee.refs.fetch_add(1, ordering: .relaxed) + 1
+    if count == 1 { let _ = object.pointee.data.holds.fetch_add(1, ordering: .relaxed) }
+    return count
+}
+
+unsafe func memory_heap_release(_ interface: *mut dx.ID3D12Heap) -> u32 {
+    let object = child<dx.ID3D12Heap, PublishedMemoryHeap>(interface)
+    let count = object.pointee.refs.fetch_subtract(1, ordering: .acquiring_and_releasing) - 1
+    if count == 0 { release_heap_hold(object) }
+    return count
+}
+
+unsafe func release_heap_hold(_ object: *mut MemoryHeapObject) {
+    if object.pointee.data.holds.fetch_subtract(1, ordering: .acquiring_and_releasing) != 1 { return }
+    let owner = object.pointee.owner
+    target.drop_box(object)
+    let _ = owner.pointee.lpVtbl.pointee.Release(owner)
+}
+
+unsafe func memory_heap_desc(_ interface: *mut dx.ID3D12Heap) -> dx.D3D12_HEAP_DESC {
+    return child<dx.ID3D12Heap, PublishedMemoryHeap>(interface).pointee.data.heap.pointee.desc
+}
+
+static var memory_heap_methods: dx.ID3D12HeapVtbl = dx.ID3D12HeapVtbl(QueryInterface: memory_heap_query,
+    AddRef: memory_heap_add_ref, Release: memory_heap_release,
+    GetPrivateData: get_private<dx.ID3D12Heap>, SetPrivateData: set_private<dx.ID3D12Heap>,
+    SetPrivateDataInterface: set_private_interface<dx.ID3D12Heap>, SetName: set_name<dx.ID3D12Heap>,
+    GetDevice: child_device<dx.ID3D12Heap, PublishedMemoryHeap>, GetDesc: memory_heap_desc_method)
+
+// CreateHeap at tier 1: a size, an alignment of 0 (64 KiB), 64 KiB or 4 MiB, properties Direct3D
+// takes, and flags denying two of the three categories (display heaps not for textures).
+unsafe func create_memory_heap(_ owner: *mut dx.ID3D12Device, _ device: *target.Device, _ desc: *dx.D3D12_HEAP_DESC, _ id: *dx.GUID,
+    _ output: *mut *mut Void) -> i32 {
+    if output != nil { output.pointee = nil }
+    if desc == nil { return invalid_argument }
+    var d = desc.pointee
+    if d.SizeInBytes == 0 { return invalid_argument }
+    if d.Alignment == 0 { d.Alignment = UInt(default_alignment) }
+    // One node: masks of 0 mean it.
+    if d.Properties.CreationNodeMask == 0 { d.Properties.CreationNodeMask = 1 }
+    if d.Properties.VisibleNodeMask == 0 { d.Properties.VisibleNodeMask = 1 }
+    if u64(d.Alignment) != default_alignment && u64(d.Alignment) != msaa_alignment { return invalid_argument }
+    guard case .ok(_) = heap_mappable(d.Properties, resource_rules(device)) else { return invalid_argument }
+    let category = d.Flags & deny_mask
+    if category != (deny_rt_ds | deny_non_rt_ds) && category != (deny_buffers | deny_rt_ds) && category != (deny_buffers | deny_non_rt_ds) {
+        return invalid_argument
+    }
+    if d.Flags & allow_display != 0 && category != (deny_rt_ds | deny_non_rt_ds) { return invalid_argument }
+    if d.Flags & heap_flags_refused != 0 { return invalid_argument }
+    if d.Flags & ~(heap_flags_known | heap_flags_refused) != 0 { return unsupported }
+    if !create_iid(id, dx.IID_ID3D12Heap) { return dx.E_NOINTERFACE }
+    if output == nil { return 1 }
+    // Buffers' memory the host maps; textures' image memory. With tiled resources, memory whose
+    // tiles reserved resources may map (64 KiB pages; target.Device.tile_memory), the heap's
+    // whole size as Direct3D's heaps are multiples of 64 KiB.
+    let buffers = d.Flags & deny_buffers == 0
+    let tiles = d.Properties.Type == dx.D3D12_HEAP_TYPE_DEFAULT && tiled_tier(device) != 0
+    let memory = if tiles { device.pointee.tile_memory(u64(d.SizeInBytes), buffers) } else { device.pointee.memory(u64(d.SizeInBytes), buffers, video: d.Properties.Type == dx.D3D12_HEAP_TYPE_DEFAULT) }
+    if memory == nil { return dx.E_OUTOFMEMORY }
+    guard case .ok(let heap) = sync.try_shared(MemoryHeap(desc: d, memory: memory, tiles: tiles), allocator: core.system_allocator())
+        else { return out_of_memory }
+    return publish_child(new_child(dx.ID3D12Heap(lpVtbl: &memory_heap_methods), owner,
+        PublishedMemoryHeap(heap: heap, holds: sync.atomic(u32(1)))), output)
+}
+
+// Where a resource of `desc` goes in a heap: its bytes and alignment, as the target needs them
+// raised to Direct3D's placement alignment. Buffers align to 64 KiB; textures to 64 KiB (4 MiB
+// multisampled), or 4 KiB when asked for and small (no target, one sample, a most detailed level
+// of 64 KiB at most), the target's alignment where larger. An error where the description or its
+// alignment is refused, with the alignment Direct3D then gives.
+struct Placement {
+    let size: u64
+    let alignment: u64
+    // The bytes the target needs, which must fit in the heap from the resource's offset.
+    let bytes: u64
+}
+
+unsafe func placement_of(_ device: *target.Device, _ desc: borrowing dx.D3D12_RESOURCE_DESC, _ props: *dx.D3D12_HEAP_PROPERTIES,
+    _ flags: u32) -> Result<Placement, u64> {
+    let requested = u64(desc.Alignment)
+    if desc.Dimension == dx.D3D12_RESOURCE_DIMENSION_BUFFER {
+        if requested != 0 && requested != default_alignment { return .err(default_alignment) }
+        var bytes: u64 = 0
+        var needed: u64 = 0
+        if desc.Width == 0 || !device.pointee.buffer_requirements(u64(desc.Width), &bytes, &needed) { return .err(default_alignment) }
+        let alignment = core.max(default_alignment, needed)
+        return .ok(Placement(size: align_up(bytes, alignment), alignment: alignment, bytes: bytes))
+    }
+    var plain = desc
+    plain.Alignment = 0
+    guard case .ok(let plan) = texture_plan(resource_rules(device), props, flags, raw.as_const(&plain), dx.D3D12_RESOURCE_STATE_COMMON, nil) else {
+        return .err(default_alignment)
+    }
+    let d = plan.desc
+    let rendered = image_renders(d, plan.native)
+    let sampled = d.Flags & dx.D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE == 0
+    var bytes: u64 = 0
+    var needed: u64 = 0
+    if !device.pointee.image_requirements(u32(d.Width), d.Height, plan.native, rendered, sampled, plan.shape, &bytes, &needed) {
+        return .err(default_alignment)
+    }
+    let base = if plan.shape.samples > 1 { msaa_alignment } else { default_alignment }
+    var alignment = base
+    if requested == small_alignment {
+        // The target's own alignment may be larger (Metal's), which the answer then gives.
+        let target = d.Flags & (dx.D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | dx.D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0
+        if target || plan.shape.samples > 1 || !small_texture(d) { return .err(base) }
+        alignment = small_alignment
+    } else if requested != 0 && requested != default_alignment && requested != msaa_alignment {
+        return .err(base)
+    } else if requested != 0 {
+        alignment = core.max(requested, base)
+    }
+    alignment = core.max(alignment, needed)
+    return .ok(Placement(size: align_up(bytes, alignment), alignment: alignment, bytes: bytes))
+}
+
+// Whether a texture's most detailed level (one layer; a volume's whole) is 64 KiB at most.
+func small_texture(_ d: borrowing dx.D3D12_RESOURCE_DESC) -> Bool {
+    guard let entry = d3d.dxgi_format(d.Format) else { return false }
+    let side = d3d.block_side_of(entry)
+    let blocks_wide = (u64(d.Width) + u64(side) - 1) / u64(side)
+    let blocks_high = (u64(d.Height) + u64(side) - 1) / u64(side)
+    let depth: u64 = if d.Dimension == dx.D3D12_RESOURCE_DIMENSION_TEXTURE3D { u64(d.DepthOrArraySize) } else { 1 }
+    return blocks_wide * blocks_high * depth * u64(d3d.texel_bytes(entry)) <= default_alignment
+}
+
+func align_up(_ value: u64, _ alignment: u64) -> u64 { return (value + alignment - 1) / alignment * alignment }
+
+// GetResourceAllocationInfo: the descriptions placed one after another, each at its alignment;
+// a size of u64's largest where one is refused.
+unsafe func allocation_info_of(_ device: *target.Device, _ count: u32, _ descs: *dx.D3D12_RESOURCE_DESC) -> dx.D3D12_RESOURCE_ALLOCATION_INFO {
+    if count == 0 || descs == nil { return dx.D3D12_RESOURCE_ALLOCATION_INFO(SizeInBytes: 0, Alignment: UInt(default_alignment)) }
+    let props = dx.D3D12_HEAP_PROPERTIES(Type: dx.D3D12_HEAP_TYPE_DEFAULT, CPUPageProperty: 0, MemoryPoolPreference: 0,
+        CreationNodeMask: 0, VisibleNodeMask: 0)
+    var total: u64 = 0
+    var largest: u64 = small_alignment
+    for i in 0..<Int(count) {
+        switch placement_of(device, raw.offset_const(descs, by: i).pointee, &props, 0) {
+            case .err(let alignment):
+                return dx.D3D12_RESOURCE_ALLOCATION_INFO(SizeInBytes: UInt(u64.max_value), Alignment: UInt(alignment))
+            case .ok(let p):
+                total = align_up(total, p.alignment) + p.size
+                largest = core.max(largest, p.alignment)
+        }
+    }
+    return dx.D3D12_RESOURCE_ALLOCATION_INFO(SizeInBytes: UInt(align_up(total, largest)), Alignment: UInt(largest))
+}
+
+// CreatePlacedResource: a buffer or texture of the heap's category at `offset`, aligned as
+// placement_of says and within the heap.
+unsafe func create_placed_object(_ owner: *mut dx.ID3D12Device, _ device: *target.Device, _ input: *mut dx.ID3D12Heap, _ offset: u64,
+    _ desc: *dx.D3D12_RESOURCE_DESC, _ state: u32, _ clear: *dx.D3D12_CLEAR_VALUE, _ id: *dx.GUID, _ output: *mut *mut Void,
+    _ lost: Bool) -> i32 {
+    if output != nil { output.pointee = nil }
+    let object = child_local<dx.ID3D12Heap, PublishedMemoryHeap, dx.ID3D12HeapVtbl>(input, raw.as_const(owner), &memory_heap_methods)
+    if object == nil || desc == nil { return invalid_argument }
+    let heap = &object.pointee.data.heap
+    let heap_desc = heap.pointee.pointee.desc
+    let buffer = desc.pointee.Dimension == dx.D3D12_RESOURCE_DIMENSION_BUFFER
+    // The heap's category.
+    let rendered = desc.pointee.Flags & (dx.D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | dx.D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0
+    let denied = if buffer { deny_buffers } else if rendered { deny_rt_ds } else { deny_non_rt_ds }
+    if heap_desc.Flags & denied != 0 { return invalid_argument }
+    var plan = raw.uninit<TexturePlan>()
+    if buffer {
+        let profile = buffer_profile(resource_rules(device), &heap_desc.Properties, heap_desc.Flags, desc, state, clear)
+        if profile != 0 { return profile }
+    } else {
+        switch texture_plan(resource_rules(device), &heap_desc.Properties, heap_desc.Flags, desc, state, clear) {
+            case .err(let status): return status
+            case .ok(let made): raw.initialize(raw.uninit_pointer(&plan), to: made)
+        }
+    }
+    guard case .ok(let placement) = placement_of(device, desc.pointee, &heap_desc.Properties, heap_desc.Flags) else { return invalid_argument }
+    if offset % placement.alignment != 0 || offset > u64(heap_desc.SizeInBytes) || placement.bytes > u64(heap_desc.SizeInBytes) - offset {
+        return invalid_argument
+    }
+    if !create_iid(id, dx.IID_ID3D12Resource) && !resource_iid(id) { return dx.E_NOINTERFACE }
+    if resource_vtable() == nil { return out_of_memory }
+    if output == nil { return 1 }
+    if lost { return dx.DXGI_ERROR_DEVICE_REMOVED }
+    let planned: *TexturePlan = if buffer { nil } else { raw.as_const(raw.uninit_pointer(&plan)) }
+    guard let allocation = place_resource(device, heap.pointee, offset, desc, state, planned) else { return dx.E_OUTOFMEMORY }
+    let _ = object.pointee.data.holds.fetch_add(1, ordering: .relaxed)
+    let published = new_child(dx.ID3D12Resource(lpVtbl: resource_vtable()), owner,
+        PublishedResource(allocation: allocation, owner: owner, placed: object))
+    if published == nil {
+        release_heap_hold(object)
+        return out_of_memory
+    }
+    return publish_child(published, output)
+}

@@ -1,0 +1,1196 @@
+import conversion.neutral
+import core
+import raw
+import recording
+import vk
+
+struct PendingImage {
+    let image: *mut Image
+    var access: ImageAccess
+    // The subresources (attached_part) passes attached since the barrier that moved the image to an attachment's layout: a
+    // pass attaching others need not wait for theirs. 0 when it last moved for anything else.
+    var attached: u64 = 0
+    // Encoder.work when a barrier packet last had everything that follows wait for everything before: another barrier packet
+    // naming the image before any more work adds nothing (a list's barriers name its subresources one by one).
+    var settled: u64 = 0
+}
+
+// How many images one barrier moves to the layout they rest in (Encoder.rest_images).
+const rest_batch = 32
+
+// Buffer writes a transfer run tracks before it needs a barrier anyway.
+const tracked_writes = 8
+
+// Native state known to survive between consecutive dispatches. The logical
+// state on Encoder survives intervening graphics, transfers and helper kernels.
+// A nil pipeline forces a full bind using that logical state.
+struct DispatchBindings {
+    var pipeline: *mut Pipeline
+    var sets_dirty: Bool = false
+    var push_dirty: Bool = false
+}
+
+struct Encoder {
+    let device: *mut Device
+    let fns: *vk.TezhipHostDevice
+    let command: vk.VkCommandBuffer
+    // On the submitting thread, not the sender's (sender.yugo).
+    let caller: Bool
+    let passes: [vk.VkRenderPass; pass_table]
+    // The device's map, empty when the submission begins. Submissions are
+    // serialized, so one map serves them all without reallocating.
+    let layouts: *mut core.HashMap<UInt, PendingImage>
+    // Buffer hazards. Image hazards follow their layout transitions instead.
+    // Earlier submissions count as both, so each command buffer starts with
+    // both flags set.
+    // - Transfers may have written memory that a pass reads.
+    var transfers_pending: Bool = true
+    // - Draws may read memory that a transfer could overwrite.
+    var reads_pending: Bool = true
+    // Counts the passes, dispatches and transfers encoded, from 1 (PendingImage.settled).
+    var work: u64 = 1
+    // Buffers written by transfers since the last transfer barrier.
+    var written: [vk.VkBuffer; tracked_writes]
+    var written_count: Int = 0
+    // Buffers transfers have read since then, each once: a transfer that overwrites one waits. Past the last, any that writes a buffer does.
+    var read: [vk.VkBuffer; tracked_writes]
+    var read_count: Int = 0
+    // Compute hazards, by what must wait for them, set as `*_pending` are:
+    // - Dispatches may have written memory that a pass, a transfer or a dispatch reads.
+    var compute_for_draws: Bool = true
+    var compute_for_transfers: Bool = true
+    var compute_for_dispatch: Bool = true
+    // Whether the last dispatch was the encoder's own (counts, decoding, arguments), which every later one waits for.
+    var own_for_dispatch: Bool = true
+    // Whether the last dispatch barrier also made argument buffers visible to DRAW_INDIRECT.
+    var indirect_visible: Bool = false
+    // - Transfers may have written, and draws read, memory a dispatch reads or writes.
+    var transfers_for_dispatch: Bool = true
+    var draws_for_dispatch: Bool = true
+    // Whether an earlier pass's draws may have written storage buffers or images, which a
+    // later pass's draws may read.
+    var draws_for_draws: Bool = false
+    // Whether builds, copies or launches of rays (rays.yugo) have run that nothing has waited for.
+    var rays_pending: Bool = false
+    // The host's conditional rendering block begun outside passes (conditions.yugo): its predicate's buffer, nil without one,
+    // and offset and flags. Tezhip's own dispatches end it and begin it again (lift_condition).
+    var held_condition: vk.VkBuffer
+    var held_offset: u64 = 0
+    var held_flags: u32 = 0
+    // Host presents the submission makes once queued, from present packets.
+    var presents: [PendingPresent; presents_per_submission]
+    var present_count: Int = 0
+    // Compute state for dispatch packets, from bind_compute, compute_set and compute_push.
+    var compute_pipeline: *mut Pipeline
+    // The pipelines this submission may still copy with their viewports (viewport_copies.yugo).
+    var copies_left: Int
+    var compute_sets: [*mut Set; set_slots]
+    var compute_offsets: [u32; set_slots] = [0; set_slots]
+    // A compute set's dynamic offsets when it takes several (replay.take_several).
+    var compute_several: [[u32; 12]; set_slots] = [[0; 12]; set_slots]
+    // The offsets a dynamic_more packet holds for the next compute_set (replay.take_several).
+    var compute_more: [u32; 5] = [0; 5]
+    var compute_more_count: u32 = 0
+    // The push-constant block's words (D3D12's root block the widest, neutral.push_block_bytes).
+    var compute_words: [u32; 64] = [0; 64]
+    // The end of the push-constant bytes written in this span.
+    var compute_push_end: u32 = 0
+    // The addresses of the host's resource and sampler heaps bound (bind_heaps; 0 for none).
+    var heaps_bound: [u64; 2] = [0, 0]
+    // Color attachments 1 to 7's clear words, load and store, six words each, from the
+    // pass_color packets before the next begin_pass; bit n of the mask for attachment n.
+    var extra_colors: [u32; 42] = [0; 42]
+    var extra_mask: u32 = 0
+    // What the next pass clears as it loads, from the clearing passes before it (clears.yugo), unless it is another that only
+    // clears (`clearing`).
+    var folded: FoldedClears
+    var clearing: Bool = false
+    // The next pass's attachments whose images its draws sample too, in other levels or layers or read-only depth
+    // (share_attachment): bit n for color slot n, bit 8 for depth. Their images are in the layout descriptors read, and
+    // only the attached subresources move to the attachment's and back.
+    var shared: u32 = 0
+    // The layout the pass holds its depth attachment in.
+    var depth_held: u32 = 0
+
+    // Whether a transfer reading `read` and writing `write` must wait for earlier
+    // work. Either may be nil.
+    func transfer_hazard(_ read: vk.VkBuffer, _ write: vk.VkBuffer) -> Bool {
+        if self.reads_pending || self.compute_for_transfers || self.written_count == tracked_writes { return true }
+        for i in 0..<self.written_count {
+            let earlier = self.written[i]
+            if (read != nil && earlier == read) || (write != nil && earlier == write) { return true }
+        }
+        return write != nil && (self.read_count > tracked_writes || self.has_read(write))
+    }
+
+    func has_read(_ buffer: vk.VkBuffer) -> Bool {
+        for i in 0..<core.min(self.read_count, tracked_writes) {
+            if self.read[i] == buffer { return true }
+        }
+        return false
+    }
+
+    // Records a transfer, emitting a barrier first when it depends on earlier work.
+    unsafe mutating func order_transfer(_ read: vk.VkBuffer, _ write: vk.VkBuffer) {
+        if self.transfer_hazard(read, write) {
+            // A transfer may overwrite buffers that earlier draws, dispatches or
+            // transfers still read (write after read), or read or overwrite what earlier
+            // transfers or dispatches wrote.
+            barrier(self.fns, self.command, vk.VK_PIPELINE_STAGE_TRANSFER_BIT | draw_read_stages | self.device.pointee.more_stages |
+                vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                vk.VK_ACCESS_TRANSFER_WRITE_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT,
+                vk.VK_ACCESS_TRANSFER_WRITE_BIT | vk.VK_ACCESS_TRANSFER_READ_BIT)
+            self.reads_pending = false
+            self.compute_for_transfers = false
+            self.written_count = 0
+            self.read_count = 0
+        }
+        if write != nil {
+            self.written[self.written_count] = write
+            self.written_count += 1
+        }
+        if read != nil && self.read_count <= tracked_writes && !self.has_read(read) {
+            if self.read_count < tracked_writes { self.read[self.read_count] = read }
+            self.read_count += 1
+        }
+        self.transfers_pending = true
+        self.transfers_for_dispatch = true
+    }
+
+    // A D3D12 device's submission (Device.heaps) ends with every image it moved back in the
+    // general layout, where heap descriptors read them, as Direct3D 12's resources decay to the
+    // common state between executions.
+    // Another device's ends with those it shares there alone (external.yugo), which the other devices then find so.
+    // The same barrier makes the submission's transfers readable by the host.
+    unsafe mutating func rest_images() -> Bool {
+        let all = self.device.pointee.heaps
+        let rests = all || self.device.pointee.shared_images
+        let stages = if all { heap_stages | self.device.pointee.more_stages } else { vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT }
+        let access = vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT
+        while true {
+            var moves: [vk.VkImageMemoryBarrier; rest_batch] = [zero<vk.VkImageMemoryBarrier>(); rest_batch]
+            var moving: [*mut Image; rest_batch] = [nil; rest_batch]
+            var count = 0
+            var before = vk.VK_PIPELINE_STAGE_TRANSFER_BIT
+            if rests {
+                for entry in borrow self.layouts.pointee {
+                    let pending = entry.pointee.1
+                    if pending.access.layout == vk.VK_IMAGE_LAYOUT_GENERAL || pending.image.pointee.linear ||
+                        (!all && pending.image.pointee.record == nil) { continue }
+                    moves[count] = vk.VkImageMemoryBarrier(sType: vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, pNext: nil,
+                        srcAccessMask: pending.access.access, dstAccessMask: access, oldLayout: pending.access.layout,
+                        newLayout: vk.VK_IMAGE_LAYOUT_GENERAL, srcQueueFamilyIndex: vk.VK_QUEUE_FAMILY_IGNORED,
+                        dstQueueFamilyIndex: vk.VK_QUEUE_FAMILY_IGNORED, image: pending.image.pointee.handle,
+                        subresourceRange: whole_range(raw.as_const(pending.image)))
+                    moving[count] = pending.image
+                    before |= pending.access.stages
+                    count += 1
+                    if count == rest_batch { break }
+                }
+            }
+            let value = vk.VkMemoryBarrier(sType: vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER, pNext: nil,
+                srcAccessMask: vk.VK_ACCESS_TRANSFER_WRITE_BIT, dstAccessMask: vk.VK_ACCESS_HOST_READ_BIT)
+            self.fns.pointee.vkCmdPipelineBarrier(self.command, before, vk.VK_PIPELINE_STAGE_HOST_BIT | (if count != 0 { stages } else { 0 }), 0,
+                1, &value, 0, nil, u32(count), if count != 0 { raw.as_const(&moves[0]) } else { nil })
+            for k in 0..<count {
+                guard let pending = self.layouts.pointee.get_mut(raw.address(raw.as_const(moving[k]))) else { return false }
+                pending.pointee.access = ImageAccess(layout: vk.VK_IMAGE_LAYOUT_GENERAL, stages: stages, access: access)
+                self.device.pointee.moves += 1
+            }
+            if count < rest_batch { return true }
+        }
+    }
+
+    unsafe func commit() {
+        for entry in borrow self.layouts.pointee {
+            let pending = entry.pointee.1
+            pending.image.pointee.last = pending.access
+        }
+        self.device.pointee.open = false
+    }
+
+    // Whether a barrier packet ordered all of the image's uses since the last work.
+    unsafe func settled(_ image: *mut Image) -> Bool {
+        guard let pending = self.layouts.pointee.get(raw.address(raw.as_const(image))) else { return false }
+        return pending.pointee.settled == self.work
+    }
+
+    // Has the image's next move wait for shaders' writes too: descriptors in a heap may have written it since its last move,
+    // which said it would only be read.
+    unsafe mutating func shaders_wrote(_ image: *mut Image) -> Bool {
+        let address = raw.address(raw.as_const(image))
+        if !self.layouts.pointee.contains(address) {
+            if case .err(_) = self.layouts.pointee.try_insert(address, PendingImage(image: image, access: image.pointee.last)) {
+                return false
+            }
+        }
+        guard let pending = self.layouts.pointee.get_mut(address) else { return false }
+        // Before its first move an image has no contents to wait for.
+        if pending.pointee.access.layout == vk.VK_IMAGE_LAYOUT_GENERAL {
+            pending.pointee.access.stages |= heap_stages | self.device.pointee.more_stages
+            pending.pointee.access.access |= vk.VK_ACCESS_SHADER_WRITE_BIT
+        }
+        return true
+    }
+
+    unsafe mutating func transition(_ image: *mut Image, _ wanted: u32, _ stages: u32, _ access: u32) -> Bool {
+        // A linear image is only copied, in the general layout the host may also use.
+        let layout = if image.pointee.linear { vk.VK_IMAGE_LAYOUT_GENERAL } else { wanted }
+        let address = raw.address(raw.as_const(image))
+        if !self.layouts.pointee.contains(address) {
+            if case .err(_) = self.layouts.pointee.try_insert(address, PendingImage(image: image, access: image.pointee.last)) {
+                return false
+            }
+        }
+        guard let pending = self.layouts.pointee.get_mut(address) else { return false }
+        let previous = pending.pointee.access
+        pending.pointee.attached = 0
+        pending.pointee.settled = 0
+        let writes = vk.VK_ACCESS_TRANSFER_WRITE_BIT | vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+            vk.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT
+        if previous.layout == layout && (previous.access | access) & writes == 0 {
+            pending.pointee.access.access |= access
+            pending.pointee.access.stages |= stages
+            return true
+        }
+        let barrier = vk.VkImageMemoryBarrier(sType: vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            pNext: nil, srcAccessMask: previous.access, dstAccessMask: access, oldLayout: previous.layout,
+            newLayout: layout, srcQueueFamilyIndex: vk.VK_QUEUE_FAMILY_IGNORED,
+            dstQueueFamilyIndex: vk.VK_QUEUE_FAMILY_IGNORED, image: image.pointee.handle, subresourceRange: whole_range(raw.as_const(image)))
+        self.fns.pointee.vkCmdPipelineBarrier(self.command, previous.stages, stages, 0, 0, nil, 0, nil, 1, &barrier)
+        pending.pointee.access = ImageAccess(layout: layout, stages: stages, access: access)
+        self.device.pointee.moves += 1
+        return true
+    }
+
+    // Moves an image to an attachment's layout for a pass that attaches `layers` layers of one level alone.
+    unsafe mutating func attach_part(_ image: *mut Image, _ layout: u32, _ stages: u32, _ access: u32, _ level: u32, _ base: u32,
+        _ layers: u32) -> Bool {
+        let part = attached_part(image, level, base, layers)
+        let address = raw.address(raw.as_const(image))
+        if part != 0 {
+            if case .some(let pending) = self.layouts.pointee.get_mut(address) {
+                if pending.pointee.attached != 0 && pending.pointee.attached & part == 0 && pending.pointee.access.layout == layout &&
+                    pending.pointee.access.access == access {
+                    pending.pointee.attached |= part
+                    return true
+                }
+            }
+        }
+        if !self.transition(image, layout, stages, access) { return false }
+        guard let pending = self.layouts.pointee.get_mut(address) else { return false }
+        pending.pointee.attached = part
+        return true
+    }
+
+    // Moves the images `set`'s listed elements name to the layouts its descriptors read, for a dispatch (`compute`) or the pass
+    // over `own` or `targets`, whose attachments among them it shares (`shared`). A set updated after binding may name very many,
+    // most of them long settled: it is read again only once an element was written, an image moved, or the pass renders to one
+    // such a set names; and an attachment it names for writing is one no shader of the pass uses (Vulkan forbids it), left alone.
+    @inline(.never)
+    unsafe mutating func move_elements(_ set: *mut Set, _ own: *mut Image, _ targets: *mut Targets, _ compute: Bool) -> Bool {
+        if !set.pointee.after_bind { return self.move_listed(set, own, targets, compute) }
+        let side = if compute { 1 } else { 0 }
+        let held = core.lock_mutex(self.device.pointee.tables)
+        if set.pointee.settled[side] == self.device.pointee.moves && set.pointee.settled_version[side] == set.pointee.version &&
+            set.pointee.writable_images == 0 && (compute || !attaches_tabled(own, targets)) { return true }
+        if !self.move_listed(set, own, targets, compute) { return false }
+        set.pointee.settled[side] = self.device.pointee.moves
+        set.pointee.settled_version[side] = set.pointee.version
+        held.pointee += 0
+        return true
+    }
+
+    unsafe mutating func move_listed(_ set: *mut Set, _ own: *mut Image, _ targets: *mut Targets, _ compute: Bool) -> Bool {
+        let stages = if compute { self.dispatch_stages() } else { shader_stages | self.device.pointee.more_stages }
+        for element in set.pointee.elements.span() {
+            let image = element.image
+            if image == nil { continue }
+            if !compute {
+                let attached = attachment_of(own, targets, image)
+                if attached != 0 && element.writable {
+                    if set.pointee.after_bind { continue }
+                    return false
+                }
+                self.shared |= attached
+            }
+            if !self.transition(image, if element.writable { vk.VK_IMAGE_LAYOUT_GENERAL } else { image.pointee.read_layout }, stages,
+                vk.VK_ACCESS_SHADER_READ_BIT | (if element.writable { vk.VK_ACCESS_SHADER_WRITE_BIT } else { 0 })) { return false }
+        }
+        return true
+    }
+
+    // Moves one level's `layers` layers of an image the pass samples too (`shared`) from the layout descriptors read
+    // to the attachment's (`enter`) or back. The image's tracked access stays the shaders' reads: leaving waits for the
+    // attachment's writes, so what follows needs only wait for the shaders' stages.
+    @inline(.never)
+    unsafe mutating func attach(_ image: *mut Image, _ level: u32, _ base: u32, _ layers: u32, _ held: u32, _ enter: Bool) {
+        let color = image.pointee.aspect == vk.VK_IMAGE_ASPECT_COLOR_BIT
+        let volume = image.pointee.dims == 3
+        // A volume transition covers the entire mip, including on hosts
+        // where maintenance9 permits barriers on individual depth slices.
+        let range = vk.VkImageSubresourceRange(aspectMask: image.pointee.aspect, baseMipLevel: level, levelCount: 1,
+            baseArrayLayer: if volume { 0 } else { base }, layerCount: if volume { vk.VK_REMAINING_ARRAY_LAYERS } else { layers })
+        let shaders = shader_stages | self.device.pointee.more_stages
+        let stages = if color { vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT } else { depth_stages }
+        let reads = if color { vk.VK_ACCESS_COLOR_ATTACHMENT_READ_BIT } else { vk.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT }
+        let writes = if color { vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT } else { vk.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT }
+        let rest = image.pointee.read_layout
+        let barrier = vk.VkImageMemoryBarrier(sType: vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, pNext: nil,
+            srcAccessMask: if enter { vk.VK_ACCESS_SHADER_READ_BIT } else { writes },
+            dstAccessMask: if enter { reads | writes } else { vk.VK_ACCESS_SHADER_READ_BIT },
+            oldLayout: if enter { rest } else { held }, newLayout: if enter { held } else { rest },
+            srcQueueFamilyIndex: vk.VK_QUEUE_FAMILY_IGNORED, dstQueueFamilyIndex: vk.VK_QUEUE_FAMILY_IGNORED,
+            image: image.pointee.handle, subresourceRange: range)
+        // Earlier compute reads are waited for too: the tracked access may hold them.
+        self.fns.pointee.vkCmdPipelineBarrier(self.command, if enter { shaders | vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT } else { stages },
+            if enter { stages } else { shaders | vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT }, 0, 0, nil, 0, nil, 1, &barrier)
+    }
+
+    // Moves the shared attachments back once their pass ended.
+    @inline(.never)
+    unsafe mutating func detach(_ own: *mut Image, _ targets: *mut Targets) {
+        if targets == nil {
+            self.attach(own, 0, 0, 1, vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false)
+        } else {
+            for i in 0..<neutral.color_targets {
+                if self.shared & (u32(1) << u32(i)) == 0 { continue }
+                self.attach(targets.pointee.colors[i], targets.pointee.levels[i], targets.pointee.bases[i], targets.pointee.spans,
+                    vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false)
+            }
+            if self.shared & 0x100 != 0 {
+                let depth = targets.pointee.depth
+                self.attach(depth, targets.pointee.levels[8], targets.pointee.bases[8], targets.pointee.spans,
+                    self.depth_held, false)
+            }
+        }
+        self.shared = 0
+    }
+
+    // `load` and `store` are packet actions (see pass_index) for `color`, an image's own
+    // pass, or for color slot 0 of `targets`, whose later slots take the pass_color
+    // packets'; with targets, `depth_clear` holds the depth clear value's bits and
+    // `depth_ops` the packed depth and stencil actions of a begin_pass packet
+    // (recording.pass_targets).
+    unsafe mutating func begin_pass(_ color: *mut Image, _ targets: *mut Targets, _ load: u32, _ store: u32, _ rgba: [u32; 4],
+        _ depth_clear: u32, _ depth_ops: u32) -> Bool {
+        // Earlier transfers, dispatches and draws may write geometry, indirect parameters, or the uniforms, storage and images
+        // this pass's shaders read or write: one barrier for all of them, as the host's driver takes a call's time for each.
+        self.work += 1
+        var from: u32 = 0
+        var written: u32 = 0
+        if self.transfers_pending {
+            from |= vk.VK_PIPELINE_STAGE_TRANSFER_BIT
+            written |= vk.VK_ACCESS_TRANSFER_WRITE_BIT
+            self.transfers_pending = false
+        }
+        if self.compute_for_draws {
+            from |= vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+            written |= vk.VK_ACCESS_SHADER_WRITE_BIT
+            self.compute_for_draws = false
+        }
+        // In either shader stage.
+        if self.draws_for_draws {
+            from |= shader_stages | self.device.pointee.more_stages
+            written |= vk.VK_ACCESS_SHADER_WRITE_BIT
+            self.draws_for_draws = false
+        }
+        if from != 0 {
+            // Conditional rendering's predicates too, which a block begun inside the pass reads there.
+            barrier(self.fns, self.command, from, draw_read_stages | self.device.pointee.more_stages | self.device.pointee.condition_stage, written,
+                vk.VK_ACCESS_INDEX_READ_BIT | vk.VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | vk.VK_ACCESS_UNIFORM_READ_BIT |
+                vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT | vk.VK_ACCESS_INDIRECT_COMMAND_READ_BIT | self.device.pointee.more_reads |
+                self.device.pointee.condition_read)
+        }
+        // The pass's draws may read buffers that a later transfer or dispatch writes.
+        self.reads_pending = true
+        self.draws_for_dispatch = true
+        if color == nil && targets == nil { return false }
+        var values: [vk.VkClearValue; 9] = [zero<vk.VkClearValue>(); 9]
+        var pass: vk.VkRenderPass = nil
+        var framebuffer: vk.VkFramebuffer = nil
+        var cleared: u32 = 0
+        var extent = vk.VkExtent2D(width: 0, height: 0)
+        if targets == nil {
+            // An image's own pass: the four prebuilt formats' passes, or another format's
+            // cached one.
+            guard let kind = pass_index(load, store) else { return false }
+            if self.shared & 1 != 0 { self.attach(color, 0, 0, 1, vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, true) }
+            else if !self.transition(color, vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                vk.VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT) { return false }
+            var clear_color = zero<vk.VkClearColorValue>()
+            // The clear color's words: floats, or an integer format's integers.
+            clear_color.uint32 = rgba
+            values[0].color = clear_color
+            pass = if color.pointee.slot < u32(neutral.color_formats) { self.passes[Int(color.pointee.slot) * pass_kinds + kind] }
+                else { format_pass(self.device, color.pointee.format, 0, load, store, 0, 0, 0, 0) }
+            if pass == nil { return false }
+            framebuffer = color.pointee.framebuffer
+            cleared = if load == recording.load_clear { 1 } else { 0 }
+            extent = vk.VkExtent2D(width: color.pointee.width, height: color.pointee.height)
+        } else {
+            // Targets: color slot 0's actions and clear are the packet's, later slots' the
+            // pass_color packets'; clear values follow the pass's attachment order.
+            let t = targets
+            var formats = t.pointee.formats
+            let stencil = t.pointee.depth != nil && neutral.has_stencil(t.pointee.depth.pointee.format)
+            var actions = PassActions(loads: [0; neutral.color_targets], stores: [0; neutral.color_targets],
+                depth_load: depth_ops & 3, depth_store: (depth_ops >> 2) & 1,
+                stencil_load: if stencil { (depth_ops >> 3) & 3 } else { 0 }, stencil_store: if stencil { (depth_ops >> 5) & 1 } else { 0 })
+            // A clearing pass that did not fold may come before the pass others fold into.
+            var depth_value = depth_clear
+            var stencil_value = (depth_ops >> 8) & 0xff
+            if self.folded.mask & 0x100 != 0 && !self.clearing {
+                if self.folded.depth_ops & 3 == recording.load_clear {
+                    actions.depth_load = recording.load_clear
+                    depth_value = self.folded.depth
+                }
+                if stencil && (self.folded.depth_ops >> 3) & 3 == recording.load_clear {
+                    actions.stencil_load = recording.load_clear
+                    stencil_value = (self.folded.depth_ops >> 8) & 0xff
+                }
+            }
+            var at: u32 = 0
+            for i in 0..<Int(t.pointee.formats.count) {
+                let image = t.pointee.colors[i]
+                if image == nil { continue }
+                if self.shared & (u32(1) << u32(i)) != 0 {
+                    self.attach(image, t.pointee.levels[i], t.pointee.bases[i], t.pointee.spans, vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, true)
+                } else if !self.attach_part(image, vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    vk.VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, t.pointee.levels[i], t.pointee.bases[i],
+                    t.pointee.spans) { return false }
+                var words = rgba
+                var color_load = load
+                var color_store = store
+                if i != 0 {
+                    if self.extra_mask & (u32(1) << u32(i)) == 0 { return false }
+                    let base = (i - 1) * 6
+                    words = [self.extra_colors[base], self.extra_colors[base + 1], self.extra_colors[base + 2],
+                        self.extra_colors[base + 3]]
+                    color_load = self.extra_colors[base + 4]
+                    color_store = self.extra_colors[base + 5]
+                }
+                if self.folded.mask & (u32(1) << u32(i)) != 0 && !self.clearing {
+                    words = self.folded.words[i]
+                    color_load = recording.load_clear
+                }
+                actions.loads[i] = color_load
+                actions.stores[i] = color_store
+                var clear_color = zero<vk.VkClearColorValue>()
+                clear_color.uint32 = words
+                values[Int(at)].color = clear_color
+                at += 1
+                if color_load == recording.load_clear { cleared = at }
+            }
+            let depth = t.pointee.depth
+            if depth != nil {
+                // A clear writes even through a read-only view.
+                if actions.depth_load == recording.load_clear || actions.stencil_load == recording.load_clear { formats.read_only = 0 }
+                let held = depth_layout(depth.pointee.format, formats.read_only)
+                self.depth_held = held
+                if self.shared & 0x100 != 0 { self.attach(depth, t.pointee.levels[8], t.pointee.bases[8], t.pointee.spans, held, true) }
+                else if !self.attach_part(depth, held, depth_stages,
+                    vk.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | vk.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, t.pointee.levels[8],
+                    t.pointee.bases[8], t.pointee.spans) { return false }
+                values[Int(at)].depthStencil = vk.VkClearDepthStencilValue(depth: depth_clear_value(depth.pointee.format, depth_value),
+                    stencil: stencil_value)
+                at += 1
+                if actions.depth_load == recording.load_clear || actions.stencil_load == recording.load_clear { cleared = at }
+            }
+            // Resolve images, written whole as the pass ends.
+            if t.pointee.formats.resolves != 0 {
+                for i in 0..<Int(t.pointee.formats.count) {
+                    let image = t.pointee.resolves[i]
+                    if image == nil { continue }
+                    if !self.transition(image, vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                        vk.VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT) { return false }
+                }
+            }
+            // The depth resolve image, written as the pass ends (Vulkan's resolves run at color
+            // attachment output, with color attachment writes, for depth and stencil too); the
+            // aspects it does not resolve keep their texels.
+            let depth_resolve = t.pointee.depth_resolve
+            if depth_resolve != nil && !self.transition(depth_resolve, vk.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                depth_stages | vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | vk.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                    vk.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT) { return false }
+            pass = attachment_pass(self.device, formats, actions)
+            if pass == nil { return false }
+            framebuffer = t.pointee.framebuffer
+            extent = vk.VkExtent2D(width: t.pointee.width, height: t.pointee.height)
+        }
+        self.extra_mask = 0
+        if !self.clearing { self.folded.mask = 0 }
+        let region = vk.VkRect2D(offset: vk.VkOffset2D(x: 0, y: 0), extent: extent)
+        let begin = vk.VkRenderPassBeginInfo(sType: vk.VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            pNext: nil, renderPass: pass, framebuffer: framebuffer, renderArea: region, clearValueCount: cleared,
+            pClearValues: raw.as_const(&values[0]))
+        self.fns.pointee.vkCmdBeginRenderPass(self.command, &begin, vk.VK_SUBPASS_CONTENTS_INLINE)
+        return true
+    }
+
+    // Compute state, and dispatches with the barriers their hazards need. Tezhip orders
+    // work by its own hazards rather than the application's barriers, so a dispatch
+    // waits for earlier transfers, draws and dispatches, and later work waits for it.
+    unsafe mutating func compute(_ packet: recording.Packet, _ bound: inout DispatchBindings) -> Bool {
+        switch packet.opcode() {
+            case .some(.bind_compute): self.compute_pipeline = raw.from_void<Pipeline>(packet.first)
+            case .some(.compute_set):
+                let slot = Int(packet.values[0])
+                if slot >= set_slots { return false }
+                let set = raw.from_void<Set>(packet.first)
+                if set == nil || (set.pointee.handle == nil && set.pointee.heap.address == 0) { return false }
+                if slot == 0 && set.pointee.handle != nil && set.pointee.failed_aliases.load(ordering: .relaxed) != 0 { return false }
+                if packet.length != 0 {
+                    if !take_several(set, packet, self.compute_more, self.compute_more_count, &self.compute_several[slot]) { return false }
+                    self.compute_offsets[slot] = self.compute_several[slot][0]
+                } else {
+                    if packet.offset != 0 && (set.pointee.dynamic == 0 || packet.offset % 256 != 0 ||
+                        packet.offset > set.pointee.limit || packet.offset > u64(u32.max_value)) { return false }
+                    self.compute_offsets[slot] = u32(packet.offset)
+                }
+                self.compute_sets[slot] = set
+                self.compute_more_count = 0
+                bound.sets_dirty = true
+            case .some(.dynamic_more):
+                if !take_more(packet, &self.compute_more, &self.compute_more_count) { return false }
+            case .some(.compute_push):
+                let length = packet.length
+                let block = u64(neutral.push_block_bytes)
+                if packet.offset % 4 != 0 || length % 4 != 0 || length == 0 || length > 32 || packet.offset > block ||
+                    length > block - packet.offset { return false }
+                let first = Int(packet.offset / 4)
+                for i in 0..<Int(length / 4) { self.compute_words[first + i] = packet.values[i] }
+                self.compute_push_end = core.max(self.compute_push_end, u32(packet.offset + length))
+                bound.push_dirty = true
+            case .some(.dispatch), .some(.dispatch_indirect), .some(.execute_generated): return self.dispatch(packet, &bound)
+            default: return false
+        }
+        return true
+    }
+
+    // The stages dispatches' images are moved for: launches' too where the device has rays.
+    unsafe func dispatch_stages() -> u32 {
+        return vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (if case .some(_) = self.device.pointee.rays { vk.VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR } else { 0 })
+    }
+
+    // Moves the images a dispatch's or launch's sets name to the layouts their descriptors read.
+    unsafe mutating func move_dispatch_images(_ pipeline: *mut Pipeline) -> Bool {
+        let stages = self.dispatch_stages()
+        // Sampled images the sets name are read in the shader-read layout.
+        for slot in 0..<set_slots {
+            if pipeline.pointee.used_sets & (u32(1) << u32(slot)) == 0 { continue }
+            let set = self.compute_sets[slot]
+            if set == nil { return false }
+            var images = set.pointee.image_mask
+            while images != 0 {
+                let binding = Int(core.trailing_zeros(images))
+                images &= images - 1
+                // Storage images are read and written in the general layout.
+                let storage = set.pointee.writable_mask & (u32(1) << u32(binding)) != 0
+                if !self.transition(set.pointee.images[binding],
+                    if storage { vk.VK_IMAGE_LAYOUT_GENERAL } else { set.pointee.images[binding].pointee.read_layout },
+                    stages,
+                    vk.VK_ACCESS_SHADER_READ_BIT | (if storage { vk.VK_ACCESS_SHADER_WRITE_BIT } else { 0 })) { return false }
+            }
+            // Descriptor arrays' elements, likewise.
+            if set.pointee.elements.count() != 0 && !self.move_elements(set, nil, nil, true) { return false }
+        }
+        return true
+    }
+
+    unsafe mutating func dispatch(_ packet: recording.Packet, _ bound: inout DispatchBindings) -> Bool {
+        self.work += 1
+        let pipeline = self.compute_pipeline
+        if pipeline == nil { return false }
+        if !self.move_dispatch_images(pipeline) { return false }
+        // An indirect dispatch reads its workgroup counts at the draw-indirect stage.
+        let generated = packet.op == recording.Opcode.execute_generated.raw_value()
+        let indirect = generated || packet.op == recording.Opcode.dispatch_indirect.raw_value()
+        var counts: *mut Buffer = nil
+        if indirect && !generated {
+            counts = raw.from_void<Buffer>(packet.first)
+            if counts == nil || !recording.indirect_within(packet.offset, 1, 0, recording.indirect_dispatch_bytes, counts.pointee.size) {
+                return false
+            }
+        }
+        self.order_dispatch(indirect, !generated && packet.values[6] & recording.dispatch_overlaps != 0)
+        let fns = self.fns
+        let command = self.command
+        let changed = bound.pipeline != pipeline
+        if changed { fns.pointee.vkCmdBindPipeline(command, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pointee.state) }
+        if changed || bound.sets_dirty {
+            if pipeline.pointee.direct {
+                if !self.bind_heaps(pipeline.pointee.used_sets, self.compute_sets) { return false }
+            } else {
+                self.forget_heaps()
+                for slot in 0..<set_slots {
+                    if pipeline.pointee.used_sets & (u32(1) << u32(slot)) == 0 { continue }
+                    let set = self.compute_sets[slot]
+                    let handle = set.pointee.handle
+                    fns.pointee.vkCmdBindDescriptorSets(command, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pointee.layout, u32(slot), 1,
+                        &handle, set.pointee.dynamic,
+                        if set.pointee.dynamic <= 1 { raw.as_const(&self.compute_offsets[slot]) } else { raw.as_const(&self.compute_several[slot][0]) })
+                }
+            }
+            bound.sets_dirty = false
+        }
+        if self.compute_push_end != 0 && (changed || bound.push_dirty) {
+            if pipeline.pointee.direct { self.push_data(0, raw.as_const(&self.compute_words[0]), self.compute_push_end) }
+            else {
+                fns.pointee.vkCmdPushConstants(command, pipeline.pointee.layout, self.device.pointee.stages, 0, self.compute_push_end,
+                    raw.as_const(raw.erase(&self.compute_words[0])))
+            }
+            bound.push_dirty = false
+        }
+        // Generated commands can write root arguments of their own.
+        bound.pipeline = if generated { nil } else { pipeline }
+        if generated {
+            if !execute_generated(command, packet, pipeline) { return false }
+        } else if indirect {
+            fns.pointee.vkCmdDispatchIndirect(command, counts.pointee.handle, UInt(packet.offset))
+        } else if packet.values[3] | packet.values[4] | packet.values[5] == 0 {
+            fns.pointee.vkCmdDispatch(command, packet.values[0], packet.values[1], packet.values[2])
+        } else {
+            // From a base workgroup (vkCmdDispatchBase), with the host's VK_KHR_device_group.
+            guard case .some(let base) = self.device.pointee.dispatch_base else { return false }
+            base.vkCmdDispatchBaseKHR(command, packet.values[3], packet.values[4], packet.values[5], packet.values[0], packet.values[1],
+                packet.values[2])
+        }
+        self.dispatched()
+        self.own_for_dispatch = false
+        return true
+    }
+
+    // What a dispatch waits for; an indirect one reads its counts too. One that `overlaps` those before it waits for none of
+    // them, except the encoder's own.
+    unsafe mutating func order_dispatch(_ indirect: Bool, _ overlaps: Bool = false) {
+        // A direct dispatch can consume a buffer barrier without waiting at DRAW_INDIRECT.
+        // The first indirect fetch after that must still wait, even if its shader can overlap.
+        if self.transfers_for_dispatch || self.draws_for_dispatch || (self.compute_for_dispatch && (!overlaps || self.own_for_dispatch)) ||
+            (indirect && !self.indirect_visible) {
+            // And conditional rendering's predicates, which a block holding for the dispatch reads.
+            let stages = vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (if indirect { vk.VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | (self.device.pointee.more_stages & vk.VK_PIPELINE_STAGE_COMMAND_PREPROCESS_BIT_EXT) } else { 0 }) |
+                self.device.pointee.condition_stage
+            let reads = vk.VK_ACCESS_UNIFORM_READ_BIT | vk.VK_ACCESS_SHADER_READ_BIT | self.device.pointee.condition_read |
+                (if indirect { vk.VK_ACCESS_INDIRECT_COMMAND_READ_BIT | self.device.pointee.more_reads } else { 0 })
+            barrier(self.fns, self.command, vk.VK_PIPELINE_STAGE_TRANSFER_BIT | draw_read_stages | self.device.pointee.more_stages |
+                vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, stages,
+                vk.VK_ACCESS_TRANSFER_WRITE_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT, reads | vk.VK_ACCESS_SHADER_WRITE_BIT)
+            self.transfers_for_dispatch = false
+            self.draws_for_dispatch = false
+            self.compute_for_dispatch = false
+            self.indirect_visible = indirect
+        }
+    }
+
+    mutating func dispatched() {
+        // Later passes, transfers and dispatches wait for its writes, and later transfers
+        // for its reads.
+        self.compute_for_draws = true
+        self.compute_for_transfers = true
+        self.compute_for_dispatch = true
+        self.own_for_dispatch = true
+        self.reads_pending = true
+    }
+
+    // The texels of the buffers `targets`' images stand for (Image.texels), into the images before their pass (`load`), and
+    // out of them after it.
+    @inline(.never)
+    unsafe mutating func move_texels(_ targets: *mut Targets, _ load: Bool) -> Bool {
+        for image in targets.pointee.colors {
+            if image == nil || image.pointee.texels == nil { continue }
+            let row = u64(image.pointee.width) * u64(neutral.copy_texel_bytes(image.pointee.format, neutral.copy_all))
+            let op = if load { recording.Opcode.buffer_to_image } else { recording.Opcode.image_to_buffer }
+            if !self.transfer(recording.Packet(op: op.raw_value(), repeats: 1, first: raw.erase(image.pointee.texels), second: raw.erase(image),
+                offset: image.pointee.texels_offset, length: row, values: [0, 0, image.pointee.width, 1, neutral.copy_all, 0, 0, 0])) { return false }
+        }
+        return true
+    }
+
+    unsafe mutating func transfer(_ packet: recording.Packet) -> Bool {
+        if packet.op != recording.Opcode.barrier.raw_value() { self.work += 1 }
+        switch packet.opcode() {
+            case .some(.copy_buffer):
+                let src = raw.from_void<Buffer>(packet.first).pointee.handle
+                let dst = raw.from_void<Buffer>(packet.second).pointee.handle
+                self.order_transfer(src, dst)
+                let region = vk.VkBufferCopy(srcOffset: UInt(packet.offset),
+                    dstOffset: UInt(packet.destination_offset()), size: UInt(packet.length))
+                self.fns.pointee.vkCmdCopyBuffer(self.command, src, dst, 1, &region)
+            case .some(.buffer_to_image), .some(.image_to_buffer):
+                let buffer = raw.from_void<Buffer>(packet.first).pointee.handle
+                let upload = packet.op == recording.Opcode.buffer_to_image.raw_value()
+                self.order_transfer(if upload { buffer } else { nil }, if upload { nil } else { buffer })
+                let image = raw.from_void<Image>(packet.second)
+                guard case .some(let region) = buffer_region(image, packet) else { return false }
+                if image.pointee.blocks != nil { return self.move_blocks(packet) }
+                if packet.op == recording.Opcode.buffer_to_image.raw_value() {
+                    let layout = copy_layout(image, vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+                    if !self.transition(image, layout, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_ACCESS_TRANSFER_WRITE_BIT) { return false }
+                    self.fns.pointee.vkCmdCopyBufferToImage(self.command, buffer, image.pointee.handle, layout, 1, &region)
+                } else {
+                    let layout = copy_layout(image, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+                    if !self.transition(image, layout, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_ACCESS_TRANSFER_READ_BIT) { return false }
+                    self.fns.pointee.vkCmdCopyImageToBuffer(self.command, image.pointee.handle, layout, buffer, 1, &region)
+                }
+            case .some(.copy_image):
+                self.order_transfer(nil, nil)
+                let src = raw.from_void<Image>(packet.first)
+                let dst = raw.from_void<Image>(packet.second)
+                // values[6] and values[7] name the source's and destination's level | layer << 16.
+                let from = packet.values[6]
+                let to = packet.values[7]
+                // length: every aspect, or a depth-stencil image's depth or stencil alone.
+                let both = vk.VK_IMAGE_ASPECT_DEPTH_BIT | vk.VK_IMAGE_ASPECT_STENCIL_BIT
+                let aspect = if packet.length == u64(neutral.copy_all) { src.pointee.aspect }
+                    else if packet.length == u64(neutral.copy_depth) { vk.VK_IMAGE_ASPECT_DEPTH_BIT }
+                    else { vk.VK_IMAGE_ASPECT_STENCIL_BIT }
+                // Between depth alone and color of the same size, where the host takes it (Device.depth_copies): each image's own aspect.
+                let crosses = (src.pointee.aspect == vk.VK_IMAGE_ASPECT_COLOR_BIT) != (dst.pointee.aspect == vk.VK_IMAGE_ASPECT_COLOR_BIT)
+                let target_aspect = if crosses { dst.pointee.aspect } else { aspect }
+                let compatible = if crosses {
+                    self.device.pointee.depth_copies && (src.pointee.aspect | dst.pointee.aspect) & vk.VK_IMAGE_ASPECT_STENCIL_BIT == 0 &&
+                        plain_texel_bytes(src) == plain_texel_bytes(dst)
+                } else { neutral.copy_compatible(src.pointee.format, dst.pointee.format) }
+                if from & 0xffff >= src.pointee.mips || from >> 16 >= src.pointee.slices(from & 0xffff) || to & 0xffff >= dst.pointee.mips ||
+                    to >> 16 >= dst.pointee.slices(to & 0xffff) || !compatible ||
+                    packet.length > u64(neutral.copy_stencil) || (packet.length != u64(neutral.copy_all) && src.pointee.aspect != both) ||
+                    !within_level(src, from & 0xffff, packet.values[0], packet.values[1], packet.values[2], packet.values[3]) ||
+                    !copy_fits(src, dst, to & 0xffff, packet) {
+                    return false
+                }
+                if src.pointee.blocks != nil || dst.pointee.blocks != nil { return self.copy_blocks(packet) }
+                // Layouts cover a whole image, so a copy within one image uses the general layout.
+                var read = copy_layout(src, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+                var write = copy_layout(dst, vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+                if src == dst {
+                    read = vk.VK_IMAGE_LAYOUT_GENERAL
+                    write = vk.VK_IMAGE_LAYOUT_GENERAL
+                    if !self.transition(src, read, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        vk.VK_ACCESS_TRANSFER_READ_BIT | vk.VK_ACCESS_TRANSFER_WRITE_BIT) { return false }
+                } else if !self.transition(src, read, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_ACCESS_TRANSFER_READ_BIT) ||
+                    !self.transition(dst, write, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_ACCESS_TRANSFER_WRITE_BIT) { return false }
+                // A 3D image's packet layer is its depth slice.
+                var src_at = origin(packet, 0)
+                var dst_at = origin(packet, 4)
+                if src.pointee.dims == 3 { src_at.z = i32(from >> 16) }
+                if dst.pointee.dims == 3 { dst_at.z = i32(to >> 16) }
+                let region = vk.VkImageCopy(srcSubresource: layers_at(aspect, if src.pointee.dims == 3 { from & 0xffff } else { from }),
+                    srcOffset: src_at, dstSubresource: layers_at(target_aspect, if dst.pointee.dims == 3 { to & 0xffff } else { to }),
+                    dstOffset: dst_at, extent: extent(packet))
+                if packet.length != u64(neutral.copy_all) && self.device.pointee.separate_planes {
+                    return self.copy_plane(src, dst, read, write, region)
+                }
+                self.fns.pointee.vkCmdCopyImage(self.command, src.pointee.handle, read, dst.pointee.handle, write, 1, &region)
+            case .some(.blit_image):
+                self.order_transfer(nil, nil)
+                let src = raw.from_void<Image>(packet.first)
+                let dst = raw.from_void<Image>(packet.second)
+                // offset: the source's level | layer << 16, and the destination's above bit 32.
+                let from = u32(truncating: packet.offset)
+                let to = u32(packet.offset >> 32)
+                var v = packet.values
+                // Source edges in 1/256 texels (recording.blit_subtexel, Metal's): rounded to whole texels, as vkCmdBlitImage takes.
+                if recording.blit_subtexel(packet.length) {
+                    for k in 0..<4 { v[k] = u32(core.max((i32(truncating: v[k]) + 128) >> 8, i32(0))) }
+                }
+                // Color, or the depth and stencil aspects named (nearest, single-sampled: vkCmdBlitImage's).
+                let aspects = recording.blit_aspects(packet.length)
+                let mask = if aspects == 0 { vk.VK_IMAGE_ASPECT_COLOR_BIT } else {
+                    (if aspects & 1 != 0 { vk.VK_IMAGE_ASPECT_DEPTH_BIT } else { 0 }) | (if aspects & 2 != 0 { vk.VK_IMAGE_ASPECT_STENCIL_BIT } else { 0 })
+                }
+                let aspects_fit = if aspects == 0 { src.pointee.aspect == mask && dst.pointee.aspect == mask } else {
+                    src.pointee.aspect & mask == mask && dst.pointee.aspect == src.pointee.aspect && src.pointee.samples == 1 && packet.length & 0xff == 0
+                }
+                if from & 0xffff >= src.pointee.mips || from >> 16 >= src.pointee.layers || to & 0xffff >= dst.pointee.mips ||
+                    to >> 16 >= dst.pointee.layers || !aspects_fit || packet.length & 0xff > 1 ||
+                    !depths_within(src, from & 0xffff, recording.blit_depths(packet.length, 0)) ||
+                    !depths_within(dst, to & 0xffff, recording.blit_depths(packet.length, 1)) ||
+                    !within_level(src, from & 0xffff, core.min(v[0], v[2]), core.min(v[1], v[3]), core.max(v[0], v[2]) - core.min(v[0], v[2]),
+                        core.max(v[1], v[3]) - core.min(v[1], v[3])) ||
+                    !within_level(dst, to & 0xffff, core.min(v[4], v[6]), core.min(v[5], v[7]), core.max(v[4], v[6]) - core.min(v[4], v[6]),
+                        core.max(v[5], v[7]) - core.min(v[5], v[7])) {
+                    return false
+                }
+                // Layouts cover a whole image, so a blit within one image uses the general layout.
+                var read = vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                var write = vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+                if src == dst {
+                    read = vk.VK_IMAGE_LAYOUT_GENERAL
+                    write = vk.VK_IMAGE_LAYOUT_GENERAL
+                    if !self.transition(src, read, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        vk.VK_ACCESS_TRANSFER_READ_BIT | vk.VK_ACCESS_TRANSFER_WRITE_BIT) { return false }
+                } else if !self.transition(src, read, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_ACCESS_TRANSFER_READ_BIT) ||
+                    !self.transition(dst, write, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_ACCESS_TRANSFER_WRITE_BIT) { return false }
+                var a = recording.blit_depths(packet.length, 0)
+                let b = recording.blit_depths(packet.length, 1)
+                let filter = if packet.length & 0xff == 1 { vk.VK_FILTER_LINEAR } else { vk.VK_FILTER_NEAREST }
+                // A 2D image into several slices: the same to each, one at a time, as hosts with maintenance8 (Device.depth_copies)
+                // take the slices' number for the source's layers.
+                if src.pointee.dims != 3 && dst.pointee.dims == 3 {
+                    for z in core.min(b[0], b[1])..<core.max(b[0], b[1]) {
+                        let slice = vk.VkImageBlit(srcSubresource: layers_at(mask, from),
+                            srcOffsets: [vk.VkOffset3D(x: i32(v[0]), y: i32(v[1]), z: 0), vk.VkOffset3D(x: i32(v[2]), y: i32(v[3]), z: 1)],
+                            dstSubresource: layers_at(mask, to),
+                            dstOffsets: [vk.VkOffset3D(x: i32(v[4]), y: i32(v[5]), z: i32(z)), vk.VkOffset3D(x: i32(v[6]), y: i32(v[7]), z: i32(z + 1))])
+                        self.fns.pointee.vkCmdBlitImage(self.command, src.pointee.handle, read, dst.pointee.handle, write, 1, &slice, filter)
+                    }
+                    return true
+                }
+                // Several slices into a 2D image, which the same hosts refuse: the middle one, unless two are filtered.
+                if src.pointee.dims == 3 && dst.pointee.dims != 3 && (packet.length & 0xff != 1 || (a[0] + a[1]) & 1 == 1) {
+                    let middle = (a[0] + a[1]) / 2
+                    a = [middle, middle + 1]
+                }
+                let region = vk.VkImageBlit(srcSubresource: layers_at(mask, from),
+                    srcOffsets: [vk.VkOffset3D(x: i32(v[0]), y: i32(v[1]), z: i32(a[0])), vk.VkOffset3D(x: i32(v[2]), y: i32(v[3]), z: i32(a[1]))],
+                    dstSubresource: layers_at(mask, to),
+                    dstOffsets: [vk.VkOffset3D(x: i32(v[4]), y: i32(v[5]), z: i32(b[0])), vk.VkOffset3D(x: i32(v[6]), y: i32(v[7]), z: i32(b[1]))])
+                self.fns.pointee.vkCmdBlitImage(self.command, src.pointee.handle, read, dst.pointee.handle, write, 1, &region, filter)
+            case .some(.resolve_image):
+                self.order_transfer(nil, nil)
+                let src = raw.from_void<Image>(packet.first)
+                let dst = raw.from_void<Image>(packet.second)
+                // offset: the destination's level | layer << 16; values[6] the source's layer.
+                let to = u32(truncating: packet.offset)
+                let v = packet.values
+                // A 3D destination's layer is a depth slice (dstOffset.z).
+                if to & 0xffff >= dst.pointee.mips || to >> 16 >= dst.pointee.slices(to & 0xffff) || v[6] >= src.pointee.layers ||
+                    src.pointee.aspect != vk.VK_IMAGE_ASPECT_COLOR_BIT ||
+                    dst.pointee.aspect != vk.VK_IMAGE_ASPECT_COLOR_BIT || src.pointee.samples == 1 || dst.pointee.samples != 1 ||
+                    !within_level(src, 0, v[0], v[1], v[4], v[5]) || !within_level(dst, to & 0xffff, v[2], v[3], v[4], v[5]) ||
+                    !self.transition(src, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        vk.VK_ACCESS_TRANSFER_READ_BIT) ||
+                    !self.transition(dst, vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        vk.VK_ACCESS_TRANSFER_WRITE_BIT) {
+                    return false
+                }
+                let three = dst.pointee.dims == 3
+                let region = vk.VkImageResolve(srcSubresource: layers_at(vk.VK_IMAGE_ASPECT_COLOR_BIT, v[6] << 16),
+                    srcOffset: vk.VkOffset3D(x: i32(v[0]), y: i32(v[1]), z: 0),
+                    dstSubresource: layers_at(vk.VK_IMAGE_ASPECT_COLOR_BIT, if three { to & 0xffff } else { to }),
+                    dstOffset: vk.VkOffset3D(x: i32(v[2]), y: i32(v[3]), z: if three { i32(to >> 16) } else { 0 }),
+                    extent: vk.VkExtent3D(width: v[4], height: v[5], depth: 1))
+                self.fns.pointee.vkCmdResolveImage(self.command, src.pointee.handle, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    dst.pointee.handle, vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region)
+            case .some(.indirect_args): return self.prepare_arguments(packet)
+            case .some(.fill_buffer), .some(.update_buffer):
+                let buffer = raw.from_void<Buffer>(packet.first)
+                if packet.offset % 4 != 0 || packet.length % 4 != 0 || packet.length == 0 || packet.offset > buffer.pointee.size ||
+                    packet.length > buffer.pointee.size - packet.offset { return false }
+                self.order_transfer(nil, buffer.pointee.handle)
+                if packet.op == recording.Opcode.fill_buffer.raw_value() {
+                    self.fns.pointee.vkCmdFillBuffer(self.command, buffer.pointee.handle, UInt(packet.offset), UInt(packet.length),
+                        packet.values[0])
+                } else {
+                    if packet.second == nil || packet.length > 65536 { return false }
+                    self.fns.pointee.vkCmdUpdateBuffer(self.command, buffer.pointee.handle, UInt(packet.offset), UInt(packet.length),
+                        raw.as_const(packet.second))
+                }
+            // The encoder orders transfers and passes by their hazards itself. A D3D12 device's
+            // barrier naming an image (Device.heaps) moves it to the general layout its heap
+            // descriptors read it in.
+            case .some(.barrier):
+                if packet.first != nil && self.device.pointee.heaps {
+                    let image = raw.from_void<Image>(packet.first)
+                    let use = packet.values[0]
+                    if self.settled(image) { return true }
+                    if use & recording.barrier_wrote != 0 && !self.shaders_wrote(image) { return false }
+                    // The pass or copy that follows moves it from here itself.
+                    if use & recording.barrier_attaches != 0 { return true }
+                    if !self.transition(image, vk.VK_IMAGE_LAYOUT_GENERAL, heap_stages | self.device.pointee.more_stages,
+                        vk.VK_ACCESS_SHADER_READ_BIT | (if use & recording.barrier_reads != 0 { 0 } else { vk.VK_ACCESS_SHADER_WRITE_BIT })) {
+                        return false
+                    }
+                    if use == 0 {
+                        guard let pending = self.layouts.pointee.get_mut(raw.address(raw.as_const(image))) else { return false }
+                        pending.pointee.settled = self.work
+                    }
+                }
+            // Events change at every stage, after the work before them.
+            case .some(.set_event), .some(.reset_event):
+                let event = raw.from_void<Event>(packet.first)
+                if event == nil { return false }
+                event.pointee.device_set = packet.op == recording.Opcode.set_event.raw_value()
+                if event.pointee.device_set {
+                    self.fns.pointee.vkCmdSetEvent(self.command, event.pointee.handle, vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)
+                } else {
+                    self.fns.pointee.vkCmdResetEvent(self.command, event.pointee.handle, vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)
+                }
+            // A wait names the stage its event was set at: every stage's when a command buffer set it
+            // last, and otherwise the host's. Memory is ordered by the encoder's own barriers.
+            case .some(.wait_event):
+                let event = raw.from_void<Event>(packet.first)
+                if event == nil { return false }
+                let source = if event.pointee.device_set { vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT } else { vk.VK_PIPELINE_STAGE_HOST_BIT }
+                self.fns.pointee.vkCmdWaitEvents(self.command, 1, raw.as_const(&event.pointee.handle), source, vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                    0, nil, 0, nil, 0, nil)
+            // Stream output's queries begin and end outside passes on host Vulkan, counting those between.
+            case .some(.transform_feedback): return stream_query(self.device, self.command, packet)
+            // A block begun outside passes, which the host may read its predicate for as it begins: after what wrote it.
+            case .some(.condition):
+                if packet.first != nil && (self.transfers_pending || self.compute_for_draws || self.draws_for_draws) {
+                    barrier(self.fns, self.command, vk.VK_PIPELINE_STAGE_TRANSFER_BIT | vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | shader_stages |
+                        self.device.pointee.more_stages, self.device.pointee.condition_stage, vk.VK_ACCESS_TRANSFER_WRITE_BIT |
+                        vk.VK_ACCESS_SHADER_WRITE_BIT, self.device.pointee.condition_read)
+                }
+                return self.hold_condition(packet)
+            // A query begun outside passes counts the passes until it ends.
+            case .some(.begin_query), .some(.end_query):
+                let pool = raw.from_void<QueryPool>(packet.first)
+                if pool == nil || packet.values[0] >= pool.pointee.count { return false }
+                // A counted query begun and ended here has no pass to count: reset_queries before it made it zero.
+                if pool.pointee.results != nil { return true }
+                if packet.op == recording.Opcode.begin_query.raw_value() {
+                    self.fns.pointee.vkCmdBeginQuery(self.command, pool.pointee.handle, packet.values[0],
+                        if packet.values[1] != 0 { vk.VK_QUERY_CONTROL_PRECISE_BIT } else { 0 })
+                } else {
+                    self.fns.pointee.vkCmdEndQuery(self.command, pool.pointee.handle, packet.values[0])
+                }
+            case .some(.reset_queries):
+                let pool = raw.from_void<QueryPool>(packet.first)
+                if pool == nil || packet.values[0] > pool.pointee.count || packet.values[1] > pool.pointee.count - packet.values[0] {
+                    return false
+                }
+                if pool.pointee.results != nil { return self.zero_counts(pool, packet.values[0], packet.values[1]) }
+                self.fns.pointee.vkCmdResetQueryPool(self.command, pool.pointee.handle, packet.values[0], packet.values[1])
+            case .some(.copy_queries):
+                let pool = raw.from_void<QueryPool>(packet.first)
+                let buffer = raw.from_void<Buffer>(packet.second)
+                let count = u64(packet.values[1])
+                let words = (if packet.values[3] & 1 != 0 { u64(8) } else { u64(4) }) * (if packet.values[3] & 4 != 0 { u64(2) } else { u64(1) })
+                if pool == nil || buffer == nil || count == 0 || packet.values[0] > pool.pointee.count ||
+                    packet.values[1] > pool.pointee.count - packet.values[0] || packet.offset % 4 != 0 || packet.values[2] % 4 != 0 ||
+                    packet.offset > buffer.pointee.size || (count - 1) * u64(packet.values[2]) + words > buffer.pointee.size - packet.offset {
+                    return false
+                }
+                if pool.pointee.results != nil { return self.copy_counts(pool, buffer, packet) }
+                // Earlier passes' queries end before the copy reads them (the encoder orders work
+                // itself, not by the application's barriers); the copy is a transfer writing the buffer.
+                barrier(self.fns, self.command, draw_read_stages | vk.VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                    vk.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    vk.VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0)
+                self.order_transfer(nil, buffer.pointee.handle)
+                self.fns.pointee.vkCmdCopyQueryPoolResults(self.command, pool.pointee.handle, packet.values[0], packet.values[1],
+                    buffer.pointee.handle, UInt(packet.offset), UInt(packet.values[2]), packet.values[3] & ~recording.query_pairs)
+            // Timestamps (D3D12's): reset, then written once the work before completes.
+            case .some(.write_timestamp):
+                let pool = raw.from_void<QueryPool>(packet.first)
+                if pool == nil || packet.values[0] >= pool.pointee.count { return false }
+                if packet.values[1] != recording.timestamp_reset_by_application {
+                    self.fns.pointee.vkCmdResetQueryPool(self.command, pool.pointee.handle, packet.values[0], 1)
+                }
+                self.fns.pointee.vkCmdWriteTimestamp(self.command, vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool.pointee.handle,
+                    packet.values[0])
+            case .some(.copy_timestamps):
+                if packet.values[3] & recording.timestamp_layout != 0 { return self.copy_timestamp_results(packet) }
+                let pool = raw.from_void<QueryPool>(packet.first)
+                let buffer = raw.from_void<Buffer>(packet.second)
+                let count = u64(packet.values[1])
+                if pool == nil || buffer == nil || count == 0 || packet.values[0] > pool.pointee.count ||
+                    packet.values[1] > pool.pointee.count - packet.values[0] || packet.offset % 8 != 0 ||
+                    packet.offset > buffer.pointee.size || count * 8 > buffer.pointee.size - packet.offset { return false }
+                self.order_transfer(nil, buffer.pointee.handle)
+                // VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT.
+                self.fns.pointee.vkCmdCopyQueryPoolResults(self.command, pool.pointee.handle, packet.values[0], packet.values[1],
+                    buffer.pointee.handle, UInt(packet.offset), 8, 3)
+            case .some(.present): return self.present(raw.from_void<Presenter>(packet.first), raw.from_void<Image>(packet.second),
+                packet.values[0] & recording.present_mirrored != 0)
+            case .some(.clear_image):
+                let image = raw.from_void<Image>(packet.first)
+                let level = packet.values[4]
+                let layer = packet.values[5]
+                if level >= image.pointee.mips || layer >= image.pointee.slices(level) { return false }
+                // A 3D image's level clears whole at its first slice's packet.
+                if image.pointee.dims == 3 && layer != 0 { return true }
+                self.order_transfer(nil, nil)
+                let layout = copy_layout(image, vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+                if !self.transition(image, layout, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_ACCESS_TRANSFER_WRITE_BIT) { return false }
+                if packet.values[6] == 0 {
+                    var color = zero<vk.VkClearColorValue>()
+                    color.uint32 = [packet.values[0], packet.values[1], packet.values[2], packet.values[3]]
+                    let range = vk.VkImageSubresourceRange(aspectMask: vk.VK_IMAGE_ASPECT_COLOR_BIT, baseMipLevel: level,
+                        levelCount: 1, baseArrayLayer: layer, layerCount: 1)
+                    self.fns.pointee.vkCmdClearColorImage(self.command, image.pointee.handle, layout, raw.as_const(&color), 1, &range)
+                } else {
+                    let aspects = packet.values[7]
+                    let mask = (if aspects & 1 != 0 { vk.VK_IMAGE_ASPECT_DEPTH_BIT } else { 0 }) |
+                        (if aspects & 2 != 0 { vk.VK_IMAGE_ASPECT_STENCIL_BIT } else { 0 })
+                    if mask == 0 || mask & ~image.pointee.aspect != 0 { return false }
+                    let value = vk.VkClearDepthStencilValue(depth: depth_clear_value(image.pointee.format, packet.values[0]), stencil: packet.values[1])
+                    let range = vk.VkImageSubresourceRange(aspectMask: mask, baseMipLevel: level, levelCount: 1,
+                        baseArrayLayer: layer, layerCount: 1)
+                    self.fns.pointee.vkCmdClearDepthStencilImage(self.command, image.pointee.handle, layout, &value, 1, &range)
+                }
+            default: return false
+        }
+        return true
+    }
+}
+
+extension Encoder {
+    // Vulkan's copy of timestamps (recording.timestamp_layout): the host's own copy, with the
+    // application's stride and flags (the bits below VkQueryResultFlags).
+    unsafe mutating func copy_timestamp_results(_ packet: recording.Packet) -> Bool {
+        let pool = raw.from_void<QueryPool>(packet.first)
+        let buffer = raw.from_void<Buffer>(packet.second)
+        let count = u64(packet.values[1])
+        let flags = packet.values[3] & 0xf
+        let words = (if flags & 1 != 0 { u64(8) } else { u64(4) }) * (if flags & 4 != 0 { u64(2) } else { u64(1) })
+        if pool == nil || buffer == nil || count == 0 || packet.values[0] > pool.pointee.count ||
+            packet.values[1] > pool.pointee.count - packet.values[0] || packet.offset % 4 != 0 || packet.values[2] % 4 != 0 ||
+            packet.offset > buffer.pointee.size || (count - 1) * u64(packet.values[2]) + words > buffer.pointee.size - packet.offset {
+            return false
+        }
+        self.order_transfer(nil, buffer.pointee.handle)
+        self.fns.pointee.vkCmdCopyQueryPoolResults(self.command, pool.pointee.handle, packet.values[0], packet.values[1],
+            buffer.pointee.handle, UInt(packet.offset), UInt(packet.values[2]), flags)
+        return true
+    }
+
+    // Copies `image` into the presenter's next host image, which the submission presents
+    // once queued; `mirrored`, blits it with its rows reversed (converting its format). A host
+    // image that does not come in time drops the frame.
+    unsafe mutating func present(_ presenter: *mut Presenter, _ image: *mut Image, _ mirrored: Bool) -> Bool {
+        if presenter == nil || image == nil || image.pointee.width != presenter.pointee.width ||
+            image.pointee.height != presenter.pointee.height || self.present_count == presents_per_submission { return false }
+        if presenter.pointee.surface == nil { return true }
+        guard let pending = presenter.pointee.acquire(self.caller) else { return true }
+        self.order_transfer(nil, nil)
+        let read = copy_layout(image, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+        if !self.transition(image, read, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_ACCESS_TRANSFER_READ_BIT) { return false }
+        let target = presenter.pointee.images[Int(pending.index)]
+        // The host image's contents are replaced; its acquisition orders the transfer.
+        var to_copy = vk.VkImageMemoryBarrier(sType: vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, pNext: nil, srcAccessMask: 0,
+            dstAccessMask: vk.VK_ACCESS_TRANSFER_WRITE_BIT, oldLayout: vk.VK_IMAGE_LAYOUT_UNDEFINED,
+            newLayout: vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, srcQueueFamilyIndex: vk.VK_QUEUE_FAMILY_IGNORED,
+            dstQueueFamilyIndex: vk.VK_QUEUE_FAMILY_IGNORED, image: target, subresourceRange: color_range())
+        self.fns.pointee.vkCmdPipelineBarrier(self.command, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, nil, 0, nil, 1, raw.as_const(&to_copy))
+        let scaled = presenter.pointee.shown_width != presenter.pointee.width || presenter.pointee.shown_height != presenter.pointee.height
+        if mirrored || scaled {
+            let w = i32(image.pointee.width)
+            let h = i32(image.pointee.height)
+            let across = i32(presenter.pointee.shown_width)
+            let down = i32(presenter.pointee.shown_height)
+            let region = vk.VkImageBlit(srcSubresource: color_layers(),
+                srcOffsets: [vk.VkOffset3D(x: 0, y: 0, z: 0), vk.VkOffset3D(x: w, y: h, z: 1)], dstSubresource: color_layers(),
+                dstOffsets: [vk.VkOffset3D(x: 0, y: if mirrored { down } else { 0 }, z: 0),
+                    vk.VkOffset3D(x: across, y: if mirrored { 0 } else { down }, z: 1)])
+            self.fns.pointee.vkCmdBlitImage(self.command, image.pointee.handle, read, target, vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                1, &region, if scaled { vk.VK_FILTER_LINEAR } else { vk.VK_FILTER_NEAREST })
+        } else {
+            let extent = vk.VkExtent3D(width: image.pointee.width, height: image.pointee.height, depth: 1)
+            let region = vk.VkImageCopy(srcSubresource: color_layers(), srcOffset: vk.VkOffset3D(x: 0, y: 0, z: 0),
+                dstSubresource: color_layers(), dstOffset: vk.VkOffset3D(x: 0, y: 0, z: 0), extent: extent)
+            self.fns.pointee.vkCmdCopyImage(self.command, image.pointee.handle, read, target, vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                1, &region)
+        }
+        if presenter.pointee.logo.buffer != nil { self.lay_logo(presenter.pointee.logo, target) }
+        var to_present = to_copy
+        to_present.srcAccessMask = vk.VK_ACCESS_TRANSFER_WRITE_BIT
+        to_present.dstAccessMask = 0
+        to_present.oldLayout = vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+        to_present.newLayout = vk.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+        self.fns.pointee.vkCmdPipelineBarrier(self.command, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+            vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nil, 0, nil, 1, raw.as_const(&to_present))
+        self.presents[self.present_count] = pending
+        self.present_count += 1
+        return true
+    }
+}
+
+// The stages that test and write depth and stencil.
+let depth_stages: u32 = vk.VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | vk.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
+
+// Shader stages whose uniform reads a transfer may race; both stages may read sets.
+let shader_stages: u32 = vk.VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+// Where heap descriptors are read: every shader stage.
+let heap_stages: u32 = shader_stages | vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+// Every stage at which a pass's draws read buffers: indirect parameters, indices and
+// vertices, and the shaders' sets.
+let draw_read_stages: u32 = vk.VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | vk.VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | shader_stages
+
+unsafe func open_encoder(_ device: *mut Device, _ fns: *vk.TezhipHostDevice, _ command: vk.VkCommandBuffer,
+    _ passes: [vk.VkRenderPass; pass_table], _ layouts: *mut core.HashMap<UInt, PendingImage>, _ caller: Bool) -> Encoder {
+    layouts.pointee.clear()
+    // A submission that failed moved nothing it says it did.
+    if device.pointee.open { device.pointee.moves += 1 }
+    device.pointee.open = true
+    return Encoder(device: device, fns: fns, command: command, caller: caller, passes: passes, layouts: layouts, written: [nil; tracked_writes], read: [nil; tracked_writes],
+        held_condition: nil, presents: [PendingPresent(swapchain: nil, index: 0, acquired: nil, ready: nil, connection: nil); presents_per_submission],
+        compute_pipeline: nil, copies_left: copies_per_submission, compute_sets: [nil; set_slots], folded: no_clears())
+}
+
+unsafe func barrier(_ fns: *vk.TezhipHostDevice, _ command: vk.VkCommandBuffer, _ from: u32, _ to: u32, _ written: u32,
+    _ access: u32) {
+    let value = vk.VkMemoryBarrier(sType: vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER, pNext: nil, srcAccessMask: written,
+        dstAccessMask: access)
+    fns.pointee.vkCmdPipelineBarrier(command, from, to, 0, 1, &value, 0, nil, 0, nil)
+}
+
+// The bits of `layers` layers of a level among an image's subresources, or 0 when they go past the first 64 or are a volume's
+// slices, which share one subresource.
+unsafe func attached_part(_ image: *mut Image, _ level: u32, _ base: u32, _ layers: u32) -> u64 {
+    if image.pointee.dims == 3 || layers == 0 || layers >= 64 || level >= 64 || image.pointee.layers >= 64 { return 0 }
+    let first = level * image.pointee.layers + base
+    if first + layers > 64 { return 0 }
+    return ((u64(1) << u64(layers)) - 1) << u64(first)
+}
+
+// The layout a copy uses: a linear image's is always the general layout.
+// The bytes of a texel of a color image, or of a depth image without stencil.
+unsafe func plain_texel_bytes(_ image: *mut Image) -> u32 {
+    return neutral.copy_texel_bytes(image.pointee.format,
+        if image.pointee.aspect == vk.VK_IMAGE_ASPECT_COLOR_BIT { neutral.copy_color } else { neutral.copy_depth })
+}
+
+unsafe func copy_layout(_ image: *mut Image, _ wanted: u32) -> u32 {
+    return if image.pointee.linear { vk.VK_IMAGE_LAYOUT_GENERAL } else { wanted }
+}
+
+// One layer of one level (`at`: level | layer << 16).
+func layers_at(_ aspect: u32, _ at: u32) -> vk.VkImageSubresourceLayers {
+    return vk.VkImageSubresourceLayers(aspectMask: aspect, mipLevel: at & 0xffff, baseArrayLayer: at >> 16, layerCount: 1)
+}
+
+// Whether the rectangle lies within `level` of `image`.
+// An image copy's destination region, a block (or texel) for each of the source's between
+// block and color formats of one block size (neutral.copy_extent), inside its level.
+unsafe func copy_fits(_ src: *mut Image, _ dst: *mut Image, _ level: u32, _ packet: recording.Packet) -> Bool {
+    let from = neutral.copy_block_size(src.pointee.format)
+    let to = neutral.copy_block_size(dst.pointee.format)
+    guard let width = neutral.copy_extent(packet.values[2], from.width, to.width, packet.values[4], core.max(dst.pointee.width >> level, 1)) else {
+        return false
+    }
+    guard let height = neutral.copy_extent(packet.values[3], from.height, to.height, packet.values[5], core.max(dst.pointee.height >> level, 1)) else {
+        return false
+    }
+    return width != 0 && height != 0
+}
+
+// A blit's depth range: within a 3D image's level (whose layer is 0), else 0 to 1.
+unsafe func depths_within(_ image: *mut Image, _ level: u32, _ range: [u32; 2]) -> Bool {
+    if image.pointee.dims != 3 { return range[0] == 0 && range[1] == 1 }
+    let depth = core.max(image.pointee.depth >> level, 1)
+    return range[0] != range[1] && range[0] <= depth && range[1] <= depth
+}
+
+unsafe func within_level(_ image: *mut Image, _ level: u32, _ x: u32, _ y: u32, _ width: u32, _ height: u32) -> Bool {
+    let level_width = core.max(image.pointee.width >> level, 1)
+    let level_height = core.max(image.pointee.height >> level, 1)
+    return width != 0 && height != 0 && u64(x) + u64(width) <= u64(level_width) && u64(y) + u64(height) <= u64(level_height)
+}
+
+func color_layers() -> vk.VkImageSubresourceLayers {
+    return vk.VkImageSubresourceLayers(aspectMask: vk.VK_IMAGE_ASPECT_COLOR_BIT, mipLevel: 0, baseArrayLayer: 0, layerCount: 1)
+}
+
+func origin(_ packet: recording.Packet, _ at: Int) -> vk.VkOffset3D {
+    return vk.VkOffset3D(x: i32(truncating: packet.values[at]), y: i32(truncating: packet.values[at + 1]), z: 0)
+}
+
+func extent(_ packet: recording.Packet) -> vk.VkExtent3D {
+    return vk.VkExtent3D(width: packet.values[2], height: packet.values[3], depth: 1)
+}

@@ -1,0 +1,618 @@
+import core
+
+// Structured control flow from a reducible control-flow graph: DXIL's
+// functions are unstructured LLVM IR, and KIR's control flow is a tree.
+//
+// The translation follows Ramsey ("Beyond Relooper", ICFP 2022) over the dominator tree:
+// - a node's code is followed by its terminator's branch: an if, a switch, a return;
+// - a branch to a node it does not dominate the node's subtree is translated in place; to a
+//   merge node (two or more forward in-edges), a break out of a scope the merge node follows;
+//   back to a loop header, a continue;
+// - a node's merge children follow scopes nested around its code, the lowest in reverse
+//   postorder innermost; a loop header's code is a loop.
+// One departure keeps wave operations converged as Direct3D expects: a loop exit (a node outside
+// a loop whose immediate dominator is inside it) follows the outermost such loop, never sitting
+// inside the loop's body. The scope it follows is the loop itself when it is the loop's first.
+//
+// Then a break or continue that control reaches anyway (the last statement before its target's
+// end) is dropped, and scopes nothing breaks out of are dissolved. Irreducible graphs are refused.
+//
+// Each branch taken is an `edge` statement before its jump or inlined code, where a client stores
+// the values the target's phis take along it.
+
+public enum KirCfgKind: core.Equatable, core.Format { case goto_; case cond; case switch_; case return_; case unreachable }
+
+// A node's terminator: goto (one successor), cond (true, false), switch (default, then a successor
+// for each literal), return or unreachable (none).
+public struct KirCfgNode { public let kind: KirCfgKind; public let first: Int; public let count: Int; public let literals: Int }
+
+public struct KirCfg {
+    public var nodes: core.Buffer<KirCfgNode>
+    public var successors: core.Buffer<Int>
+    public var literals: core.Buffer<u32>
+}
+
+public func kir_cfg() -> KirCfg {
+    return KirCfg(nodes: core.buffer<KirCfgNode>(capacity: 16), successors: core.buffer<Int>(capacity: 32), literals: core.buffer<u32>(capacity: 8))
+}
+
+// Appends a node; `literals` are a switch's case values, one per successor after the default.
+public func kir_cfg_add(_ g: inout KirCfg, _ kind: KirCfgKind, _ successors: ReadSpan<Int>, _ literals: ReadSpan<u32>) {
+    let first = g.successors.count()
+    for s in successors { g.successors.append(s) }
+    let at = g.literals.count()
+    for l in literals { g.literals.append(l) }
+    g.nodes.append(KirCfgNode(kind: kind, first: first, count: successors.count, literals: at))
+}
+
+public enum KirFlowKind: core.Equatable, core.Format {
+    case code; case edge; case scope; case loop; case if_; case switch_; case case_; case break_; case continue_; case return_; case unreachable
+}
+
+// A statement. code: `node`'s instructions; edge: the branch from `node` to `target`; scope and
+// loop: `first` lists the body; if_: `node`'s condition, `first` the then list, `second` the else
+// list; switch_: `node`'s selector, `first` lists its cases; case_: the branch to `target`, its
+// literals `literals..<literals + count` in `KirFlow.literals`, `default_` when the default goes
+// there too, `first` its body; break_ and continue_: `target` is the scope, loop or switch they
+// leave (a statement). Lists are linked by `next`; -1 ends them.
+public struct KirFlowStmt {
+    public var kind: KirFlowKind
+    public var node: Int
+    public var target: Int
+    public var first: Int
+    public var second: Int
+    public var next: Int
+    public var literals: Int
+    public var count: Int
+    public var default_: Bool
+    public var parent: Int       // the statement whose list holds it (-1: the function's)
+}
+
+public struct KirFlow {
+    public var stmts: core.Buffer<KirFlowStmt>
+    public var root: Int
+    public var literals: core.Buffer<u32>
+}
+
+struct KirCtx { let label: Int; let stmt: Int; let loop: Bool }
+
+// A merge node's or loop exit's subtree, built after the statement it follows (`anchor`) once
+// the current subtree is done, in the context saved for it: chains of merges stay off the stack.
+struct KirDeferred { let node: Int; let anchor: Int; let first: Int; let count: Int }
+
+struct Structurer {
+    var n: Int
+    var rpo: core.Buffer<Int>          // node -> reverse postorder number, -1 unreachable
+    var order: core.Buffer<Int>        // reverse postorder -> node
+    var idom: core.Buffer<Int>
+    var preds: core.Buffer<Int>; var pred_first: core.Buffer<Int>; var pred_count: core.Buffer<Int>
+    var forward: core.Buffer<Int>      // forward in-edges (distinct sources)
+    var header: core.Buffer<Bool>
+    var innermost: core.Buffer<Int>    // the innermost loop (its header) holding a node, -1
+    var loop_parent: core.Buffer<Int>
+    var attached: core.Buffer<Int>     // the loop a loop exit follows, -1
+    var children: core.Buffer<Int>; var child_first: core.Buffer<Int>; var child_count: core.Buffer<Int>
+    var flow: KirFlow
+    var ctx: core.Buffer<KirCtx>
+    var depth: Int
+    var deferred: core.Buffer<KirDeferred>
+    var saved: core.Buffer<KirCtx>
+}
+
+func kir_defer(_ t: inout Structurer, _ node: Int, _ anchor: Int) {
+    let first = t.saved.count()
+    for c in t.ctx.span() { t.saved.append(c) }
+    t.deferred.append(KirDeferred(node: node, anchor: anchor, first: first, count: t.ctx.count()))
+}
+
+func kir_flow_error(_ kind: ShaderErrorKind) -> ShaderError { return spv_error(kind, .control_flow) }
+
+// A node's distinct successors (a switch's targets once each).
+func kir_cfg_targets(_ g: borrowing KirCfg, _ node: Int, _ out: inout core.Buffer<Int>) {
+    while out.count() > 0 { _ = out.pop() }
+    let c = g.nodes.span()[node]
+    for k in 0..<c.count {
+        let t = g.successors.span()[c.first + k]
+        var seen = false
+        for o in out.span() { if o == t { seen = true } }
+        if !seen { out.append(t) }
+    }
+}
+
+func kir_flow_add(_ t: inout Structurer, _ kind: KirFlowKind, _ node: Int, _ target: Int) -> Result<Int, ShaderError> {
+    if t.flow.stmts.count() >= 1048576 { return .err(kir_flow_error(.budget)) }
+    t.flow.stmts.append(KirFlowStmt(kind: kind, node: node, target: target, first: -1, second: -1, next: -1, literals: 0, count: 0,
+        default_: false, parent: -1))
+    return .ok(t.flow.stmts.count() - 1)
+}
+
+// Appends statement `s` to the list whose last statement is `tail` (-1 for an empty list, which
+// `head` then starts); returns the new tail.
+func kir_flow_link(_ t: inout Structurer, _ head: inout Int, _ tail: Int, _ s: Int) -> Int {
+    if tail < 0 { head = s } else { t.flow.stmts.mutable_span()[tail].next = s }
+    var last = s
+    while t.flow.stmts.span()[last].next >= 0 { last = t.flow.stmts.span()[last].next }
+    return last
+}
+
+func kir_dominates_node(_ t: borrowing Structurer, _ d: Int, _ u: Int) -> Bool {
+    var x = u
+    while true {
+        if x == d { return true }
+        let up = t.idom.span()[x]
+        if up == x || up < 0 { return false }
+        x = up
+    }
+}
+
+func kir_loop_contains(_ t: borrowing Structurer, _ l: Int, _ node: Int) -> Bool {
+    var x = t.innermost.span()[node]
+    while x >= 0 {
+        if x == l { return true }
+        x = t.loop_parent.span()[x]
+    }
+    return false
+}
+
+// A branch to `target` lands on a label (a break or continue) rather than its subtree.
+func kir_is_merge(_ t: borrowing Structurer, _ target: Int) -> Bool {
+    return t.forward.span()[target] >= 2 || t.attached.span()[target] >= 0
+}
+
+func kir_ctx_find(_ t: borrowing Structurer, _ label: Int, _ loop: Bool) -> Result<Int, ShaderError> {
+    var k = t.ctx.count() - 1
+    while k >= 0 {
+        let c = t.ctx.span()[k]
+        if c.label == label && c.loop == loop { return .ok(c.stmt) }
+        k -= 1
+    }
+    return .err(kir_flow_error(.malformed))
+}
+
+// The statements a branch from `x` to `target` becomes: its edge, then a continue, a break or the
+// target's subtree.
+func kir_do_branch(_ t: inout Structurer, _ g: borrowing KirCfg, _ x: Int, _ target: Int) -> Result<Int, ShaderError> {
+    let edge = kir_flow_add(&t, .edge, x, target)?
+    var head = edge
+    var tail = edge
+    if t.header.span()[target] && kir_dominates_node(t, target, x) {
+        let loop = kir_ctx_find(t, target, true)?
+        let jump = kir_flow_add(&t, .continue_, -1, loop)?
+        tail = kir_flow_link(&t, &head, tail, jump)
+    } else if kir_is_merge(t, target) {
+        let scope = kir_ctx_find(t, target, false)?
+        let jump = kir_flow_add(&t, .break_, -1, scope)?
+        tail = kir_flow_link(&t, &head, tail, jump)
+    } else {
+        let sub = kir_do_tree(&t, g, target)?
+        tail = kir_flow_link(&t, &head, tail, sub)
+    }
+    _ = tail
+    return .ok(head)
+}
+
+// A node's code and its terminator's branch.
+func kir_node_code(_ t: inout Structurer, _ g: borrowing KirCfg, _ x: Int) -> Result<Int, ShaderError> {
+    let code = kir_flow_add(&t, .code, x, -1)?
+    var head = code
+    var tail = code
+    let c = g.nodes.span()[x]
+    var targets = core.buffer<Int>(capacity: 4)
+    kir_cfg_targets(g, x, &targets)
+    switch c.kind {
+        case .goto_:
+            let b = kir_do_branch(&t, g, x, g.successors.span()[c.first])?
+            tail = kir_flow_link(&t, &head, tail, b)
+        case .cond:
+            let yes = g.successors.span()[c.first]
+            let no = g.successors.span()[c.first + 1]
+            if yes == no {
+                let b = kir_do_branch(&t, g, x, yes)?
+                tail = kir_flow_link(&t, &head, tail, b)
+            } else {
+                let s = kir_flow_add(&t, .if_, x, -1)?
+                let then_list = kir_do_branch(&t, g, x, yes)?
+                let else_list = kir_do_branch(&t, g, x, no)?
+                t.flow.stmts.mutable_span()[s].first = then_list
+                t.flow.stmts.mutable_span()[s].second = else_list
+                tail = kir_flow_link(&t, &head, tail, s)
+            }
+        case .switch_:
+            let s = kir_flow_add(&t, .switch_, x, -1)?
+            // One case per distinct target: its literals, and the default when it goes there.
+            var case_head = -1
+            var case_tail = -1
+            for target in targets.span() {
+                let k = kir_flow_add(&t, .case_, x, target)?
+                let first = t.flow.literals.count()
+                for j in 1..<c.count {
+                    if g.successors.span()[c.first + j] == target { t.flow.literals.append(g.literals.span()[c.literals + j - 1]) }
+                }
+                t.flow.stmts.mutable_span()[k].literals = first
+                t.flow.stmts.mutable_span()[k].count = t.flow.literals.count() - first
+                t.flow.stmts.mutable_span()[k].default_ = g.successors.span()[c.first] == target
+                let body = kir_do_branch(&t, g, x, target)?
+                t.flow.stmts.mutable_span()[k].first = body
+                case_tail = kir_flow_link(&t, &case_head, case_tail, k)
+            }
+            t.flow.stmts.mutable_span()[s].first = case_head
+            tail = kir_flow_link(&t, &head, tail, s)
+        case .return_:
+            let r = kir_flow_add(&t, .return_, x, -1)?
+            tail = kir_flow_link(&t, &head, tail, r)
+        case .unreachable:
+            let r = kir_flow_add(&t, .unreachable, x, -1)?
+            tail = kir_flow_link(&t, &head, tail, r)
+    }
+    _ = tail
+    return .ok(head)
+}
+
+// Ramsey's nodeWithin: scopes for `merges` (highest reverse postorder first, outermost) around
+// `x`'s code, each merge node's subtree deferred to follow its scope.
+func kir_node_within(_ t: inout Structurer, _ g: borrowing KirCfg, _ x: Int, _ merges: ReadSpan<Int>) -> Result<Int, ShaderError> {
+    if merges.count == 0 { return kir_node_code(&t, g, x) }
+    let pushed = t.ctx.count()
+    var outer = -1
+    var parent = -1
+    for y in merges {
+        let scope = kir_flow_add(&t, .scope, y, -1)?
+        if parent >= 0 { t.flow.stmts.mutable_span()[parent].first = scope } else { outer = scope }
+        kir_defer(&t, y, scope)
+        t.ctx.append(KirCtx(label: y, stmt: scope, loop: false))
+        parent = scope
+    }
+    let body = kir_node_code(&t, g, x)?
+    t.flow.stmts.mutable_span()[parent].first = body
+    while t.ctx.count() > pushed { _ = t.ctx.pop() }
+    return .ok(outer)
+}
+
+// Ramsey's doTree: a node's subtree in the dominator tree. A loop header's code is a loop, inside
+// scopes for its exits but the first, which follows the loop itself.
+func kir_do_tree(_ t: inout Structurer, _ g: borrowing KirCfg, _ x: Int) -> Result<Int, ShaderError> {
+    t.depth += 1
+    if t.depth > kir_max_depth { return .err(kir_flow_error(.budget)) }
+    // Merge children (none a loop's exit), highest reverse postorder first.
+    var merges = core.buffer<Int>(capacity: 4)
+    let first = t.child_first.span()[x]
+    var k = t.child_count.span()[x] - 1
+    while k >= 0 {
+        let c = t.children.span()[first + k]
+        if t.forward.span()[c] >= 2 && t.attached.span()[c] < 0 { merges.append(c) }
+        k -= 1
+    }
+    if !t.header.span()[x] {
+        let result = kir_node_within(&t, g, x, merges.span())?
+        t.depth -= 1
+        return .ok(result)
+    }
+    var exits = core.buffer<Int>(capacity: 2)
+    var r = t.n - 1
+    while r >= 0 {
+        let node = t.order.span()[r]
+        if node >= 0 && t.attached.span()[node] == x { exits.append(node) }
+        r -= 1
+    }
+    let loop = kir_flow_add(&t, .loop, x, -1)?
+    let pushed = t.ctx.count()
+    var outer = -1
+    var parent = -1
+    let last = exits.count() - 1
+    for e in 0..<exits.count() {
+        let node = exits.span()[e]
+        if e == last {
+            kir_defer(&t, node, loop)
+            t.ctx.append(KirCtx(label: node, stmt: loop, loop: false))
+        } else {
+            let scope = kir_flow_add(&t, .scope, node, -1)?
+            if parent >= 0 { t.flow.stmts.mutable_span()[parent].first = scope } else { outer = scope }
+            kir_defer(&t, node, scope)
+            t.ctx.append(KirCtx(label: node, stmt: scope, loop: false))
+            parent = scope
+        }
+    }
+    if parent >= 0 { t.flow.stmts.mutable_span()[parent].first = loop } else { outer = loop }
+    t.ctx.append(KirCtx(label: x, stmt: loop, loop: true))
+    let body = kir_node_within(&t, g, x, merges.span())?
+    t.flow.stmts.mutable_span()[loop].first = body
+    while t.ctx.count() > pushed { _ = t.ctx.pop() }
+    t.depth -= 1
+    return .ok(outer)
+}
+
+// Parents for every statement, below `parent`.
+func kir_flow_parents(_ f: inout KirFlow, _ list: Int, _ parent: Int, _ depth: Int) -> Result<(), ShaderError> {
+    if depth > 2 * kir_max_depth { return .err(kir_flow_error(.budget)) }
+    var s = list
+    while s >= 0 {
+        f.stmts.mutable_span()[s].parent = parent
+        let st = f.stmts.span()[s]
+        kir_flow_parents(&f, st.first, s, depth + 1)?
+        if st.kind == .if_ { kir_flow_parents(&f, st.second, s, depth + 1)? }
+        s = st.next
+    }
+    return .ok(())
+}
+
+// Whether control falling off statement `s` reaches the end of `target`'s list (a scope's body,
+// a loop's body for a continue) without running anything else.
+func kir_flow_tail(_ f: borrowing KirFlow, _ s: Int, _ target: Int, _ continuing: Bool) -> Bool {
+    var x = s
+    while true {
+        if f.stmts.span()[x].next >= 0 { return false }
+        let p = f.stmts.span()[x].parent
+        if p < 0 { return false }
+        if p == target { return true }
+        let k = f.stmts.span()[p].kind
+        if k == .if_ || k == .scope || k == .switch_ { x = p; continue }
+        if k == .case_ { x = f.stmts.span()[p].parent; continue }   // a case's end leaves its switch
+        return false   // a loop's end runs it again
+    }
+}
+
+// Unlinks statement `s` from its parent's list.
+func kir_flow_remove(_ f: inout KirFlow, _ s: Int) {
+    let p = f.stmts.span()[s].parent
+    let next = f.stmts.span()[s].next
+    if p < 0 {
+        if f.root == s { f.root = next; return }
+    } else {
+        let parent = f.stmts.span()[p]
+        if parent.first == s { f.stmts.mutable_span()[p].first = next; return }
+        if parent.kind == .if_ && parent.second == s { f.stmts.mutable_span()[p].second = next; return }
+    }
+    // A later statement: find its predecessor in the list.
+    var x = if p < 0 { f.root } else { f.stmts.span()[p].first }
+    if p >= 0 && f.stmts.span()[p].kind == .if_ {
+        var y = f.stmts.span()[p].second
+        while y >= 0 { if f.stmts.span()[y].next == s { f.stmts.mutable_span()[y].next = next; return }; y = f.stmts.span()[y].next }
+    }
+    while x >= 0 { if f.stmts.span()[x].next == s { f.stmts.mutable_span()[x].next = next; return }; x = f.stmts.span()[x].next }
+}
+
+// Replaces scope `s` in its list by its body.
+func kir_flow_dissolve(_ f: inout KirFlow, _ s: Int) {
+    let body = f.stmts.span()[s].first
+    let next = f.stmts.span()[s].next
+    let p = f.stmts.span()[s].parent
+    var last = -1
+    var b = body
+    while b >= 0 { f.stmts.mutable_span()[b].parent = p; last = b; b = f.stmts.span()[b].next }
+    let replacement = if body >= 0 { body } else { next }
+    if last >= 0 { f.stmts.mutable_span()[last].next = next }
+    if p < 0 && f.root == s { f.root = replacement; return }
+    if p >= 0 && f.stmts.span()[p].first == s { f.stmts.mutable_span()[p].first = replacement; return }
+    if p >= 0 && f.stmts.span()[p].kind == .if_ && f.stmts.span()[p].second == s { f.stmts.mutable_span()[p].second = replacement; return }
+    var x = if p < 0 { f.root } else { f.stmts.span()[p].first }
+    if p >= 0 && f.stmts.span()[p].kind == .if_ {
+        var y = f.stmts.span()[p].second
+        while y >= 0 { if f.stmts.span()[y].next == s { f.stmts.mutable_span()[y].next = replacement; return }; y = f.stmts.span()[y].next }
+    }
+    while x >= 0 { if f.stmts.span()[x].next == s { f.stmts.mutable_span()[x].next = replacement; return }; x = f.stmts.span()[x].next }
+}
+
+// Whether statement `s` is still in the tree (removed ones keep their kind but leave their list).
+func kir_flow_linked(_ f: borrowing KirFlow, _ s: Int) -> Bool {
+    let p = f.stmts.span()[s].parent
+    var x = if p < 0 { f.root } else { f.stmts.span()[p].first }
+    while x >= 0 { if x == s { return true }; x = f.stmts.span()[x].next }
+    if p >= 0 && f.stmts.span()[p].kind == .if_ {
+        var y = f.stmts.span()[p].second
+        while y >= 0 { if y == s { return true }; y = f.stmts.span()[y].next }
+    }
+    return false
+}
+
+func kir_flow_simplify(_ f: inout KirFlow) -> Result<(), ShaderError> {
+    let root = f.root
+    kir_flow_parents(&f, root, -1, 0)?
+    // Jumps control reaches anyway.
+    var changed = true
+    while changed {
+        changed = false
+        for s in 0..<f.stmts.count() {
+            let st = f.stmts.span()[s]
+            if st.kind != .break_ && st.kind != .continue_ { continue }
+            if !kir_flow_linked(f, s) { continue }
+            let target_kind = f.stmts.span()[st.target].kind
+            let removable = if st.kind == .break_ { target_kind != .loop && kir_flow_tail(f, s, st.target, false) }
+                else { kir_flow_tail(f, s, st.target, true) }
+            if removable {
+                kir_flow_remove(&f, s)
+                f.stmts.mutable_span()[s].kind = .edge   // inert, unlinked
+                f.stmts.mutable_span()[s].node = -1
+                changed = true
+            }
+        }
+    }
+    // Scopes no break leaves.
+    for s in 0..<f.stmts.count() {
+        if f.stmts.span()[s].kind != .scope || !kir_flow_linked(f, s) { continue }
+        var used = false
+        for j in 0..<f.stmts.count() {
+            let st = f.stmts.span()[j]
+            if st.kind == .break_ && st.target == s && kir_flow_linked(f, j) { used = true }
+        }
+        if !used { kir_flow_dissolve(&f, s) }
+    }
+    let top = f.root
+    return kir_flow_parents(&f, top, -1, 0)
+}
+
+// Structures `g`, whose node 0 is the entry; unreachable nodes are dropped.
+public func kir_structurize(_ g: borrowing KirCfg) -> Result<KirFlow, ShaderError> {
+    let n = g.nodes.count()
+    if n == 0 || n > 65536 { return .err(kir_flow_error(if n == 0 { .malformed } else { .budget })) }
+    for c in g.nodes.span() {
+        if c.first < 0 || c.count < 0 || c.first + c.count > g.successors.count() { return .err(kir_flow_error(.malformed)) }
+        let expected = switch c.kind { case .goto_: 1; case .cond: 2; case .switch_: c.count; default: 0 }
+        if c.count != expected || (c.kind == .switch_ && (c.count < 1 || c.literals < 0 || c.literals + c.count - 1 > g.literals.count())) {
+            return .err(kir_flow_error(.malformed))
+        }
+        for k in 0..<c.count {
+            let s = g.successors.span()[c.first + k]
+            if s < 0 || s >= n { return .err(kir_flow_error(.malformed)) }
+        }
+    }
+    var t = Structurer(n: n, rpo: core.buffer<Int>(capacity: n), order: core.buffer<Int>(capacity: n), idom: core.buffer<Int>(capacity: n),
+        preds: core.buffer<Int>(capacity: n * 2), pred_first: core.buffer<Int>(capacity: n), pred_count: core.buffer<Int>(capacity: n),
+        forward: core.buffer<Int>(capacity: n), header: core.buffer<Bool>(capacity: n), innermost: core.buffer<Int>(capacity: n),
+        loop_parent: core.buffer<Int>(capacity: n), attached: core.buffer<Int>(capacity: n), children: core.buffer<Int>(capacity: n),
+        child_first: core.buffer<Int>(capacity: n), child_count: core.buffer<Int>(capacity: n),
+        flow: KirFlow(stmts: core.buffer<KirFlowStmt>(capacity: n * 3), root: -1, literals: core.buffer<u32>(capacity: 8)),
+        ctx: core.buffer<KirCtx>(capacity: 16), depth: 0, deferred: core.buffer<KirDeferred>(capacity: 16),
+        saved: core.buffer<KirCtx>(capacity: 64))
+    for _ in 0..<n {
+        t.rpo.append(-1); t.order.append(-1); t.idom.append(-1); t.pred_first.append(0); t.pred_count.append(0); t.forward.append(0)
+        t.header.append(false); t.innermost.append(-1); t.loop_parent.append(-1); t.attached.append(-1); t.child_first.append(0)
+        t.child_count.append(0)
+    }
+    // Reverse postorder, iteratively: a stack of (node, next successor).
+    var targets = core.buffer<Int>(capacity: 4)
+    var stack = core.buffer<(Int, Int)>(capacity: 16)
+    var visited = core.buffer<Bool>(capacity: n)
+    for _ in 0..<n { visited.append(false) }
+    var post = core.buffer<Int>(capacity: n)
+    stack.append((0, 0)); visited.mutable_span()[0] = true
+    while stack.count() > 0 {
+        let top = stack.count() - 1
+        let (node, next) = stack.span()[top]
+        kir_cfg_targets(g, node, &targets)
+        if next < targets.count() {
+            stack.mutable_span()[top] = (node, next + 1)
+            let s = targets.span()[next]
+            if !visited.span()[s] { visited.mutable_span()[s] = true; stack.append((s, 0)) }
+        } else {
+            _ = stack.pop()
+            post.append(node)
+        }
+    }
+    let reachable = post.count()
+    for k in 0..<reachable {
+        let node = post.span()[reachable - 1 - k]
+        t.rpo.mutable_span()[node] = k
+        t.order.mutable_span()[k] = node
+    }
+    // Predecessors among reachable nodes, by distinct edge.
+    var counts = core.buffer<Int>(capacity: n)
+    for _ in 0..<n { counts.append(0) }
+    for node in 0..<n {
+        if t.rpo.span()[node] < 0 { continue }
+        kir_cfg_targets(g, node, &targets)
+        for s in targets.span() { counts.mutable_span()[s] += 1 }
+    }
+    var at = 0
+    for node in 0..<n { t.pred_first.mutable_span()[node] = at; at += counts.span()[node] }
+    for _ in 0..<at { t.preds.append(-1) }
+    for node in 0..<n {
+        if t.rpo.span()[node] < 0 { continue }
+        kir_cfg_targets(g, node, &targets)
+        for s in targets.span() {
+            let slot = t.pred_first.span()[s] + t.pred_count.span()[s]
+            t.preds.mutable_span()[slot] = node
+            t.pred_count.mutable_span()[s] += 1
+        }
+    }
+    // Dominators (Cooper, Harvey and Kennedy) in reverse postorder.
+    t.idom.mutable_span()[0] = 0
+    var changed = true
+    var rounds = 0
+    while changed {
+        changed = false
+        rounds += 1
+        if rounds > reachable + 2 { return .err(kir_flow_error(.budget)) }
+        for k in 1..<reachable {
+            let b = t.order.span()[k]
+            var best = -1
+            for j in 0..<t.pred_count.span()[b] {
+                let p = t.preds.span()[t.pred_first.span()[b] + j]
+                if t.idom.span()[p] < 0 { continue }
+                if best < 0 { best = p; continue }
+                var x = p
+                var y = best
+                while x != y {
+                    while t.rpo.span()[x] > t.rpo.span()[y] { x = t.idom.span()[x] }
+                    while t.rpo.span()[y] > t.rpo.span()[x] { y = t.idom.span()[y] }
+                }
+                best = x
+            }
+            if best >= 0 && t.idom.span()[b] != best { t.idom.mutable_span()[b] = best; changed = true }
+        }
+    }
+    // Back edges (to a dominator), forward in-edges, and irreducible retreating edges.
+    for node in 0..<n {
+        if t.rpo.span()[node] < 0 { continue }
+        for j in 0..<t.pred_count.span()[node] {
+            let p = t.preds.span()[t.pred_first.span()[node] + j]
+            if kir_dominates_node(t, node, p) { t.header.mutable_span()[node] = true }
+            else if t.rpo.span()[p] >= t.rpo.span()[node] { return .err(kir_flow_error(.unsupported)) }   // irreducible
+            else { t.forward.mutable_span()[node] += 1 }
+        }
+    }
+    // Natural loops, innermost first (highest reverse postorder header first).
+    var work = core.buffer<Int>(capacity: 16)
+    var k = reachable - 1
+    while k >= 0 {
+        let h = t.order.span()[k]
+        k -= 1
+        if !t.header.span()[h] { continue }
+        while work.count() > 0 { _ = work.pop() }
+        for j in 0..<t.pred_count.span()[h] {
+            let p = t.preds.span()[t.pred_first.span()[h] + j]
+            if kir_dominates_node(t, h, p) && p != h { work.append(p) }
+        }
+        t.innermost.mutable_span()[h] = h
+        while work.count() > 0 {
+            guard let popped = work.pop() else { break }
+            var x = popped
+            // A node of an inner loop stands for that loop: its outermost header so far.
+            let inner = t.innermost.span()[x]
+            if inner >= 0 {
+                var top = inner
+                while t.loop_parent.span()[top] >= 0 { top = t.loop_parent.span()[top] }
+                if top == h { continue }
+                t.loop_parent.mutable_span()[top] = h
+                x = top
+            } else { t.innermost.mutable_span()[x] = h }
+            for j in 0..<t.pred_count.span()[x] {
+                let p = t.preds.span()[t.pred_first.span()[x] + j]
+                if t.header.span()[x] && kir_dominates_node(t, x, p) { continue }   // an inner loop's own back edges
+                work.append(p)
+            }
+        }
+    }
+    // Loop exits follow the outermost loop holding their immediate dominator but not them.
+    for node in 1..<n {
+        if t.rpo.span()[node] < 0 { continue }
+        let d = t.idom.span()[node]
+        var l = t.innermost.span()[d]
+        var attach = -1
+        while l >= 0 && !kir_loop_contains(t, l, node) { attach = l; l = t.loop_parent.span()[l] }
+        t.attached.mutable_span()[node] = attach
+    }
+    // Dominator tree children, in reverse postorder.
+    for node in 1..<n { if t.rpo.span()[node] >= 0 { t.child_count.mutable_span()[t.idom.span()[node]] += 1 } }
+    at = 0
+    for node in 0..<n { t.child_first.mutable_span()[node] = at; at += t.child_count.span()[node]; t.child_count.mutable_span()[node] = 0 }
+    for _ in 0..<at { t.children.append(-1) }
+    for r in 1..<reachable {
+        let node = t.order.span()[r]
+        let d = t.idom.span()[node]
+        t.children.mutable_span()[t.child_first.span()[d] + t.child_count.span()[d]] = node
+        t.child_count.mutable_span()[d] += 1
+    }
+    t.flow.root = kir_do_tree(&t, g, 0)?
+    while t.deferred.count() > 0 {
+        guard let d = t.deferred.pop() else { break }
+        while t.ctx.count() > 0 { _ = t.ctx.pop() }
+        for c in d.first..<d.first + d.count { let saved = t.saved.span()[c]; t.ctx.append(saved) }
+        t.depth = 0
+        let sub = kir_do_tree(&t, g, d.node)?
+        if t.flow.stmts.span()[d.anchor].next >= 0 { return .err(kir_flow_error(.malformed)) }
+        t.flow.stmts.mutable_span()[d.anchor].next = sub
+    }
+    var flow = core.replace(&t.flow, KirFlow(stmts: core.buffer<KirFlowStmt>(capacity: 0), root: -1, literals: core.buffer<u32>(capacity: 0)))
+    kir_flow_simplify(&flow)?
+    return .ok(consume flow)
+}

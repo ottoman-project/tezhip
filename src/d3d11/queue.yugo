@@ -1,0 +1,416 @@
+import conversion.sharing
+import conversion.target
+import core
+import io
+import raw
+import recording
+import sync
+
+const device_removed = i32(truncating: u32(0x887a0005))
+const pending_work = i32(truncating: u32(0x887a000a))
+const submission_failed = i32(truncating: u32(0x80004005))
+const queue_allocation_failed = i32(truncating: u32(0x8007000e))
+// Handles a deferred queue remembers holding (hold_once).
+const recent_handles = 64
+
+struct Flight {
+    var job: *mut target.Submission
+    var serial: u64
+    var owners: core.Buffer<target.ResourceHandle>
+    // The command lists' packets it executed (lists.yugo), each retained.
+    var lists: core.Buffer<Insert>
+
+    deinit {
+        unsafe {
+            target.drop_box(self.job)
+            for k in 0..<self.lists.count() { release_packets(self.lists.span()[k].packets) }
+        }
+    }
+}
+
+// `count` of a command list's packets from `start`, submitted after the immediate stream's packets
+// before `position` and before those from it (ExecuteCommandList, lists.yugo). The list's packets
+// are retained until the submission retires.
+struct Insert {
+    let position: Int
+    let packets: *mut ListPackets
+    let start: Int
+    let count: Int
+    // Whether the stream holds a copy of the packets instead (lists.yugo, copy_packets).
+    let copied: Bool
+}
+
+// Resources whose last owner went while a submission that used them was in flight, kept until it
+// retires. A buffer records the serial that last used its dedicated
+// storage itself rather than holding it in the submission's owners: touching its handles each
+// frame cost more than the draws using them. Any thread buries (a buffer is released on any);
+// the immediate context's retire digs up what its serials no longer read.
+public struct Grave {
+    let serial: u64
+    let handle: *mut target.ResourceHandle
+}
+
+public struct Graveyard {
+    let lock: sync.Atomic<u32>
+    var graves: core.Buffer<Grave>
+    // The queue's retired serial, which buriers read without its lock.
+    let retired: sync.Atomic<u64>
+
+    deinit { unsafe { for k in 0..<self.graves.count() { target.drop_box(self.graves.span()[k].handle) } } }
+
+    func acquire() {
+        while true {
+            if case .ok(_) = self.lock.compare_exchange(expected: 0, desired: 1, ordering: .acquiring, failure_ordering: .relaxed) { return }
+            sync.spin_loop_hint()
+        }
+    }
+    func release() { self.lock.store(0, ordering: .releasing) }
+
+    // Keeps `handle` until `serial` retires; drops it now when that serial has, or when the grave
+    // cannot be dug (out of memory: the wait for the serial is the caller's queue's).
+    public unsafe mutating func bury(_ handle: *mut target.ResourceHandle, _ serial: u64) {
+        if handle == nil { return }
+        if serial <= self.retired.load(ordering: .acquiring) { target.drop_box(handle); return }
+        self.acquire()
+        let buried = if case .ok(_) = self.graves.try_append(Grave(serial: serial, handle: handle)) { true } else { false }
+        self.release()
+        if !buried { target.drop_box(handle) }
+    }
+
+    // Drops what `retired` no longer reads.
+    unsafe mutating func dig(_ retired: u64) {
+        self.retired.store(retired, ordering: .releasing)
+        if self.graves.count() == 0 { return }
+        self.acquire()
+        var k = 0
+        while k < self.graves.count() {
+            let grave = self.graves.span()[k]
+            if grave.serial <= retired {
+                target.drop_box(grave.handle)
+                let last = self.graves.count() - 1
+                if k != last {
+                    let moved = self.graves.span()[last]
+                    self.graves.mutable_span()[k] = moved
+                }
+                self.graves.truncate(count: last)
+            } else {
+                k += 1
+            }
+        }
+        self.release()
+    }
+}
+
+@repr("C") public struct EventState {
+    public var serial: u64 = 0
+    public var ended: u32 = 0
+}
+
+// Buffer contents: a native buffer and where in it they start.
+public struct Location {
+    public let handle: *mut target.ResourceHandle
+    public let base: u64
+}
+
+public struct ImmediateQueue {
+    var owners: core.Buffer<target.ResourceHandle>
+    // A retired flight's emptied owner list, so steady frames do not regrow one.
+    var spare: core.Buffer<target.ResourceHandle>
+    var flights: core.Deque<Flight>
+    public var ring: UploadRing
+    public var serial: u64 = 1
+    var retired: u64 = 0
+    // The graveyard buffers bury in, the queue's own (freed with it, when nothing is in flight).
+    public let graves: *mut Graveyard
+
+    deinit {
+        unsafe {
+            for w in self.fence_waits.span() { target.release_shared(w.timeline) }
+            for f in self.fence_signals.span() { f.release() }
+            target.drop_box(self.graves)
+        }
+    }
+    public var lost: Bool = false
+    public var sealed: Bool = false
+    // Command lists executed since the last submission, and the spans a submission encodes.
+    var inserts: core.Buffer<Insert>
+    var spans: core.Buffer<recording.PacketSpan>
+    // A deferred context's queue records a command list (lists.yugo): it keeps what the list's
+    // packets name in `owners` without stamping them (the serial that will read them is not known
+    // until the list executes), each once, by its handle's address. Handles named there stay
+    // allocated while the list records: the list's log holds every object bound, and the
+    // context's caches evict only between lists.
+    public var deferred: Bool = false
+    var recent: [u64; recent_handles] = [0; recent_handles]
+    // A deferred queue's relocations: packets naming buffers that can change, which the list's
+    // execution completes (lists.yugo), and the constant buffers their sets bind.
+    var relocations: core.Buffer<Relocation>
+    var late_constants: core.Buffer<ConstantBinding>
+    // Whether the next submission signals the device timeline with its serial, for a waitable
+    // swap chain's present (src/dxgi/latency.yugo).
+    public var signal_next: Bool = false
+    // The shared resources this device made or opened (their registry tokens; sharing.yugo): each
+    // submission waits for the last other device's that used them, and signals its own serial.
+    var shares: core.Buffer<u64>
+    // Fences (fences.yugo): once a fence is signaled, every submission signals the device timeline with its serial,
+    // the last so signaled; and the other devices' timeline points the next submission waits for (each timeline
+    // retained), from ID3D11DeviceContext4::Wait.
+    public var signal_serials: Bool = false
+    public var last_signaled: u64 = 0
+    var fence_waits: core.Buffer<FenceWait>
+    // Fences' events the next submission signals (on Metal, fences.yugo's GPU-only waits).
+    var fence_signals: core.Buffer<FenceSignal>
+
+    public func event() -> EventState {
+        return EventState(serial: if self.idle() { self.serial - 1 } else { self.serial }, ended: 1)
+    }
+
+    // Whether nothing waits for the next submission.
+    func idle() -> Bool { return self.owners.count() == 0 && self.inserts.count() == 0 }
+
+    // Submits `count` of `packets`' packets from `start` after the stream's first `position` packets
+    // (which leave no pass open).
+    public unsafe mutating func insert(_ packets: *mut ListPackets, _ position: Int, _ start: Int, _ count: Int) -> Bool {
+        let insert = Insert(position: position, packets: packets, start: start, count: count, copied: false)
+        if case .err(_) = self.inserts.try_append(insert) { return false }
+        retain_packets(packets)
+        return true
+    }
+
+    // Keeps `packets`, which the stream copied, until the next submission retires.
+    public unsafe mutating func retain(_ packets: *mut ListPackets) -> Bool {
+        if case .err(_) = self.inserts.try_append(Insert(position: 0, packets: packets, start: 0, count: 0, copied: true)) { return false }
+        retain_packets(packets)
+        return true
+    }
+
+    // Forgets the handles a deferred queue kept, for the next list.
+    mutating func forget_kept() { self.recent = [0; recent_handles] }
+
+    // `last` is the last serial that used the contents being mapped.
+    public func plan_map(_ desc: BufferDesc, _ mode: u32, _ flags: u32, _ last: u64, _ texture: Bool) -> Result<MapPlan, i32> {
+        return map_plan(desc, mode, flags, last, self.serial, self.retired, texture, self.lost)
+    }
+
+    public func retired_serial() -> u64 { return self.retired }
+
+    unsafe mutating func hold(_ resource: *mut target.ResourceHandle) -> Bool {
+        if self.deferred { return self.hold_once(resource) }
+        if resource.pointee.last_use == self.serial { return true }
+        return if case .ok(_) = self.owners.try_append(resource.pointee) { true } else { false }
+    }
+
+    // A shared resource this device made or opened, whose order its submissions keep (sharing.yugo).
+    public mutating func add_share(_ token: u64) -> Bool {
+        for k in 0..<self.shares.count() { if self.shares.span()[k] == token { return true } }
+        return if case .ok(_) = self.shares.try_append(token) { true } else { false }
+    }
+
+    // Submits a batch of a device holding shared resources: it waits for the last other device's
+    // submission that used each (their timelines and values, from libtezhip_dxgi's registry) and signals
+    // its serial on its own timeline, which the registry records. Tokens no longer live are dropped. Kept
+    // out of submit's common path.
+    @inline(.never)
+    unsafe mutating func submit_shared(_ device: *target.Device, _ batch: *recording.Batch) -> *mut target.Submission {
+        var events = core.buffer<*mut Void>(capacity: self.shares.count())
+        var values = core.buffer<u64>(capacity: self.shares.count())
+        var k = 0
+        while k < self.shares.count() {
+            var waited: *mut Void = nil
+            var value: u64 = 0
+            if sharing.dxgi_share_order(self.shares.span()[k], device.pointee.timeline_retained(), self.serial, &waited, &value) == 0 {
+                let last = self.shares.count() - 1
+                if k != last { let moved = self.shares.span()[last]; self.shares.mutable_span()[k] = moved }
+                let _ = self.shares.pop()
+                continue
+            }
+            if waited != nil { events.append(waited); values.append(value) }
+            k += 1
+        }
+        // Fence waits on other devices' timelines and on fences' events, which the queue retained.
+        for w in self.fence_waits.span() {
+            events.append(w.timeline)
+            values.append(w.point)
+        }
+        self.fence_waits.truncate(count: 0)
+        let count = events.count()
+        var job: *mut target.Submission = nil
+        if self.fence_signals.count() != 0 {
+            // Fences' events signaled after the work; each core then records the signal as submitted.
+            var signals = core.buffer<*mut Void>(capacity: self.fence_signals.count())
+            var signal_values = core.buffer<u64>(capacity: self.fence_signals.count())
+            for f in self.fence_signals.span() {
+                signals.append(f.event)
+                signal_values.append(f.value)
+            }
+            job = device.pointee.submit_fenced(batch, self.serial, if count == 0 { nil } else { raw.as_const(&events.mutable_span()[0]) },
+                if count == 0 { nil } else { raw.as_const(&values.mutable_span()[0]) }, u32(count), raw.as_const(&signals.mutable_span()[0]),
+                raw.as_const(&signal_values.mutable_span()[0]), u32(signals.count()))
+            if job != nil { for f in self.fence_signals.span() { f.submitted() } }
+            for f in self.fence_signals.span() { f.release() }
+            self.fence_signals.truncate(count: 0)
+        } else if count == 0 {
+            job = device.pointee.submit_signaled(batch, self.serial)
+        } else {
+            job = device.pointee.submit_after(batch, self.serial, raw.as_const(&events.mutable_span()[0]), raw.as_const(&values.mutable_span()[0]),
+                u32(count))
+        }
+        for e in events.span() { target.release_shared(e) }
+        return job
+    }
+
+    public unsafe mutating func keep(_ resource: *mut target.ResourceHandle) -> Bool {
+        if !self.hold(resource) { return false }
+        if !self.deferred { resource.pointee.last_use = self.serial }
+        return true
+    }
+
+    // A deferred queue's hold: a handle once a list, as far as a direct-mapped table of addresses
+    // tells (a handle it misses is held twice).
+    @inline(.never)
+    unsafe mutating func hold_once(_ resource: *mut target.ResourceHandle) -> Bool {
+        let address = u64(raw.distance(raw.as_const(raw.cast<target.ResourceHandle, u8>(resource)), from: nil))
+        let slot = Int((address >> 4) % u64(recent_handles))
+        if self.recent[slot] == address { return true }
+        if case .err(_) = self.owners.try_append(resource.pointee) { return false }
+        self.recent[slot] = address
+        return true
+    }
+
+    // Copies bytes between buffer contents, each `base` bytes into its native buffer.
+    public unsafe mutating func copy(_ stream: *mut recording.Stream, _ dst: BufferDesc, _ src: BufferDesc,
+        _ target_location: Location, _ source_location: Location, _ to: u32, _ from: u32, _ end: u32) -> i32 {
+        if !can_copy(dst, src, to, from, end) { return invalid }
+        if from == end { return 0 }
+        let destination = target_location.handle
+        let source = source_location.handle
+        let before = self.owners.count()
+        if !self.hold(destination) || !self.hold(source) {
+            self.owners.truncate(count: before)
+            return queue_allocation_failed
+        }
+        let status = stream.pointee.copy_buffer(destination.pointee.packet(), source.pointee.packet(),
+            target_location.base + u64(to), source_location.base + u64(from), u64(end - from))
+        if status != 0 {
+            self.owners.truncate(count: before)
+            return status
+        }
+        destination.pointee.last_use = self.serial
+        source.pointee.last_use = self.serial
+        return 0
+    }
+
+    public unsafe mutating func retire(_ through: u64, _ wait: Bool) -> i32 {
+        while self.retired < through {
+            guard let flight = self.flights.front_mut() else { break }
+            let status = flight.pointee.job.pointee.poll(wait)
+            if status == 0 { return pending_work }
+            if status == 2 { self.lost = true }
+            self.retired = flight.pointee.serial
+            flight.pointee.owners.truncate(count: 0)
+            if flight.pointee.owners.capacity() > self.spare.capacity() { core.swap(&flight.pointee.owners, &self.spare) }
+            let _ = self.flights.pop_front()
+        }
+        self.graves.pointee.dig(self.retired)
+        return if self.lost { device_removed } else { 0 }
+    }
+
+    public unsafe mutating func flush(_ device: *target.Device, _ stream: *mut recording.Stream) -> i32 {
+        if self.lost { return device_removed }
+        if self.idle() && self.fence_waits.count() == 0 && self.fence_signals.count() == 0 { return 0 }
+        return self.submit_now(device, stream)
+    }
+
+    // A submission even of nothing, signaling the device timeline (fences.yugo: after work submitted before fences, or
+    // carrying their waits).
+    @inline(.never)
+    public unsafe mutating func flush_signaled(_ device: *target.Device, _ stream: *mut recording.Stream) -> i32 {
+        if self.lost { return device_removed }
+        self.signal_next = true
+        return self.submit_now(device, stream)
+    }
+
+    unsafe mutating func submit_now(_ device: *target.Device, _ stream: *mut recording.Stream) -> i32 {
+        if !self.sealed && stream.pointee.end() != 0 { return queue_allocation_failed }
+        self.sealed = true
+        if !stream.pointee.ready() { return submission_failed }
+        let packets = stream.pointee.packets()
+        let tracing = recording.tracing(recording.trace_packets)
+        // The stream's packets, with the command lists' between them.
+        self.spans.truncate(count: 0)
+        if !self.spans.try_reserve(capacity: 2 * self.inserts.count() + 1) { return queue_allocation_failed }
+        var at = 0
+        for k in 0..<self.inserts.count() {
+            let insert = self.inserts.span()[k]
+            if insert.copied { continue }
+            if insert.position > at {
+                self.spans.append(recording.PacketSpan(start: &packets[at], count: insert.position - at))
+                at = insert.position
+            }
+            let list = insert.packets.pointee.stream.pointee.packets()
+            if insert.count != 0 { self.spans.append(recording.PacketSpan(start: &list[insert.start], count: insert.count)) }
+        }
+        if packets.count > at || self.spans.count() == 0 {
+            let start: *recording.Packet = if packets.count == at { nil } else { &packets[at] }
+            self.spans.append(recording.PacketSpan(start: start, count: packets.count - at))
+        }
+        guard let empty = core.try_buffer<target.ResourceHandle>(capacity: 0, allocator: core.system_allocator()),
+            let lists = core.try_buffer<Insert>(capacity: 0, allocator: core.system_allocator())
+            else { return queue_allocation_failed }
+        if case .err(_) = self.flights.try_push_back(Flight(job: nil, serial: self.serial, owners: consume empty, lists: consume lists)) {
+            return queue_allocation_failed
+        }
+        let spans = self.spans.span()
+        if tracing {
+            for k in 0..<spans.count {
+                let s = spans[k]
+                if s.count != 0 { recording.report_packets(raw.read_span(s.start, count: s.count)) }
+            }
+            io.eprint_line("tezhip_owners retained=\(self.owners.count())")
+        }
+        let batch = recording.Batch(spans: &spans[0], count: spans.count)
+        let fenced = self.shares.count() != 0 || self.fence_waits.count() != 0 || self.fence_signals.count() != 0
+        let signaled = fenced || self.signal_next || self.signal_serials
+        let job = if fenced { self.submit_shared(device, &batch) }
+            else if self.signal_next || self.signal_serials { device.pointee.submit_signaled(&batch, self.serial) } else { device.pointee.submit(&batch) }
+        self.signal_next = false
+        if signaled && job != nil { self.last_signaled = self.serial }
+        if job == nil {
+            let _ = self.flights.pop_back()
+            return submission_failed
+        }
+        // Allocate the flight before the target accepts work.
+        if let flight = self.flights.back_mut() {
+            flight.pointee.job = job
+            core.swap(&flight.pointee.owners, &self.owners)
+            core.swap(&self.owners, &self.spare)
+            core.swap(&flight.pointee.lists, &self.inserts)
+        }
+        self.serial += 1
+        let _ = stream.pointee.begin()
+        self.sealed = false
+        let status = self.retire(u64.max_value, false)
+        return if status == pending_work { 0 } else { status }
+    }
+}
+
+public unsafe func create_queue() -> *mut ImmediateQueue {
+    let allocator = core.system_allocator()
+    guard let owners = core.try_buffer<target.ResourceHandle>(capacity: 0, allocator: allocator),
+        let spare = core.try_buffer<target.ResourceHandle>(capacity: 0, allocator: allocator),
+        let flights = core.try_deque<Flight>(capacity: 0, allocator: allocator),
+        let ring = open_ring(),
+        let graves = core.try_buffer<Grave>(capacity: 0, allocator: allocator),
+        let inserts = core.try_buffer<Insert>(capacity: 0, allocator: allocator),
+        let spans = core.try_buffer<recording.PacketSpan>(capacity: 4, allocator: allocator),
+        let relocations = core.try_buffer<Relocation>(capacity: 0, allocator: allocator),
+        let late_constants = core.try_buffer<ConstantBinding>(capacity: 0, allocator: allocator),
+        let shares = core.try_buffer<u64>(capacity: 0, allocator: allocator),
+        let fence_waits = core.try_buffer<FenceWait>(capacity: 0, allocator: allocator),
+        let fence_signals = core.try_buffer<FenceSignal>(capacity: 0, allocator: allocator) else { return nil }
+    let graveyard = target.box(Graveyard(lock: sync.atomic(u32(0)), graves: consume graves, retired: sync.atomic(u64(0))))
+    if graveyard == nil { return nil }
+    return target.box(ImmediateQueue(owners: consume owners, spare: consume spare, flights: consume flights,
+        ring: consume ring, graves: graveyard, inserts: consume inserts, spans: consume spans, relocations: consume relocations,
+        late_constants: consume late_constants, shares: consume shares, fence_waits: consume fence_waits, fence_signals: consume fence_signals))
+}

@@ -1,0 +1,292 @@
+import conversion.neutral
+import conversion.target
+import core
+import d3d9_api as dx
+import raw
+import sync
+import rumi
+
+// Vertex and pixel shaders (IDirect3DVertexShader9, IDirect3DPixelShader9). A shader keeps
+// its tokens (GetFunction's, and the bytecode its variants translate) and the stage Rumi translated from
+// them at creation (target.Device.d3d9_shader, which starts its native compile), with the float constant
+// rows it reads and, for a vertex shader, its inputs' usages by location. Pipeline keys name a shader by its
+// stage's id, which identical bytecode shares.
+
+const vertex_shader_iid = dx.GUID(Data1: 0xefc5557e, Data2: 0x6265, Data3: 0x4613, Data4: [0x8a, 0x94, 0x43, 0x85, 0x78, 0x89, 0xeb, 0x36])
+const pixel_shader_iid = dx.GUID(Data1: 0x6d3bdbdc, Data2: 0x5b02, Data3: 0x4415, Data4: [0xb8, 0x52, 0xce, 0x5e, 0x8b, 0xcc, 0xb2, 0x89])
+// The longest program taken, in tokens (Rumi's limit).
+let most_tokens: Int = 1 << 20
+let vertex_stage: u32 = 1
+let pixel_stage: u32 = 2
+
+@repr(ordered) struct ShaderObject {
+    // The resource header (resource.yugo); a pixel shader's `interface` holds the pixel shader vtable, whose
+    // layout the vertex shader's shares.
+    let interface: dx.IDirect3DVertexShader9
+    let count: sync.Atomic<u64>
+    let device: *mut DeviceObject
+    let destroy: unsafe (*mut Void) -> Void
+    let stage: u32
+    let tokens: core.Buffer<u32>
+    let handle: *mut target.ShaderHandle
+    let id: u64
+    // The float constant rows it reads, whether i0-i15 and b0-b15 follow them in its block (20 rows), and whether
+    // rows 8 to 23 are ps_1_x's bump matrices (draw.yugo fills them from the stage states).
+    let rows: u32
+    let sections: Bool
+    let bump: Bool
+    let usages: [u32; 16]
+    // Its texture table (tables.yugo): bindings, their layout and its key, and each binding's sampler register.
+    let table_count: u32
+    let table_layout: neutral.SetLayoutDesc
+    let table_key: u64
+    let registers: [u8; 16]
+    // A pixel shader's sampler registers, in both halves (bits 0-15 and 16-31: resolve_pixel's depth bits).
+    let sampled: u32
+    // A fixed-function program (fixed.yugo), whose constants are the device's fixed-function ones.
+    var fixed: Bool = false
+    // A ps_1_x program translates again for its stages' texture kinds and projection (rumi.D3D9Variant): the
+    // variants made (up to 8, the last replaced past them), `handle` being the default variant's.
+    let variable: Bool
+    var variant_keys: [rumi.D3D9Variant; 8]
+    var variant_handles: [*mut target.ShaderHandle; 8]
+    var variant_count: Int = 0
+    // Each variant's float constant rows (a software variant's block may be longer than the default's).
+    var variant_rows: [u32; 8] = [0; 8]
+    // A vertex shader naming a float row past 255 (software vertex processing's): its default
+    // translation is d9_software's, and its draws are refused in hardware mode.
+    var software: Bool = false
+
+    deinit {
+        unsafe {
+            target.drop_box(self.handle)
+            for k in 0..<8 { target.drop_box(self.variant_handles[k]) }
+        }
+    }
+}
+
+unsafe func shader_of<I>(_ interface: *mut I) -> *mut ShaderObject { return raw.cast<I, ShaderObject>(interface) }
+unsafe func destroy_shader(_ object: *mut Void) { target.drop_object(raw.from_void<ShaderObject>(object)) }
+
+unsafe func vertex_shader_vtable() -> *Void { return raw.cast_const<dx.IDirect3DVertexShader9Vtbl, Void>(&vertex_shader_methods) }
+unsafe func pixel_shader_vtable() -> *Void { return raw.cast_const<dx.IDirect3DPixelShader9Vtbl, Void>(&pixel_shader_methods) }
+
+// `interface` as one of `device`'s shaders of `stage`; nil otherwise.
+// Known by the header's destroy function, not the vtable: Windows reads no vtable here, and programs (Wine's tests)
+// overwrite it.
+unsafe func local_shader<I>(_ interface: *mut I, _ device: *mut DeviceObject, _ stage: u32) -> *mut ShaderObject {
+    if interface == nil { return nil }
+    if raw.cast<I, ResourceHeader>(interface).pointee.destroy != destroy_shader { return nil }
+    let shader = shader_of(interface)
+    return if shader.pointee.device == device && shader.pointee.stage == stage { shader } else { nil }
+}
+
+// The tokens of the program at `function` through its end token, or 0 for a version token that is not a
+// shader's or no end within most_tokens. Shader Model 2 and 3 give each instruction's length; Shader Model 1's
+// instructions are followed by parameter tokens (bit 31 set), but def by its four literals.
+unsafe func program_tokens(_ function: *u32) -> Int {
+    let version = function.pointee
+    let kind = version >> 16
+    if kind != 0xfffe && kind != 0xffff { return 0 }
+    let major = (version >> 8) & 0xff
+    var at = 1
+    while at < most_tokens {
+        let token = raw.offset_const(function, by: at).pointee
+        let opcode = token & 0xffff
+        if token == 0x0000_ffff { return at + 1 }
+        if opcode == 0xfffe {
+            at += 1 + Int((token >> 16) & 0x7fff)
+            continue
+        }
+        at += 1
+        if major >= 2 {
+            at += Int((token >> 24) & 0xf)
+        } else if opcode == 81 {
+            at += 5
+        } else {
+            while at < most_tokens && raw.offset_const(function, by: at).pointee & 0x8000_0000 != 0 { at += 1 }
+        }
+    }
+    return 0
+}
+
+// Whether every constant register the `count` tokens at `function` name is within the model's (Windows refuses the
+// shader otherwise; device.c's test_unsupported_shaders): vertex shaders c0-c255, i0-i15 and b0-b15 (vs_1_x neither
+// of the last two); ps_1_x c0-c7, ps_2_0 c0-c31 without integer or boolean constants, ps_2_x c0-c31, ps_3_0
+// c0-c223.
+unsafe func constants_in_range(_ function: *u32, _ count: Int, _ vertex_floats: u32, _ highest: *mut u32) -> Bool {
+    let version = function.pointee
+    let pixel = version >> 16 == 0xffff
+    let major = (version >> 8) & 0xff
+    let minor = version & 0xff
+    let floats: u32 = if !pixel { vertex_floats } else if major < 2 { 8 } else if major == 2 { 32 } else { 224 }
+    highest.pointee = 0
+    let integers: u32 = if major < 2 || (pixel && major == 2 && minor == 0) { 0 } else { 16 }
+    var at = 1
+    while at < count {
+        let token = raw.offset_const(function, by: at).pointee
+        let opcode = token & 0xffff
+        if token == 0x0000_ffff { break }
+        if opcode == 0xfffe { at += 1 + Int((token >> 16) & 0x7fff); continue }
+        // The parameter tokens: Shader Model 2 and 3 give the length; Shader Model 1's carry bit 31 (def its literals).
+        let first = at + 1
+        var end = first
+        if major >= 2 { end = first + Int((token >> 24) & 0xf) }
+        else if opcode == 81 { end = first + 5 }
+        else { while end < count && raw.offset_const(function, by: end).pointee & 0x8000_0000 != 0 { end += 1 } }
+        // def, defi and defb: their destination alone is a register; dcl's first token is its usage.
+        let literal = opcode == 81 || opcode == 48 || opcode == 47
+        var k = if opcode == 31 { first + 1 } else { first }
+        while k < end && k < count {
+            let p = raw.offset_const(function, by: k).pointee
+            let kind = ((p >> 28) & 7) | ((p >> 8) & 0x18)
+            let number = p & 0x7ff
+            // c (2) and its SWVP banks (11 to 13), i (7), b (14).
+            if kind == 11 || kind == 12 || kind == 13 { return false }
+            if kind == 2 && number >= floats { return false }
+            if kind == 2 { highest.pointee = core.max(highest.pointee, number) }
+            if (kind == 7 || kind == 14) && number >= integers { return false }
+            // Shader Model 2 and 3's relative addressing adds a token naming the address register.
+            k += if major >= 2 && p & 0x2000 != 0 { 2 } else { 1 }
+            if literal { break }
+        }
+        at = end
+    }
+    return true
+}
+
+// The layout every Direct3D 9 stage of `stage` takes: float constants in set 0 (vertex) or 1 (pixel), bound
+// directly; samplers in set 2 or 3.
+func shader_policy(_ stage: u32) -> rumi.D3DLayoutPolicy {
+    return if stage == pixel_stage { rumi.D3DLayoutPolicy(constants: 1, table: 3, dynamic_first: 0) }
+        else { rumi.D3DLayoutPolicy(constants: 0, table: 2, dynamic_first: 0) }
+}
+
+// CreateVertexShader and CreatePixelShader: the program at `function`, of `stage`, translated now. A program
+// of the other stage's type, or one Rumi refuses, is D3DERR_INVALIDCALL.
+unsafe func create_shader(_ device: *mut DeviceObject, _ function: *u32, _ stage: u32, _ output: *mut *mut Void) -> i32 {
+    if output == nil { return invalid_call }
+    output.pointee = nil
+    if function == nil { return invalid_call }
+    if (function.pointee >> 16 == 0xffff) != (stage == pixel_stage) { return invalid_call }
+    let count = program_tokens(function)
+    // A software or mixed vertex processing device takes vertex float rows to 8,191.
+    var highest: u32 = 0
+    if count == 0 || !constants_in_range(function, count, if software_capable(device) { u32(8192) } else { u32(256) }, &highest) { return invalid_call }
+    var status = ok
+    let software = stage != pixel_stage && highest >= 256
+    let shader = new_shader_variant(device, function, count, stage, false, software, &status)
+    if shader == nil { return status }
+    output.pointee = raw.erase(shader)
+    return ok
+}
+
+// A shader of `count` tokens at `function`, translated, with one program reference (and a device reference),
+// or with the device's hold alone when `held` (a fixed-function program). Nil, with `status` saying why, when
+// Rumi refuses it or without memory.
+unsafe func new_shader(_ device: *mut DeviceObject, _ function: *u32, _ count: Int, _ stage: u32, _ held: Bool, _ status: *mut i32) -> *mut ShaderObject {
+    return new_shader_variant(device, function, count, stage, held, false, status)
+}
+
+// Whether `device` does software or mixed vertex processing (its vertex float constants c0-c8191).
+unsafe func software_capable(_ device: *mut DeviceObject) -> Bool {
+    return device.pointee.creation.BehaviorFlags & (dx.D3DCREATE_SOFTWARE_VERTEXPROCESSING | dx.D3DCREATE_MIXED_VERTEXPROCESSING) != 0
+}
+
+unsafe func new_shader_variant(_ device: *mut DeviceObject, _ function: *u32, _ count: Int, _ stage: u32, _ held: Bool, _ software: Bool,
+    _ status: *mut i32) -> *mut ShaderObject {
+    status.pointee = out_of_memory
+    guard var tokens = core.try_buffer<u32>(capacity: count, allocator: core.system_allocator()) else { return nil }
+    for k in 0..<count { tokens.append(raw.offset_const(function, by: k).pointee) }
+    var handle: *mut target.ShaderHandle = nil
+    var rows: u32 = 0
+    let bytes = raw.cast_const<u32, u8>(function)
+    var first = rumi.d3d9_no_variant()
+    if software { first.flags = rumi.d3d9_software }
+    let translated = device.pointee.platform.pointee.d3d9_shader(bytes, count * 4, stage, shader_policy(stage), first, &handle, &rows)
+    if translated == 5 { return nil }
+    if translated != 0 { status.pointee = invalid_call; return nil }
+    // The samplers the stage reads, one combined binding each in its table set (shader_policy's), and their
+    // registers (StageBinding's class 1).
+    var layout = neutral.empty_set_layout()
+    var registers: [u8; 16] = [0; 16]
+    var table_count: u32 = 0
+    let table_set = shader_policy(stage).table
+    let resources = handle.pointee.resources()
+    let bindings = handle.pointee.bindings()
+    for k in 0..<resources.count {
+        let r = resources[k]
+        if r.set != table_set || r.binding >= 16 || k >= bindings.count { continue }
+        add_binding(&layout, r.binding, neutral.kind_combined)
+        // A vertex stage's samplers are registers 16 to 19 (D3DVERTEXTEXTURESAMPLER0 to 3): their slots count from 16.
+        registers[Int(r.binding)] = u8(bindings[k].binding % 16)
+        table_count = core.max(table_count, r.binding + 1)
+    }
+    var sampled: u32 = 0
+    if stage == pixel_stage { for b in 0..<Int(table_count) { sampled |= u32(0x1_0001) << u32(registers[b] & 15) } }
+    let vtable = if stage == pixel_stage { raw.cast_const<Void, dx.IDirect3DVertexShader9Vtbl>(pixel_shader_vtable()) }
+        else { &vertex_shader_methods }
+    let shader = target.box_object(ShaderObject(interface: dx.IDirect3DVertexShader9(lpVtbl: vtable), count: sync.atomic(if held { hold_unit } else { u64(1) }), device: device,
+        destroy: destroy_shader, stage: stage, tokens: consume tokens, handle: handle, id: handle.pointee.id(), rows: rows & 0xffff, sections: rows & 0x10000 != 0, bump: rows & 0x20000 != 0,
+        usages: handle.pointee.usages(), table_count: table_count, table_layout: layout, table_key: layout.key(), registers: registers, sampled: sampled,
+        variable: stage == pixel_stage && (function.pointee >> 8) & 0xff == 1, variant_keys: [rumi.d3d9_no_variant(); 8], variant_handles: [nil; 8]))
+    if shader != nil { shader.pointee.software = software }
+    if shader == nil {
+        target.drop_box(handle)
+        return nil
+    }
+    if !held { let _ = device_add_ref(device) }
+    status.pointee = ok
+    return shader
+}
+
+unsafe func shader_add_ref<I>(_ this: *mut I) -> u32 { return resource_add_ref(raw.erase(shader_of(this))) }
+unsafe func shader_release<I>(_ this: *mut I) -> u32 { return resource_release(raw.erase(shader_of(this))) }
+
+unsafe func shader_query<I>(_ this: *mut I, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if output == nil { return bad_pointer }
+    output.pointee = nil
+    if id == nil { return invalid_call }
+    let guid = id.pointee
+    let own = if shader_of(this).pointee.stage == pixel_stage { pixel_shader_iid } else { vertex_shader_iid }
+    if !same_iid(guid, own) && !same_iid(guid, unknown_iid) { return no_interface }
+    let _ = shader_add_ref(this)
+    output.pointee = raw.erase(this)
+    return ok
+}
+
+unsafe func shader_device<I>(_ this: *mut I, _ output: *mut *mut dx.IDirect3DDevice9) -> i32 {
+    if output == nil { return invalid_call }
+    let device = shader_of(this).pointee.device
+    let _ = device_add_ref(device)
+    output.pointee = raw.cast<DeviceObject, dx.IDirect3DDevice9>(device)
+    return ok
+}
+
+// GetFunction: the program's bytes into `output` when it has room (their count in `size`); with no `output`,
+// only the count.
+unsafe func shader_function<I>(_ this: *mut I, _ output: *mut Void, _ size: *mut u32) -> i32 {
+    if size == nil { return invalid_call }
+    let tokens = shader_of(this).pointee.tokens.span()
+    let bytes = u32(tokens.count * 4)
+    if output != nil {
+        if size.pointee < bytes { return invalid_call }
+        raw.copy_bytes(raw.from_void<u8>(output), from: raw.cast_const<u32, u8>(&tokens[0]), count: Int(bytes))
+    }
+    size.pointee = bytes
+    return ok
+}
+
+static let vertex_shader_methods: dx.IDirect3DVertexShader9Vtbl = dx.IDirect3DVertexShader9Vtbl(
+    QueryInterface: shader_query<dx.IDirect3DVertexShader9>,
+    AddRef: shader_add_ref<dx.IDirect3DVertexShader9>,
+    Release: shader_release<dx.IDirect3DVertexShader9>,
+    GetDevice: shader_device<dx.IDirect3DVertexShader9>,
+    GetFunction: shader_function<dx.IDirect3DVertexShader9>)
+
+static let pixel_shader_methods: dx.IDirect3DPixelShader9Vtbl = dx.IDirect3DPixelShader9Vtbl(
+    QueryInterface: shader_query<dx.IDirect3DPixelShader9>,
+    AddRef: shader_add_ref<dx.IDirect3DPixelShader9>,
+    Release: shader_release<dx.IDirect3DPixelShader9>,
+    GetDevice: shader_device<dx.IDirect3DPixelShader9>,
+    GetFunction: shader_function<dx.IDirect3DPixelShader9>)

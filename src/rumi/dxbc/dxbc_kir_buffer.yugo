@@ -1,0 +1,503 @@
+import core
+import rumi.d3d
+import rumi.kir
+
+// A raw (stride 0) or structured buffer: its space (0 t#, 1 u#, 2 g#), register, variable,
+// structure stride in bytes, and for g# its length in words.
+struct DxbcKirBuffer {
+    let space: Int; let register: Int; let variable: Int; let stride: Int; let words: Int
+    // As a use takes it: a shader model 5.1 array range's element, and whether its index may differ
+    // between invocations (dxbc_kir_buffer_use).
+    var element: kir.KirRef = kir.KirRef(kind: .none, index: -1)
+    var non_uniform: Bool = false
+}
+
+let dxbc_kir_space_srv: Int = 0
+
+let dxbc_kir_space_uav: Int = 1
+
+let dxbc_kir_space_shared: Int = 2
+
+// A structured UAV's hidden counter, a one-word storage buffer in set 3 at its
+// UAV's binding plus dxbc_kir_counter_offset (past D3D11.1's 64 UAV slots), which the frontend
+// binds to the counter word Tezhip keeps beside the view.
+let dxbc_kir_space_counter: Int = 3
+
+public let dxbc_kir_counter_offset: Int = 64
+
+// dcl_resource_raw and dcl_resource_structured: a read-only block of words; dcl_uav_raw and
+// dcl_uav_structured: a writable one; dcl_tgsm_raw and dcl_tgsm_structured: a Workgroup array.
+// False for any other opcode.
+// A UAV's binding (set 3): a compute program's at its register past the binding base, as every
+// resource's; a graphics program's at its register alone, since the output merger's UAV
+// slots are one set every graphics stage shares (D3D11.3's 5.3.9).
+func dxbc_kir_uav_binding(_ k: borrowing DxbcKir, _ uav: Bool, _ register: Int) -> Int {
+    return if uav && k.s.entry.stage != .compute { register } else { k.binding_base + register }
+}
+
+func dxbc_kir_declare_buffer(_ k: inout DxbcKir, _ p: borrowing DxbcProgram, _ i: DxbcInstruction, _ word: Int) -> Result<Bool, kir.ShaderError> {
+    let o = i.opcode
+    // Typed UAVs: storage without a declared format
+    // (dxbc_kir_typed.yugo).
+    if o == dxbc_op_dcl_uav_typed { dxbc_kir_declare_typed(&k, p, i, word)?; return .ok(true) }
+    let srv = o == dxbc_op_dcl_resource_raw || o == dxbc_op_dcl_resource_structured
+    let uav = o == dxbc_op_dcl_uav_raw || o == dxbc_op_dcl_uav_structured
+    let shared = o == dxbc_op_dcl_tgsm_raw || o == dxbc_op_dcl_tgsm_structured
+    if !srv && !uav && !shared { return .ok(false) }
+    let structured = o == dxbc_op_dcl_resource_structured || o == dxbc_op_dcl_uav_structured || o == dxbc_op_dcl_tgsm_structured
+    if i.operand_count < 1 { return .err(dxbc_kir_malformed(word)) }
+    let operand = p.operands.span()[i.first_operand]
+    let register_type = if srv { dxbc_operand_resource } else if uav { dxbc_operand_uav } else { dxbc_operand_tgsm }
+    if operand.register_type != register_type { return .err(dxbc_kir_unsupported(word)) }
+    // Shader model 5.1's t# and u# are ranges in spaces (dxbc_kir.yugo); g# are registers as before.
+    let ranged = k.sm51 && !shared
+    var register = 0
+    var count = 1
+    if ranged {
+        let (key, registers) = dxbc_kir_declared(k, operand, 127, word)?
+        register = key; count = registers
+    } else {
+        if operand.dimension != 1 || operand.indices[0].relative >= 0 || operand.indices[0].immediate > 127 { return .err(dxbc_kir_unsupported(word)) }
+        register = Int(operand.indices[0].immediate)
+    }
+    // A globally coherent UAV (bit 5) is decorated as such (kir_decoration_coherent), and a rasterizer-ordered
+    // one (bit 6) is decorated as such (kir_decoration_rov). An order-preserving counter
+    // (bit 12) is a structured UAV's, which Tezhip keeps.
+    if uav && (i.controls & 0xffff & ~u32(0x1060)) != 0 { return .err(dxbc_kir_unsupported(word)) }
+    if uav && (i.controls & 0x1000) != 0 && !structured { return .err(dxbc_kir_malformed(word)) }
+    // Pixel programs' UAVs, whose helper pixels Metal keeps from writing.
+    // Group-shared memory is the compute program's.
+    if shared && k.s.entry.stage != .compute { return .err(dxbc_kir_malformed(word)) }
+    // A structure's stride: a multiple of 4 bytes, at most D3D11's 2048.
+    let stride = if structured { Int(i.trailing[0]) } else { 0 }
+    let trailing = (if shared && structured { 2 } else if shared || structured { 1 } else { 0 }) + (if ranged { 1 } else { 0 })
+    if i.trailing_count != trailing || (structured && (stride == 0 || stride % 4 != 0 || stride > 2048)) { return .err(dxbc_kir_malformed(word)) }
+    let u = k.scalars[kir.rumi_kind_unsigned]
+    if shared {
+        // Its size: a raw g#'s bytes, a structured one's stride times its count, at most
+        // D3D11's 32,768 bytes (Tezhip's own limit is less: its pipelines refuse more).
+        let bytes = if structured { u64(i.trailing[0]) * u64(i.trailing[1]) } else { u64(i.trailing[0]) }
+        if bytes == 0 || bytes % 4 != 0 || bytes > 32768 { return .err(dxbc_kir_malformed(word)) }
+        let words = Int(bytes / 4)
+        let length = kir.kir_scalar_constant(&k.s, u, u32(words))?
+        var array = kir.kir_empty_type(.array); array.element = u; array.count = words; array.length = length
+        let array_type = kir.kir_add_type(&k.s, array)?
+        let pointer = kir.kir_pointer_type(&k.s, 4, array_type)?   // Workgroup
+        let index = kir.kir_add_variable(&k.s, kir.KirVar(type_: pointer, storage: 4, initializer: -1, function: -1, set: -1, binding: -1, location: -1,
+            builtin: -1, interpolation: kir.rumi_smooth))?
+        k.buffers.append(DxbcKirBuffer(space: dxbc_kir_space_shared, register: register, variable: index, stride: stride, words: words))
+        return .ok(true)
+    }
+    var runtime = kir.kir_empty_type(.runtime_array); runtime.element = u; runtime.stride = 4
+    let array_type = kir.kir_add_type(&k.s, runtime)?
+    let block = kir.kir_make_struct(&k.s, core.read_span([array_type]), core.read_span([0]), block: false, buffer_block: true)?
+    let pointer = dxbc_kir_range_pointer(&k, kir.kir_uniform, block, count)?
+    let binding = dxbc_kir_uav_binding(k, uav, register)
+    let variable = kir.kir_make_variable(&k.s, pointer, set: if uav { 3 } else { 1 }, binding: binding)?
+    if uav && (i.controls & 0x20) != 0 {
+        k.s.decorations.append(kir.KirDecoration(target: .variable, index: variable.index, member: -1, decoration: kir.kir_decoration_coherent, value: 0))
+    }
+    if uav && (i.controls & 0x40) != 0 {
+        k.s.decorations.append(kir.KirDecoration(target: .variable, index: variable.index, member: -1, decoration: kir.kir_decoration_rov, value: 0))
+    }
+    dxbc_kir_record_range(&k, variable.index, if uav { 3 } else { 1 }, operand, i, count, word)?
+    if srv { k.s.decorations.append(kir.KirDecoration(target: .variable, index: variable.index, member: -1, decoration: 24, value: 0)) }   // NonWritable
+    k.buffers.append(DxbcKirBuffer(space: if uav { dxbc_kir_space_uav } else { dxbc_kir_space_srv }, register: register, variable: variable.index,
+        stride: stride, words: 0))
+    return .ok(true)
+}
+
+// imm_atomic_alloc (178), the counter incremented and its value before to the destination,
+// and imm_atomic_consume (179), decremented and its value after (D3D11.3's 22.17.17 and 22.17.18),
+// on a structured UAV's hidden counter, relaxed at Device scope as the UAVs' atomics are. On any
+// other register they are malformed.
+func dxbc_kir_counted(_ k: inout DxbcKir, _ p: borrowing DxbcProgram, _ i: DxbcInstruction, _ word: Int) -> Result<(), kir.ShaderError> {
+    if i.operand_count != 2 || (i.extended & 2) != 0 || (i.controls & 4) != 0 { return .err(dxbc_kir_malformed(word)) }
+    let operands = p.operands.span()
+    let destination = operands[i.first_operand]
+    guard let found = dxbc_kir_find_buffer(k, operands[i.first_operand + 1]) else { return .err(dxbc_kir_malformed(word)) }
+    let b = dxbc_kir_buffer_use(&k, found, operands[i.first_operand + 1], word)?
+    if b.space != dxbc_kir_space_uav || b.stride == 0 { return .err(dxbc_kir_malformed(word)) }
+    // An array of structured UAVs' counters: not yet.
+    if b.element.kind != .none { return .err(dxbc_kir_unsupported(word)) }
+    let counter = dxbc_kir_counter(&k, b.register)?
+    let u = k.scalars[kir.rumi_kind_unsigned]
+    let zero = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 0)?
+    let pointer = dxbc_kir_buffer_pointer(&k, counter, zero)?
+    let scope = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 1)?   // Device
+    let relaxed = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 0)?
+    let step = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, if i.opcode == 178 { 1 } else { 0xffffffff })?
+    let before = dxbc_kir_make(&k, .intrinsic(.atomic(.add)), u, core.read_span([pointer, scope, relaxed, step]))?
+    let result = if i.opcode == 178 { before } else { dxbc_kir_make(&k, .alu(.iadd), u, core.read_span([before, step]))? }
+    if destination.register_type == dxbc_operand_null { return .ok(()) }
+    let lanes = dxbc_kir_destination_lanes(destination, word)?
+    if lanes.count != 1 { return .err(dxbc_kir_malformed(word)) }
+    _ = dxbc_kir_destination(&k, destination, result, kir.rumi_kind_unsigned, lanes, false, word)?
+    return .ok(())
+}
+
+// The hidden counter of the structured UAV at `register`, declared at its first use.
+func dxbc_kir_counter(_ k: inout DxbcKir, _ register: Int) -> Result<DxbcKirBuffer, kir.ShaderError> {
+    for b in k.buffers.span() { if b.space == dxbc_kir_space_counter && b.register == register { return .ok(b) } }
+    let u = k.scalars[kir.rumi_kind_unsigned]
+    var runtime = kir.kir_empty_type(.runtime_array); runtime.element = u; runtime.stride = 4
+    let array_type = kir.kir_add_type(&k.s, runtime)?
+    let block = kir.kir_make_struct(&k.s, core.read_span([array_type]), core.read_span([0]), block: false, buffer_block: true)?
+    let pointer = kir.kir_pointer_type(&k.s, kir.kir_uniform, block)?
+    let binding = dxbc_kir_uav_binding(k, true, register) + dxbc_kir_counter_offset
+    let variable = kir.kir_make_variable(&k.s, pointer, set: 3, binding: binding)?
+    let counter = DxbcKirBuffer(space: dxbc_kir_space_counter, register: register, variable: variable.index, stride: 0, words: 0)
+    k.buffers.append(counter)
+    return .ok(counter)
+}
+
+func dxbc_kir_find_buffer(_ k: borrowing DxbcKir, _ o: DxbcOperand) -> Optional<DxbcKirBuffer> {
+    let space = if o.register_type == dxbc_operand_resource { dxbc_kir_space_srv } else if o.register_type == dxbc_operand_uav { dxbc_kir_space_uav }
+        else if o.register_type == dxbc_operand_tgsm { dxbc_kir_space_shared } else { -1 }
+    // A g# is a register in every shader model; a t# or u# a 5.1 range's ID (dxbc_kir_used).
+    var key: u64 = 0
+    if space == dxbc_kir_space_shared {
+        if o.dimension != 1 || o.indices[0].relative >= 0 { return .none }
+        key = o.indices[0].immediate
+    } else {
+        guard let used = dxbc_kir_used(k, o, 0) else { return .none }
+        key = used
+    }
+    for b in k.buffers.span() { if b.space == space && u64(b.register) == key { return .some(b) } }
+    return .none
+}
+
+// `b` as the use `o` takes it: a shader model 5.1 array range's element, by the use's register.
+func dxbc_kir_buffer_use(_ k: inout DxbcKir, _ b: DxbcKirBuffer, _ o: DxbcOperand, _ word: Int) -> Result<DxbcKirBuffer, kir.ShaderError> {
+    if b.space == dxbc_kir_space_shared { return .ok(b) }
+    let element = dxbc_kir_element(&k, b.variable, o, word)?
+    if element.kind == .none { return .ok(b) }
+    var used = b
+    used.element = element
+    used.non_uniform = o.non_uniform
+    return .ok(used)
+}
+
+// A buffer's length in words: OpArrayLength of its block's array, or a g#'s own.
+func dxbc_kir_buffer_words(_ k: inout DxbcKir, _ b: DxbcKirBuffer) -> Result<kir.KirRef, kir.ShaderError> {
+    if b.space == dxbc_kir_space_shared { return dxbc_kir_constant(&k, kir.rumi_kind_unsigned, u32(b.words)) }
+    let none: [kir.KirRef; 0] = []
+    let block = if b.element.kind == .none { kir.KirRef(kind: .variable, index: b.variable) }
+        else { dxbc_kir_resource_chain(&k, b.variable, b.element, b.non_uniform, core.read_span(none))? }
+    return dxbc_kir_make(&k, .intrinsic(.array_length), k.scalars[kir.rumi_kind_unsigned], core.read_span([block, kir.kir_literal(0)]))
+}
+
+// The pointer to word `at` of a buffer.
+func dxbc_kir_buffer_pointer(_ k: inout DxbcKir, _ b: DxbcKirBuffer, _ at: kir.KirRef) -> Result<kir.KirRef, kir.ShaderError> {
+    let base = kir.KirRef(kind: .variable, index: b.variable)
+    if b.space == dxbc_kir_space_shared { return kir.kir_make_chain(&k.s, k.block, base, core.read_span([at])) }
+    let member = dxbc_kir_constant(&k, kir.rumi_kind_signed, 0)?
+    if b.element.kind != .none { return dxbc_kir_resource_chain(&k, b.variable, b.element, b.non_uniform, core.read_span([member, at])) }
+    return kir.kir_make_chain(&k.s, k.block, base, core.read_span([member, at]))
+}
+
+// Whether words up to `last` from byte offset `within` of a structure are its own, so that a structure inside the buffer has
+// them inside too: a constant offset's.
+func dxbc_kir_window_whole(_ k: borrowing DxbcKir, _ b: DxbcKirBuffer, _ within: kir.KirRef, _ last: Int) -> Bool {
+    if b.stride == 0 { return false }
+    guard let offset = kir.kir_plain_constant(k.s, within) else { return false }
+    return Int(offset) / 4 + last < b.stride / 4
+}
+
+// Whether the GPU bounds a buffer's accesses itself (DxbcKir.bounded): not group-shared memory's.
+func dxbc_kir_bounded(_ k: borrowing DxbcKir, _ b: DxbcKirBuffer) -> Bool { return k.bounded && b.space != dxbc_kir_space_shared }
+
+// A structure's index there: those too far for their bytes to be counted in 32 bits are past any buffer's end, where they stay.
+func dxbc_kir_held(_ k: inout DxbcKir, _ b: DxbcKirBuffer, _ index: kir.KirRef) -> Result<kir.KirRef, kir.ShaderError> {
+    let last = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 0xffff_ffff / u32(core.max(b.stride, 1)) - 1)?
+    return dxbc_kir_make(&k, .glsl(.umin), k.scalars[kir.rumi_kind_unsigned], core.read_span([index, last]))
+}
+
+// The word at index `at` of a buffer, zero past its length (none where the GPU checks) or where `also` (a bool, or none)
+// fails.
+func dxbc_kir_buffer_word(_ k: inout DxbcKir, _ b: DxbcKirBuffer, _ at: kir.KirRef, _ length: kir.KirRef, _ also: kir.KirRef) -> Result<kir.KirRef, kir.ShaderError> {
+    let u = k.scalars[kir.rumi_kind_unsigned]
+    let pointer = dxbc_kir_buffer_pointer(&k, b, at)?
+    let value = kir.kir_make_load(&k.s, k.block, u, pointer)?
+    if length.kind == .none { return .ok(value) }
+    var inside = dxbc_kir_make(&k, .alu(.ult), k.bools[1], core.read_span([at, length]))?
+    if also.kind != .none { inside = dxbc_kir_make(&k, .alu(.land), k.bools[1], core.read_span([inside, also]))? }
+    let zero = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 0)?
+    return dxbc_kir_make(&k, .alu(.select), u, core.read_span([inside, value, zero]))
+}
+
+// sync: a thread-group barrier (_t), with the fences it names: group-shared memory (_g)
+// and UAVs (_ugroup, _uglobal), as OpControlBarrier's semantics; _uglobal at Device scope.
+// without _t, a fence alone (GroupMemoryBarrier, DeviceMemoryBarrier, AllMemoryBarrier),
+// OpMemoryBarrier with the same scope and semantics, which Metal runs as MSL 3.2's fence on
+// macOS 15 and later. A sync naming nothing is malformed. A graphics program's sync is
+// `sync_uglobal` alone (D3D11.3's 22.17.7), its UAVs' fence; any other there is malformed.
+func dxbc_kir_sync(_ k: inout DxbcKir, _ i: DxbcInstruction, _ word: Int) -> Result<(), kir.ShaderError> {
+    if i.operand_count != 0 || (i.controls & ~u32(15)) != 0 || i.controls == 0 { return .err(dxbc_kir_malformed(word)) }
+    let threads = (i.controls & 1) != 0; let shared = (i.controls & 2) != 0
+    let uavs = (i.controls & 12) != 0; let global = (i.controls & 8) != 0
+    if k.s.entry.stage != .compute && (threads || shared || !global || (i.controls & 4) != 0) { return .err(dxbc_kir_malformed(word)) }
+    // WorkgroupMemory (0x100); UniformMemory (0x40) and ImageMemory (0x800); AcquireRelease (0x8)
+    // once any is named.
+    var memory: u32 = 0
+    if shared { memory |= 0x100 }
+    if uavs { memory |= 0x40 | 0x800 }
+    let semantics = if memory == 0 { u32(0) } else { memory | 0x8 }
+    let memory_scope = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, if global { 1 } else { 2 })?   // Device, Workgroup
+    let order = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, semantics)?
+    if !threads {
+        _ = kir.kir_append(&k.s, k.block, .intrinsic(.memory_barrier), -1, core.read_span([memory_scope, order]), word, 0)?
+        return .ok(())
+    }
+    let execution_scope = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 2)?   // Workgroup
+    _ = kir.kir_append(&k.s, k.block, .intrinsic(.barrier), -1, core.read_span([execution_scope, memory_scope, order]), word, 0)?
+    return .ok(())
+}
+
+// ld_raw (165), ld_structured (167), store_raw (166), store_structured (168), bufinfo (121) and
+// sync (190); false for any other opcode.
+func dxbc_kir_buffer(_ k: inout DxbcKir, _ p: borrowing DxbcProgram, _ i: DxbcInstruction, _ word: Int) -> Result<Bool, kir.ShaderError> {
+    let o = i.opcode
+    if dxbc_kir_atomic(&k, p, i, word)? { return .ok(true) }
+    if dxbc_kir_typed(&k, p, i, word)? { return .ok(true) }   // typed UAVs' loads and stores
+    if o == dxbc_op_sync { dxbc_kir_sync(&k, i, word)?; return .ok(true) }
+    if o == dxbc_op_store_raw || o == dxbc_op_store_structured { dxbc_kir_store(&k, p, i, word)?; return .ok(true) }
+    if o != 165 && o != 167 && o != 121 { return .ok(false) }
+    if (i.extended & 2) != 0 || (i.controls & 4) != 0 { return .err(dxbc_kir_malformed(word)) }   // no offsets, no saturation
+    let operands = p.operands.span()
+    let expected = if o == 121 { 2 } else if o == 165 { 3 } else { 4 }
+    if i.operand_count != expected { return .err(dxbc_kir_malformed(word)) }
+    let destination = operands[i.first_operand]
+    let lanes = dxbc_kir_destination_lanes(destination, word)?
+    let u = k.scalars[kir.rumi_kind_unsigned]
+    let resource_operand = operands[i.first_operand + expected - 1]
+    let one = DxbcKirLanes(at: [0, 0, 0, 0], count: 1)
+    if o == 121 {   // bufinfo: every written component the count
+        var count = kir.kir_none()
+        if case .some(let found) = dxbc_kir_find_buffer(k, resource_operand) {
+            let b = dxbc_kir_buffer_use(&k, found, resource_operand, word)?
+            if b.space == dxbc_kir_space_shared { return .err(dxbc_kir_malformed(word)) }   // a t# or u# alone (22.4.1)
+            let words = dxbc_kir_buffer_words(&k, b)?
+            let two = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 2)?
+            let per_structure = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, u32(b.stride / 4))?
+            if b.stride == 0 { count = dxbc_kir_make(&k, .alu(.shl), u, core.read_span([words, two]))? }
+            else { count = dxbc_kir_make(&k, .alu(.udiv), u, core.read_span([words, per_structure]))? }
+        } else if case .some(let uav) = dxbc_kir_find_uav(k, resource_operand) {
+            // A typed UAV buffer's: its texel view's size, as a typed buffer's.
+            if uav.dimension != 1 { return .err(dxbc_kir_malformed(word)) }   // textures take resinfo
+            dxbc_kir_capability(&k, 50)
+            let image_pointer = dxbc_kir_descriptor(&k, uav.variable, resource_operand, word)?
+            let image_value = kir.kir_make_load(&k.s, k.block, uav.image, image_pointer)?
+            let size = dxbc_kir_tex(&k, .query_size, k.scalars[kir.rumi_kind_signed], core.read_span([image_value]), -1, word)?
+            count = dxbc_kir_bitcast(&k, size, kir.rumi_kind_signed, kir.rumi_kind_unsigned, 1)?
+        } else {
+            let resource = dxbc_kir_resource(k, resource_operand, word)?
+            if resource.dimension != 1 { return .err(dxbc_kir_malformed(word)) }   // a typed buffer's alone; textures take resinfo
+            dxbc_kir_capability(&k, 50)
+            let image_pointer = dxbc_kir_descriptor(&k, resource.variable, resource_operand, word)?
+            let image_value = kir.kir_make_load(&k.s, k.block, resource.image, image_pointer)?
+            let size = dxbc_kir_tex(&k, .query_size, k.scalars[kir.rumi_kind_signed], core.read_span([image_value]), -1, word)?
+            count = dxbc_kir_bitcast(&k, size, kir.rumi_kind_signed, kir.rumi_kind_unsigned, 1)?
+        }
+        let copies: [kir.KirRef; 4] = [count; 4]
+        let all = core.read_span(copies)
+        let value = if lanes.count == 1 { count } else { dxbc_kir_make(&k, .alu(.construct), k.vectors[kir.rumi_kind_unsigned * 5 + lanes.count], all[0..<lanes.count])? }
+        _ = dxbc_kir_destination(&k, destination, value, kir.rumi_kind_unsigned, lanes, false, word)?
+        return .ok(true)
+    }
+    guard let found = dxbc_kir_find_buffer(k, resource_operand) else { return .err(dxbc_kir_malformed(word)) }
+    let b = dxbc_kir_buffer_use(&k, found, resource_operand, word)?
+    if (o == 167) != (b.stride != 0) { return .err(dxbc_kir_malformed(word)) }   // ld_raw reads raw buffers, ld_structured structured ones
+    // The first word's index: the byte offset, after a structure's index times the stride, over 4.
+    var bytes = dxbc_kir_source(&k, operands[i.first_operand + (if o == 165 { 1 } else { 2 })], kir.rumi_kind_unsigned, one, word)?
+    let within = bytes
+    let bounded = dxbc_kir_bounded(k, b)
+    let length = if bounded { kir.kir_none() } else { dxbc_kir_buffer_words(&k, b)? }
+    var structure_inside = kir.kir_none()
+    if o == 167 {
+        var index = dxbc_kir_source(&k, operands[i.first_operand + 1], kir.rumi_kind_unsigned, one, word)?
+        let stride = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, u32(b.stride))?
+        if bounded { index = dxbc_kir_held(&k, b, index)? } else {
+            let per_structure = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, u32(b.stride / 4))?
+            let count = dxbc_kir_make(&k, .alu(.udiv), u, core.read_span([length, per_structure]))?
+            structure_inside = dxbc_kir_make(&k, .alu(.ult), k.bools[1], core.read_span([index, count]))?
+        }
+        let start = dxbc_kir_make(&k, .alu(.imul), u, core.read_span([index, stride]))?
+        bytes = dxbc_kir_make(&k, .alu(.iadd), u, core.read_span([start, bytes]))?
+    }
+    let two = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 2)?
+    let first = dxbc_kir_make(&k, .alu(.shr), u, core.read_span([bytes, two]))?
+    // Each written component reads the word its swizzle picks from the window of four.
+    var parts: [kir.KirRef; 4] = [kir.kir_none(); 4]
+    let windowed = k.windows && b.space != dxbc_kir_space_shared
+    if windowed {
+        var low = 3
+        var high = 0
+        for j in 0..<lanes.count {
+            let c = dxbc_kir_source_component(resource_operand, lanes.at[j])
+            low = core.min(low, c); high = core.max(high, c)
+        }
+        // From the first word where the words may lie past the buffer: a step there could wrap.
+        let whole = dxbc_kir_window_whole(k, b, within, high)
+        if !whole { low = 0 }
+        var start = first
+        if low != 0 {
+            let step = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, u32(low))?
+            start = dxbc_kir_make(&k, .alu(.iadd), u, core.read_span([first, step]))?
+        }
+        let pointer = dxbc_kir_buffer_pointer(&k, b, start)?
+        let words = high - low + 1
+        let window_type = if words == 1 { u } else { k.vectors[kir.rumi_kind_unsigned * 5 + words] }
+        let window = kir.kir_make_window_load(&k.s, k.block, window_type, pointer, structure_inside, whole: whole)?
+        for j in 0..<lanes.count {
+            let c = dxbc_kir_source_component(resource_operand, lanes.at[j])
+            parts[j] = if words == 1 { window } else { kir.kir_make_extract(&k.s, k.block, u, window, c - low)? }
+        }
+    }
+    for j in 0..<(if windowed { 0 } else { lanes.count }) {
+        let c = dxbc_kir_source_component(resource_operand, lanes.at[j])
+        let at = d3d.d3d_buffer_step(&k.s, k.block, u, first, u32(c), bounded && b.stride == 0)?
+        parts[j] = dxbc_kir_buffer_word(&k, b, at, length, structure_inside)?
+    }
+    let all = core.read_span(parts)
+    let value = if lanes.count == 1 { parts[0] } else { dxbc_kir_make(&k, .alu(.construct), k.vectors[kir.rumi_kind_unsigned * 5 + lanes.count], all[0..<lanes.count])? }
+    _ = dxbc_kir_destination(&k, destination, value, kir.rumi_kind_unsigned, lanes, false, word)?
+    return .ok(true)
+}
+
+// store_raw and store_structured: the words a .x, .xy, .xyz or .xyzw mask names, consecutively
+// from the first, each the source's component through its swizzle. A structure's index past
+// the count is steered past the end, so Tezhip's robustness drops those words.
+func dxbc_kir_store(_ k: inout DxbcKir, _ p: borrowing DxbcProgram, _ i: DxbcInstruction, _ word: Int) -> Result<(), kir.ShaderError> {
+    let o = i.opcode
+    let structured = o == dxbc_op_store_structured
+    if (i.extended & 2) != 0 || (i.controls & 4) != 0 || i.operand_count != (if structured { 4 } else { 3 }) { return .err(dxbc_kir_malformed(word)) }
+    let operands = p.operands.span()
+    let target = operands[i.first_operand]
+    guard let found = dxbc_kir_find_buffer(k, target) else { return .err(dxbc_kir_malformed(word)) }
+    let b = dxbc_kir_buffer_use(&k, found, target, word)?
+    if b.space == dxbc_kir_space_srv || structured != (b.stride != 0) { return .err(dxbc_kir_malformed(word)) }
+    if target.components != 4 || target.selection != dxbc_selection_mask_mode { return .err(dxbc_kir_malformed(word)) }
+    let n = if target.selector == 1 { 1 } else if target.selector == 3 { 2 } else if target.selector == 7 { 3 } else if target.selector == 15 { 4 } else { 0 }
+    if n == 0 { return .err(dxbc_kir_malformed(word)) }
+    let u = k.scalars[kir.rumi_kind_unsigned]
+    let one = DxbcKirLanes(at: [0, 0, 0, 0], count: 1)
+    var bytes = dxbc_kir_source(&k, operands[i.first_operand + (if structured { 2 } else { 1 })], kir.rumi_kind_unsigned, one, word)?
+    let within = bytes
+    var structure_inside = kir.kir_none()
+    if structured {
+        var index = dxbc_kir_source(&k, operands[i.first_operand + 1], kir.rumi_kind_unsigned, one, word)?
+        let bounded = dxbc_kir_bounded(k, b)
+        let stride = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, u32(b.stride))?
+        if bounded { index = dxbc_kir_held(&k, b, index)? } else {
+            let length = dxbc_kir_buffer_words(&k, b)?
+            let per_structure = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, u32(b.stride / 4))?
+            let count = dxbc_kir_make(&k, .alu(.udiv), u, core.read_span([length, per_structure]))?
+            structure_inside = dxbc_kir_make(&k, .alu(.ult), k.bools[1], core.read_span([index, count]))?
+        }
+        let start = dxbc_kir_make(&k, .alu(.imul), u, core.read_span([index, stride]))?
+        bytes = dxbc_kir_make(&k, .alu(.iadd), u, core.read_span([start, bytes]))?
+    }
+    let two = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 2)?
+    let first = dxbc_kir_make(&k, .alu(.shr), u, core.read_span([bytes, two]))?
+    let value = dxbc_kir_source(&k, operands[i.first_operand + i.operand_count - 1], kir.rumi_kind_unsigned, DxbcKirLanes(at: [0, 1, 2, 3], count: n), word)?
+    if k.windows && b.space != dxbc_kir_space_shared {
+        let pointer = dxbc_kir_buffer_pointer(&k, b, first)?
+        let whole = dxbc_kir_window_whole(k, b, within, n - 1)
+        return kir.kir_make_window_store(&k.s, k.block, pointer, value, structure_inside, whole: whole)
+    }
+    let past = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 0xffffffff)?
+    for c in 0..<n {
+        var at = d3d.d3d_buffer_step(&k.s, k.block, u, first, u32(c), !structured && dxbc_kir_bounded(k, b))?
+        if structure_inside.kind != .none { at = dxbc_kir_make(&k, .alu(.select), u, core.read_span([structure_inside, at, past]))? }
+        let part = if n == 1 { value } else { kir.kir_make_extract(&k.s, k.block, u, value, c)? }
+        let pointer = dxbc_kir_buffer_pointer(&k, b, at)?
+        kir.kir_make_store(&k.s, k.block, pointer, part)?
+    }
+    return .ok(())
+}
+
+// Atomics on raw and structured UAVs and on group-shared memory (22.17.8 to 22.17.28),
+// as KIR's relaxed 32-bit atomics: Device scope on u#, Workgroup scope on g#. The word is a
+// raw buffer's byte offset over 4, or a structured one's index times the stride plus its byte
+// offset, an index past the count steered past the end. Past the end an atomic writes nothing
+// and its imm_ form returns zero (Tezhip's robustness), as D3D11 requires of u#; past a g#,
+// undefined in D3D11, likewise. imm_ forms write the value before the operation to their
+// first destination. A compare-exchange compares with src0 and writes src1. The counters
+// (dxbc_kir_counted).
+func dxbc_kir_atomic(_ k: inout DxbcKir, _ p: borrowing DxbcProgram, _ i: DxbcInstruction, _ word: Int) -> Result<Bool, kir.ShaderError> {
+    let o = i.opcode
+    if o == 178 || o == 179 { dxbc_kir_counted(&k, p, i, word)?; return .ok(true) }
+    let immediate = o >= 180 && o <= 189
+    if !(o >= 169 && o <= 177) && !immediate { return .ok(false) }
+    if (i.extended & 2) != 0 || (i.controls & 4) != 0 { return .err(dxbc_kir_malformed(word)) }
+    let compares = o == 172 || o == 185   // atomic_cmp_store, imm_atomic_cmp_exch
+    if i.operand_count != (if immediate { 4 } else { 3 }) + (if compares { 1 } else { 0 }) { return .err(dxbc_kir_malformed(word)) }
+    let operands = p.operands.span()
+    let first = i.first_operand + (if immediate { 1 } else { 0 })
+    // A typed UAV's atomics take its texel's pointer.
+    if case .some(let uav) = dxbc_kir_find_uav(k, operands[first]) {
+        dxbc_kir_typed_atomic(&k, p, i, word, uav, first, immediate, compares)?
+        return .ok(true)
+    }
+    guard let found = dxbc_kir_find_buffer(k, operands[first]) else { return .err(dxbc_kir_malformed(word)) }
+    let b = dxbc_kir_buffer_use(&k, found, operands[first], word)?
+    if b.space == dxbc_kir_space_srv { return .err(dxbc_kir_malformed(word)) }
+    let u = k.scalars[kir.rumi_kind_unsigned]
+    let lane0 = DxbcKirLanes(at: [0, 0, 0, 0], count: 1)
+    let lane1 = DxbcKirLanes(at: [1, 0, 0, 0], count: 1)
+    let address = operands[first + 1]
+    var bytes = dxbc_kir_source(&k, address, kir.rumi_kind_unsigned, if b.stride == 0 { lane0 } else { lane1 }, word)?
+    var structure_inside = kir.kir_none()
+    if b.stride != 0 {
+        var index = dxbc_kir_source(&k, address, kir.rumi_kind_unsigned, lane0, word)?
+        let bounded = dxbc_kir_bounded(k, b)
+        let stride = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, u32(b.stride))?
+        if bounded { index = dxbc_kir_held(&k, b, index)? } else {
+            let length = dxbc_kir_buffer_words(&k, b)?
+            let per_structure = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, u32(b.stride / 4))?
+            let count = dxbc_kir_make(&k, .alu(.udiv), u, core.read_span([length, per_structure]))?
+            structure_inside = dxbc_kir_make(&k, .alu(.ult), k.bools[1], core.read_span([index, count]))?
+        }
+        let start = dxbc_kir_make(&k, .alu(.imul), u, core.read_span([index, stride]))?
+        bytes = dxbc_kir_make(&k, .alu(.iadd), u, core.read_span([start, bytes]))?
+    }
+    let two = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 2)?
+    var at = dxbc_kir_make(&k, .alu(.shr), u, core.read_span([bytes, two]))?
+    if structure_inside.kind != .none {
+        let past = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 0xffffffff)?
+        at = dxbc_kir_make(&k, .alu(.select), u, core.read_span([structure_inside, at, past]))?
+    }
+    let pointer = dxbc_kir_buffer_pointer(&k, b, at)?
+    let scope = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, if b.space == dxbc_kir_space_shared { 2 } else { 1 })?   // Workgroup, Device
+    let relaxed = dxbc_kir_constant(&k, kir.rumi_kind_unsigned, 0)?
+    let value = dxbc_kir_source(&k, operands[first + 2], kir.rumi_kind_unsigned, lane0, word)?
+    var result = kir.kir_none()
+    if compares {   // compare with src0, write src1: SPIR-V's comparator and value
+        let replacement = dxbc_kir_source(&k, operands[first + 3], kir.rumi_kind_unsigned, lane0, word)?
+        result = dxbc_kir_make(&k, .intrinsic(.atomic(.compare_exchange)), u, core.read_span([pointer, scope, relaxed, relaxed, replacement, value]))?
+    } else if o == 170 || o == 182 {   // atomic_or, imm_atomic_or: KIR's own intrinsic
+        result = dxbc_kir_make(&k, .intrinsic(.atomic_or), u, core.read_span([pointer, scope, relaxed, value]))?
+    } else {
+        let a: kir.KirAtomic = switch o {
+            case 169, 181: .and_
+            case 171, 183: .xor
+            case 173, 180: .add
+            case 174, 186: .smax
+            case 175, 187: .smin
+            case 176, 188: .umax
+            case 177, 189: .umin
+            default: .exchange   // imm_atomic_exch (184)
+        }
+        result = dxbc_kir_make(&k, .intrinsic(.atomic(a)), u, core.read_span([pointer, scope, relaxed, value]))?
+    }
+    if immediate {   // the value before the operation, to a one-component destination (or none)
+        let destination = operands[i.first_operand]
+        if destination.register_type != dxbc_operand_null {
+            let lanes = dxbc_kir_destination_lanes(destination, word)?
+            if lanes.count != 1 { return .err(dxbc_kir_malformed(word)) }
+            _ = dxbc_kir_destination(&k, destination, result, kir.rumi_kind_unsigned, lanes, false, word)?
+        }
+    }
+    return .ok(true)
+}

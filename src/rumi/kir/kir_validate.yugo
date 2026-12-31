@@ -1,0 +1,742 @@
+import core
+
+// Blocks ending in a break or continue, by the construct they leave.
+struct KirJumpSource { let target: Int; let block: Int; let jump: KirJump }
+
+// A write through a pointer into a read-only buffer, which SPIR-V forbids.
+func kir_validate_read_only(_ s: borrowing KirShader, _ pointer: KirRef) -> Bool {
+    // A texel of an image the module may not write (NonWritable).
+    if kir_is_texel_pointer(s, pointer) {
+        // The image is a variable, or an element of an array variable.
+        var image = s.operands.span()[s.instructions.span()[pointer.index].first]
+        while kir_is_deref(s, image) { image = s.operands.span()[s.instructions.span()[image.index].first] }
+        return image.kind == .variable && kir_variable_decorated(s, image.index, 24)
+    }
+    var root = pointer
+    while kir_is_deref(s, root) { root = s.operands.span()[s.instructions.span()[root.index].first] }
+    if root.kind != .variable { return false }
+    let storage = s.variables.span()[root.index].storage
+    return (storage == 2 || storage == 12) && kir_buffer_read_only(s, root.index)
+}
+
+func kir_jump_sources(_ s: borrowing KirShader) -> core.Buffer<KirJumpSource> {
+    var out = core.buffer<KirJumpSource>(capacity: 16)
+    for n in 0..<s.nodes.count() {
+        if s.nodes.span()[n].kind != .block { continue }
+        guard let jump = kir_block_jump(s, n) else { continue }
+        if jump == .break_ || jump == .continue_ {
+            out.append(KirJumpSource(target: s.instructions.span()[s.nodes.span()[n].tail].aux, block: n, jump: jump))
+        }
+    }
+    return consume out
+}
+
+// The last block of a list when control falls out of it, or -1.
+func kir_list_exit(_ s: borrowing KirShader, _ node: Int, _ list: Int) -> Int {
+    let last = s.nodes.span()[node].last[list]
+    if last < 0 || s.nodes.span()[last].kind != .block || kir_block_has_jump(s, last) { return -1 }
+    return last
+}
+
+// The structural predecessors of a block (NIR's rules, with switch and fallthrough).
+func kir_predecessors(_ s: borrowing KirShader, _ jumps: ReadSpan<KirJumpSource>, _ b: Int, _ out: inout core.Buffer<Int>) {
+    out.clear()
+    let n = s.nodes.span()[b]
+    if n.parent < 0 { return }
+    let p = s.nodes.span()[n.parent]
+    if n.prev < 0 {
+        switch p.kind {
+            case .if_: out.append(p.prev)
+            case .loop:
+                if n.list == 0 {
+                    out.append(p.prev)
+                    if p.first[1] >= 0 { let e = kir_list_exit(s, n.parent, 1); if e >= 0 { out.append(e) } }
+                }
+                if n.list == 1 || p.first[1] < 0 {
+                    for j in jumps { if j.target == n.parent && j.jump == .continue_ { out.append(j.block) } }
+                    let e = kir_list_exit(s, n.parent, 0); if e >= 0 { out.append(e) }
+                }
+            case .case_:
+                let switch_ = s.nodes.span()[p.parent]
+                out.append(switch_.prev)
+                if p.prev >= 0 && s.nodes.span()[p.prev].fallthrough { let e = kir_list_exit(s, p.prev, 0); if e >= 0 { out.append(e) } }
+            case .root, .block, .switch_: {}
+        }
+        return
+    }
+    let prev = s.nodes.span()[n.prev]
+    switch prev.kind {
+        case .if_:
+            for list in 0..<2 { let e = kir_list_exit(s, n.prev, list); if e >= 0 { out.append(e) } }
+        case .loop:
+            for j in jumps { if j.target == n.prev && j.jump == .break_ { out.append(j.block) } }
+        case .switch_:
+            for j in jumps { if j.target == n.prev && j.jump == .break_ { out.append(j.block) } }
+            var has_default = false
+            var c = prev.first[0]
+            while c >= 0 {
+                let case_node = s.nodes.span()[c]
+                if case_node.default_ { has_default = true }
+                if !case_node.fallthrough { let e = kir_list_exit(s, c, 0); if e >= 0 { out.append(e) } }
+                c = case_node.next
+            }
+            if !has_default { out.append(prev.prev) }
+        case .root, .block, .case_: {}
+    }
+}
+
+func kir_invalid(_ word: Int) -> ShaderError { return spv_error(.malformed, .instruction, word) }
+
+func kir_invalid_flow(_ word: Int) -> ShaderError { return spv_error(.malformed, .control_flow, word) }
+
+// Whether `r` is a live value of its arena (literals and none excluded).
+func kir_valid_ref(_ s: borrowing KirShader, _ r: KirRef) -> Bool {
+    switch r.kind {
+        case .instruction: return r.index >= 0 && r.index < s.instructions.count() && s.instructions.span()[r.index].block >= 0
+        case .constant: return r.index >= 0 && r.index < s.constants.count()
+        case .variable: return r.index >= 0 && r.index < s.variables.count()
+        case .parameter: return r.index >= 0 && r.index < s.parameters.count()
+        case .function: return r.index >= 0 && r.index < s.functions.count()
+        case .literal, .none: return false
+    }
+}
+
+public func kir_validate(_ s: borrowing KirShader, allocator: Allocator) -> Result<(), ShaderError> {
+    if s.entry.function < 0 || s.entry.function >= s.functions.count() { return .err(spv_error(.malformed, .entry_point)) }
+    for t in s.types.span() {
+        // Integers of 8, 16, 32 or 64 bits; floats of 16, 32 or 64 bits.
+        if t.element >= s.types.count() || (t.kind == .float_ && t.bits != 32 && t.bits != 16 && t.bits != 64) || (t.kind == .int_ && t.bits != 8 && t.bits != 16 && t.bits != 32 && t.bits != 64) {
+            return .err(spv_error(.malformed, .type_info))
+        }
+    }
+    // Pre-order position of every instruction, per function, for use-before-definition.
+    guard var order = core.try_buffer_repeating(-1, count: s.instructions.count(), allocator: allocator) else { return .err(spv_error(.out_of_memory, .allocation)) }
+    var position = 0
+    for f in 0..<s.functions.count() { kir_validate_list(s, s.functions.span()[f].root, 0, f, &order, &position, 0)? }
+    let jumps = kir_jump_sources(s)
+    let dom = kir_dominators(s, jumps.span(), allocator)?
+    var preds = core.buffer<Int>(capacity: 8)
+    for i in 0..<s.instructions.count() {
+        let instruction = s.instructions.span()[i]
+        if instruction.block < 0 { continue }
+        kir_validate_instruction(s, i, order.span(), dom)?
+        guard case .phi = instruction.op else { continue }
+        // A phi names each reachable structural predecessor of its block once; a block
+        // after an if whose sides both jump, for one, is unreachable and no predecessor.
+        if dom.idom.span()[instruction.block] < 0 { continue }
+        kir_predecessors(s, jumps.span(), instruction.block, &preds)
+        var reachable = 0
+        for p in preds.span() { if dom.idom.span()[p] >= 0 { reachable += 1 } }
+        if instruction.count != 2 * reachable { return .err(kir_invalid_flow(instruction.word)) }
+        for p in preds.span() {
+            if dom.idom.span()[p] < 0 { continue }
+            var seen = 0
+            var k = 1
+            while k < instruction.count { if s.operands.span()[instruction.first + k].index == p { seen += 1 }; k += 2 }
+            if seen != 1 { return .err(kir_invalid_flow(instruction.word)) }
+        }
+    }
+    return .ok(())
+}
+
+// A list's shape, links, blocks and jumps; numbers instructions in pre-order.
+func kir_validate_list(_ s: borrowing KirShader, _ parent: Int, _ list: Int, _ function: Int, _ order: inout core.Buffer<Int>, _ position: inout Int,
+    _ depth: Int) -> Result<(), ShaderError> {
+    if depth > kir_max_depth { return .err(spv_error(.budget, .control_flow)) }
+    let p = s.nodes.span()[parent]
+    let first = p.first[list]
+    if first < 0 {
+        // Only a loop's continue list and a switch's case list may be empty.
+        if (p.kind == .loop && list == 1) || p.kind == .switch_ { return .ok(()) }
+        return .err(kir_invalid_flow(p.word))
+    }
+    var node = first
+    var prev = -1
+    var expect_block = p.kind != .switch_
+    while node >= 0 {
+        let n = s.nodes.span()[node]
+        if n.parent != parent || n.list != list || n.prev != prev || n.function != function { return .err(kir_invalid_flow(n.word)) }
+        if p.kind == .switch_ {
+            if n.kind != .case_ { return .err(kir_invalid_flow(n.word)) }
+            if n.fallthrough && n.next < 0 { return .err(kir_invalid_flow(n.word)) }
+            kir_validate_list(s, node, 0, function, &order, &position, depth + 1)?
+        } else if expect_block {
+            if n.kind != .block { return .err(kir_invalid_flow(n.word)) }
+            kir_validate_block(s, node, &order, &position)?
+        } else {
+            switch n.kind {
+                case .if_:
+                    if !kir_valid_ref(s, n.condition) { return .err(kir_invalid_flow(n.word)) }
+                    kir_validate_list(s, node, 0, function, &order, &position, depth + 1)?
+                    kir_validate_list(s, node, 1, function, &order, &position, depth + 1)?
+                case .loop:
+                    kir_validate_list(s, node, 0, function, &order, &position, depth + 1)?
+                    kir_validate_list(s, node, 1, function, &order, &position, depth + 1)?
+                case .switch_:
+                    if !kir_valid_ref(s, n.condition) { return .err(kir_invalid_flow(n.word)) }
+                    kir_validate_list(s, node, 0, function, &order, &position, depth + 1)?
+                default: return .err(kir_invalid_flow(n.word))
+            }
+            // A block follows every construct.
+            if n.next < 0 { return .err(kir_invalid_flow(n.word)) }
+        }
+        if p.kind != .switch_ { expect_block = !expect_block }
+        prev = node
+        node = n.next
+    }
+    if p.last[list] != prev { return .err(kir_invalid_flow(p.word)) }
+    return .ok(())
+}
+
+func kir_validate_block(_ s: borrowing KirShader, _ b: Int, _ order: inout core.Buffer<Int>, _ position: inout Int) -> Result<(), ShaderError> {
+    let n = s.nodes.span()[b]
+    var at = n.head
+    var prev = -1
+    var phis = true
+    while at >= 0 {
+        if at >= s.instructions.count() { return .err(kir_invalid_flow(n.word)) }
+        let i = s.instructions.span()[at]
+        if i.block != b || i.prev != prev { return .err(kir_invalid(i.word)) }
+        var is_phi = false
+        if case .phi = i.op { is_phi = true }
+        if is_phi && !phis { return .err(kir_invalid_flow(i.word)) }
+        if !is_phi { phis = false }
+        if case .jump(let jump) = i.op {
+            if i.next >= 0 { return .err(kir_invalid_flow(i.word)) }
+            if jump == .break_ || jump == .continue_ {
+                // The target encloses the block: a loop, or for a break also a switch; a
+                // continue leaves a loop's body.
+                var node = b
+                var found = false
+                while !found && node >= 0 {
+                    let parent = s.nodes.span()[node].parent
+                    if parent == i.aux && parent >= 0 {
+                        let k = s.nodes.span()[parent].kind
+                        found = (k == .loop && (jump == .break_ || s.nodes.span()[node].list == 0)) || (k == .switch_ && jump == .break_)
+                        if !found { return .err(kir_invalid_flow(i.word)) }
+                    }
+                    node = parent
+                }
+                if !found { return .err(kir_invalid_flow(i.word)) }
+            }
+        }
+        order.mutable_span()[at] = position
+        position += 1
+        prev = at
+        at = i.next
+    }
+    if n.tail != prev { return .err(kir_invalid_flow(n.word)) }
+    return .ok(())
+}
+
+// Dominators per block (Cooper, Harvey and Kennedy), over the structural predecessors,
+// in the tree's pre-order, which visits every block after its forward predecessors.
+// Unreachable blocks keep -1.
+struct KirDominators { var idom: core.Buffer<Int>; var position: core.Buffer<Int> }
+
+func kir_dominators(_ s: borrowing KirShader, _ jumps: ReadSpan<KirJumpSource>, _ allocator: borrowing Allocator) -> Result<KirDominators, ShaderError> {
+    guard var idom = core.try_buffer_repeating(-1, count: s.nodes.count(), allocator: allocator) else { return .err(spv_error(.out_of_memory, .allocation)) }
+    guard var position = core.try_buffer_repeating(-1, count: s.nodes.count(), allocator: allocator) else { return .err(spv_error(.out_of_memory, .allocation)) }
+    var blocks = core.buffer<Int>(capacity: s.nodes.count())
+    for f in 0..<s.functions.count() {
+        let root = s.functions.span()[f].root
+        let start = blocks.count()
+        kir_preorder_blocks(s, root, 0, &blocks, 0)
+        for k in start..<blocks.count() { position.mutable_span()[blocks.span()[k]] = k }
+        if blocks.count() > start { let entry = blocks.span()[start]; idom.mutable_span()[entry] = entry }
+    }
+    var preds = core.buffer<Int>(capacity: 8)
+    var changed = true
+    while changed {
+        changed = false
+        for b in blocks.span() {
+            if idom.span()[b] == b { continue }
+            kir_predecessors(s, jumps, b, &preds)
+            var best = -1
+            for p in preds.span() {
+                if idom.span()[p] < 0 { continue }
+                best = if best < 0 { p } else { kir_intersect(idom.span(), position.span(), p, best) }
+            }
+            if best >= 0 && idom.span()[b] != best { idom.mutable_span()[b] = best; changed = true }
+        }
+    }
+    return .ok(KirDominators(idom: consume idom, position: consume position))
+}
+
+func kir_intersect(_ idom: ReadSpan<Int>, _ position: ReadSpan<Int>, _ a: Int, _ b: Int) -> Int {
+    var x = a; var y = b
+    while x != y {
+        while position[x] > position[y] { x = idom[x] }
+        while position[y] > position[x] { y = idom[y] }
+    }
+    return x
+}
+
+func kir_preorder_blocks(_ s: borrowing KirShader, _ parent: Int, _ list: Int, _ out: inout core.Buffer<Int>, _ depth: Int) {
+    if depth > kir_max_depth { return }
+    var node = s.nodes.span()[parent].first[list]
+    while node >= 0 {
+        let n = s.nodes.span()[node]
+        switch n.kind {
+            case .block: out.append(node)
+            case .if_, .loop: kir_preorder_blocks(s, node, 0, &out, depth + 1); kir_preorder_blocks(s, node, 1, &out, depth + 1)
+            case .switch_, .case_: kir_preorder_blocks(s, node, 0, &out, depth + 1)
+            case .root: {}
+        }
+        node = n.next
+    }
+}
+
+// Whether block `d` dominates block `u` (an unreachable `u` is dominated by everything).
+func kir_dominates(_ dom: borrowing KirDominators, _ d: Int, _ u: Int) -> Bool {
+    if dom.idom.span()[u] < 0 { return true }
+    var x = u
+    while true {
+        if x == d { return true }
+        let up = dom.idom.span()[x]
+        if up == x || up < 0 { return false }
+        x = up
+    }
+}
+
+// A group operation's execution scope, a constant, and its operands: elect none; all and any a bool; all_equal
+// a value group operations take (kir_group_value_type); each gives a bool.
+func kir_validate_group(_ s: borrowing KirShader, _ i: KirInstruction, _ g: KirGroup) -> Result<(), ShaderError> {
+    if i.count < 1 || i.type_ < 0 || s.operands.span()[i.first].kind != .constant { return .err(kir_invalid(i.word)) }
+    let result = s.types.span()[i.type_]
+    let value_type = if i.count > 1 { kir_ref_type(s, s.operands.span()[i.first + 1]) } else { -1 }
+    // A ballot: a uvec4 of 32-bit unsigned integers.
+    let ballot = value_type >= 0 && s.types.span()[value_type].kind == .vector && s.types.span()[value_type].count == 4 &&
+        s.types.span()[s.types.span()[value_type].element].kind == .int_ && s.types.span()[s.types.span()[value_type].element].bits == 32
+    let scalar = if value_type >= 0 && s.types.span()[value_type].kind == .vector { s.types.span()[s.types.span()[value_type].element] }
+        else if value_type >= 0 { s.types.span()[value_type] } else { result }
+    let operands = switch g {
+        case .elect: 1
+        case .broadcast, .ballot_bit_extract, .shuffle, .shuffle_xor, .shuffle_up, .shuffle_down, .quad_broadcast, .quad_swap: 3
+        case .rotate: if i.count == 4 { 4 } else { 3 }
+        default: if i.aux == 3 { 3 } else { 2 }
+    }
+    if i.count != operands || i.aux < 0 || i.aux > 3 { return .err(kir_invalid(i.word)) }
+    switch g {
+        case .elect: return if result.kind == .bool_ { .ok(()) } else { .err(kir_invalid(i.word)) }
+        case .all, .any: return if result.kind == .bool_ && value_type >= 0 && s.types.span()[value_type].kind == .bool_ { .ok(()) } else { .err(kir_invalid(i.word)) }
+        case .all_equal: return if result.kind == .bool_ && kir_group_value_type(s, value_type) { .ok(()) } else { .err(kir_invalid(i.word)) }
+        case .ballot:
+            if value_type < 0 || s.types.span()[value_type].kind != .bool_ || result.kind != .vector || result.count != 4 { return .err(kir_invalid(i.word)) }
+            return .ok(())
+        case .inverse_ballot, .ballot_bit_extract: return if ballot && result.kind == .bool_ { .ok(()) } else { .err(kir_invalid(i.word)) }
+        case .ballot_bit_count, .ballot_find_lsb, .ballot_find_msb:
+            return if ballot && result.kind == .int_ && result.bits == 32 && (i.aux < 3) { .ok(()) } else { .err(kir_invalid(i.word)) }
+        default:
+            // The value's own type in the result; arithmetic by its kind: integers, floats or bools.
+            if value_type != i.type_ || !kir_group_value_type(s, value_type) { return .err(kir_invalid(i.word)) }
+            switch g {
+                case .iadd, .imul, .smin, .umin, .smax, .umax, .and_, .or_, .xor: if scalar.kind != .int_ { return .err(kir_invalid(i.word)) }
+                case .fadd, .fmul, .fmin, .fmax: if scalar.kind != .float_ { return .err(kir_invalid(i.word)) }
+                case .land, .lor, .lxor: if scalar.kind != .bool_ { return .err(kir_invalid(i.word)) }
+                default: if i.aux != 0 { return .err(kir_invalid(i.word)) }
+            }
+            return .ok(())
+    }
+}
+
+func kir_validate_instruction(_ s: borrowing KirShader, _ at: Int, _ order: ReadSpan<Int>, _ dom: borrowing KirDominators) -> Result<(), ShaderError> {
+    let i = s.instructions.span()[at]
+    if i.type_ >= s.types.count() || i.first < 0 || i.first + i.count > s.operands.count() { return .err(kir_invalid(i.word)) }
+    var is_phi = false
+    if case .phi = i.op { is_phi = true }
+    let function = s.nodes.span()[i.block].function
+    for k in 0..<i.count {
+        let r = s.operands.span()[i.first + k]
+        if r.kind == .literal { continue }
+        if !kir_valid_ref(s, r) { return .err(kir_invalid(i.word)) }
+        if r.kind == .instruction {
+            let d = s.instructions.span()[r.index]
+            if s.nodes.span()[d.block].function != function { return .err(kir_invalid(i.word)) }
+            // Defined before its use in a dominating block; a phi source dominates its predecessor.
+            if is_phi {
+                if k % 2 == 0 && !kir_dominates(dom, d.block, s.operands.span()[i.first + k + 1].index) { return .err(kir_invalid_flow(i.word)) }
+            } else if (d.block == i.block && order[r.index] >= order[at]) || !kir_dominates(dom, d.block, i.block) { return .err(kir_invalid(i.word)) }
+        }
+        if r.kind == .parameter && s.parameters.span()[r.index].function != function { return .err(kir_invalid(i.word)) }
+        if r.kind == .variable && s.variables.span()[r.index].function >= 0 && s.variables.span()[r.index].function != function {
+            return .err(kir_invalid(i.word))
+        }
+    }
+    switch i.op {
+        case .intrinsic(let intrinsic):
+            switch intrinsic {
+                // A texel pointer is for atomics alone.
+                case .load:
+                    if kir_is_texel_pointer(s, s.operands.span()[i.first]) { return .err(kir_invalid(i.word)) }
+                    if i.flags & kir_flag_window != 0 { return kir_validate_window(s, i, i.type_, 1) }
+                    return kir_expect_pointer(s, i, 0, i.type_)
+                case .store:
+                    if i.flags & kir_flag_window != 0 && i.count >= 2 && !kir_validate_read_only(s, s.operands.span()[i.first]) {
+                        return kir_validate_window(s, i, kir_ref_type(s, s.operands.span()[i.first + 1]), 2)
+                    }
+                    if i.count != 2 || kir_validate_read_only(s, s.operands.span()[i.first]) || kir_is_texel_pointer(s, s.operands.span()[i.first]) {
+                        return .err(kir_invalid(i.word))
+                    }
+                    return kir_expect_pointer(s, i, 0, kir_ref_type(s, s.operands.span()[i.first + 1]))
+                case .atomic_or:
+                    if i.count != 4 || kir_validate_read_only(s, s.operands.span()[i.first]) { return .err(kir_invalid(i.word)) }
+                    return kir_expect_pointer(s, i, 0, i.type_)
+                case .atomic(let a):
+                    // The operand count, no write into a read-only buffer, and a pointer to
+                    // the result type (a store's: the value's), with constant scope and semantics.
+                    if i.count != kir_atomic_operands(a) || (!kir_atomic_reads_only(a) && kir_validate_read_only(s, s.operands.span()[i.first])) {
+                        return .err(kir_invalid(i.word))
+                    }
+                    if kir_atomic_stores(a) != (i.type_ < 0) { return .err(kir_invalid(i.word)) }
+                    for k in 1..<(if i.count == 6 { 4 } else { 3 }) {
+                        if s.operands.span()[i.first + k].kind != .constant { return .err(kir_invalid(i.word)) }
+                    }
+                    return kir_expect_pointer(s, i, 0, if kir_atomic_stores(a) { kir_ref_type(s, s.operands.span()[i.first + 3]) } else { i.type_ })
+                case .texel_pointer:
+                    // A global storage image's pointer (or an element's of an array of
+                    // them), a coordinate and the sample, giving a pointer in Image storage to the
+                    // image's sampled type.
+                    let image = s.operands.span()[i.first]
+                    let pointer_type = kir_ref_type(s, image)
+                    if i.count != 3 || i.type_ < 0 || (image.kind != .variable && !kir_is_deref(s, image)) || pointer_type < 0 ||
+                        s.types.span()[pointer_type].kind != .pointer {
+                        return .err(kir_invalid(i.word))
+                    }
+                    let t = s.types.span()[s.types.span()[pointer_type].element]
+                    let result = s.types.span()[i.type_]
+                    if t.kind != .image || t.sampled != 2 || result.kind != .pointer || result.storage != 11 || result.element != t.element {
+                        return .err(kir_invalid(i.word))
+                    }
+                    return .ok(())
+                case .barrier, .memory_barrier:
+                    // Constant operands and no result. A memory barrier followed at once by a
+                    // control barrier is carried out by it; a standalone barrier uses MSL 3.2's fence.
+                    let operands = if case .barrier = intrinsic { 3 } else { 2 }
+                    if i.count != operands || i.type_ >= 0 { return .err(kir_invalid(i.word)) }
+                    for k in 0..<operands { if s.operands.span()[i.first + k].kind != .constant { return .err(kir_invalid(i.word)) } }
+                    return .ok(())
+                case .demote, .is_helper:
+                    // In a fragment stage, without operands; demote without a result, is_helper a bool.
+                    if s.entry.stage != .fragment || i.count != 0 { return .err(kir_invalid(i.word)) }
+                    if case .demote = intrinsic { return if i.type_ < 0 { .ok(()) } else { .err(kir_invalid(i.word)) } }
+                    return if i.type_ >= 0 && s.types.span()[i.type_].kind == .bool_ { .ok(()) } else { .err(kir_invalid(i.word)) }
+                case .set_mesh_outputs, .emit_tasks:
+                    // A mesh stage's two counts, or a task stage's three workgroup counts, 32-bit
+                    // integers; no result.
+                    let mesh = if case .set_mesh_outputs = intrinsic { true } else { false }
+                    if s.entry.stage != (if mesh { KirStage.mesh } else { KirStage.task }) || i.type_ >= 0 || i.count != (if mesh { 2 } else { 3 }) {
+                        return .err(kir_invalid(i.word))
+                    }
+                    for k in 0..<i.count {
+                        let t = kir_ref_type(s, s.operands.span()[i.first + k])
+                        if t < 0 || s.types.span()[t].kind != .int_ || s.types.span()[t].bits != 32 { return .err(kir_invalid(i.word)) }
+                    }
+                    return .ok(())
+                case .emit, .cut, .emit_stream, .cut_stream:
+                    // In a geometry program alone, without a result; the stream forms take
+                    // the stream, a constant.
+                    if s.entry.stage != .geometry || i.type_ >= 0 { return .err(kir_invalid(i.word)) }
+                    let streams = if case .emit_stream = intrinsic { 1 } else if case .cut_stream = intrinsic { 1 } else { 0 }
+                    if i.count != streams || (streams == 1 && s.operands.span()[i.first].kind != .constant) { return .err(kir_invalid(i.word)) }
+                    return .ok(())
+                default: return .ok(())
+            }
+        case .group(let group): return kir_validate_group(s, i, group)
+        // A trace: a structure first, and its payload's pointer last.
+        case .ray(.trace):
+            if i.count != 11 { return .err(kir_invalid(i.word)) }
+            let structure = kir_ref_type(s, s.operands.span()[i.first])
+            let payload = kir_ref_type(s, s.operands.span()[i.first + 10])
+            if structure < 0 || s.types.span()[structure].kind != .acceleration || payload < 0 || s.types.span()[payload].kind != .pointer {
+                return .err(kir_invalid(i.word))
+            }
+            return .ok(())
+        case .ray(.call):
+            if i.count != 2 || kir_ref_type(s, s.operands.span()[i.first + 1]) < 0 { return .err(kir_invalid(i.word)) }
+            return .ok(())
+        case .ray(.report): return if i.count == 2 && i.type_ >= 0 { .ok(()) } else { .err(kir_invalid(i.word)) }
+        case .ray(.ignore_hit), .ray(.terminate_ray): return if i.count == 0 { .ok(()) } else { .err(kir_invalid(i.word)) }
+        // A structure from an address: a 64-bit integer or two 32-bit ones.
+        case .ray(.from_address):
+            if i.count != 1 || i.type_ < 0 || s.types.span()[i.type_].kind != .acceleration { return .err(kir_invalid(i.word)) }
+            let address = kir_ref_type(s, s.operands.span()[i.first])
+            if address < 0 { return .err(kir_invalid(i.word)) }
+            let a = s.types.span()[address]
+            let scalar = if a.kind == .vector { s.types.span()[a.element] } else { a }
+            if scalar.kind != .int_ || (a.kind == .vector && (a.count != 2 || scalar.bits != 32)) || (a.kind != .vector && scalar.bits != 64) {
+                return .err(kir_invalid(i.word))
+            }
+            return .ok(())
+        // Ray queries: the query's pointer first, to a ray query.
+        case .ray(_):
+            if i.count < 1 { return .err(kir_invalid(i.word)) }
+            let query = kir_ref_type(s, s.operands.span()[i.first])
+            if query < 0 || s.types.span()[query].kind != .pointer || s.types.span()[s.types.span()[query].element].kind != .ray_query {
+                return .err(kir_invalid(i.word))
+            }
+            return .ok(())
+        case .deref(let d):
+            if i.count != 2 || i.type_ < 0 { return .err(kir_invalid(i.word)) }
+            let base = kir_ref_type(s, s.operands.span()[i.first])
+            if base < 0 || s.types.span()[base].kind != .pointer || s.types.span()[i.type_].kind != .pointer ||
+                s.types.span()[base].storage != s.types.span()[i.type_].storage {
+                return .err(kir_invalid(i.word))
+            }
+            let pointee = s.types.span()[s.types.span()[base].element]
+            let index = s.operands.span()[i.first + 1]
+            // A physical pointer stepped by whole pointees: the same pointer type, with a stride.
+            if case .element = d {
+                if base != i.type_ || s.types.span()[base].storage != 5349 || s.types.span()[base].stride <= 0 { return .err(kir_invalid(i.word)) }
+                return .ok(())
+            }
+            if case .struct_ = d {
+                guard let member = kir_ref_bits(s, index) else { return .err(kir_invalid(i.word)) }
+                if pointee.kind != .struct_ || Int(member) >= pointee.count ||
+                    s.members.span()[pointee.first + Int(member)].type_ != s.types.span()[i.type_].element { return .err(kir_invalid(i.word)) }
+            } else if pointee.element != s.types.span()[i.type_].element || pointee.kind == .struct_ { return .err(kir_invalid(i.word)) }
+            return .ok(())
+        case .phi:
+            if i.count % 2 != 0 { return .err(kir_invalid_flow(i.word)) }
+            var k = 0
+            while k < i.count {
+                if kir_ref_type(s, s.operands.span()[i.first + k]) != i.type_ || s.operands.span()[i.first + k + 1].kind != .literal {
+                    return .err(kir_invalid_flow(i.word))
+                }
+                k += 2
+            }
+            return .ok(())
+        case .call:
+            if i.count < 1 || s.operands.span()[i.first].kind != .function { return .err(kir_invalid(i.word)) }
+            let callee = s.functions.span()[s.operands.span()[i.first].index]
+            if callee.result != i.type_ || callee.count != i.count - 1 { return .err(kir_invalid(i.word)) }
+            for p in 0..<callee.count {
+                if kir_ref_type(s, s.operands.span()[i.first + 1 + p]) != s.parameters.span()[callee.first + p].type_ { return .err(kir_invalid(i.word)) }
+            }
+            return .ok(())
+        case .jump(let jump):
+            if jump == .return_ {
+                let result = s.functions.span()[function].result
+                let void_ = s.types.span()[result].kind == .void_
+                if void_ != (i.count == 0) || (i.count == 1 && kir_ref_type(s, s.operands.span()[i.first]) != result) { return .err(kir_invalid_flow(i.word)) }
+            } else if i.count != 0 { return .err(kir_invalid_flow(i.word)) }
+            return .ok(())
+        case .tex(let tex):
+            // A residency's texel is a flagged sample's, fetch's or gather's; its zero and result
+            // 32-bit unsigned integers.
+            if case .residency = tex {
+                if i.count != 2 || i.type_ < 0 { return .err(kir_invalid(i.word)) }
+                let texel = s.operands.span()[i.first]
+                if texel.kind != .instruction || s.instructions.span()[texel.index].flags & kir_flag_residency == 0 { return .err(kir_invalid(i.word)) }
+                let zero = kir_ref_type(s, s.operands.span()[i.first + 1])
+                let r = s.types.span()[i.type_]
+                if zero != i.type_ || r.kind != .int_ || r.bits != 32 { return .err(kir_invalid(i.word)) }
+                return .ok(())
+            }
+            if i.flags & kir_flag_residency != 0 {
+                switch tex {
+                    case .sample, .sample_lod, .sample_dref, .sample_dref_lod, .fetch, .gather, .gather_dref: {}
+                    default: return .err(kir_invalid(i.word))
+                }
+            }
+            // The handle is what the operation takes: a sampled image, or an image. Backends
+            // read the image type's facts from it (found by fuzzing kir_decode, IR7).
+            if (i.type_ < 0) != kir_tex_writes(tex) || i.count < kir_tex_fixed(tex) { return .err(kir_invalid(i.word)) }
+            let handle = kir_ref_type(s, s.operands.span()[i.first])
+            let wanted: KirTypeKind = switch tex {
+                case .fetch, .query_size_lod, .query_levels, .query_size, .query_samples, .combine, .read, .write: .image
+                default: .sampled_image
+            }
+            if handle < 0 || s.types.span()[handle].kind != wanted { return .err(kir_invalid(i.word)) }
+            // Reads and writes take a single-sample storage image (Sampled 2), or a
+            // subpass image of any sample count.
+            let h = s.types.span()[handle]
+            if kir_tex_storage(tex) && (h.sampled != 2 || (h.multisampled != 0 && h.dim != 6 && !s.gl)) {
+                return .err(kir_invalid(i.word))
+            }
+            return .ok(())
+        case .glsl(let glsl):
+            if i.type_ < 0 { return .err(kir_invalid(i.word)) }
+            if kir_glsl_interpolates(glsl) { return kir_validate_interpolate(s, i, glsl) }
+            switch glsl {
+                case .determinant, .matrix_inverse: return kir_validate_matrix_glsl(s, i, glsl)
+                case .pack_snorm4x8, .pack_unorm4x8: return kir_validate_pack(s, i, 4, true)
+                case .pack_snorm2x16, .pack_unorm2x16, .pack_half2x16: return kir_validate_pack(s, i, 2, true)
+                case .unpack_snorm4x8, .unpack_unorm4x8: return kir_validate_pack(s, i, 4, false)
+                case .unpack_snorm2x16, .unpack_unorm2x16, .unpack_half2x16: return kir_validate_pack(s, i, 2, false)
+                case .modf, .frexp, .modf_struct, .frexp_struct: return kir_validate_split(s, i, glsl)
+                default: return .ok(())
+            }
+        case .alu(let alu):
+            if i.type_ < 0 { return .err(kir_invalid(i.word)) }
+            switch alu {
+                case .sdot, .udot, .sudot: return kir_validate_dot(s, i, false)
+                case .sdot_acc_sat, .udot_acc_sat, .sudot_acc_sat: return kir_validate_dot(s, i, true)
+                default: return .ok(())
+            }
+    }
+}
+
+// Integer dot products (KirAlu.sdot to sudot_acc_sat): two integer vectors of one lane count and
+// width, or two 32-bit integer scalars followed by the literal PackedVectorFormat4x8Bit (0); an
+// integer scalar result at least as wide as the lanes (8 bits packed); an accumulator of the
+// result's type when `accumulates`.
+func kir_validate_dot(_ s: borrowing KirShader, _ i: KirInstruction, _ accumulates: Bool) -> Result<(), ShaderError> {
+    let values = if accumulates { 3 } else { 2 }
+    if i.count != values && i.count != values + 1 { return .err(kir_invalid(i.word)) }
+    let packed = i.count == values + 1
+    if packed && (s.operands.span()[i.first + values].kind != .literal || s.operands.span()[i.first + values].index != 0) { return .err(kir_invalid(i.word)) }
+    let a = kir_ref_type(s, s.operands.span()[i.first]); let b = kir_ref_type(s, s.operands.span()[i.first + 1])
+    let result = s.types.span()[i.type_]
+    if a < 0 || b < 0 || result.kind != .int_ { return .err(kir_invalid(i.word)) }
+    let ta = s.types.span()[a]; let tb = s.types.span()[b]
+    var lane_bits = 8
+    if packed {
+        if ta.kind != .int_ || tb.kind != .int_ || ta.bits != 32 || tb.bits != 32 { return .err(kir_invalid(i.word)) }
+    } else {
+        if ta.kind != .vector || tb.kind != .vector || ta.count != tb.count { return .err(kir_invalid(i.word)) }
+        let ea = s.types.span()[ta.element]; let eb = s.types.span()[tb.element]
+        if ea.kind != .int_ || eb.kind != .int_ || ea.bits != eb.bits { return .err(kir_invalid(i.word)) }
+        lane_bits = ea.bits
+    }
+    if result.bits < lane_bits { return .err(kir_invalid(i.word)) }
+    if accumulates && kir_ref_type(s, s.operands.span()[i.first + 2]) != i.type_ { return .err(kir_invalid(i.word)) }
+    return .ok(())
+}
+
+// Modf, Frexp and their struct forms: a float scalar or vector x; Modf's pointer operand to
+// x's type, Frexp's to a 32-bit integer of x's lanes; the struct forms' two members x's type
+// and (ModfStruct) x's type again or (FrexpStruct) that integer type.
+func kir_validate_split(_ s: borrowing KirShader, _ i: KirInstruction, _ glsl: KirGlsl) -> Result<(), ShaderError> {
+    let structs = switch glsl { case .modf_struct, .frexp_struct: true; default: false }
+    let modf = switch glsl { case .modf, .modf_struct: true; default: false }
+    if i.count != (if structs { 1 } else { 2 }) { return .err(kir_invalid(i.word)) }
+    let x = kir_ref_type(s, s.operands.span()[i.first])
+    if x < 0 || s.types.span()[kir_scalar_of(s, x)].kind != .float_ { return .err(kir_invalid(i.word)) }
+    let lanes = if s.types.span()[x].kind == .vector { s.types.span()[x].count } else { 1 }
+    var second = -1
+    if structs {
+        let result = s.types.span()[i.type_]
+        if result.kind != .struct_ || result.count != 2 || result.first < 0 || result.first + 1 >= s.members.count() ||
+            s.members.span()[result.first].type_ != x { return .err(kir_invalid(i.word)) }
+        second = s.members.span()[result.first + 1].type_
+    } else {
+        if i.type_ != x { return .err(kir_invalid(i.word)) }
+        let pointer = kir_ref_type(s, s.operands.span()[i.first + 1])
+        if pointer < 0 || s.types.span()[pointer].kind != .pointer { return .err(kir_invalid(i.word)) }
+        second = s.types.span()[pointer].element
+    }
+    if second < 0 { return .err(kir_invalid(i.word)) }
+    if modf { return if second == x { .ok(()) } else { .err(kir_invalid(i.word)) } }
+    let t = s.types.span()[second]
+    let second_lanes = if t.kind == .vector { t.count } else { 1 }
+    let scalar = s.types.span()[kir_scalar_of(s, second)]
+    return if second_lanes == lanes && scalar.kind == .int_ && scalar.bits == 32 { .ok(()) } else { .err(kir_invalid(i.word)) }
+}
+
+// The pack and unpack instructions: one operand. Packing takes a vector of `lanes` 32-bit
+// floats to a 32-bit integer; unpacking the reverse.
+func kir_validate_pack(_ s: borrowing KirShader, _ i: KirInstruction, _ lanes: Int, _ packs: Bool) -> Result<(), ShaderError> {
+    if i.count != 1 { return .err(kir_invalid(i.word)) }
+    let operand = kir_ref_type(s, s.operands.span()[i.first])
+    let floats = if packs { operand } else { i.type_ }
+    let word = if packs { i.type_ } else { operand }
+    if floats < 0 || word < 0 { return .err(kir_invalid(i.word)) }
+    let vector = s.types.span()[floats]
+    let integer = s.types.span()[word]
+    if vector.kind != .vector || vector.count != lanes || s.types.span()[vector.element].kind != .float_ ||
+        s.types.span()[vector.element].bits != 32 || integer.kind != .int_ || integer.bits != 32 { return .err(kir_invalid(i.word)) }
+    return .ok(())
+}
+
+// Determinant and MatrixInverse: one operand, a square matrix of 2 to 4 32-bit float columns;
+// Determinant's result its float scalar, MatrixInverse's the operand's type.
+func kir_validate_matrix_glsl(_ s: borrowing KirShader, _ i: KirInstruction, _ glsl: KirGlsl) -> Result<(), ShaderError> {
+    if i.count != 1 { return .err(kir_invalid(i.word)) }
+    let matrix = kir_ref_type(s, s.operands.span()[i.first])
+    if matrix < 0 || s.types.span()[matrix].kind != .matrix { return .err(kir_invalid(i.word)) }
+    let column = s.types.span()[s.types.span()[matrix].element]
+    let scalar = column.element
+    let columns = s.types.span()[matrix].count
+    // Of 32-bit floats, or 16-bit ones (shaderFloat16; kir_msl_matrix_prelude computes them in 32 bits).
+    if column.kind != .vector || column.count != columns || columns < 2 || columns > 4 ||
+        s.types.span()[scalar].kind != .float_ || (s.types.span()[scalar].bits != 32 && s.types.span()[scalar].bits != 16) {
+        return .err(spv_error(.unsupported, .instruction, i.word))
+    }
+    let wanted = if case .determinant = glsl { scalar } else { matrix }
+    return if i.type_ == wanted { .ok(()) } else { .err(kir_invalid(i.word)) }
+}
+
+// A pull-model interpolation in a fragment program: its first operand a fragment input
+// variable (Input storage, a location, not flat) of the result's type, a float scalar or vector;
+// AtSample's sample an integer scalar, AtOffset's offset a float vec2.
+func kir_validate_interpolate(_ s: borrowing KirShader, _ i: KirInstruction, _ glsl: KirGlsl) -> Result<(), ShaderError> {
+    let operands = if case .interpolate_centroid = glsl { 1 } else { 2 }
+    if s.entry.stage != .fragment || i.count != operands { return .err(kir_invalid(i.word)) }
+    let pointer = s.operands.span()[i.first]
+    // OpenGL's may name an element or a component of one.
+    if s.gl { return kir_expect_pointer(s, i, 0, i.type_) }
+    if pointer.kind != .variable { return .err(kir_invalid(i.word)) }
+    let v = s.variables.span()[pointer.index]
+    if v.storage != 1 || v.location < 0 || v.builtin >= 0 || v.interpolation == rumi_flat { return .err(kir_invalid(i.word)) }
+    if s.types.span()[v.type_].element != i.type_ { return .err(kir_invalid(i.word)) }
+    let result = s.types.span()[i.type_]
+    let scalar = if result.kind == .vector { s.types.span()[result.element] } else { result }
+    if scalar.kind != .float_ || scalar.bits != 32 { return .err(kir_invalid(i.word)) }
+    if operands == 2 {
+        let t = s.types.span()[kir_ref_type(s, s.operands.span()[i.first + 1])]
+        if case .interpolate_sample = glsl { if t.kind != .int_ { return .err(kir_invalid(i.word)) } }
+        else {
+            if t.kind != .vector || t.count != 2 || s.types.span()[t.element].kind != .float_ { return .err(kir_invalid(i.word)) }
+        }
+    }
+    return .ok(())
+}
+
+// A window (kir_flag_window) of value type `type_`, its bool the operand at `condition`: `whole` needs it.
+func kir_validate_window(_ s: borrowing KirShader, _ i: KirInstruction, _ type_: Int, _ condition: Int) -> Result<(), ShaderError> {
+    if type_ < 0 || i.count < condition || i.count > condition + 1 || (i.flags & kir_flag_whole != 0 && i.count == condition) { return .err(kir_invalid(i.word)) }
+    let t = s.types.span()[type_]
+    let word = if t.kind == .vector { t.element } else { type_ }
+    let scalar = s.types.span()[word]
+    if scalar.kind != .int_ || scalar.bits != 32 || scalar.signed || !kir_is_deref(s, s.operands.span()[i.first]) { return .err(kir_invalid(i.word)) }
+    if i.count > condition {
+        let test = kir_ref_type(s, s.operands.span()[i.first + condition])
+        if test < 0 || s.types.span()[test].kind != .bool_ { return .err(kir_invalid(i.word)) }
+    }
+    return kir_expect_pointer(s, i, 0, word)
+}
+
+func kir_expect_pointer(_ s: borrowing KirShader, _ i: KirInstruction, _ k: Int, _ pointee: Int) -> Result<(), ShaderError> {
+    if k >= i.count { return .err(kir_invalid(i.word)) }
+    let t = kir_ref_type(s, s.operands.span()[i.first + k])
+    if t < 0 || s.types.span()[t].kind != .pointer || s.types.span()[t].element != pointee { return .err(kir_invalid(i.word)) }
+    return .ok(())
+}
+
+package func kir_is_deref(_ s: borrowing KirShader, _ r: KirRef) -> Bool {
+    if r.kind != .instruction { return false }
+    if case .deref(_) = s.instructions.span()[r.index].op { return true }
+    return false
+}
+
+// Whether a pointer is a texel's (OpImageTexelPointer).
+package func kir_is_texel_pointer(_ s: borrowing KirShader, _ r: KirRef) -> Bool {
+    if r.kind != .instruction { return false }
+    if case .intrinsic(let intrinsic) = s.instructions.span()[r.index].op { if case .texel_pointer = intrinsic { return true } }
+    return false
+}
+
+// Operands before the image-operand mask: the handle, then the coordinate, then the
+// depth reference or gather component. Operations without image operands take exactly
+// these.
+package func kir_tex_fixed(_ op: KirTex) -> Int {
+    switch op {
+        case .sample, .sample_lod, .sample_proj, .sample_proj_lod, .fetch, .read: return 2
+        case .write: return 3
+        case .sample_dref, .sample_dref_lod, .sample_proj_dref, .sample_proj_dref_lod, .gather, .gather_dref: return 3
+        case .query_size_lod, .query_lod, .combine: return 2
+        case .query_levels, .query_size, .query_samples, .image: return 1
+        case .residency: return 2
+    }
+}

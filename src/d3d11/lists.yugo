@@ -1,0 +1,611 @@
+import conversion.target
+import core
+import d3d11_api as dx
+import raw
+import recording
+import sync
+import rumi
+
+// Command lists recorded as packets on their deferred contexts' threads. A deferred context records the calls it can
+// into its own stream, through the
+// same bindings code as the immediate context, with caches of its own: a table cache, a targets
+// cache, and a front over the immediate context's pipelines. ExecuteCommandList submits the list's
+// packets between the immediate stream's (ImmediateQueue.insert). Packets binding buffers that
+// can change are relocations, which the list's execution completes from the buffers as they are
+// then, in a copy of the packets. A list falls back to replaying its calls (deferred.yugo) from
+// the first call its packets cannot hold.
+
+// What a relocation binds: a vertex or index buffer, a constant buffer's own set, or a set of a
+// stage's constant buffers.
+let late_vertex: u32 = 0
+let late_index: u32 = 1
+let late_constant: u32 = 2
+let late_constants: u32 = 3
+
+// A packet of a list's binding a buffer that can change (late_bound), completed as the list
+// executes: packet `packet` binds `buffer` at `offset` (a vertex, index or constant buffer), or
+// the constant buffers `count` entries from `first` of the list's late constants for a stage whose
+// plan is `plan` (late_constants). The buffers and plans belong to objects the list's log holds.
+public struct Relocation {
+    let packet: u32
+    let kind: u32
+    let buffer: *mut BufferData
+    let offset: u32
+    let plan: *StagePlan
+    let first: u32
+    let count: u32
+}
+
+// Whether a buffer's contents can change after a list is recorded (any but IMMUTABLE's).
+unsafe func late_bound(_ buffer: *mut BufferData) -> Bool { return buffer.pointee.desc.usage != dx.D3D11_USAGE_IMMUTABLE }
+
+// A relocated bind: `op`'s packet with no buffer, which execution fills in.
+@inline(.never)
+unsafe func relocate(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ op: recording.Opcode, _ kind: u32,
+    _ buffer: *mut BufferData, _ slot: u32, _ offset: u32) -> Bool {
+    let at = stream.pointee.position()
+    stream.pointee.bind(op, nil, slot, u64(offset))
+    // A stream that took no packet has failed, and so has its list.
+    if stream.pointee.position() != at + 1 { return true }
+    return if case .ok(_) = queue.pointee.relocations.try_append(Relocation(packet: u32(at), kind: kind, buffer: buffer, offset: offset,
+        plan: nil, first: 0, count: 0)) { true } else { false }
+}
+
+// Whether a stage reads a constant buffer that can change.
+unsafe func reads_late(_ plan: *StagePlan, _ stage: *StageObjects) -> Bool {
+    var reads = plan.pointee.constants
+    while reads != 0 {
+        let r = core.trailing_zeros(reads)
+        reads &= reads - 1
+        let object = stage.pointee.constants[r]
+        if object != nil && late_bound(object.pointee.data.handle) { return true }
+    }
+    return false
+}
+
+// A relocated set of the constant buffers `plan` reads, bound at set `set`.
+@inline(.never)
+unsafe func relocate_constants(_ queue: *mut ImmediateQueue, _ stream: *mut recording.Stream, _ plan: *StagePlan, _ set: u32,
+    _ stage: *StageObjects) -> Bool {
+    let first = queue.pointee.late_constants.count()
+    var reads = plan.pointee.constants
+    var count: u32 = 0
+    while reads != 0 {
+        let r = core.trailing_zeros(reads)
+        reads &= reads - 1
+        let object = stage.pointee.constants[r]
+        let binding = ConstantBinding(buffer: if object == nil { nil } else { object.pointee.data.handle }, offset: stage.pointee.constant_offsets[r],
+            size: stage.pointee.constant_sizes[r])
+        if case .err(_) = queue.pointee.late_constants.try_append(binding) { return false }
+        count += 1
+    }
+    var words: [u32; 13] = [0; 13]
+    words[0] = set
+    let at = stream.pointee.position()
+    let offsets = constant_offsets_count(count)
+    if offsets > recording.bind_packet_offsets { stream.pointee.bind_more_offsets(.bind_set, nil, words, offsets) }
+    else { stream.pointee.bind_offsets(.bind_set, nil, [words[0], 0, 0, 0, 0, 0, 0, 0], offsets) }
+    let taken = stream.pointee.position() - at
+    if taken == 0 { return true }
+    return if case .ok(_) = queue.pointee.relocations.try_append(Relocation(packet: u32(at), kind: late_constants, buffer: nil, offset: 0,
+        plan: plan, first: u32(first), count: count)) { true } else { false }
+}
+
+// A finished list's packets and the native objects they name, counted: the list holds one
+// reference, and each submission that executes them another, until it retires.
+public struct ListPackets {
+    let refs: sync.Atomic<u32>
+    var stream: *mut recording.Stream
+    var owners: core.Buffer<target.ResourceHandle>
+    // What its draws add to pipeline statistics (queries.yugo, count_draw).
+    var statistics: [u64; 11]
+    // Its relocations, in packet order, and the constant buffers their sets bind.
+    var relocations: core.Buffer<Relocation>
+    var late_constants: core.Buffer<ConstantBinding>
+    // Its context's tracker, and the sequence number its table sets were bound in.
+    let tracker: *mut ListTracker
+    let sequence: u64
+
+    deinit {
+        unsafe {
+            self.tracker.pointee.finish(self.sequence, self.stream)
+            release_tracker(self.tracker)
+        }
+    }
+}
+
+unsafe func retain_packets(_ packets: *mut ListPackets) {
+    let _ = packets.pointee.refs.fetch_add(1, ordering: .relaxed)
+}
+
+unsafe func release_packets(_ packets: *mut ListPackets) {
+    if packets.pointee.refs.fetch_subtract(1, ordering: .acquiring_and_releasing) == 1 { target.drop_box(packets) }
+}
+
+// The lists of a deferred context still alive, by sequence number, which its table cache's sets
+// may not be rewritten before (TableCache.make's `retired`). Counted: the context holds one
+// reference and each list's packets another.
+public struct ListTracker {
+    let refs: sync.Atomic<u32>
+    let lock: sync.Atomic<u32>
+    var live: core.Buffer<u64>             // in order
+    // Streams of lists gone, which the context records its next lists into.
+    var spare: core.Buffer<*mut recording.Stream>
+
+    deinit { unsafe { for k in 0..<self.spare.count() { recording.destroy_stream(self.spare.span()[k]) } } }
+
+    func acquire() {
+        while true {
+            if case .ok(_) = self.lock.compare_exchange(expected: 0, desired: 1, ordering: .acquiring, failure_ordering: .relaxed) { return }
+            sync.spin_loop_hint()
+        }
+    }
+    func release() { self.lock.store(0, ordering: .releasing) }
+
+    // A list numbered `sequence` lives; false without memory.
+    mutating func start(_ sequence: u64) -> Bool {
+        self.acquire()
+        let started = if case .ok(_) = self.live.try_append(sequence) { true } else { false }
+        self.release()
+        return started
+    }
+
+    // The list numbered `sequence` is gone, leaving its stream.
+    unsafe mutating func finish(_ sequence: u64, _ stream: *mut recording.Stream) {
+        self.acquire()
+        if stream != nil {
+            var kept = false
+            if self.spare.count() < spare_streams { if case .ok(_) = self.spare.try_append(stream) { kept = true } }
+            if !kept { recording.destroy_stream(stream) }
+        }
+        // In order still.
+        var gone = false
+        for k in 0..<self.live.count() {
+            if gone {
+                let moved = self.live.span()[k]
+                self.live.mutable_span()[k - 1] = moved
+            } else if self.live.span()[k] == sequence { gone = true }
+        }
+        if gone { let _ = self.live.pop() }
+        self.release()
+    }
+
+    // A spare stream, else a new one; nil without memory.
+    unsafe mutating func take_stream() -> *mut recording.Stream {
+        self.acquire()
+        let spare = self.spare.pop()
+        self.release()
+        if let stream = spare { return stream }
+        return recording.allocate_stream()
+    }
+
+    // The oldest list alive, or `recording` (the list being recorded) when none is older; and the widest run of lists gone
+    // between two of them, as the lists on either side (`low` and `high`, both 0 for none).
+    func oldest(_ recording: u64, _ low: inout u64, _ high: inout u64) -> u64 {
+        self.acquire()
+        let count = self.live.count()
+        let oldest = if count == 0 { recording } else { self.live.span()[0] }
+        for k in 0..<count {
+            let next = if k + 1 < count { self.live.span()[k + 1] } else { recording }
+            if next - self.live.span()[k] > high - low {
+                low = self.live.span()[k]
+                high = next
+            }
+        }
+        self.release()
+        return oldest
+    }
+}
+
+unsafe func create_tracker() -> *mut ListTracker {
+    guard let live = core.try_buffer<u64>(capacity: 4, allocator: core.system_allocator()),
+        let spare = core.try_buffer<*mut recording.Stream>(capacity: spare_streams, allocator: core.system_allocator()) else { return nil }
+    return target.box(ListTracker(refs: sync.atomic(u32(1)), lock: sync.atomic(u32(0)), live: consume live, spare: consume spare))
+}
+
+// The occlusion queries' Begins and Ends a list's pass holds, each at most a segment (Occlusion.reserve).
+const list_pass_queries = 500
+
+// Streams a tracker keeps for its context's next lists.
+const spare_streams = 8
+
+unsafe func retain_tracker(_ tracker: *mut ListTracker) {
+    let _ = tracker.pointee.refs.fetch_add(1, ordering: .relaxed)
+}
+
+unsafe func release_tracker(_ tracker: *mut ListTracker) {
+    if tracker.pointee.refs.fetch_subtract(1, ordering: .acquiring_and_releasing) == 1 { target.drop_box(tracker) }
+}
+
+// A deferred context's recording of its current list's packets (DeferredData.recorder), made with
+// the context.
+struct ListRecorder {
+    let device: *target.Device
+    // A deferred queue: its `owners` collect what the list's packets name. Its serial is the list's
+    // sequence number and its retired serial the newest before every list alive, which the table
+    // cache stamps sets with and rewrites them after.
+    let queue: *mut ImmediateQueue
+    var stream: *mut recording.Stream
+    let pipelines: *mut PipelineCache
+    let tables: *mut TableCache
+    let targets: *mut TargetsCache
+    let tracker: *mut ListTracker
+    var sequence: u64 = 1
+    // What the list's draws add to pipeline statistics.
+    var statistics: [u64; 11] = [0; 11]
+    // The packets the log has marked (`mark`), and what those since add to pipeline statistics.
+    var marked: Int = 0
+    var range_vertices: u64 = 0
+    var range_primitives: u64 = 0
+    // Whether the stream records: until the list finishes, or falls back to its log.
+    var open: Bool = false
+    // The queries begun and ended within the open pass (`within_pass`), and its begin_pass packet.
+    var nested: Int = 0
+    var nested_pass: Int = -1
+    // static_draw's last verdict, while `checked`.
+    var checked: Bool = false
+    var verdict: Bool = false
+
+    deinit {
+        unsafe {
+            recording.destroy_stream(self.stream)
+            target.drop_box(self.queue)
+            target.drop_box(self.pipelines)
+            target.drop_box(self.tables)
+            target.drop_box(self.targets)
+            release_tracker(self.tracker)
+        }
+    }
+
+    // Starts the next list: a recording stream, nothing kept, the queue's serials for its sets,
+    // and the caches trimmed of what they kept while the last list recorded (but the pipeline and
+    // targets `draw` binds).
+    unsafe mutating func begin(_ draw: *ImmediateBindings) {
+        self.open = self.stream.pointee.begin() == 0
+        self.queue.pointee.forget_kept()
+        self.queue.pointee.relocations.truncate(count: 0)
+        self.queue.pointee.late_constants.truncate(count: 0)
+        self.queue.pointee.lost = false
+        self.queue.pointee.serial = self.sequence
+        var low: u64 = 0
+        var high: u64 = 0
+        self.queue.pointee.retired = self.tracker.pointee.oldest(self.sequence, &low, &high) - 1
+        self.tables.pointee.set_gap(low, high)
+        self.pipelines.pointee.trim(draw.pointee.pipeline)
+        self.targets.pointee.trim(draw.pointee.targets)
+        self.statistics = [0; 11]
+        self.marked = 0
+        self.nested_pass = -1
+        self.range_vertices = 0
+        self.range_primitives = 0
+        self.checked = false
+    }
+
+    // Marks the packets since the last mark in `log`, before a call that executes at its place
+    // among them (an event, deferred_com.yugo) or the calls a fallback logs: `call_packets`, their
+    // count, what they add to pipeline statistics, and whether they leave a pass `open` (a buffer's
+    // map comes inside one).
+    unsafe mutating func mark(_ log: *mut CallLog, _ open: Bool) {
+        let at = self.stream.pointee.position()
+        if at == self.marked { return }
+        let muted = log.pointee.muted
+        log.pointee.muted = false
+        log.pointee.word(call_packets); log.pointee.word(u64(at - self.marked))
+        log.pointee.word(self.range_vertices); log.pointee.word(self.range_primitives); log.pointee.word(if open { 1 } else { 0 })
+        log.pointee.muted = muted
+        self.marked = at
+        self.range_vertices = 0
+        self.range_primitives = 0
+    }
+
+    // Whether a query of `kind` begins or ends within the open pass (a pass ending around each cost 9 us):
+    // occlusion's, whose segments execution splits there, up to list_pass_queries of them a pass.
+    unsafe mutating func within_pass(_ draw: *ImmediateBindings, _ kind: u32) -> Bool {
+        if draw.pointee.pass == nil || !counts_occlusion(kind) { return false }
+        if self.nested_pass != draw.pointee.pass_packet {
+            self.nested_pass = draw.pointee.pass_packet
+            self.nested = 0
+        }
+        self.nested += 1
+        return self.nested <= list_pass_queries
+    }
+
+    // Stops recording packets: the list goes on in its log.
+    unsafe mutating func close(_ draw: *mut ImmediateBindings) {
+        if !self.open { return }
+        draw.pointee.end_pass(self.stream)
+        let _ = self.stream.pointee.end()
+        self.open = false
+    }
+
+    // Ends the list's packets and begins the next list's. Its packets, with the native objects they
+    // name; nil for none, or when recording them failed (`failed`). A log marking packets marks the
+    // last of them.
+    unsafe mutating func finish(_ draw: *mut ImmediateBindings, _ log: *mut CallLog, _ failed: *mut Bool) -> *mut ListPackets {
+        self.close(draw)
+        if log.pointee.words.count() != 0 { self.mark(log, false) }
+        var made: *mut ListPackets = nil
+        failed.pointee = self.queue.pointee.lost || !self.stream.pointee.ready()
+        if !failed.pointee && self.stream.pointee.packets().count != 0 {
+            // Its sets may name the table cache's zeros and default sampler.
+            let zeros = self.tables.pointee.zero_state
+            let sampler = self.tables.pointee.default_state
+            var next = self.tracker.pointee.take_stream()
+            if (zeros == nil || self.queue.pointee.keep(zeros)) && (sampler == nil || self.queue.pointee.keep(sampler)) && next != nil {
+                if let owners = core.try_buffer<target.ResourceHandle>(capacity: 0, allocator: core.system_allocator()),
+                    let relocations = core.try_buffer<Relocation>(capacity: 0, allocator: core.system_allocator()),
+                    let constants = core.try_buffer<ConstantBinding>(capacity: 0, allocator: core.system_allocator()) {
+                    var taken = consume owners
+                    core.swap(&taken, &self.queue.pointee.owners)
+                    var moved = consume relocations
+                    core.swap(&moved, &self.queue.pointee.relocations)
+                    var bound = consume constants
+                    core.swap(&bound, &self.queue.pointee.late_constants)
+                    if self.tracker.pointee.start(self.sequence) {
+                        // The packets take the stream; should they not be made, their teardown
+                        // finishes the list and releases the tracker.
+                        retain_tracker(self.tracker)
+                        made = target.box(ListPackets(refs: sync.atomic(u32(1)), stream: self.stream, owners: consume taken,
+                            statistics: self.statistics, relocations: consume moved, late_constants: consume bound, tracker: self.tracker,
+                            sequence: self.sequence))
+                        self.stream = next
+                        next = nil
+                    }
+                }
+            }
+            recording.destroy_stream(next)
+            if made == nil { failed.pointee = true }
+        }
+        self.queue.pointee.owners.truncate(count: 0)
+        self.sequence += 1
+        draw.pointee.dirty = all_changed
+        draw.pointee.forget_sets()
+        self.begin(raw.as_const(draw))
+        return made
+    }
+
+    // Whether a draw's packets can bind everything it reads: buffers (those that can change through
+    // relocations), textures and samplers, but no buffer views or UAVs. The verdict stands while
+    // the bindings it reads stay unchanged.
+    unsafe mutating func static_draw(_ draw: *ImmediateBindings) -> Bool {
+        let changes = pipeline_changed | table_changed(vertex_stage) | table_changed(pixel_stage)
+        if self.checked && draw.pointee.dirty & changes == 0 { return self.verdict }
+        self.verdict = reads_recordable(draw)
+        self.checked = true
+        return self.verdict
+    }
+
+    mutating func count_draw(_ topology: u32, _ count: u32, _ instances: u32) {
+        let vertices = u64(count) * u64(instances)
+        let primitives = primitive_count(topology, count) * u64(instances)
+        self.statistics[stat_ia_vertices] = self.statistics[stat_ia_vertices] &+ vertices
+        self.statistics[stat_vs_invocations] = self.statistics[stat_vs_invocations] &+ vertices
+        self.statistics[stat_ia_primitives] = self.statistics[stat_ia_primitives] &+ primitives
+        self.statistics[stat_c_invocations] = self.statistics[stat_c_invocations] &+ primitives
+        self.statistics[stat_c_primitives] = self.statistics[stat_c_primitives] &+ primitives
+        self.range_vertices = self.range_vertices &+ vertices
+        self.range_primitives = self.range_primitives &+ primitives
+    }
+}
+
+unsafe func reads_recordable(_ draw: *ImmediateBindings) -> Bool {
+    let vertex = draw.pointee.bound.vertex
+    if vertex == nil { return true }
+    // Side draws (side.yugo) replay on the immediate context, which keeps side layouts.
+    if draw.pointee.side_bound { return false }
+    for s in 0..<graphics_stages {
+        let plan: *StagePlan = if s == vertex_stage { &vertex.pointee.data.plan }
+            else if draw.pointee.bound.pixel != nil { &draw.pointee.bound.pixel.pointee.data.plan } else { nil }
+        if plan == nil { continue }
+        for k in 0..<Int(plan.pointee.table_count) {
+            let source = plan.pointee.sources[k]
+            if source.class_ == rumi.d3d_uavs { return false }
+            if source.class_ == rumi.d3d_resources {
+                let view = draw.pointee.bound.stages[s].views[Int(source.register)]
+                if view != nil && view.pointee.data.buffer != nil { return false }
+            }
+        }
+    }
+    return true
+}
+
+// A deferred context's recorder; nil without memory, when the context's lists replay their logs.
+unsafe func create_recorder(_ owner: *mut dx.ID3D11Device, _ draw: *ImmediateBindings) -> *mut ListRecorder {
+    let device = device_object(owner).pointee.platform
+    let lock: *sync.Lock<*mut ImmediateContext> = raw.as_const(&device_object(owner).pointee.state)
+    let queue = create_queue()
+    let stream = recording.allocate_stream()
+    let pipelines = create_pipeline_cache(lock)
+    let tables = create_table_cache(device)
+    let targets = create_targets_cache()
+    let tracker = create_tracker()
+    var recorder: *mut ListRecorder = nil
+    if queue != nil && stream != nil && pipelines != nil && tables != nil && targets != nil && tracker != nil {
+        queue.pointee.deferred = true
+        pipelines.pointee.holding = true
+        targets.pointee.holding = true
+        recorder = target.box(ListRecorder(device: device, queue: queue, stream: stream, pipelines: pipelines, tables: tables,
+            targets: targets, tracker: tracker))
+    }
+    if recorder == nil {
+        target.drop_box(queue)
+        recording.destroy_stream(stream)
+        target.drop_box(pipelines)
+        target.drop_box(tables)
+        target.drop_box(targets)
+        if tracker != nil { release_tracker(tracker) }
+        return nil
+    }
+    recorder.pointee.begin(draw)
+    return recorder
+}
+
+// An execution's way through a list's packets: the next packet and relocation, and whether the
+// packets so far left a pass open (a range ending at a buffer map inside one, `ListRecorder.mark`).
+// Also the submission (serial) that last retained the packets, and the last set a relocation found,
+// the next one's hint.
+struct ListRun {
+    let packets: *mut ListPackets
+    var next: Int = 0
+    var relocation: Int = 0
+    var open: Bool = false
+    var retained: u64 = 0
+    var set: u32 = no_table
+}
+
+extension ImmediateContext {
+    // ExecuteCommandList's packets: the list's next `count` of them (`run`), which add `vertices`
+    // and `primitives` to pipeline statistics, after the immediate stream's packets so far, whose
+    // pass they end. Packets that open or close no pass of their own, and every range when a pass
+    // stays open across ranges, are appended to the stream in a span of its own; so are packets with
+    // relocations, completed, and any while occlusion queries build, each pass counted in a segment.
+    // `closes`: whether the packets leave no pass open. The native state they leave is unknown.
+    public unsafe mutating func run_packets(_ run: *mut ListRun, _ count: Int, _ vertices: u64, _ primitives: u64, _ closes: Bool) {
+        let packets = run.pointee.packets
+        let start = run.pointee.next
+        let end = start + count
+        // A pass this range begins and leaves open may hold queries.
+        if !closes && !run.pointee.open {
+            var status = self.occlusion.pointee.reserve(self.device(), self.queue)
+            if status == 1 && self.draw.flush(self.queue, self.stream, self.device()) == 0 { status = self.occlusion.pointee.reserve(self.device(), self.queue) }
+            if status == 1 { self.queue.pointee.lost = true }
+        }
+        let relocations = packets.pointee.relocations.span()
+        if !run.pointee.open {
+            if self.draw.prepare(self.queue, self.stream, self.device()) != 0 { return }
+            self.draw.end_pass(self.stream)
+        }
+        let relocated = run.pointee.relocation < relocations.count && Int(relocations[run.pointee.relocation].packet) < end
+        if self.occlusion.pointee.active != 0 || relocated || run.pointee.open || !closes {
+            if !self.copy_packets(run, end) { self.queue.pointee.lost = true }
+        } else if !self.queue.pointee.insert(packets, self.stream.pointee.position(), start, count) {
+            self.queue.pointee.lost = true
+        }
+        run.pointee.next = end
+        run.pointee.open = !closes
+        if closes { self.occlusion.pointee.run_pass = -1 }
+        self.draw.dirty = all_changed
+        self.draw.forget_sets()
+        if self.statistics_active != 0 {
+            self.statistics[stat_ia_vertices] = self.statistics[stat_ia_vertices] &+ vertices
+            self.statistics[stat_vs_invocations] = self.statistics[stat_vs_invocations] &+ vertices
+            self.statistics[stat_ia_primitives] = self.statistics[stat_ia_primitives] &+ primitives
+            self.statistics[stat_c_invocations] = self.statistics[stat_c_invocations] &+ primitives
+            self.statistics[stat_c_primitives] = self.statistics[stat_c_primitives] &+ primitives
+        }
+    }
+
+    // A whole list's packets.
+    public unsafe mutating func run_all(_ packets: *mut ListPackets) {
+        var run = ListRun(packets: packets)
+        let statistics = packets.pointee.statistics
+        self.run_packets(&run, packets.pointee.stream.pointee.packets().count, statistics[stat_ia_vertices], statistics[stat_ia_primitives], true)
+    }
+
+    // Copies the run's packets up to `end` into the stream.
+    unsafe mutating func copy_packets(_ cursor: *mut ListRun, _ end: Int) -> Bool {
+        let packets = cursor.pointee.packets
+        // Each submission copying packets keeps what they name, once.
+        if cursor.pointee.retained != self.queue.pointee.serial {
+            if !self.queue.pointee.retain(packets) { return false }
+            cursor.pointee.retained = self.queue.pointee.serial
+        }
+        let list = packets.pointee.stream.pointee.packets()
+        let relocations = packets.pointee.relocations.span()
+        let counting = self.occlusion.pointee.active != 0
+        var next = cursor.pointee.relocation
+        var k = cursor.pointee.next
+        // Packets from `run` up to `k` wait to be appended as one run.
+        var run = k
+        while k < end {
+            let relocated = next < relocations.count && relocations[next].packet == u32(k)
+            let op = list[k].op
+            if op == recording.Opcode.begin_pass.raw_value() { self.occlusion.pointee.run_pass = self.stream.pointee.position() + k - run }
+            let passes = counting && (op == recording.Opcode.begin_pass.raw_value() || op == recording.Opcode.end_pass.raw_value())
+            if !relocated && !passes {
+                k += 1
+                continue
+            }
+            self.stream.pointee.append_recorded_run(list[run..<k])
+            var p = list[k]
+            if relocated {
+                let relocation = relocations[next]
+                next += 1
+                if relocation.kind == late_constants {
+                    var words: [u32; 13] = [0; 13]
+                    let set = self.relocated_set(raw.as_const(packets), relocation, &words, &cursor.pointee.set)
+                    if set == nil { return false }
+                    // A set of more buffers than a bind packet holds offsets for begins with a
+                    // dynamic_more packet holding the rest.
+                    if constant_offsets_count(relocation.count) > recording.bind_packet_offsets {
+                        p.values = [words[8], words[9], words[10], words[11], words[12], 0, 0, 0]
+                        self.stream.pointee.append_recorded(p)
+                        k += 1
+                        p = list[k]
+                    }
+                    p.first = set
+                    for i in 1..<8 { p.values[i] = words[i] }
+                } else if !self.relocate_bind(&p, relocation) {
+                    return false
+                }
+                self.stream.pointee.append_recorded(p)
+            } else if op == recording.Opcode.begin_pass.raw_value() {
+                var ready = self.occlusion.pointee.reserve(self.device(), self.queue)
+                if ready == 1 {
+                    if self.draw.flush(self.queue, self.stream, self.device()) != 0 { return false }
+                    if !self.queue.pointee.retain(packets) { return false }
+                    cursor.pointee.retained = self.queue.pointee.serial
+                    ready = self.occlusion.pointee.reserve(self.device(), self.queue)
+                }
+                if ready != 0 { return false }
+                // Appended, as its end is should the queries have ended by then: the stream follows neither.
+                let at = self.stream.pointee.position()
+                self.stream.pointee.append_recorded(p)
+                if !self.occlusion.pointee.open_segment(self.queue, self.stream, at) { return false }
+            } else {
+                self.occlusion.pointee.close_segment(self.stream)
+                self.stream.pointee.append_recorded(p)
+            }
+            k += 1
+            run = k
+        }
+        self.stream.pointee.append_recorded_run(list[run..<end])
+        cursor.pointee.relocation = next
+        return true
+    }
+
+    // A relocated vertex, index or constant buffer bind, completed with the buffer as it is now,
+    // which the current submission then holds.
+    unsafe mutating func relocate_bind(_ p: *mut recording.Packet, _ relocation: Relocation) -> Bool {
+        let buffer = relocation.buffer
+        let constant = relocation.kind == late_constant
+        if !buffer.pointee.hold(self.queue, constant) { return false }
+        p.pointee.first = if constant { buffer.pointee.binding().pointee.packet() } else { buffer.pointee.backing().pointee.packet() }
+        p.pointee.offset = buffer.pointee.base + u64(relocation.offset)
+        return true
+    }
+
+    // A relocated set of a stage's constant buffers, as ImmediateBindings.bind_constants binds it
+    // now: its native set from the immediate context's table cache, and its dynamic offsets in
+    // `words` from words[1]. Nil when it cannot be bound.
+    unsafe mutating func relocated_set(_ packets: *ListPackets, _ relocation: Relocation, _ words: *mut [u32; 13], _ hint: *mut u32)
+        -> *mut Void {
+        let plan = relocation.plan
+        let tables = self.tables
+        let queue = self.queue
+        var constants = constant_set_for(plan)
+        let bindings = packets.pointee.late_constants.span()
+        for b in 0..<Int(relocation.count) {
+            if !constants.put(b, bindings[Int(relocation.first) + b], words, tables, queue) { return nil }
+        }
+        let serial = queue.pointee.serial
+        var slot = tables.pointee.find(constants.key, hint.pointee, serial)
+        if slot == no_table {
+            slot = constants.make(tables, plan, serial, queue.pointee.retired_serial())
+            if slot == no_table { return nil }
+        }
+        if !queue.pointee.keep(tables.pointee.pool(slot)) { return nil }
+        hint.pointee = slot
+        return tables.pointee.native_set(slot)
+    }
+}

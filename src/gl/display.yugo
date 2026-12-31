@@ -1,0 +1,408 @@
+import conversion.neutral
+import conversion.target
+import core
+import raw
+import recording
+import sync
+
+// EGL displays and their configs. A display is a platform's (the default one, or
+// EGL_PLATFORM_SURFACELESS_MESA's, which makes pbuffers and surfaceless contexts alone): eglInitialize
+// opens its target device (TEZHIP_GL_TARGET: metal, the default, or vulkan) and queue, eglTerminate
+// lets them go once no context holds them. One lock covers every EGL table: EGL's calls are not the
+// hot path.
+
+static let egl_lock: sync.Atomic<u32> = zeroed
+
+func lock_egl() {
+    unsafe { while true { if case .ok(_) = egl_lock.compare_exchange(expected: 0, desired: 1, ordering: .acquiring, failure_ordering: .relaxed) { return } } }
+}
+
+func unlock_egl() { unsafe { egl_lock.store(0, ordering: .releasing) } }
+
+public let egl_platform_default: u32 = 0
+public let egl_platform_surfaceless: u32 = 1
+
+public struct Display {
+    var platform: u32
+    var device: *mut target.Device
+    var queue: *mut GlQueue
+    var initialized: Bool
+    // Surfaces and contexts by slot (nil when free), each slot's generation naming its token.
+    var surfaces: core.Buffer<*mut Surface>
+    var surface_generations: core.Buffer<u32>
+    var contexts: core.Buffer<*mut Context>
+    var context_generations: core.Buffer<u32>
+    var live_contexts: Int        // contexts not yet freed, named by the display or current only
+    var metal: Bool
+    var video: Bool = false      // a discrete GPU, whose own memory drawn buffers are copied into (objects.yugo's drawn_storage)
+    var etc1: Bool               // its device samples ETC2's RGB8 (target.Device.samples_etc2): GL_OES_compressed_ETC1_RGB8_texture
+    var astc: Bool               // its device samples ASTC (target.Device.samples_astc): GL_KHR_texture_compression_astc_ldr
+    var max_divisor: u32         // the largest instance divisor its device takes (target.Device.vertex_divisor_limit)
+}
+
+static var display_table: [*mut Display; 2] = [nil; 2]
+
+// The display of `platform`, made on first use. Displays live as long as the process (EGL's handles
+// stay valid after eglTerminate).
+unsafe func display_of(_ platform: u32) -> *mut Display {
+    lock_egl()
+    var d = display_table[Int(platform)]
+    if d == nil {
+        guard let surfaces = core.try_buffer<*mut Surface>(capacity: 4, allocator: core.system_allocator()),
+            let surface_generations = core.try_buffer<u32>(capacity: 4, allocator: core.system_allocator()),
+            let contexts = core.try_buffer<*mut Context>(capacity: 4, allocator: core.system_allocator()),
+            let context_generations = core.try_buffer<u32>(capacity: 4, allocator: core.system_allocator()) else { unlock_egl(); return nil }
+        d = target.box(Display(platform: platform, device: nil, queue: nil, initialized: false, surfaces: consume surfaces,
+            surface_generations: consume surface_generations, contexts: consume contexts, context_generations: consume context_generations, live_contexts: 0, metal: true, etc1: false, astc: false, max_divisor: 1))
+        display_table[Int(platform)] = d
+    }
+    unlock_egl()
+    return d
+}
+
+// The display `token` names, nil for none (EGL_BAD_DISPLAY).
+unsafe func display_from(_ token: EGLDisplay) -> *mut Display {
+    if token == nil { return nil }
+    for k in 0..<2 { if raw.erase(display_table[k]) == token && display_table[k] != nil { return display_table[k] } }
+    return nil
+}
+
+// Opens the display's device and queue (eglInitialize). False when the target cannot be opened.
+unsafe func initialize_display(_ d: *mut Display) -> Bool {
+    if d.pointee.initialized { return true }
+    // Terminated while a context stayed current: its device is still open, and serves again.
+    if d.pointee.device != nil {
+        d.pointee.initialized = true
+        return true
+    }
+    let device = target.open_robust(raw.c_string("TEZHIP_GL_TARGET"))
+    if device == nil { return false }
+    device.pointee.encode_on_sender()
+    let queue = create_gl_queue()
+    if queue == nil { target.drop_box(device); return false }
+    d.pointee.device = device
+    d.pointee.queue = queue
+    d.pointee.metal = device.pointee.uses_metal()
+    d.pointee.video = device.pointee.has_video_room(0)
+    d.pointee.etc1 = device.pointee.samples_etc2()
+    wide_packed.store(if device.pointee.unrendered() & (neutral.packed_bit(2) | neutral.packed_bit(6)) != 0 { 1 } else { 0 }, ordering: .relaxed)
+    d.pointee.astc = device.pointee.samples_astc()
+    d.pointee.max_divisor = device.pointee.vertex_divisor_limit()
+    d.pointee.initialized = true
+    return true
+}
+
+// eglTerminate: the display's surfaces and contexts are let go (those still current go when they
+// stop being current), then its device once nothing uses it.
+unsafe func terminate_display(_ d: *mut Display) {
+    if !d.pointee.initialized { return }
+    for s in 0..<d.pointee.surfaces.count() {
+        let surface = d.pointee.surfaces.span()[s]
+        if surface != nil { surface_destroyed(d, i32(s)) }
+    }
+    for c in 0..<d.pointee.contexts.count() {
+        let context = d.pointee.contexts.span()[c]
+        if context != nil { context_destroyed(d, i32(c)) }
+    }
+    d.pointee.initialized = false
+    // The device stays while a context is current: it goes with the last context (context.yugo).
+    if !display_busy(d) { close_display_device(d) }
+}
+
+unsafe func display_busy(_ d: *mut Display) -> Bool { return d.pointee.live_contexts > 0 }
+
+unsafe func close_display_device(_ d: *mut Display) {
+    if d.pointee.queue != nil {
+        lock_queue(d.pointee.queue)
+        retire_locked(d.pointee.queue, u64.max_value, true)
+        unlock_queue(d.pointee.queue)
+        target.drop_box(d.pointee.queue)
+        d.pointee.queue = nil
+    }
+    if d.pointee.device != nil {
+        target.drop_box(d.pointee.device)
+        d.pointee.device = nil
+    }
+}
+
+// Tokens: a slot and its generation, never 0 (EGL_NO_SURFACE, EGL_NO_CONTEXT).
+let token_tag: UInt = 0x5a00_0000_0000_0000
+
+func make_token(_ slot: Int, _ generation: u32) -> *mut Void {
+    var anchor: u8 = 0
+    unsafe { return raw.erase(raw.with_address(&anchor, token_tag | (UInt(generation) << 16) | UInt(slot + 1))) }
+}
+
+// The slot `token` names given each slot's generations, -1 for none. Any address is a possible
+// argument (dEQP passes all ones), so it is read as an unsigned address, never a signed distance.
+func token_slot(_ token: *mut Void, _ generations: ReadSpan<u32>) -> i32 {
+    if token == nil { return -1 }
+    var bits: UInt = 0
+    unsafe { bits = raw.address(raw.as_const(raw.cast<Void, u8>(token))) }
+    if bits & 0xff00_0000_0000_0000 != token_tag { return -1 }
+    let slot = Int(bits & 0xffff) - 1
+    let generation = u32(truncating: (bits >> 16) & 0xffff_ffff)
+    if slot < 0 || slot >= generations.count || generations[slot] != generation { return -1 }
+    return i32(slot)
+}
+
+// Configs: what a surface's color and depth buffers are. Tezhip's GL frontend offers RGBA8 with and
+// without depth and stencil (24-bit depth is made as 32-bit float depth, as D3D9's D24S8 is).
+public struct Config {
+    var id: i32
+    var red: i32
+    var green: i32
+    var blue: i32
+    var alpha: i32
+    var depth: i32
+    var stencil: i32
+    var samples: i32
+    var color_format: u32        // the image's neutral (VkFormat) format
+    var depth_format: u32        // 0 for none
+}
+
+// The configs: RGBA8, RGB888 (stored as RGBA8, its alpha reading 1) and RGB565, each
+// with a 24-bit depth and 8-bit stencil buffer (stored as D32_SFLOAT_S8_UINT) and without, and RGBA8 with
+// depth and stencil at 4 samples.
+let config_count: Int = 7
+
+func config_at(_ index: Int) -> Config {
+    let d = neutral.format_d32_s8
+    let rgba8 = neutral.format_rgba8
+    switch index {
+        case 0: return Config(id: 1, red: 8, green: 8, blue: 8, alpha: 8, depth: 24, stencil: 8, samples: 0, color_format: rgba8, depth_format: d)
+        case 1: return Config(id: 2, red: 8, green: 8, blue: 8, alpha: 8, depth: 0, stencil: 0, samples: 0, color_format: rgba8, depth_format: 0)
+        case 2: return Config(id: 3, red: 8, green: 8, blue: 8, alpha: 0, depth: 24, stencil: 8, samples: 0, color_format: rgba8, depth_format: d)
+        case 3: return Config(id: 4, red: 8, green: 8, blue: 8, alpha: 0, depth: 0, stencil: 0, samples: 0, color_format: rgba8, depth_format: 0)
+        case 4: return Config(id: 5, red: 5, green: 6, blue: 5, alpha: 0, depth: 24, stencil: 8, samples: 0, color_format: 4, depth_format: d)
+        case 5: return Config(id: 6, red: 5, green: 6, blue: 5, alpha: 0, depth: 0, stencil: 0, samples: 0, color_format: 4, depth_format: 0)
+        default: return Config(id: 7, red: 8, green: 8, blue: 8, alpha: 8, depth: 24, stencil: 8, samples: 4, color_format: rgba8, depth_format: d)
+    }
+}
+
+public func unfinished_offered() -> Bool {
+    unsafe {
+        let value = recording.get_environment(raw.c_string("TEZHIP_GL_UNFINISHED"))
+        return value != nil && (value.pointee == 49 || value.pointee == 50)
+    }
+}
+
+// Advanced blend equations require framebuffer fetch, which Intel Macs lack.
+// Host Vulkan needs TEZHIP_GL_UNFINISHED=2 because geometry and tessellation are incomplete.
+unsafe func es32_offered(_ d: *mut Display) -> Bool {
+    if d.pointee.metal && d.pointee.device.pointee.fetches_color() { return true }
+    let value = recording.get_environment(raw.c_string("TEZHIP_GL_UNFINISHED"))
+    return value != nil && value.pointee == 50
+}
+
+unsafe func core4_offered(_ d: *mut Display) -> Bool {
+    return (d.pointee.metal && d.pointee.device.pointee.fetches_color()) || unfinished_offered()
+}
+
+// eglBindAPI and eglGetProcAddress have no display, so use the process target.
+// Host Vulkan needs the opt-in because geometry and transform feedback are incomplete.
+public func version_3_offered() -> Bool {
+    unsafe { return target.names_metal(raw.c_string("TEZHIP_GL_TARGET")) || unfinished_offered() }
+}
+
+func renderable_bits() -> i32 {
+    return if version_3_offered() { EGL_OPENGL_ES2_BIT | EGL_OPENGL_ES3_BIT_KHR | EGL_OPENGL_BIT } else { EGL_OPENGL_ES2_BIT }
+}
+
+// Whether a display's configs render to windows: the default display's; the surfaceless platform's
+// make pbuffers alone.
+unsafe func windows_on(_ d: *mut Display) -> Bool { return d.pointee.platform == egl_platform_default }
+
+// What a display's configs offer beyond their formats: windows (windows_on), and the swap intervals
+// its presents keep: 0 (no vertical sync) and 1 on Metal and on Linux, 1 alone on macOS's host
+// Vulkan, whose presenters are FIFO (target.Instance.presents_immediately).
+struct ConfigScope {
+    let windows: Bool
+    let immediate: Bool
+}
+
+unsafe func config_scope(_ d: *mut Display) -> ConfigScope { return ConfigScope(windows: windows_on(d), immediate: target.presents_immediately(d.pointee.metal)) }
+
+// The surfaces a config makes: pbuffers, and on a display with windows, windows, whose color a swap
+// may preserve (surface.yugo: the image presented is a copy).
+func surface_types(_ windows: Bool) -> i32 {
+    return if windows { EGL_PBUFFER_BIT | EGL_WINDOW_BIT | EGL_SWAP_BEHAVIOR_PRESERVED_BIT } else { EGL_PBUFFER_BIT }
+}
+
+// A config's attribute, .none for an attribute EGL does not have.
+func config_attribute(_ c: Config, _ attribute: i32, _ scope: ConfigScope) -> Optional<i32> {
+    switch attribute {
+        case EGL_BUFFER_SIZE: return .some(c.red + c.green + c.blue + c.alpha)
+        case EGL_RED_SIZE: return .some(c.red)
+        case EGL_GREEN_SIZE: return .some(c.green)
+        case EGL_BLUE_SIZE: return .some(c.blue)
+        case EGL_ALPHA_SIZE: return .some(c.alpha)
+        case EGL_DEPTH_SIZE: return .some(c.depth)
+        case EGL_STENCIL_SIZE: return .some(c.stencil)
+        case EGL_CONFIG_ID: return .some(c.id)
+        case EGL_SAMPLES: return .some(c.samples)
+        case EGL_SAMPLE_BUFFERS: return .some(if c.samples > 0 { 1 } else { 0 })
+        case EGL_SURFACE_TYPE: return .some(surface_types(scope.windows))
+        case EGL_RENDERABLE_TYPE: return .some(renderable_bits())
+        case EGL_CONFORMANT: return .some(renderable_bits())
+        case EGL_COLOR_BUFFER_TYPE: return .some(EGL_RGB_BUFFER)
+        case EGL_CONFIG_CAVEAT: return .some(EGL_NONE)
+        case EGL_LEVEL: return .some(0)
+        case EGL_LUMINANCE_SIZE: return .some(0)
+        case EGL_ALPHA_MASK_SIZE: return .some(0)
+        case EGL_MAX_PBUFFER_WIDTH: return .some(16384)
+        case EGL_MAX_PBUFFER_HEIGHT: return .some(16384)
+        case EGL_MAX_PBUFFER_PIXELS: return .some(16384 * 16384)
+        case EGL_NATIVE_RENDERABLE: return .some(0)
+        case EGL_NATIVE_VISUAL_ID: return .some(0)
+        case EGL_NATIVE_VISUAL_TYPE: return .some(EGL_NONE)
+        case EGL_TRANSPARENT_TYPE: return .some(EGL_NONE)
+        case EGL_TRANSPARENT_RED_VALUE: return .some(0)
+        case EGL_TRANSPARENT_GREEN_VALUE: return .some(0)
+        case EGL_TRANSPARENT_BLUE_VALUE: return .some(0)
+        case EGL_BIND_TO_TEXTURE_RGB: return .some(0)
+        case EGL_BIND_TO_TEXTURE_RGBA: return .some(0)
+        case EGL_MIN_SWAP_INTERVAL: return .some(if scope.immediate { 0 } else { 1 })
+        case EGL_MAX_SWAP_INTERVAL: return .some(1)
+        default: return .none
+    }
+}
+
+// How eglChooseConfig matches an attribute (EGL 1.4, table 3.4): 0 at least, 1 exactly, 2 by mask.
+func match_kind(_ attribute: i32) -> Int {
+    if attribute == EGL_SURFACE_TYPE || attribute == EGL_RENDERABLE_TYPE || attribute == EGL_CONFORMANT { return 2 }
+    if attribute == EGL_CONFIG_ID || attribute == EGL_COLOR_BUFFER_TYPE || attribute == EGL_CONFIG_CAVEAT || attribute == EGL_LEVEL ||
+        attribute == EGL_NATIVE_RENDERABLE || attribute == EGL_TRANSPARENT_TYPE || attribute == EGL_BIND_TO_TEXTURE_RGB ||
+        attribute == EGL_BIND_TO_TEXTURE_RGBA || attribute == EGL_MIN_SWAP_INTERVAL || attribute == EGL_MAX_SWAP_INTERVAL ||
+        attribute == EGL_NATIVE_VISUAL_TYPE || attribute == EGL_TRANSPARENT_RED_VALUE || attribute == EGL_TRANSPARENT_GREEN_VALUE ||
+        attribute == EGL_TRANSPARENT_BLUE_VALUE { return 1 }
+    return 0
+}
+
+struct AttributePair { var name: i32; var value: i32 }
+
+// Whether `value` is one eglChooseConfig takes for `attribute` (EGL 1.4, Table 3.4): the enumerated and
+// boolean attributes have a closed set of values (EGL_DONT_CARE among them), the others any.
+func choosable(_ attribute: i32, _ value: i32) -> Bool {
+    if attribute == EGL_BIND_TO_TEXTURE_RGB || attribute == EGL_BIND_TO_TEXTURE_RGBA || attribute == EGL_NATIVE_RENDERABLE {
+        return value == EGL_DONT_CARE || value == EGL_TRUE || value == EGL_FALSE
+    }
+    if attribute == EGL_COLOR_BUFFER_TYPE { return value == EGL_DONT_CARE || value == EGL_RGB_BUFFER || value == EGL_LUMINANCE_BUFFER }
+    if attribute == EGL_TRANSPARENT_TYPE { return value == EGL_DONT_CARE || value == EGL_NONE || value == EGL_TRANSPARENT_RGB }
+    if attribute == EGL_CONFIG_CAVEAT {
+        return value == EGL_DONT_CARE || value == EGL_NONE || value == EGL_SLOW_CONFIG || value == EGL_NON_CONFORMANT_CONFIG
+    }
+    return true
+}
+
+// eglChooseConfig's selection and EGL's sort (EGL 1.4, 3.4.1.2): configs matching `attributes`
+// (an EGL_NONE-terminated list, nil for none), into `out`. An attribute the list repeats takes its last
+// value. False (EGL_BAD_ATTRIBUTE) for an attribute EGL does not have, or a value an enumerated or
+// boolean attribute does not.
+unsafe func choose_configs(_ attributes: *EGLint, _ scope: ConfigScope, _ out: inout core.Buffer<i32>) -> Bool {
+    // The defaults EGL gives an attribute a list leaves out: 0 for sizes (at least), the window bit.
+    // EGL_RENDERABLE_TYPE's default, EGL_OPENGL_ES_BIT, is OpenGL ES 1.x, which Tezhip does not offer:
+    // as in ANGLE, a list without it does not filter on it, so apps that leave it out still find configs.
+    var wanted_surface = EGL_WINDOW_BIT
+    var renderable = EGL_DONT_CARE
+    var config_id = EGL_DONT_CARE
+    var sizes: [i32; 6] = [0; 6]     // red, green, blue, alpha, depth, stencil
+    var requested_colors: [Bool; 4] = [false; 4]
+    var buffer_size: i32 = 0
+    var samples: i32 = 0
+    var sample_buffers: i32 = 0
+    var conformant: i32 = 0
+    var caveat = EGL_DONT_CARE
+    var buffer_type = EGL_RGB_BUFFER
+    var at = 0
+    var extra = core.buffer<AttributePair>(capacity: 4)
+    while attributes != nil {
+        let name = raw.offset_const(attributes, by: at).pointee
+        if name == EGL_NONE { break }
+        let value = raw.offset_const(attributes, by: at + 1).pointee
+        at += 2
+        if !choosable(name, value) { return false }
+        if name == EGL_SURFACE_TYPE { wanted_surface = value }
+        else if name == EGL_RENDERABLE_TYPE { renderable = value }
+        else if name == EGL_CONFIG_ID { config_id = value }
+        else if name == EGL_RED_SIZE { sizes[0] = value; requested_colors[0] = value != 0 && value != EGL_DONT_CARE }
+        else if name == EGL_GREEN_SIZE { sizes[1] = value; requested_colors[1] = value != 0 && value != EGL_DONT_CARE }
+        else if name == EGL_BLUE_SIZE { sizes[2] = value; requested_colors[2] = value != 0 && value != EGL_DONT_CARE }
+        else if name == EGL_ALPHA_SIZE { sizes[3] = value; requested_colors[3] = value != 0 && value != EGL_DONT_CARE }
+        else if name == EGL_DEPTH_SIZE { sizes[4] = value }
+        else if name == EGL_STENCIL_SIZE { sizes[5] = value }
+        else if name == EGL_BUFFER_SIZE { buffer_size = value }
+        else if name == EGL_SAMPLES { samples = value }
+        else if name == EGL_SAMPLE_BUFFERS { sample_buffers = value }
+        else if name == EGL_CONFORMANT { conformant = value }
+        else if name == EGL_CONFIG_CAVEAT { caveat = value }
+        else if name == EGL_COLOR_BUFFER_TYPE { buffer_type = value }
+        else if name == EGL_MATCH_NATIVE_PIXMAP { }
+        else {
+            if case .none = config_attribute(config_at(0), name, scope) { return false }
+            var repeated = false
+            for k in 0..<extra.count() {
+                if extra.span()[k].name == name { extra.mutable_span()[k].value = value; repeated = true }
+            }
+            if !repeated { extra.append(AttributePair(name: name, value: value)) }
+        }
+    }
+    for k in 0..<config_count {
+        let c = config_at(k)
+        // A CONFIG_ID chooses that config alone, the other attributes ignored.
+        if config_id != EGL_DONT_CARE {
+            if c.id == config_id { out.append(i32(k)) }
+            continue
+        }
+        let have: [i32; 6] = [c.red, c.green, c.blue, c.alpha, c.depth, c.stencil]
+        var ok = true
+        for j in 0..<6 { if sizes[j] != EGL_DONT_CARE && have[j] < sizes[j] { ok = false } }
+        var surface_type: i32 = 0
+        if let st = config_attribute(c, EGL_SURFACE_TYPE, scope) { surface_type = st }
+        if wanted_surface != EGL_DONT_CARE && wanted_surface & ~surface_type != 0 { ok = false }
+        if renderable != EGL_DONT_CARE && renderable & ~renderable_bits() != 0 { ok = false }
+        if conformant != EGL_DONT_CARE && conformant & ~renderable_bits() != 0 { ok = false }
+        if buffer_size != EGL_DONT_CARE && c.red + c.green + c.blue + c.alpha < buffer_size { ok = false }
+        if samples != EGL_DONT_CARE && c.samples < samples { ok = false }
+        if sample_buffers != EGL_DONT_CARE && (if c.samples > 0 { i32(1) } else { i32(0) }) < sample_buffers { ok = false }
+        if caveat != EGL_DONT_CARE && caveat != EGL_NONE { ok = false }
+        if buffer_type != EGL_DONT_CARE && buffer_type != EGL_RGB_BUFFER { ok = false }
+        for pair in extra.span() {
+            if pair.value == EGL_DONT_CARE { continue }
+            guard let v = config_attribute(c, pair.name, scope) else { continue }
+            let kind = match_kind(pair.name)
+            if (kind == 0 && v < pair.value) || (kind == 1 && v != pair.value) || (kind == 2 && pair.value & ~v != 0) { ok = false }
+        }
+        if ok { out.append(i32(k)) }
+    }
+    // EGL's sort: more bits of the requested colors first, then a smaller buffer, fewer samples,
+    // smaller depth and stencil, then the config's id.
+    let n = out.count()
+    for i in 1..<core.max(n, 1) {
+        var j = i
+        while j > 0 && config_before(config_at(Int(out.span()[j])), config_at(Int(out.span()[j - 1])), requested_colors) {
+            let held = out.span()[j]
+            let before = out.span()[j - 1]
+            out.mutable_span()[j] = before
+            out.mutable_span()[j - 1] = held
+            j -= 1
+        }
+    }
+    return true
+}
+
+func config_before(_ a: Config, _ b: Config, _ colors: [Bool; 4]) -> Bool {
+    let ca = [a.red, a.green, a.blue, a.alpha]
+    let cb = [b.red, b.green, b.blue, b.alpha]
+    var bits_a: i32 = 0
+    var bits_b: i32 = 0
+    for k in 0..<4 { if colors[k] { bits_a += ca[k]; bits_b += cb[k] } }
+    if bits_a != bits_b { return bits_a > bits_b }
+    let size_a = a.red + a.green + a.blue + a.alpha
+    let size_b = b.red + b.green + b.blue + b.alpha
+    if size_a != size_b { return size_a < size_b }
+    if a.samples != b.samples { return a.samples < b.samples }
+    if a.depth != b.depth { return a.depth < b.depth }
+    if a.stencil != b.stencil { return a.stencil < b.stencil }
+    return a.id < b.id
+}

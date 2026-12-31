@@ -1,0 +1,992 @@
+import conversion.d3d
+import conversion.neutral
+import conversion.target
+import core
+import d3d12_api as dx
+import raw
+import sync
+import rumi
+import rumi.dxbc
+
+let pipeline_serials: sync.Atomic<u64> = sync.atomic(u64(1))
+
+const out_of_memory = i32(truncating: u32(0x8007000e))
+const target_failure = i32(truncating: u32(0x80004005))
+
+public struct RootHandle {
+    let layout: sync.Shared<RootLayout>
+
+    public func heap(_ parameter: u32) -> u32 {
+        return table_heap(self.layout.pointee, parameter)
+    }
+}
+
+unsafe func load_root(_ bytes: *u8, _ count: Int, _ device: *target.Device, _ registry: *mut ResourceRegistry) -> Result<RootHandle, i32> {
+    if bytes == nil || count <= 0 || count > 1048576 { return .err(invalid_argument) }
+    let view = raw.anchored_read_span(bytes, anchor: bytes, count: count)
+    switch root_layout(view, device, registry) {
+        case .err(.unsupported): return .err(unsupported)
+        case .err(.malformed): return .err(invalid_argument)
+        case .err(.allocation): return .err(out_of_memory)
+        case .ok(let layout):
+            guard case .ok(let root) = sync.try_shared(consume layout, allocator: core.system_allocator())
+                else { return .err(out_of_memory) }
+            return .ok(RootHandle(layout: root))
+    }
+}
+
+// A pipeline variant: its vertex bindings' strides and its topology (neutral's, VkPrimitiveTopology).
+struct Strides: core.Hashable {
+    let values: [u32; d3d.vertex_slots]
+    let topology: u32
+    // Bit 0: for a pass without attachments (UAV-only rendering): no color or depth-stencil target. Bit 1: for commands generated
+    // on the GPU (indirect.yugo).
+    let bare: u32
+    // The bound depth-stencil view's format, for a pipeline of depth or stencil tests and no DSVFormat; 0 otherwise.
+    var depth: u32 = 0
+}
+
+// The neutral topology of a D3D_PRIMITIVE_TOPOLOGY (point, line and triangle lists and strips),
+// and the D3D12_PRIMITIVE_TOPOLOGY_TYPE it belongs to; .none for others (adjacency and patches come
+// with geometry and tessellation).
+// A D3D_PRIMITIVE_TOPOLOGY as a pipeline variant names it: the neutral topology (0 to 9, a patch
+// list 10) and a patch list's control points at bit 4.
+func draw_topology(_ topology: u32) -> u32? {
+    if topology >= 1 && topology <= 5 { return .some(topology - 1) }
+    if topology >= 10 && topology <= 13 { return .some(topology - 4) }
+    if topology >= 33 && topology <= 64 { return .some(10 | ((topology - 32) << 4)) }
+    return .none
+}
+// Its D3D12_PRIMITIVE_TOPOLOGY_TYPE: points 1, lines 2 (with adjacency too), triangles 3, patches 4.
+func topology_type(_ variant: u32) -> u32 {
+    let kind = variant & 0xf
+    return if kind == 0 { 1 } else if kind <= 2 || kind == 6 || kind == 7 { 2 } else if kind == 10 { 4 } else { 3 }
+}
+
+struct NativePipeline {
+    let handle: *mut target.ResourceHandle
+    // A side pipeline's module (target.Device.d3d12_side_shader), which lives as long as it; nil
+    // otherwise.
+    let module: *mut target.ShaderHandle
+
+    deinit {
+        unsafe {
+            target.drop_box(self.handle)
+            target.drop_box(self.module)
+        }
+    }
+}
+
+struct Stages {
+    // The vertex stage, or a mesh pipeline's mesh stage (with its amplification stage at `task`,
+    // nil without one).
+    var vertex: *mut target.ShaderHandle
+    var fragment: *mut target.ShaderHandle
+    var task: *mut target.ShaderHandle
+    // Host Vulkan's hull, domain and geometry stages, nil for those a pipeline has not (Metal's run in `vertex`'s module).
+    var hull: *mut target.ShaderHandle
+    var domain: *mut target.ShaderHandle
+    var geometry: *mut target.ShaderHandle
+
+    deinit {
+        unsafe {
+            target.drop_box(self.geometry)
+            target.drop_box(self.domain)
+            target.drop_box(self.hull)
+            target.drop_box(self.task)
+            target.drop_box(self.fragment)
+            target.drop_box(self.vertex)
+        }
+    }
+}
+
+// A pipeline's stages and its description for described_pipeline, less its vertex bindings'
+// strides, which the vertex buffers bound give (a pipeline a set of strides).
+struct PipelineDescription {
+    let stages: Stages
+    let base: neutral.PipelineDesc
+    let layouts: [neutral.SetLayoutDesc; 4]
+    // D3D12_INDEX_BUFFER_STRIP_CUT_VALUE: 0 disabled.
+    let strip_cut: u32
+    // The heap sets the stages read (bit 0 CBVs, SRVs and UAVs, bit 1 samplers, bit 2 static
+    // samplers).
+    let used_sets: u32
+    // The slots the input layout reads, and each one's step (d3d.InputLayout).
+    let slots: u32
+    let steps: [u32; d3d.vertex_slots]
+    // A pipeline with geometry, hull or domain stages (Metal): the vertex, hull, domain and
+    // geometry stages' bytecode, which each variant's module is made of (side_module); all empty
+    // otherwise.
+    let side: [core.Buffer<u8>; 4]
+    // Stream output: the declaration resolved (none for a pipeline that does not stream, kept out of line), and a
+    // pipeline without side stages' vertex stage bytecode, which each variant's capture kernel is made of with it.
+    let stream: core.Buffer<dxbc.DxbcStreamOutput>
+    let capture_vertex: core.Buffer<u8>
+    // Grown triangles: rumi.d3d12_side_stage's `grow` (the viewport's push word plus 1, the pixel
+    // stage's flat inputs from bit 32), its side module's adjacency 5; 0 for none.
+    var grow: u64 = 0
+    // `base` with the depth-stencil state of a pipeline that tests depth or stencil with DSVFormat UNKNOWN, whose
+    // variants take the bound view's format; empty otherwise.
+    let formless: core.Buffer<neutral.PipelineDesc>
+    // The hull stage's declared input control points, a patch list's in the first variant (host Vulkan; 0 without one).
+    var points: u32 = 0
+
+    unsafe func create(_ device: *target.Device, _ strides: borrowing Strides, _ root: borrowing RootLayout) -> NativePipeline? {
+        var desc = self.base
+        if strides.depth != 0 && self.formless.count() != 0 {
+            desc = self.formless.span()[0]
+            desc.depth_format = strides.depth
+            if !neutral.has_stencil(strides.depth) {
+                desc.stencil_test = 0
+                desc.dynamic_states &= ~neutral.dynamic_stencil_reference
+            }
+        }
+        for s in 0..<d3d.vertex_slots {
+            if self.slots & (u32(1) << u32(s)) == 0 { continue }
+            // A stride of 0 reads the first element for every vertex and instance, as D3D11's does.
+            let stride = strides.values[s]
+            desc.bindings[s] = neutral.VertexBinding(stride: stride,
+                per_instance: if stride == 0 { neutral.vertex_step_constant } else { self.steps[s] })
+        }
+        let kind = strides.topology & 0xf
+        if self.side[0].count() != 0 { return self.create_side(device, strides, root, &desc) }
+        // Metal draws adjacency and patches through a side module alone; host Vulkan as they are, with its stages.
+        if kind > 4 && device.pointee.uses_metal() { return .none }
+        if kind == 10 {
+            if self.stages.hull == nil { return .none }
+            let given = strides.topology >> 4
+            desc.tessellation[0] = if given != 0 { given } else { self.points }
+        } else if kind > 5 && !device.pointee.draws_geometry() { return .none }   // adjacency needs geometryShader
+        desc.topology = kind
+        if strides.bare & 1 != 0 {
+            desc.color_count = 0
+            for i in 0..<neutral.color_targets { desc.colors[i] = neutral.empty_color_target() }
+            desc.depth_format = 0
+            desc.depth_test = 0
+            desc.depth_write = 0
+            desc.stencil_test = 0
+            desc.depth_bias = 0
+            desc.alpha_to_coverage = 0
+            desc.dynamic_states &= ~(neutral.dynamic_blend_constants | neutral.dynamic_stencil_reference | neutral.dynamic_depth_bounds)
+        }
+        if strides.bare & 2 != 0 { desc.dynamic_states |= neutral.dynamic_generated }
+        // Strips restart at the cut value when the pipeline has one.
+        desc.primitive_restart = if (kind == 2 || kind == 4 || kind == 7 || kind == 9) && self.strip_cut != 0 { 1 } else { 0 }
+        let handle = device.pointee.staged_pipeline(self.stages.vertex.pointee, self.stages.fragment, raw.as_const(&desc),
+            &self.layouts[0], self.used_sets, self.stages.hull, self.stages.domain, self.stages.task, self.stages.geometry, later: true)
+        if handle == nil { return .none }
+        if self.stream.count() > 0 && !device.pointee.uses_metal() { handle.pointee.mark_captures() }
+        else if self.stream.count() > 0 {
+            let none = self.side[1].span()
+            if !self.attach_stream(device, handle, strides, root, [self.capture_vertex.span(), none, none, none]) {
+                target.drop_box(handle)
+                return .none
+            }
+        }
+        return .some(NativePipeline(handle: handle, module: nil))
+    }
+
+    // A side pipeline's variant (Metal): its stages as one module pulling the
+    // variant's attributes (side_module), for its topology: a patch list's control points (0 for
+    // the hull stage's declared count), or adjacency drawn without a geometry stage.
+    unsafe func create_side(_ device: *target.Device, _ strides: borrowing Strides, _ root: borrowing RootLayout,
+        _ desc: *mut neutral.PipelineDesc) -> NativePipeline? {
+        let kind = strides.topology & 0xf
+        let module = self.side_module(device, strides, root)
+        if module == nil { return .none }
+        desc.pointee.topology = kind
+        let summary = module.pointee.summary()
+        // A tessellated module's input control points (its shape's low byte, kir_to_msl_tess's).
+        if summary.stage == rumi.spirv_tessellation || (summary.stage == rumi.spirv_tess_mesh && self.side[1].count() != 0) {
+            desc.pointee.tessellation[0] = summary.local_size[2] & 0xff
+        }
+        desc.pointee.primitive_restart = if (kind == 2 || kind == 4 || kind == 7 || kind == 9) && self.strip_cut != 0 { 1 } else { 0 }
+        desc.pointee.vertex_push = summary.push_bytes
+        let handle = device.pointee.described_pipeline(module.pointee, self.stages.fragment, raw.as_const(desc), &self.layouts[0],
+            self.used_sets, nil, nil, nil, later: true)
+        if handle == nil {
+            target.drop_box(module)
+            return .none
+        }
+        if self.stream.count() > 0 &&
+            !self.attach_stream(device, handle, strides, root, [self.side[0].span(), self.side[1].span(), self.side[2].span(), self.side[3].span()]) {
+            target.drop_box(handle)
+            target.drop_box(module)
+            return .none
+        }
+        return .some(NativePipeline(handle: handle, module: module))
+    }
+
+    // A variant's stream output capture kernel: its stages `codes` with the declaration, pulling the variant's
+    // attributes, for its patches' control points, attached to its pipeline `handle`.
+    unsafe func attach_stream(_ device: *target.Device, _ handle: *mut target.ResourceHandle, _ strides: borrowing Strides,
+        _ root: borrowing RootLayout, _ codes: [ReadSpan<u8>; 4]) -> Bool {
+        let fetch = side_fetch(self.base, strides.values, self.slots, self.steps)
+        var declared = self.stream.span()[0]
+        let bytes = root.bytes.span()
+        var capture: *mut target.ShaderHandle = nil
+        if device.pointee.d3d12_capture_shader(codes, raw.as_const(&declared), strides.topology >> 4, &bytes[0], bytes.count, root.statics.span(),
+            &fetch[0], &capture) != 0 { return false }
+        let attached = device.pointee.attach_capture(handle, capture.pointee)
+        target.drop_box(capture)
+        return attached
+    }
+
+    unsafe func side_module(_ device: *target.Device, _ strides: borrowing Strides, _ root: borrowing RootLayout) -> *mut target.ShaderHandle {
+        return side_module(device, self.base, strides.values, self.slots, self.steps, self.side, strides.topology, root, grow: self.grow)
+    }
+}
+
+// The side stages `side` (vertex, hull, domain, geometry) as one module pulling the attributes of
+// `desc`'s inputs with the bindings' strides `strides`, for the variant topology `topology` (nil
+// when they cannot be).
+unsafe func side_module(_ device: *target.Device, _ desc: borrowing neutral.PipelineDesc, _ strides: [u32; d3d.vertex_slots], _ slots: u32,
+    _ steps: [u32; d3d.vertex_slots], _ side: borrowing [core.Buffer<u8>; 4], _ topology: u32, _ root: borrowing RootLayout,
+    grow: u64 = 0) -> *mut target.ShaderHandle {
+    let fetch = side_fetch(desc, strides, slots, steps)
+    let kind = topology & 0xf
+    // Grown triangles draw as plain triangles (rumi's adjacency 5).
+    let adjacency: u32 = if grow != 0 { 5 } else if side[1].count() != 0 || side[3].count() != 0 { 0 }
+        else if kind == 6 || kind == 7 { 1 } else if kind == 8 || kind == 9 { 2 } else { 0 }
+    let codes = [side[0].span(), side[1].span(), side[2].span(), side[3].span()]
+    let bytes = root.bytes.span()
+    var module: *mut target.ShaderHandle = nil
+    if device.pointee.d3d12_side_shader(codes, adjacency, topology >> 4, &bytes[0], bytes.count, root.statics.span(),
+        &fetch[0], &module, grow: grow) != 0 { return nil }
+    return module
+}
+
+// A stage's bytecode copied (empty for none); .none when it cannot be.
+unsafe func copy_code(_ code: borrowing dx.D3D12_SHADER_BYTECODE) -> core.Buffer<u8>? {
+    if code.BytecodeLength > 1048576 || (code.BytecodeLength != 0 && code.pShaderBytecode == nil) { return .none }
+    guard var copy = core.try_buffer<u8>(capacity: Int(code.BytecodeLength), allocator: core.system_allocator()) else { return .none }
+    if code.BytecodeLength == 0 { return .some(consume copy) }
+    let bytes = raw.cast_const<Void, u8>(code.pShaderBytecode)
+    if !core.try_append_bytes(&copy, raw.anchored_read_span(bytes, anchor: bytes, count: Int(code.BytecodeLength))) { return .none }
+    return .some(consume copy)
+}
+
+// The attributes a side module's vertex stage pulls, sixteen by location (rumi.SpirvFetch), of
+// `inputs` with the bindings' strides `strides` and steps `steps` (a stride of 0 reads its first
+// element for every vertex and instance).
+func side_fetch(_ desc: borrowing neutral.PipelineDesc, _ strides: [u32; d3d.vertex_slots], _ slots: u32, _ steps: [u32; d3d.vertex_slots])
+    -> [rumi.SpirvFetch; 16] {
+    var fetch = [rumi.SpirvFetch(binding: 0, offset: 0, format: 0, stride: 0, step: 0); 16]
+    for location in 0..<16 {
+        let input = desc.inputs[location]
+        if input.components == 0 || input.binding >= u32(d3d.vertex_slots) || slots & (u32(1) << input.binding) == 0 { continue }
+        let stride = strides[Int(input.binding)]
+        fetch[location] = rumi.SpirvFetch(binding: input.binding, offset: input.offset, format: input.format, stride: stride,
+            step: if stride == 0 { neutral.vertex_step_constant } else { steps[Int(input.binding)] })
+    }
+    return fetch
+}
+
+public struct GraphicsHandle {
+    let state: sync.Shared<GraphicsState>
+}
+
+struct GraphicsState {
+    // Whether draws capture with the targets of `bound` (bit n for slot n) set: Metal drops what goes to other slots; Vulkan
+    // asks a target of every slot the pipeline names, and without one captures nothing (a deviation).
+    unsafe func streams_into(_ device: *target.Device, _ bound: u32) -> Bool {
+        if device.pointee.uses_metal() { return true }
+        let strides = self.description.stream.span()[0].strides
+        for k in 0..<4 { if strides[k] != 0 && bound & (u32(1) << u32(k)) == 0 { return false } }
+        return true
+    }
+
+    let root: sync.Shared<RootLayout>
+    let description: PipelineDescription
+    let layout: d3d.InputLayout
+    let packed: Strides
+    let pipeline: NativePipeline
+    let variants: Mutex<core.HashMap<Strides, NativePipeline>>
+    let vertex_mask: u32
+    // The root block's words the stages read, bit n for word n: draws need those that are addresses or tables set.
+    let root_words: u64
+    // Its D3D12_PRIMITIVE_TOPOLOGY_TYPE, which draws' topologies belong to.
+    let topology_type: u32
+    // Whether its blending reads the blend factor, which draws then set, and whether it tests
+    // stencil, reading OMSetStencilRef's reference.
+    let reads_factor: Bool
+    let tests_stencil: Bool
+    // Whether it tests depth bounds, OMSetDepthBounds's.
+    let tests_bounds: Bool
+    // What its description says, hashed (pipeline_library.yugo).
+    var identity: Identity = Identity()
+    // Whether it has hull and domain stages, whose draws Metal runs a kernel for before their pass.
+    let tessellated: Bool
+    // Whether it is a mesh pipeline (a mesh stage, and an amplification stage or none), which
+    // DispatchMesh draws with and other draws do not, and which has no variants.
+    let mesh: Bool
+    // Whether it streams out: draws with targets bound open a session.
+    let streams: Bool
+    // One of its own among every pipeline of the process, for what lists remember of it (DrawState.selected).
+    let serial: u64
+    // Grown triangles: the push word past the root block where draws write the viewport, plus 1; 0 for
+    // none.
+    var grow_word: u32 = 0
+
+    unsafe func accepts(_ root: *RootLayout) -> Bool {
+        if &self.root.pointee == root { return true }
+        return compatible_roots(self.root.pointee, root.pointee)
+    }
+
+    unsafe func select(_ device: *target.Device, _ vertices: ReadSpan<d3d.VertexSource>, _ topology: u32, _ bare: Bool, _ depth: u32,
+        _ output: *mut *mut target.ResourceHandle, generated: Bool = false) -> i32 {
+        // A mesh pipeline's variants are host Vulkan's alone: without targets, and for generated commands.
+        if self.mesh && !generated && (!bare || device.pointee.uses_metal()) {
+            output.pointee = self.pipeline.handle
+            return 0
+        }
+        var strides: [u32; d3d.vertex_slots] = [0; d3d.vertex_slots]
+        if !d3d.layout_strides(self.layout, vertices, &strides[0]) { return invalid_argument }
+        let key = Strides(values: strides, topology: topology, bare: (if bare { 1 } else { 0 }) | (if generated { 2 } else { 0 }),
+            depth: if self.description.formless.count() != 0 { depth } else { 0 })
+        if key == self.packed {
+            output.pointee = self.pipeline.handle
+            return 0
+        }
+        let cache = core.lock_mutex(self.variants)
+        if let stored = cache.pointee.get(key) {
+            output.pointee = stored.pointee.handle
+            return 0
+        }
+        guard let made = self.description.create(device, key, self.root.pointee) else { return target_failure }
+        let handle = made.handle
+        if case .err(_) = cache.pointee.try_insert(key, consume made) { return out_of_memory }
+        output.pointee = handle
+        return 0
+    }
+}
+
+// A stage laid out for the root signature as `visibility` (D3D12_SHADER_VISIBILITY) sees it.
+unsafe func load_shader(_ device: *target.Device, _ code: borrowing dx.D3D12_SHADER_BYTECODE, _ stage: u32, _ visibility: u32,
+    _ root: borrowing RootLayout, _ output: *mut *mut target.ShaderHandle) -> Result<(), i32> {
+    return load_stage(device, code, stage, root, rumi.D3D12LayoutPolicy(visibility: visibility), output)
+}
+
+unsafe func load_stage(_ device: *target.Device, _ code: borrowing dx.D3D12_SHADER_BYTECODE, _ stage: u32,
+    _ root: borrowing RootLayout, _ policy: rumi.D3D12LayoutPolicy, _ output: *mut *mut target.ShaderHandle,
+    stream: dxbc.DxbcStreamOutput? = .none) -> Result<(), i32> {
+    if code.BytecodeLength > UInt(Int.max_value) || code.pShaderBytecode == nil { return .err(invalid_argument) }
+    let bytes = root.bytes.span()
+    var bounded = policy
+    if device.pointee.bounds_texels() { bounded.robust |= 64 }   // the GPU bounds texel accesses itself
+    // Root descriptors by address, and UAV counters: not MoltenVK's (told by its lack of geometry stages), whose Metal loses the
+    // writes of a counting shader's second UAV (tests/d3d12/counters.c).
+    if device.pointee.has_addresses() { bounded.robust |= if device.pointee.draws_geometry() { u32(384) } else { 128 } }
+    if stage == 2 && !device.pointee.uses_metal() && device.pointee.raster_traits().ordered { bounded.robust |= 512 }
+    if !device.pointee.uses_metal() && device.pointee.tile_support() & 1 != 0 { bounded.robust |= 1024 }
+    if !device.pointee.uses_metal() {
+        if device.pointee.has_waves(vertex: stage == 1) { bounded.robust |= 2048 }
+        if device.pointee.has_wide_atomics() { bounded.robust |= 4096 }
+        if device.pointee.has_image_atomics() { bounded.robust |= rumi.d3d12_image_atomics }
+        if device.pointee.raw_r32_uavs() { bounded.robust |= rumi.d3d12_raw_r32_uavs }
+        if device.pointee.has_any_descriptors() { bounded.robust |= 8192 }
+        if device.pointee.bounds_buffers() { bounded.robust |= 16384 }
+        if device.pointee.has_ray_queries() { bounded.robust |= rumi.d3d12_ray_queries }
+        if device.pointee.has_float64() { bounded.robust |= rumi.d3d12_float64 }
+    }
+    let status = device.pointee.d3d12_layout_shader(raw.cast_const<Void, u8>(code.pShaderBytecode), Int(code.BytecodeLength), stage,
+        &bytes[0], bytes.count, root.statics.span(), bounded, output, stream_output: stream)
+    switch status {
+        case 0: return .ok(())
+        case 3: return .err(unsupported)
+        case 5: return .err(target_failure)
+        default: return .err(invalid_argument)
+    }
+}
+
+// The cull distances `code`'s output signature declares (SV_CullDistance, D3D_NAME_CULL_DISTANCE 3), at most 8, and the
+// register past its outputs; (0, 0) without a signature.
+unsafe func cull_distances(_ code: borrowing dx.D3D12_SHADER_BYTECODE) -> (u32, u32) {
+    if code.pShaderBytecode == nil || code.BytecodeLength == 0 || code.BytecodeLength > 1048576 { return (0, 0) }
+    let bytes = raw.cast_const<Void, u8>(code.pShaderBytecode)
+    guard case .ok(let signature) = rumi.output_signature(raw.anchored_read_span(bytes, anchor: bytes, count: Int(code.BytecodeLength)))
+        else { return (0, 0) }
+    var count: u32 = 0
+    var next: u32 = 0
+    for e in signature.elements.span() {
+        next = core.max(next, e.register + 1)
+        if e.system_value != 3 { continue }
+        for c in 0..<4 { if e.mask & (u32(1) << u32(c)) != 0 { count += 1 } }
+    }
+    return (core.min(count, 8), next)
+}
+
+// A mesh pipeline's linkage of its pixel stage's inputs to its mesh stage's outputs
+// (rumi.d3d12_mesh_links): an input the mesh stage does not write is refused.
+unsafe func mesh_links(_ mesh: borrowing dx.D3D12_SHADER_BYTECODE, _ pixel: borrowing dx.D3D12_SHADER_BYTECODE) -> Result<[u8; 128], i32> {
+    if mesh.pShaderBytecode == nil || pixel.pShaderBytecode == nil || mesh.BytecodeLength > 1048576 || pixel.BytecodeLength > 1048576 {
+        return .err(invalid_argument)
+    }
+    let m = raw.cast_const<Void, u8>(mesh.pShaderBytecode)
+    let p = raw.cast_const<Void, u8>(pixel.pShaderBytecode)
+    switch rumi.d3d12_mesh_links(raw.anchored_read_span(m, anchor: m, count: Int(mesh.BytecodeLength)),
+        raw.anchored_read_span(p, anchor: p, count: Int(pixel.BytecodeLength))) {
+        case .ok(let links): return .ok(links)
+        case .err(_): return .err(invalid_argument)
+    }
+}
+
+// The pipeline's input layout (d3d.link_layout) for the vertex stage `code`; elements need the
+// root signature's ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT.
+unsafe func link_layout(_ input: borrowing dx.D3D12_INPUT_LAYOUT_DESC, _ flags: u32, _ code: borrowing dx.D3D12_SHADER_BYTECODE)
+    -> Result<d3d.InputLayout, i32> {
+    let count = Int(input.NumElements)
+    if count > 32 || (count != 0 && (input.pInputElementDescs == nil ||
+        flags & dx.D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT == 0)) {
+        return .err(invalid_argument)
+    }
+    if code.pShaderBytecode == nil || code.BytecodeLength == 0 || code.BytecodeLength > 1048576 { return .err(invalid_argument) }
+    var elements = raw.assume_init(raw.zeroed<[d3d.InputElement; 32]>())
+    for i in 0..<count {
+        let element = raw.offset_const(input.pInputElementDescs, by: i).pointee
+        elements[i] = d3d.InputElement(semantic: raw.cast_const<i8, u8>(element.SemanticName),
+            index: element.SemanticIndex, format: element.Format, slot: element.InputSlot,
+            offset: element.AlignedByteOffset, classification: element.InputSlotClass, step: element.InstanceDataStepRate)
+    }
+    let start = raw.as_const(&elements[0])
+    let bytes = raw.cast_const<Void, u8>(code.pShaderBytecode)
+    switch d3d.link_layout(raw.anchored_read_span(start, anchor: start, count: count),
+        raw.anchored_read_span(bytes, anchor: bytes, count: Int(code.BytecodeLength))) {
+        case .ok(let layout): return .ok(layout)
+        case .err(.unsupported): return .err(unsupported)
+        case .err(.invalid): return .err(invalid_argument)
+    }
+}
+
+// The render targets whose scalar kind (1 float for normalized and float formats, 2 int, 3 uint) is
+// not their pixel output's (`outputs`, rumi.SpirvStage.outputs bits 8-23): the target's kind, 2
+// bits a target from bit 8 (rumi.D3D12LayoutPolicy.target_kinds).
+// A pipeline's logic operation on Metal: its targets of integer formats (a bit each), which the pixel
+// stage writes through D3D12_LOGIC_OP `op` (rumi.D3D12LayoutPolicy.logic), 0 for none (no logic operation, COPY, or no
+// integer target: Direct3D defines them on integer targets).
+func logic_targets(_ blend: borrowing dx.D3D12_BLEND_DESC, _ desc: borrowing neutral.PipelineDesc) -> u32 {
+    let first = blend.RenderTarget[0]
+    if first.LogicOpEnable == 0 || first.LogicOp == 2 || first.LogicOp > 15 { return 0 }
+    var targets: u32 = 0
+    for slot in 0..<Int(core.min(desc.color_count, 8)) {
+        let format = desc.colors[slot].format
+        if !neutral.integer_format(format) { continue }
+        targets |= u32(1) << u32(slot)
+        // The channel width (kir_logic_outputs: 1 16 bits, 2 8, 3 10:10:10:2) and signedness.
+        let width: u32 = switch format {
+            case 13, 14, 20, 21, 41, 42, 55, 56: 2
+            case 74, 75, 81, 82, 95, 96: 1
+            case 68: 3
+            default: 0
+        }
+        targets |= width << u32(8 + 2 * slot)
+        guard let entry = neutral.color_format(format) else { continue }
+        if entry.numbers == neutral.numbers_sint { targets |= u32(1) << u32(24 + slot) }
+    }
+    return targets
+}
+
+// Host Vulkan's own logic operation (on integer targets alone, as Direct3D 11's ImmediateBindings.native_raster takes it), forced
+// sample count (for no targets or single-sampled ones, without depth and stencil tests) and conservative rasterization in `desc`.
+func native_raster(_ descriptor: borrowing dx.D3D12_GRAPHICS_PIPELINE_STATE_DESC, _ traits: neutral.RasterTraits, _ desc: inout neutral.PipelineDesc) {
+    if traits.logic && logic_targets(descriptor.BlendState, desc) != 0 {
+        desc.logic = d3d.vulkan_logic(descriptor.BlendState.RenderTarget[0].LogicOp) + 1
+    }
+    let raster = descriptor.RasterizerState
+    if raster.ConservativeRaster != 0 { desc.conservative = 1 }
+    if raster.ForcedSampleCount <= 1 || desc.samples > 1 || desc.depth_test != 0 || desc.stencil_test != 0 ||
+        (desc.depth_format != 0 && desc.color_count == 0) { return }
+    desc.raster_samples = raster.ForcedSampleCount
+}
+
+func target_kinds(_ outputs: u32, _ desc: borrowing neutral.PipelineDesc) -> u32 {
+    var kinds: u32 = 0
+    for slot in 0..<Int(core.min(desc.color_count, 8)) {
+        let declared = (outputs >> u32(8 + 2 * slot)) & 3
+        let format = desc.colors[slot].format
+        if declared == 0 || format == 0 { continue }
+        guard let entry = neutral.color_format(format) else { continue }
+        let kind: u32 = if entry.numbers == neutral.numbers_sint { 2 } else if entry.numbers == neutral.numbers_uint { 3 } else { 1 }
+        if kind != declared { kinds |= kind << u32(8 + 2 * slot) }
+    }
+    return kinds
+}
+
+// Whether a target's blend reads the second source (SRC1_COLOR 16, INV_SRC1_COLOR 17, SRC1_ALPHA 18,
+// INV_SRC1_ALPHA 19).
+func dual_source(_ target: borrowing dx.D3D12_RENDER_TARGET_BLEND_DESC) -> Bool {
+    if target.BlendEnable == 0 { return false }
+    for factor in [target.SrcBlend, target.DestBlend, target.SrcBlendAlpha, target.DestBlendAlpha] {
+        if factor >= 16 && factor <= 19 { return true }
+    }
+    return false
+}
+
+unsafe func graphics_state(_ device: *target.Device, _ descriptor: borrowing dx.D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    _ root: borrowing RootHandle, _ meshlet: MeshletCode) -> Result<GraphicsState, i32> {
+    // A mesh pipeline has no vertex, hull, domain or geometry stage and no input layout, and an
+    // amplification stage needs a mesh stage (Direct3D refuses either); where the device has them (OPTIONS7).
+    let mesh = meshlet.mesh.BytecodeLength != 0
+    if mesh {
+        if descriptor.VS.BytecodeLength != 0 || descriptor.HS.BytecodeLength != 0 || descriptor.DS.BytecodeLength != 0 ||
+            descriptor.GS.BytecodeLength != 0 || descriptor.InputLayout.NumElements != 0 || descriptor.PrimitiveTopologyType == 4 {
+            return .err(invalid_argument)
+        }
+        if !device.pointee.draws_meshes() { return .err(invalid_argument) }
+    } else if meshlet.amplification.BytecodeLength != 0 { return .err(invalid_argument) }
+    // A depth-stencil format that is no depth format is taken (Direct3D 12 takes it) as no
+    // depth-stencil target (depth_target_format gives 0).
+    // A target blends or applies a logic operation, never both, and logic operations take one blend
+    // state for every target (Direct3D refuses either). On Metal the pixel stage applies it to integer targets
+    // (logic_targets); host Vulkan reports no OutputMergerLogicOp and ignores it, as vkd3d does on
+    // hosts without them.
+    let blend_state = descriptor.BlendState
+    for i in 0..<8 {
+        let target = blend_state.RenderTarget[if blend_state.IndependentBlendEnable != 0 { i } else { 0 }]
+        if target.BlendEnable != 0 && target.LogicOpEnable != 0 { return .err(invalid_argument) }
+        if blend_state.IndependentBlendEnable != 0 && target.LogicOpEnable != 0 { return .err(invalid_argument) }
+    }
+    // Dual-source blending (a SRC1 factor of the first target's) writes one target, and no other
+    // target blends (Direct3D refuses both).
+    if dual_source(blend_state.RenderTarget[0]) {
+        if descriptor.NumRenderTargets > 1 { return .err(invalid_argument) }
+        if blend_state.IndependentBlendEnable != 0 { for i in 1..<8 { if blend_state.RenderTarget[i].BlendEnable != 0 { return .err(invalid_argument) } } }
+    }
+    // Formats past the targets the pipeline has must be UNKNOWN, and stream output needs the root
+    // signature's ALLOW_STREAM_OUTPUT (Direct3D refuses either).
+    if descriptor.NumRenderTargets <= 8 {
+        for i in Int(descriptor.NumRenderTargets)..<8 { if descriptor.RTVFormats[i] != dx.DXGI_FORMAT_UNKNOWN { return .err(invalid_argument) } }
+    }
+    if descriptor.StreamOutput.NumEntries != 0 && root.layout.pointee.flags & dx.D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT == 0 {
+        return .err(invalid_argument)
+    }
+    // Stream output (stream_output.yugo), resolved for the last stage before the rasterizer. MoltenVK has
+    // none, nor do mesh pipelines or DXIL stages yet: E_NOTIMPL, as vkd3d's tests take an implementation without it to say.
+    var streaming: PipelineStream? = .none
+    if descriptor.StreamOutput.NumEntries != 0 || descriptor.StreamOutput.NumStrides != 0 {
+        if !device.pointee.draws_streams() || mesh { return .err(not_implemented) }
+        let last = if descriptor.GS.BytecodeLength != 0 { descriptor.GS } else if descriptor.DS.BytecodeLength != 0 { descriptor.DS }
+            else { descriptor.VS }
+        if last.pShaderBytecode == nil || last.BytecodeLength == 0 || last.BytecodeLength > 1048576 { return .err(invalid_argument) }
+        let code = raw.cast_const<Void, u8>(last.pShaderBytecode)
+        let bytes = raw.anchored_read_span(code, anchor: code, count: Int(last.BytecodeLength))
+        guard let program = so_program(bytes) else { return .err(not_implemented) }
+        streaming = .some(resolve_pipeline_stream(descriptor.StreamOutput, bytes, program)?)
+    }
+    // Hull and domain stages come together, and draw patches alone (Direct3D refuses others).
+    let tessellated = descriptor.HS.BytecodeLength != 0
+    if tessellated != (descriptor.DS.BytecodeLength != 0) || tessellated != (descriptor.PrimitiveTopologyType == 4) {
+        return .err(invalid_argument)
+    }
+    // A mesh pipeline draws no input assembler topology: its topology type is ignored (UNDEFINED
+    // taken, as Direct3D takes it).
+    var profiled = descriptor
+    if mesh { profiled.PrimitiveTopologyType = 3 }
+    if !pipeline_profile(profiled, resource_rules(device)) { return .err(unsupported) }
+    // Geometry, hull and domain stages run with the vertex stage as one module on Metal, each variant's made
+    // of their bytecode; host Vulkan takes them as its own (`staged`), where its device has geometry stages (MoltenVK, without them,
+    // draws nothing of patches either: tests/d3d12/stages.c).
+    let geometric = descriptor.GS.BytecodeLength != 0
+    let metal = device.pointee.uses_metal()
+    let sided = metal && (tessellated || geometric)
+    let staged = !metal && (tessellated || geometric)
+    if staged && (!device.pointee.draws_geometry() || (tessellated && !device.pointee.draws_tessellation())) { return .err(unsupported) }
+    // Conservative rasterization and forced sample counts: triangles grown through the side path
+    // (on Metal, without geometry or tessellation stages), the pixel stage keeping what the mode asks. Lines and points
+    // rasterize as they are.
+    let rasterizer = descriptor.RasterizerState
+    let grow_mode: u32 = if rasterizer.ConservativeRaster != 0 { 1 } else if rasterizer.ForcedSampleCount != 0 { 0x100 | rasterizer.ForcedSampleCount } else { 0 }
+    // Host Vulkan rasterizes both itself (native_raster).
+    let growing = metal && grow_mode != 0 && descriptor.PrimitiveTopologyType == 3
+    if growing && (sided || mesh) { return .err(unsupported) }
+    let traits = device.pointee.raster_traits()
+    if !metal && ((rasterizer.ConservativeRaster != 0 && traits.conservative == 0) || (rasterizer.ForcedSampleCount > 1 && !traits.forced)) {
+        return .err(unsupported)
+    }
+    let none = dx.D3D12_SHADER_BYTECODE(pShaderBytecode: nil, BytecodeLength: 0)
+    guard let vertex_code = copy_code(if sided || growing { descriptor.VS } else { none }),
+        let hull_code = copy_code(if sided { descriptor.HS } else { none }), let domain_code = copy_code(if sided { descriptor.DS } else { none }),
+        let geometry_code = copy_code(if sided { descriptor.GS } else { none })
+        else { return .err(out_of_memory) }
+    let side = [consume vertex_code, consume hull_code, consume domain_code, consume geometry_code]
+    var stages = Stages(vertex: nil, fragment: nil, task: nil, hull: nil, domain: nil, geometry: nil)
+    let layout = root.layout
+    // The rasterized stage's cull distances (the geometry stage's, else the domain stage's, else the vertex stage's), which
+    // the pixel stage tests: on Metal by the count; on host Vulkan, which has none, the vertex stage hands kept flags on at
+    // a location past its outputs (and the distances past them), where they fit below 31 (rumi's kir_culls.yugo).
+    var vertex_policy = rumi.D3D12LayoutPolicy(visibility: dx.D3D12_SHADER_VISIBILITY_VERTEX)
+    var culls: u32 = 0
+    if !mesh {
+        let rasterized = if descriptor.GS.BytecodeLength != 0 { descriptor.GS } else if descriptor.DS.BytecodeLength != 0 { descriptor.DS }
+            else { descriptor.VS }
+        let (count, next) = cull_distances(rasterized)
+        if count > 0 && device.pointee.uses_metal() { culls = count }
+        else if count > 0 && !staged && next + (if count > 4 { u32(4) } else { 2 }) <= 31 { culls = count | (next << 8); vertex_policy.culls = culls }
+    }
+    // On host Vulkan the last stage before the rasterizer captures the declaration itself.
+    var captured: dxbc.DxbcStreamOutput? = .none
+    if !metal { if case .some(let s) = streaming {
+        captured = .some(dxbc.DxbcStreamOutput(entries: s.declared.entries, count: s.declared.count, strides: s.declared.strides, native: 1))
+    } }
+    if mesh {
+        load_shader(device, meshlet.mesh, rumi.spirv_mesh_shader, d3d12_visibility_mesh, layout.pointee, &stages.vertex)?
+        if meshlet.amplification.BytecodeLength != 0 {
+            load_shader(device, meshlet.amplification, rumi.spirv_task_shader, d3d12_visibility_amplification, layout.pointee, &stages.task)?
+        }
+    } else if !sided {
+        // Only the last stage before the rasterizer makes its position Vulkan's.
+        if staged { vertex_policy.keep_y = 1 }
+        load_stage(device, descriptor.VS, 1, layout.pointee, vertex_policy, &stages.vertex, stream: if staged { .none } else { captured })?
+    }
+    if staged && tessellated {
+        load_stage(device, descriptor.HS, rumi.spirv_tess_control, layout.pointee,
+            rumi.D3D12LayoutPolicy(visibility: d3d12_visibility_hull), &stages.hull)?
+        load_stage(device, descriptor.DS, rumi.spirv_tess_evaluation, layout.pointee,
+            rumi.D3D12LayoutPolicy(visibility: d3d12_visibility_domain, keep_y: if geometric { 1 } else { 0 }), &stages.domain,
+            stream: if geometric { .none } else { captured })?
+    }
+    if staged && geometric {
+        load_stage(device, descriptor.GS, rumi.spirv_geometry, layout.pointee,
+            rumi.D3D12LayoutPolicy(visibility: d3d12_visibility_geometry), &stages.geometry, stream: captured)?
+    }
+    // A pipeline may have no pixel stage (depth alone, or no target written).
+    // The rasterizer's sample queries answer the pipeline's sample count.
+    var pixel_policy = rumi.D3D12LayoutPolicy(visibility: dx.D3D12_SHADER_VISIBILITY_PIXEL)
+    pixel_policy.raster_samples = core.max(descriptor.SampleDesc.Count, 1)
+    pixel_policy.culls = culls
+    // A8_UNORM targets, made as R8: the pixel stage writes their alpha to red.
+    for i in 0..<Int(core.min(descriptor.NumRenderTargets, 8)) {
+        if descriptor.RTVFormats[i] == dx.DXGI_FORMAT_A8_UNORM { pixel_policy.alpha_targets |= u32(1) << u32(i) }
+    }
+    if descriptor.PS.BytecodeLength != 0 {
+        // A mesh pipeline's pixel stage reads the mesh stage's outputs by semantic (d3d12_mesh_links).
+        if mesh {
+            pixel_policy.links = mesh_links(meshlet.mesh, descriptor.PS)?
+            pixel_policy.linked = 1
+        }
+        load_stage(device, descriptor.PS, 2, layout.pointee, pixel_policy, &stages.fragment)?
+    }
+    let allocator = core.system_allocator()
+    let inputs = if mesh { d3d.InputLayout(inputs: raw.assume_init(raw.zeroed<[d3d.LayoutInput; d3d.vertex_slots]>()), count: 0,
+            steps: [0; d3d.vertex_slots], slots: 0, id: 0) }
+        else { link_layout(descriptor.InputLayout, layout.pointee.flags, descriptor.VS)? }
+    // The first pipeline's strides: each slot's elements packed.
+    var packed: [u32; d3d.vertex_slots] = [0; d3d.vertex_slots]
+    var desc = neutral.empty_pipeline()
+    for k in 0..<inputs.count {
+        let a = inputs.inputs[k]
+        desc.inputs[Int(a.location)] = neutral.VertexInput(binding: a.slot, offset: a.offset, components: a.components, kind: a.kind,
+            format: a.format)
+        packed[Int(a.slot)] = core.max(packed[Int(a.slot)], a.offset + a.bytes)
+    }
+    let raster = descriptor.RasterizerState
+    desc.cull = if raster.CullMode == dx.D3D12_CULL_MODE_FRONT { 1 } else if raster.CullMode == dx.D3D12_CULL_MODE_BACK { 2 } else { 0 }
+    desc.counter_clockwise = if raster.FrontCounterClockwise != 0 { 1 } else { 0 }
+    // Wireframe fill; depth clamped where clipping is off.
+    desc.polygon_mode = if raster.FillMode == 2 { 1 } else { 0 }
+    desc.depth_clamp = if raster.DepthClipEnable == 0 { 1 } else { 0 }
+    // Each render target's format and blending: RenderTarget[0]'s for all unless blending is
+    // independent. A slot of UNKNOWN format is no target.
+    let blend = descriptor.BlendState
+    desc.color_count = descriptor.NumRenderTargets
+    // A blend factor read (CONSTANT_COLOR to ONE_MINUS_CONSTANT_ALPHA) is OMSetBlendFactor's; one of
+    // the SRC1 factors (15 and over) target 0's dual-source blending.
+    var reads_factor = false
+    var dual = false
+    for i in 0..<Int(descriptor.NumRenderTargets) {
+        let format = rendered_format(descriptor.RTVFormats[i])
+        if format == 0 { continue }
+        let b = if blend.IndependentBlendEnable != 0 { blend.RenderTarget[i] } else { blend.RenderTarget[0] }
+        guard var color = d3d.color_target(b.BlendEnable != 0, b.SrcBlend, b.DestBlend, b.BlendOp, b.SrcBlendAlpha, b.DestBlendAlpha,
+            b.BlendOpAlpha, u32(b.RenderTargetWriteMask)) else { return .err(invalid_argument) }
+        color.format = format
+        // A target without alpha (BGRX) blends as though its alpha were 1: DEST_ALPHA is ONE,
+        // INV_DEST_ALPHA ZERO, and SRC_ALPHA_SAT ZERO.
+        if let entry = d3d.dxgi_format(descriptor.RTVFormats[i]), entry.swizzle == 0x0205_0403 {
+            for k in 0..<2 {
+                color.blend_color[k] = opaque_factor(color.blend_color[k])
+                color.blend_alpha[k] = opaque_factor(color.blend_alpha[k])
+            }
+        }
+        if color.blend != 0 {
+            for k in 0..<2 {
+                if (color.blend_color[k] >= 10 && color.blend_color[k] <= 13) || (color.blend_alpha[k] >= 10 && color.blend_alpha[k] <= 13) {
+                    reads_factor = true
+                }
+                if i == 0 && (color.blend_color[k] >= 15 || color.blend_alpha[k] >= 15) { dual = true }
+            }
+        }
+        desc.colors[i] = color
+    }
+    desc.alpha_to_coverage = if blend.AlphaToCoverageEnable != 0 { 1 } else { 0 }
+    // Its targets' samples (2 or 4 for multisampled ones), and the samples a draw may cover.
+    desc.samples = descriptor.SampleDesc.Count
+    desc.sample_mask = descriptor.SampleMask
+    if reads_factor { desc.dynamic_states |= neutral.dynamic_blend_constants }
+    // The depth-stencil target's format, tests and bias; the stencil reference is OMSetStencilRef's.
+    let formless = descriptor.DSVFormat == dx.DXGI_FORMAT_UNKNOWN && meshlet.mesh.BytecodeLength == 0 &&
+        (descriptor.DepthStencilState.DepthEnable != 0 || descriptor.DepthStencilState.StencilEnable != 0 || meshlet.bounds)
+    let unbound = desc
+    let depth_format = if formless { depth_target_format(dx.DXGI_FORMAT_D32_FLOAT_S8X24_UINT) } else { depth_target_format(descriptor.DSVFormat) }
+    var tests_stencil = false
+    let tests_bounds = meshlet.bounds && depth_format != 0
+    if tests_bounds { desc.dynamic_states |= neutral.dynamic_depth_bounds }
+    if depth_format != 0 {
+        let ds = descriptor.DepthStencilState
+        desc.depth_format = depth_format
+        desc.depth_test = if ds.DepthEnable != 0 { 1 } else { 0 }
+        desc.depth_write = if ds.DepthEnable != 0 && ds.DepthWriteMask == dx.D3D12_DEPTH_WRITE_MASK_ALL { 1 } else { 0 }
+        if ds.DepthEnable != 0 {
+            guard let compare = d3d.compare_op(ds.DepthFunc) else { return .err(invalid_argument) }
+            desc.depth_compare = compare
+        }
+        if ds.StencilEnable != 0 && neutral.has_stencil(depth_format) {
+            guard let front = stencil_face(ds.FrontFace, ds.StencilReadMask, ds.StencilWriteMask),
+                let back = stencil_face(ds.BackFace, ds.StencilReadMask, ds.StencilWriteMask) else { return .err(invalid_argument) }
+            desc.stencil_test = 1
+            desc.stencil = [front, back]
+            desc.dynamic_states |= neutral.dynamic_stencil_reference
+            tests_stencil = true
+        }
+        if raster.DepthBias != 0 || raster.SlopeScaledDepthBias != 0 {
+            if !(raster.DepthBiasClamp == raster.DepthBiasClamp) || !(raster.SlopeScaledDepthBias == raster.SlopeScaledDepthBias) {
+                return .err(invalid_argument)
+            }
+            let unorm = descriptor.DSVFormat == dx.DXGI_FORMAT_D24_UNORM_S8_UINT || descriptor.DSVFormat == dx.DXGI_FORMAT_D16_UNORM
+            desc.depth_bias = if unorm { neutral.depth_bias_unorm } else { 1 }
+            desc.depth_bias_factors = [f32(raster.DepthBias), raster.DepthBiasClamp, raster.SlopeScaledDepthBias]
+        }
+    }
+    if !metal { native_raster(descriptor, traits, &desc) }
+    let tested = desc
+    if formless { desc = unbound }
+    // Its topology type's lists, the first variant's (patches of the hull stage's declared control
+    // points); draws' topologies make others.
+    let first_topology: u32 = if descriptor.PrimitiveTopologyType == 1 { 0 } else if descriptor.PrimitiveTopologyType == 2 { 1 }
+        else if descriptor.PrimitiveTopologyType == 4 { 10 } else { 3 }
+    // A side pipeline's first module stands for its vertex stage: its push bytes, sets and varyings.
+    if sided {
+        stages.vertex = side_module(device, desc, packed, inputs.slots, inputs.steps, side, first_topology, layout.pointee)
+        if stages.vertex == nil { return .err(unsupported) }
+    }
+    // On Metal, a pixel stage reading fewer components than the vertex stage writes reads its
+    // components of the wider outputs, dual-source blending takes its second output as the
+    // second source, a sample mask leaving samples out applies there (Metal pipelines have
+    // none), and outputs of another scalar kind than their targets' take the targets' kinds, their
+    // bits kept (Metal refuses the mismatch; Direct3D writes the bits): it is laid out again for
+    // the pipeline (as D3D11's widen_pixel).
+    if stages.fragment != nil && device.pointee.uses_metal() {
+        let widths = d3d.wider_outputs(stages.vertex.pointee.summary().varyings, stages.fragment.pointee.summary().varyings)
+        let samples_bits = (u32(1) << descriptor.SampleDesc.Count) - 1
+        let masked = descriptor.SampleMask & samples_bits != samples_bits
+        let kinds = target_kinds(stages.fragment.pointee.summary().outputs, desc)
+        let logical = logic_targets(descriptor.BlendState, desc)
+        if widths != 0 || dual || masked || kinds != 0 || logical != 0 || growing {
+            var policy = pixel_policy
+            policy.input_widths = widths
+            policy.dual = if dual { 1 } else { 0 }
+            if masked { policy.sample_mask = descriptor.SampleMask & samples_bits }
+            policy.target_kinds = kinds
+            if logical != 0 { policy.logic = descriptor.BlendState.RenderTarget[0].LogicOp + 1; policy.logic_targets = logical }
+            if growing { policy.grow = grow_mode }
+            var widened: *mut target.ShaderHandle = nil
+            load_stage(device, descriptor.PS, 2, layout.pointee, policy, &widened)?
+            target.drop_box(stages.fragment)
+            stages.fragment = widened
+        }
+    }
+    if stages.fragment != nil && !metal && dual {
+        pixel_policy.dual = 1
+        var laid: *mut target.ShaderHandle = nil
+        load_stage(device, descriptor.PS, 2, layout.pointee, pixel_policy, &laid)?
+        target.drop_box(stages.fragment)
+        stages.fragment = laid
+    }
+    // A mesh pipeline's amplification stage reads the mesh stage's push block (Metal's replay
+    // gives both the same words), so the block holds the larger; host Vulkan's stages before the pixel stage share it too.
+    var vertex_push = core.max(stages.vertex.pointee.summary().push_bytes,
+        if stages.task != nil { stages.task.pointee.summary().push_bytes } else { u32(0) })
+    let fragment_push = if stages.fragment != nil { stages.fragment.pointee.summary().push_bytes } else { u32(0) }
+    var read_words = stages.vertex.pointee.summary().root_words
+    if stages.task != nil { read_words |= stages.task.pointee.summary().root_words }
+    if stages.fragment != nil { read_words |= stages.fragment.pointee.summary().root_words }
+    var sets: u32 = 0
+    for stage in [stages.hull, stages.domain, stages.geometry] {
+        if stage == nil { continue }
+        vertex_push = core.max(vertex_push, stage.pointee.summary().push_bytes)
+        read_words |= stage.pointee.summary().root_words
+        for r in stage.pointee.resources() { sets |= u32(1) << r.set }
+    }
+    // An index past the viewports set draws in viewport 0, as D3D11's.
+    if (staged || (mesh && !metal)) && device.pointee.repeats_viewports() { desc.viewports = neutral.viewports_repeat }
+    desc.vertex_push = vertex_push
+    desc.fragment_push = fragment_push
+    for r in stages.vertex.pointee.resources() { sets |= u32(1) << r.set }
+    if stages.fragment != nil { for r in stages.fragment.pointee.resources() { sets |= u32(1) << r.set } }
+    if stages.task != nil { for r in stages.task.pointee.resources() { sets |= u32(1) << r.set } }
+    // A pipeline that streams keeps its declaration and, without side stages, its vertex stage's bytecode for its
+    // variants' capture kernels; rasterizing no stream, its draws are discarded after capture.
+    var declared = core.buffer<dxbc.DxbcStreamOutput>(capacity: 0)
+    var capture_vertex = core.buffer<u8>(capacity: 0)
+    if case .some(let s) = streaming {
+        guard case .ok(_) = declared.try_append(s.declared) else { return .err(out_of_memory) }
+        if s.discards { desc.cull = 4 }
+        if !sided && metal {
+            guard let code = copy_code(descriptor.VS) else { return .err(out_of_memory) }
+            capture_vertex = consume code
+        }
+    }
+    let streams = declared.count() > 0
+    // Grown triangles' viewport words follow the root block; the pixel stage's flat inputs keep their corners' own.
+    let grow_word: u32 = if growing { layout.pointee.root.words } else { 0 }
+    let grow_flat: u64 = if growing && descriptor.PS.BytecodeLength != 0 {
+        u64(rumi.d3d12_pixel_flat_inputs(raw.anchored_read_span(raw.cast_const<Void, u8>(descriptor.PS.pShaderBytecode),
+            anchor: raw.cast_const<Void, u8>(descriptor.PS.pShaderBytecode), count: Int(descriptor.PS.BytecodeLength)), core.system_allocator()))
+    } else { 0 }
+    var late = core.buffer<neutral.PipelineDesc>(capacity: 0)
+    if formless {
+        var whole = desc
+        whole.depth_test = tested.depth_test
+        whole.depth_write = tested.depth_write
+        whole.depth_compare = tested.depth_compare
+        whole.stencil_test = tested.stencil_test
+        whole.stencil = tested.stencil
+        whole.depth_bias = tested.depth_bias
+        whole.depth_bias_factors = tested.depth_bias_factors
+        whole.dynamic_states |= tested.dynamic_states & (neutral.dynamic_stencil_reference | neutral.dynamic_depth_bounds)
+        guard case .ok(_) = late.try_append(whole) else { return .err(out_of_memory) }
+    }
+    var spec = PipelineDescription(stages: consume stages, base: desc, layouts: device.pointee.heap_layouts(),
+        strip_cut: descriptor.IBStripCutValue, used_sets: sets, slots: inputs.slots, steps: inputs.steps, side: consume side,
+        stream: consume declared, capture_vertex: consume capture_vertex, formless: consume late)
+    if staged && tessellated {
+        let code = raw.cast_const<Void, u8>(descriptor.HS.pShaderBytecode)
+        spec.points = rumi.d3d12_hull_points(raw.anchored_read_span(code, anchor: code, count: Int(descriptor.HS.BytecodeLength)))
+    }
+    if growing { spec.grow = u64(grow_word + 1) | (grow_flat << 32) }
+    let strides = Strides(values: packed, topology: first_topology, bare: 0)
+    guard let native = spec.create(device, strides, layout.pointee) else { return .err(target_failure) }
+    guard let map = core.try_hash_map<Strides, NativePipeline>(capacity: 0, allocator: allocator),
+        case .ok(let variants) = core.try_mutex(consume map, allocator: allocator) else { return .err(out_of_memory) }
+    return .ok(GraphicsState(root: root.layout, description: consume spec, layout: inputs, packed: strides,
+        pipeline: consume native, variants: consume variants, vertex_mask: inputs.slots,
+        root_words: read_words, topology_type: descriptor.PrimitiveTopologyType, reads_factor: reads_factor,
+        tests_stencil: tests_stencil, tests_bounds: tests_bounds, tessellated: tessellated, mesh: mesh, streams: streams,
+        serial: pipeline_serials.fetch_add(1, ordering: .relaxed), grow_word: if growing { grow_word + 1 } else { 0 }))
+}
+
+// A mesh pipeline's mesh and amplification stages (pipeline state streams' subobjects 25 and 24),
+// both empty for other pipelines, and what else only streams say.
+public struct MeshletCode {
+    let mesh: dx.D3D12_SHADER_BYTECODE
+    let amplification: dx.D3D12_SHADER_BYTECODE
+    // Whether the pipeline tests depth bounds (D3D12_DEPTH_STENCIL_DESC1), which the description beside it has no word for.
+    var bounds: Bool = false
+}
+
+func no_meshlet() -> MeshletCode {
+    let none = dx.D3D12_SHADER_BYTECODE(pShaderBytecode: nil, BytecodeLength: 0)
+    return MeshletCode(mesh: none, amplification: none)
+}
+
+// D3D12_SHADER_VISIBILITY_HULL, _DOMAIN, _GEOMETRY, _AMPLIFICATION and _MESH.
+let d3d12_visibility_hull: u32 = 2
+let d3d12_visibility_domain: u32 = 3
+let d3d12_visibility_geometry: u32 = 4
+let d3d12_visibility_amplification: u32 = 6
+let d3d12_visibility_mesh: u32 = 7
+
+unsafe func load_graphics(_ device: *target.Device, _ descriptor: *dx.D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    _ root: borrowing RootHandle, _ meshlet: MeshletCode) -> Result<GraphicsHandle, i32> {
+    var state = graphics_state(device, descriptor.pointee, root, meshlet)?
+    state.identity = graphics_identity(descriptor, root, meshlet)
+    guard case .ok(let shared) = sync.try_shared(consume state, allocator: core.system_allocator())
+        else { return .err(out_of_memory) }
+    return .ok(GraphicsHandle(state: shared))
+}
+
+// A pipeline state object: a graphics or a compute pipeline.
+public enum PipelineHandle {
+    case graphics(GraphicsHandle)
+    case compute(ComputeHandle)
+}
+
+public struct ComputeHandle {
+    let state: sync.Shared<ComputeState>
+}
+
+struct Kernel {
+    let stage: *mut target.ShaderHandle
+
+    deinit { unsafe { target.drop_box(self.stage) } }
+}
+
+// A compute pipeline: its stage laid out for its root signature (every parameter visible), the
+// target pipeline, the root block's words it reads (bit n for word n) and the heap sets it reads.
+struct ComputeState {
+    let root: sync.Shared<RootLayout>
+    let kernel: Kernel
+    let pipeline: NativePipeline
+    let root_words: u64
+    let used_sets: u32
+    // The same kernel for commands generated on the GPU (indirect.yugo), made when first used.
+    let generated: Mutex<NativePipeline?>
+    // A state object's ray tracing pipeline (state_objects.yugo), which only DispatchRays runs; it has no kernel.
+    var rays: Bool = false
+    var identity: Identity = Identity()
+
+    // That pipeline; nil when the host refuses it.
+    unsafe func generated_pipeline(_ device: *target.Device) -> *mut target.ResourceHandle {
+        if self.rays { return nil }
+        let held = core.lock_mutex(self.generated)
+        if case .some(let made) = borrow held.pointee { return made.pointee.handle }
+        let layouts = device.pointee.heap_layouts()
+        let native = device.pointee.compute_pipeline(self.kernel.stage.pointee, &layouts[0], self.used_sets, 0, false, generated: true)
+        if native != nil { held.pointee = .some(NativePipeline(handle: native, module: nil)) }
+        return native
+    }
+
+    unsafe func accepts(_ root: *RootLayout) -> Bool {
+        if &self.root.pointee == root { return true }
+        return compatible_roots(self.root.pointee, root.pointee)
+    }
+}
+
+unsafe func load_compute(_ device: *target.Device, _ descriptor: *dx.D3D12_COMPUTE_PIPELINE_STATE_DESC, _ root: borrowing RootHandle)
+    -> Result<ComputeHandle, i32> {
+    let d = descriptor.pointee
+    if d.NodeMask > 1 || d.Flags != 0 { return .err(unsupported) }
+    if d.CS.pShaderBytecode == nil || d.CS.BytecodeLength == 0 || d.CS.BytecodeLength > UInt(rumi.d3d12_stage_byte_limit(3)) { return .err(invalid_argument) }
+    let identity = compute_identity(descriptor, root)
+    let cached = compute_cache_input(d.CachedPSO, identity, device, root.layout.pointee.statics.span())?
+    var stage: *mut target.ShaderHandle = nil
+    load_shader(device, d.CS, 3, 0, root.layout.pointee, &stage)?
+    let kernel = Kernel(stage: stage)
+    // Check even on a live stage hit. A successful creation can cause the
+    // caller to retain the old blob indefinitely instead of saving a new one.
+    if let code = cached.code, code != stage.pointee.compute_code() { return .err(error_version_mismatch) }
+    let summary = stage.pointee.summary()
+    var sets: u32 = 0
+    for r in stage.pointee.resources() { sets |= u32(1) << r.set }
+    let native = device.pointee.d3d12_compute_pipeline(stage.pointee, sets, cached.bytes, cached.size)
+    if native == nil { return .err(target_failure) }
+    let unmade: NativePipeline? = .none
+    guard case .ok(let generated) = core.try_mutex(consume unmade, allocator: core.system_allocator()) else { return .err(out_of_memory) }
+    let state = ComputeState(root: root.layout, kernel: consume kernel, pipeline: NativePipeline(handle: native, module: nil),
+        root_words: summary.root_words, used_sets: sets, generated: consume generated, identity: identity)
+    guard case .ok(let shared) = sync.try_shared(consume state, allocator: core.system_allocator()) else { return .err(out_of_memory) }
+    return .ok(ComputeHandle(state: shared))
+}
+
+// A blend factor of a target without alpha: DEST_ALPHA (8) as ONE, INV_DEST_ALPHA (9) and
+// SRC_ALPHA_SAT (14) as ZERO, as D3D11's.
+func opaque_factor(_ factor: u32) -> u32 {
+    return if factor == 8 { 1 } else if factor == 9 || factor == 14 { 0 } else { factor }
+}
+
+func stencil_face(_ face: dx.D3D12_DEPTH_STENCILOP_DESC, _ read: u8, _ write: u8) -> neutral.StencilFace? {
+    guard let fail = d3d.stencil_op(face.StencilFailOp), let depth_fail = d3d.stencil_op(face.StencilDepthFailOp),
+        let pass = d3d.stencil_op(face.StencilPassOp), let compare = d3d.compare_op(face.StencilFunc) else { return .none }
+    return .some(neutral.StencilFace(fail: fail, pass: pass, depth_fail: depth_fail, compare: compare, compare_mask: u32(read),
+        write_mask: u32(write), reference: 0))
+}

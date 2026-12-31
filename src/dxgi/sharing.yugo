@@ -1,0 +1,381 @@
+import conversion.target as target
+import core
+import dxgi_api as dx
+import raw
+import sync
+
+// Shared resources: a process-wide registry of the
+// resources Tezhip's devices share with each other, in libtezhip_dxgi so that every frontend's library
+// reaches the same one. An entry holds the creating frontend's payload (its native object, which the
+// opening device wraps in a resource object of its own), the resource's description, its keyed mutex
+// and the last submission that used it (GPU order across devices); it lives while a resource object or
+// an NT handle refers to it, then its payload is released through the frontend's own function.
+//
+// Handles, as Windows gives them:
+// - a legacy (KMT) handle, one per resource, a 32-bit value with bits 30 and 31 set naming the entry's
+//   slot and generation; it is not closed;
+// - NT handles, a new one for each CreateSharedHandle, optionally named, each keeping the entry alive
+//   until tezhip_dxgi_close_handle closes it (the embedder's CloseHandle): Tezhip's handle tag
+//   (latency.yugo's) with 0x80 in the handle-number byte, its slot and generation.
+// A stale, closed or forged handle is refused without being dereferenced.
+
+const share_slots = 2048
+const nt_slots = 4096
+const name_units = 128
+let kmt_bits: u64 = 0xc000_0000
+// NT handles: latency.yugo's tag with 0x80 in bits 40 to 47, which its handle numbers (1 to 31) never have.
+let nt_tag: u64 = 0x4b48_8000_0000_0000
+// A 32-bit program's handles have 32 bits: 0b10, 18 bits of the slot's generation and 12 of its number (a legacy handle has 0b11, and
+// Windows' own are small).
+let small_nt_bits: u64 = 0x8000_0000
+func nt_bits(_ slot: Int, _ generation: u32) -> u64 {
+    if target.below() { return small_nt_bits | ((u64(generation) & 0x3_ffff) << 12) | u64(slot) }
+    return nt_tag | ((u64(generation) & 0xff_ffff) << 16) | u64(slot)
+}
+// Win32's and DXGI's answers.
+let invalid_call: i32 = i32(truncating: u32(0x887a_0001))
+let name_exists: i32 = i32(truncating: u32(0x887a_002c))
+let not_found: i32 = i32(truncating: u32(0x887a_0002))
+let wait_abandoned_code: i32 = 0x80
+let wait_timeout_code: i32 = 0x102
+
+unsafe func keep_payload(_ payload: *mut Void) -> u32 { return 0 }
+// Releases a retained Metal object (a device's timeline; host.mm, through the target layer).
+unsafe func release_object(_ object: *mut Void) { target.release_shared(object) }
+
+struct ShareEntry {
+    var used: Bool
+    var generation: u32
+    var refs: u32
+    var payload: *mut Void
+    var release: unsafe (*mut Void) -> u32
+    var kind: u32
+    var flags: u32
+    var desc: [u32; 16]
+    // The keyed mutex: the key it was last released with (0 at first), the resource object holding it
+    // (0 for none), and whether an object went while holding it.
+    var key: u64
+    var holder: u64
+    var abandoned: Bool
+    var named: Bool
+    var name: [u16; name_units]
+    // The last submission that used it: its device's timeline (retained by the frontend) and value.
+    var timeline: *mut Void
+    var value: u64
+}
+
+struct NtSlot {
+    var used: Bool
+    var generation: u32
+    var entry: u64
+}
+
+static var entries: [ShareEntry; share_slots] = [ShareEntry(used: false, generation: 1, refs: 0, payload: nil, release: keep_payload, kind: 0,
+    flags: 0, desc: [0; 16], key: 0, holder: 0, abandoned: false, named: false, name: [0; name_units], timeline: nil, value: 0); share_slots]
+static var nts: [NtSlot; nt_slots] = [NtSlot(used: false, generation: 1, entry: 0); nt_slots]
+static let share_lock: sync.Atomic<u32> = zeroed
+
+func lock_shares() {
+    while true {
+        if case .ok(_) = share_lock.compare_exchange(expected: 0, desired: 1, ordering: .acquiring, failure_ordering: .relaxed) { return }
+    }
+}
+func unlock_shares() { share_lock.store(0, ordering: .releasing) }
+
+// An entry's token: its slot (bits 0 to 15) and generation (bits 16 to 47), never 0.
+func entry_token(_ slot: Int, _ generation: u32) -> u64 { return (u64(generation) << 16) | u64(slot) }
+// The slot a token names while its entry lives; -1 otherwise. Call with the lock held.
+unsafe func entry_slot(_ token: u64) -> Int {
+    let slot = Int(token & 0xffff)
+    if slot >= share_slots || !entries[slot].used || entry_token(slot, entries[slot].generation) != token { return -1 }
+    return slot
+}
+
+// Drops a reference to the entry at `slot`; returns the payload to release when it was the last, with
+// its function. Call with the lock held, and release outside it.
+unsafe func unref(_ slot: Int) -> (*mut Void, unsafe (*mut Void) -> u32, *mut Void) {
+    entries[slot].refs -= 1
+    if entries[slot].refs != 0 { return (nil, keep_payload, nil) }
+    let payload = entries[slot].payload
+    let release = entries[slot].release
+    let timeline = entries[slot].timeline
+    entries[slot].used = false
+    entries[slot].generation &+= 1
+    if entries[slot].generation == 0 { entries[slot].generation = 1 }
+    entries[slot].payload = nil
+    entries[slot].timeline = nil
+    return (payload, release, timeline)
+}
+
+// Releases what a dropped entry held: its payload, through its frontend's function, and its timeline.
+unsafe func release_outside(_ dropped: (*mut Void, unsafe (*mut Void) -> u32, *mut Void)) {
+    let (payload, release, timeline) = dropped
+    if payload != nil { let _ = release(payload) }
+    if timeline != nil { release_object(timeline) }
+}
+
+// Registers a shared resource: `payload` (released by `release` once nothing refers to the entry), its
+// kind and description (up to 64 bytes, as the frontend reads it back), and its flags (bit 0 a keyed
+// mutex, bit 1 NT handles). The caller holds the first reference. 0 when the registry is full.
+@export("C", name: "tezhip_dxgi_share_register")
+unsafe func share_register(_ payload: *mut Void, _ release: unsafe (*mut Void) -> u32, _ kind: u32, _ desc: *u8, _ bytes: u32,
+    _ flags: u32) -> u64 {
+    if payload == nil || bytes > 64 || (bytes != 0 && desc == nil) { return 0 }
+    lock_shares()
+    for slot in 0..<share_slots {
+        if entries[slot].used { continue }
+        entries[slot].used = true
+        entries[slot].refs = 1
+        entries[slot].payload = payload
+        entries[slot].release = release
+        entries[slot].kind = kind
+        entries[slot].flags = flags
+        entries[slot].desc = [0; 16]
+        raw.copy_bytes(raw.cast<[u32; 16], u8>(&entries[slot].desc), from: desc, count: Int(bytes))
+        entries[slot].key = 0
+        entries[slot].holder = 0
+        entries[slot].abandoned = false
+        entries[slot].named = false
+        entries[slot].timeline = nil
+        entries[slot].value = 0
+        let token = entry_token(slot, entries[slot].generation)
+        unlock_shares()
+        return token
+    }
+    unlock_shares()
+    return 0
+}
+
+// Another reference to an entry (an opened resource object); 0 for a token no longer live.
+@export("C", name: "tezhip_dxgi_share_retain")
+unsafe func share_retain(_ token: u64) -> u32 {
+    lock_shares()
+    let slot = entry_slot(token)
+    if slot >= 0 { entries[slot].refs += 1 }
+    unlock_shares()
+    return if slot >= 0 { 1 } else { 0 }
+}
+
+// A resource object's reference gone; one holding the keyed mutex leaves it abandoned (Windows'
+// WAIT_ABANDONED from then on).
+@export("C", name: "tezhip_dxgi_share_release")
+unsafe func share_release(_ token: u64, _ holder: u64) {
+    lock_shares()
+    let slot = entry_slot(token)
+    if slot < 0 { unlock_shares(); return }
+    if holder != 0 && entries[slot].holder == holder {
+        entries[slot].holder = 0
+        entries[slot].abandoned = true
+    }
+    let dropped = unref(slot)
+    unlock_shares()
+    release_outside(dropped)
+}
+
+// The entry's legacy handle (a resource without NT handles); nil otherwise.
+@export("C", name: "tezhip_dxgi_share_kmt")
+unsafe func share_kmt(_ token: u64) -> *mut Void {
+    lock_shares()
+    let slot = entry_slot(token)
+    let nt = slot >= 0 && entries[slot].flags & 2 != 0
+    unlock_shares()
+    if slot < 0 || nt { return nil }
+    return handle_of(kmt_bits | ((u64(entries[slot].generation) & 0x3fff) << 16) | u64(slot))
+}
+
+unsafe func same_name(_ slot: Int, _ name: *u16) -> Bool {
+    for k in 0..<name_units {
+        let c = raw.offset_const(name, by: k).pointee
+        if entries[slot].name[k] != c { return false }
+        if c == 0 { return true }
+    }
+    return false
+}
+
+// A new NT handle of an entry made with NT handles, named `name` when not nil (at most 127 units);
+// DXGI_ERROR_NAME_ALREADY_EXISTS for a name another entry has, E_INVALIDARG for an entry without NT
+// handles, E_OUTOFMEMORY when the handle table is full.
+@export("C", name: "tezhip_dxgi_share_create_nt")
+unsafe func share_create_nt(_ token: u64, _ name: *u16, _ output: *mut *mut Void) -> i32 {
+    if output == nil { return dx.E_INVALIDARG }
+    output.pointee = nil
+    var length = 0
+    if name != nil {
+        while length < name_units && raw.offset_const(name, by: length).pointee != 0 { length += 1 }
+        if length == name_units { return dx.E_INVALIDARG }
+    }
+    lock_shares()
+    let slot = entry_slot(token)
+    if slot < 0 || entries[slot].flags & 2 == 0 { unlock_shares(); return dx.E_INVALIDARG }
+    if name != nil && length != 0 {
+        for other in 0..<share_slots {
+            if other != slot && entries[other].used && entries[other].named && same_name(other, name) { unlock_shares(); return name_exists }
+        }
+        for k in 0..<name_units { entries[slot].name[k] = if k < length { raw.offset_const(name, by: k).pointee } else { 0 } }
+        entries[slot].named = true
+    }
+    for n in 0..<nt_slots {
+        if nts[n].used { continue }
+        nts[n].used = true
+        nts[n].entry = token
+        entries[slot].refs += 1
+        let handle = handle_of(nt_bits(n, nts[n].generation))
+        unlock_shares()
+        output.pointee = handle
+        return 0
+    }
+    unlock_shares()
+    return dx.E_OUTOFMEMORY
+}
+
+// The NT slot an NT handle names while open; -1 otherwise. Call with the lock held.
+unsafe func nt_slot(_ handle: *mut Void) -> Int {
+    let bits = handle_bits(handle)
+    if !is_nt_handle(handle) { return -1 }
+    let n = Int(bits & if target.below() { u64(0xfff) } else { 0xffff })
+    if n >= nt_slots || !nts[n].used || bits != nt_bits(n, nts[n].generation) { return -1 }
+    return n
+}
+
+// Whether `handle` is one of the registry's NT handles (an open one or not): close_handle's dispatch.
+unsafe func is_nt_handle(_ handle: *mut Void) -> Bool {
+    let bits = handle_bits(handle)
+    return if target.below() { bits & 0xffff_ffff_c000_0000 == small_nt_bits } else { bits & 0xffff_ff00_0000_0000 == nt_tag }
+}
+
+// CloseHandle for an NT handle: 1 when it was open.
+unsafe func close_nt(_ handle: *mut Void) -> i32 {
+    lock_shares()
+    let n = nt_slot(handle)
+    if n < 0 { unlock_shares(); return 0 }
+    nts[n].used = false
+    nts[n].generation &+= 1
+    let slot = entry_slot(nts[n].entry)
+    var dropped: (*mut Void, unsafe (*mut Void) -> u32, *mut Void) = (nil, keep_payload, nil)
+    if slot >= 0 {
+        if entries[slot].refs == 1 { entries[slot].named = false }
+        dropped = unref(slot)
+    }
+    unlock_shares()
+    release_outside(dropped)
+    return 1
+}
+
+// Fills an opener's outputs from the entry at `slot`, takes a reference, and returns its token.
+// Call with the lock held.
+unsafe func opened(_ slot: Int, _ payload: *mut *mut Void, _ kind: *mut u32, _ desc: *mut u8, _ flags: *mut u32) -> u64 {
+    entries[slot].refs += 1
+    if payload != nil { payload.pointee = entries[slot].payload }
+    if kind != nil { kind.pointee = entries[slot].kind }
+    if flags != nil { flags.pointee = entries[slot].flags }
+    if desc != nil { raw.copy_bytes(desc, from: raw.cast_const<[u32; 16], u8>(raw.as_const(&entries[slot].desc)), count: 64) }
+    return entry_token(slot, entries[slot].generation)
+}
+
+// Opens a handle: `nt` 0 for a legacy handle (OpenSharedResource), 1 for an NT handle
+// (OpenSharedResource1). Gives the entry's payload, kind, description (64 bytes) and flags, and
+// returns its token with a reference taken; 0 for a handle of the other kind, closed or unknown.
+@export("C", name: "tezhip_dxgi_share_open")
+unsafe func share_open(_ handle: *mut Void, _ nt: u32, _ payload: *mut *mut Void, _ kind: *mut u32, _ desc: *mut u8,
+    _ flags: *mut u32) -> u64 {
+    let bits = handle_bits(handle)
+    lock_shares()
+    var slot = -1
+    if nt != 0 {
+        let n = nt_slot(handle)
+        if n >= 0 { slot = entry_slot(nts[n].entry) }
+    } else if bits >> 32 == 0 && bits & kmt_bits == kmt_bits {
+        let s = Int(bits & 0xffff)
+        if s < share_slots && entries[s].used && entries[s].flags & 2 == 0 &&
+            (u64(entries[s].generation) & 0x3fff) == (bits >> 16) & 0x3fff { slot = s }
+    }
+    if slot < 0 { unlock_shares(); return 0 }
+    let token = opened(slot, payload, kind, desc, flags)
+    unlock_shares()
+    return token
+}
+
+// Opens the entry an NT handle was named for (OpenSharedResourceByName), as share_open.
+@export("C", name: "tezhip_dxgi_share_open_name")
+unsafe func share_open_name(_ name: *u16, _ payload: *mut *mut Void, _ kind: *mut u32, _ desc: *mut u8, _ flags: *mut u32) -> u64 {
+    if name == nil || name.pointee == 0 { return 0 }
+    lock_shares()
+    for slot in 0..<share_slots {
+        if entries[slot].used && entries[slot].named && same_name(slot, name) {
+            let token = opened(slot, payload, kind, desc, flags)
+            unlock_shares()
+            return token
+        }
+    }
+    unlock_shares()
+    return 0
+}
+
+// IDXGIKeyedMutex::AcquireSync for the resource object `holder`: S_OK once the mutex is released with
+// `key`; WAIT_TIMEOUT after `milliseconds` (INFINITE waits without end); WAIT_ABANDONED once an object
+// went holding it; DXGI_ERROR_INVALID_CALL when `holder` holds it already.
+@export("C", name: "tezhip_dxgi_share_acquire")
+unsafe func share_acquire(_ token: u64, _ holder: u64, _ key: u64, _ milliseconds: u32) -> i32 {
+    var waited: u64 = 0
+    let budget = u64(milliseconds) * 1000
+    while true {
+        lock_shares()
+        let slot = entry_slot(token)
+        if slot < 0 || holder == 0 { unlock_shares(); return invalid_call }
+        if entries[slot].abandoned { unlock_shares(); return wait_abandoned_code }
+        if entries[slot].holder == holder { unlock_shares(); return invalid_call }
+        if entries[slot].holder == 0 && entries[slot].key == key {
+            entries[slot].holder = holder
+            unlock_shares()
+            return 0
+        }
+        unlock_shares()
+        if milliseconds != 0xffff_ffff && waited >= budget { return wait_timeout_code }
+        pause(100)
+        waited += 100
+    }
+}
+
+// IDXGIKeyedMutex::ReleaseSync: S_OK when `holder` held the mutex, which `key` now opens;
+// DXGI_ERROR_INVALID_CALL otherwise.
+@export("C", name: "tezhip_dxgi_share_release_sync")
+unsafe func share_release_sync(_ token: u64, _ holder: u64, _ key: u64) -> i32 {
+    lock_shares()
+    let slot = entry_slot(token)
+    if slot < 0 || holder == 0 || entries[slot].holder != holder { unlock_shares(); return invalid_call }
+    entries[slot].holder = 0
+    entries[slot].key = key
+    unlock_shares()
+    return 0
+}
+
+// GPU order across devices: a submission that uses the entry, made on the device whose timeline is
+// `timeline` (a Metal shared event, retained by the caller and taken over here) and signals `value`
+// there as it completes, first waits for the last such submission of another device. Gives that one's
+// timeline (retained for the caller, who releases it with target.release_shared) and value, nil
+// and 0 when there is none or it was this device's own, and records this one as the last. Submissions
+// call it in the order they commit. 0 for an entry no longer live (the timeline released).
+@export("C", name: "tezhip_dxgi_share_order")
+unsafe func share_order(_ token: u64, _ timeline: *mut Void, _ value: u64, _ wait_timeline: *mut *mut Void, _ wait_value: *mut u64) -> u32 {
+    if wait_timeline == nil || wait_value == nil { if timeline != nil { release_object(timeline) }; return 0 }
+    wait_timeline.pointee = nil
+    wait_value.pointee = 0
+    lock_shares()
+    let slot = entry_slot(token)
+    if slot < 0 { unlock_shares(); if timeline != nil { release_object(timeline) }; return 0 }
+    let last = entries[slot].timeline
+    var extra: *mut Void = nil
+    if last == timeline {
+        extra = timeline                     // the entry holds it already
+    } else {
+        if last != nil {
+            wait_timeline.pointee = last     // the entry's retain, now the caller's
+            wait_value.pointee = entries[slot].value
+        }
+        entries[slot].timeline = timeline
+    }
+    entries[slot].value = value
+    unlock_shares()
+    if extra != nil { release_object(extra) }
+    return 1
+}

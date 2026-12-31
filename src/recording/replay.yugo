@@ -1,0 +1,142 @@
+import core
+import io
+import raw
+import sync
+
+// These values cross the private replay ABI. Resources stay owned by the
+// native API objects throughout encoding and execution.
+@repr("C") public struct Extent {
+    public var width: u32
+    public var height: u32
+}
+
+@repr("C") public struct Rect {
+    public let x: u64
+    public let y: u64
+    public let width: u64
+    public let height: u64
+
+    public func clipped(to extent: Extent) -> Rect {
+        let x = core.min(self.x, u64(extent.width))
+        let y = core.min(self.y, u64(extent.height))
+        return Rect(x: x, y: y, width: core.min(self.width, u64(extent.width) - x),
+                    height: core.min(self.height, u64(extent.height) - y))
+    }
+
+    public func empty() -> Bool { return self.width == 0 || self.height == 0 }
+
+    // Whether the rectangle is non-empty and lies within `extent`.
+    public func inside(_ extent: Extent) -> Bool {
+        return !self.empty() && self.x <= u64(extent.width) && self.width <= u64(extent.width) - self.x &&
+            self.y <= u64(extent.height) && self.height <= u64(extent.height) - self.y
+    }
+}
+
+@repr("C") public struct Draw {
+    public let indices: u32
+    public let instances: u32
+    public let first_index: u32
+    public let base_vertex: i32
+    public let first_instance: u32
+}
+
+public struct ReplayCounts {
+    public var pipeline: u64 = 0
+    public var vertex: u64 = 0
+    public var viewport: u64 = 0
+    public var scissor: u64 = 0
+    public var draws: u64 = 0
+    public var sets: [u64; 4] = [0, 0, 0, 0]
+}
+
+extension Packet {
+    public func clear_color() -> [f32; 4] {
+        return [core.f32_from_bits(self.values[0]), core.f32_from_bits(self.values[1]),
+                core.f32_from_bits(self.values[2]), core.f32_from_bits(self.values[3])]
+    }
+
+    public func viewport() -> [f32; 6] {
+        return [core.f32_from_bits(self.values[0]), core.f32_from_bits(self.values[1]),
+                core.f32_from_bits(self.values[2]), core.f32_from_bits(self.values[3]),
+                core.f32_from_bits(self.values[4]), core.f32_from_bits(self.values[5])]
+    }
+
+    public func rect() -> Rect {
+        return Rect(x: u64(self.values[0]), y: u64(self.values[1]),
+                    width: u64(self.values[2]), height: u64(self.values[3]))
+    }
+
+    // A clear_attachments packet's rectangle: `offset` x | y << 32, `length` width | height << 32.
+    public func clear_rect() -> Rect {
+        return Rect(x: self.offset & 0xffff_ffff, y: self.offset >> 32, width: self.length & 0xffff_ffff, height: self.length >> 32)
+    }
+
+    public func draw() -> Draw {
+        return Draw(indices: self.values[0], instances: self.values[1], first_index: self.values[2],
+                    base_vertex: i32(truncating: self.values[3]), first_instance: self.values[4])
+    }
+
+    public func destination_offset() -> u64 {
+        return u64(self.values[0]) | (u64(self.values[1]) << 32)
+    }
+}
+
+@extern("C", name: "getenv") public unsafe func get_environment(_ name: *u8) -> *u8
+
+unsafe func trace_enabled(_ name: StaticString) -> Bool {
+    let value = get_environment(raw.c_string(name))
+    return value != nil && value.pointee == b'1' && raw.offset_const(value, by: 1).pointee == 0
+}
+
+// Diagnostic switches for untimed count runs. TEZHIP_PACKET_COUNTS=1 reports
+// packets and target object counts per submission; TEZHIP_REPLAY_COUNTS=1
+// reports native calls per pass. The environment is read once per process.
+public const trace_packets: u32 = 1
+public const trace_replay: u32 = 2
+public const trace_d3d9_sync: u32 = 4
+// Marks the cache as filled so a process with no switches reads it once too.
+const trace_read: u32 = 0x8000_0000
+let trace_cache: sync.Atomic<u32> = sync.atomic(u32(0))
+
+public unsafe func tracing(_ flag: u32) -> Bool {
+    var flags = trace_cache.load(ordering: .relaxed)
+    if flags == 0 {
+        // Racing first readers compute the same value.
+        flags = trace_read
+        if trace_enabled("TEZHIP_PACKET_COUNTS") { flags |= trace_packets }
+        if trace_enabled("TEZHIP_REPLAY_COUNTS") { flags |= trace_replay }
+        if trace_enabled("TEZHIP_D3D9_SYNC") { flags |= trace_d3d9_sync }
+        trace_cache.store(flags, ordering: .relaxed)
+    }
+    return flags & flag != 0
+}
+
+extension ReplayCounts {
+    public func report(_ backend: StaticString) {
+        io.eprint_line("tezhip_replay backend=\(backend) pipeline=\(self.pipeline) vertex=\(self.vertex) viewport=\(self.viewport) scissor=\(self.scissor) set0=\(self.sets[0]) set1=\(self.sets[1]) set2=\(self.sets[2]) set3=\(self.sets[3]) draws=\(self.draws)")
+    }
+}
+
+public func report_packets(_ packets: ReadSpan<Packet>) {
+    var counts: [u64; 23] = [0; 23]
+    var draws: u64 = 0
+    for packet in packets {
+        if packet.op < 23 { counts[Int(packet.op)] += 1 }
+        if packet.op == Opcode.draw_indexed.raw_value() || packet.op == Opcode.draw.raw_value() { draws += u64(packet.repeats) }
+    }
+    io.eprint_line("tezhip_packets total=\(packets.count) pipeline=\(counts[3]) vertex=\(counts[4]) index=\(counts[5]) set=\(counts[6]) viewport=\(counts[12]) scissor=\(counts[7]) draw=\(counts[8] + counts[16]) push=\(counts[15]) draws=\(draws)")
+}
+
+// A run of packets from one command list.
+@repr("C") public struct PacketSpan {
+    public let start: *Packet
+    public let count: Int
+}
+
+// The packets one native submission encodes, in order. Spans are borrowed only
+// while the submission is encoded, which happens before `submit` returns. Each
+// span is pass-balanced; bind_set packets hold native sets.
+@repr("C") public struct Batch {
+    public let spans: *PacketSpan
+    public let count: Int
+}

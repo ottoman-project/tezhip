@@ -1,0 +1,170 @@
+import conversion.target
+import core
+import raw
+import recording
+
+// Occlusion queries, counted as D3D11 counts them (d3d11/queries.yugo): the target's occlusion
+// queries begin and end inside one pass, one at a time, and Direct3D 9's may span passes, so while any occlusion
+// query builds every pass counts into a segment. A segment ends when its pass does or when a query begins or ends.
+// Segments are numbered in order and take the slots of one ring pool in turn; a query sums the segments from its
+// Begin's to its End's. A ring chunk is used again once its last work completes, after the queries still naming its
+// segments have summed them.
+
+let occlusion_slots: u32 = 8192
+let occlusion_chunk: u32 = 512
+let occlusion_chunks: Int = 16
+
+struct Occlusion {
+    var pool: *mut target.ResourceHandle
+    // Segments opened so far; whether one is open (in the current pass).
+    var next: u64 = 0
+    var open: Bool = false
+    // Building occlusion queries.
+    var active: u32 = 0
+    // The last serial using each chunk's slots, 0 for none since it was reset.
+    var serials: [u64; 16] = [0; 16]
+    // Queries building or issued with segments unsummed, each held.
+    var tracked: core.Buffer<*mut QueryObject>
+
+    deinit {
+        unsafe {
+            for k in 0..<self.tracked.count() {
+                let query = self.tracked.span()[k]
+                query.pointee.tracked = -1
+                unhold_resource(raw.erase(query))
+            }
+            target.drop_box(self.pool)
+        }
+    }
+
+    // Before a segment opens: its slot ready to count. 0 when it is, 1 when its chunk's last use has not been
+    // submitted (the caller flushes and asks again), 2 on failure.
+    unsafe mutating func ready(_ queue: *mut Queue) -> u32 {
+        if self.pool == nil { return 2 }
+        let slot = u32(self.next % u64(occlusion_slots))
+        if slot % occlusion_chunk != 0 { return 0 }
+        let chunk = Int(slot / occlusion_chunk)
+        let last = self.serials[chunk]
+        if last != 0 {
+            if last >= queue.pointee.serial { return 1 }
+            if queue.pointee.retire(last, true) != 0 { return 2 }
+            // Queries still naming the chunk's old segments sum them first.
+            let reused = self.next - u64(occlusion_slots)
+            self.fold(reused + u64(occlusion_chunk))
+            self.serials[chunk] = 0
+        }
+        return if self.pool.pointee.reset_queries(slot, occlusion_chunk) { 0 } else { 2 }
+    }
+
+    // Opens a segment in the pass whose begin_pass is packet `pass` (after ready).
+    unsafe mutating func open_segment(_ queue: *mut Queue, _ stream: *mut recording.Stream, _ pass: Int) -> Bool {
+        if !queue.pointee.keep(self.pool) { return false }
+        let slot = u32(self.next % u64(occlusion_slots))
+        self.serials[Int(slot / occlusion_chunk)] = queue.pointee.serial
+        let packet = self.pool.pointee.packet()
+        stream.pointee.set_second(pass, packet)
+        stream.pointee.push(recording.Packet(op: recording.Opcode.begin_query.raw_value(), repeats: 1, first: packet, second: nil,
+            offset: 0, length: 0, values: [slot, 1, 0, 0, 0, 0, 0, 0]))
+        self.next += 1
+        self.open = true
+        return true
+    }
+
+    unsafe mutating func close_segment(_ stream: *mut recording.Stream) {
+        if !self.open { return }
+        self.open = false
+        let slot = u32((self.next - 1) % u64(occlusion_slots))
+        stream.pointee.push(recording.Packet(op: recording.Opcode.end_query.raw_value(), repeats: 1, first: self.pool.pointee.packet(),
+            second: nil, offset: 0, length: 0, values: [slot, 0, 0, 0, 0, 0, 0, 0]))
+    }
+
+    // The sum of segments `from` to `to`, whose work has completed.
+    unsafe func sum(_ from: u64, _ to: u64) -> u64 {
+        var total: u64 = 0
+        var at = from
+        var words: [u64; 64] = [0; 64]
+        while at < to {
+            let slot = u32(at % u64(occlusion_slots))
+            let count = u32(core.min(to - at, u64(core.min(u32(64), occlusion_slots - slot))))
+            if self.pool.pointee.query_results(slot, count, 8 * u64(count), raw.erase(&words[0]), 8, 1) == 0 {
+                for k in 0..<Int(count) { total = total &+ words[k] }
+            }
+            at += u64(count)
+        }
+        return total
+    }
+
+    // Every tracked query sums its segments before `bound` into its partial result.
+    unsafe mutating func fold(_ bound: u64) {
+        for k in 0..<self.tracked.count() {
+            let query = self.tracked.span()[k]
+            let end = core.min(bound, if query.pointee.phase == 2 { query.pointee.last } else { self.next })
+            if query.pointee.first >= end { continue }
+            query.pointee.value = query.pointee.value &+ self.sum(query.pointee.first, end)
+            query.pointee.first = end
+        }
+    }
+
+    unsafe mutating func track(_ query: *mut QueryObject) -> Bool {
+        if query.pointee.tracked >= 0 { return true }
+        let index = self.tracked.count()
+        if case .err(_) = self.tracked.try_append(query) { return false }
+        query.pointee.tracked = index
+        hold_resource(raw.erase(query))
+        return true
+    }
+
+    unsafe mutating func untrack(_ query: *mut QueryObject) {
+        let index = query.pointee.tracked
+        if index < 0 { return }
+        let last = self.tracked.count() - 1
+        let moved = self.tracked.span()[last]
+        self.tracked.mutable_span()[index] = moved
+        moved.pointee.tracked = index
+        self.tracked.truncate(count: last)
+        query.pointee.tracked = -1
+        unhold_resource(raw.erase(query))
+    }
+}
+
+// The device's timestamps, as D3D11's (d3d11/queries.yugo): the ring they are taken from, and the queries ended whose
+// values are not read yet, each held.
+struct Timestamps {
+    var ring: target.TimestampRing
+    var tracked: core.Buffer<*mut QueryObject>
+
+    deinit {
+        unsafe {
+            for k in 0..<self.tracked.count() {
+                let query = self.tracked.span()[k]
+                query.pointee.tracked = -1
+                unhold_resource(raw.erase(query))
+            }
+        }
+    }
+
+    // `query`'s value read, its work complete; it is tracked no longer.
+    unsafe mutating func read(_ query: *mut QueryObject) {
+        let index = query.pointee.tracked
+        if index < 0 { return }
+        query.pointee.value = self.ring.value(query.pointee.first)
+        query.pointee.resolved = true
+        let last = self.tracked.count() - 1
+        let moved = self.tracked.span()[last]
+        self.tracked.mutable_span()[index] = moved
+        moved.pointee.tracked = index
+        self.tracked.truncate(count: last)
+        query.pointee.tracked = -1
+        unhold_resource(raw.erase(query))
+    }
+
+    // Reads the queries naming timestamps before `bound`, whose slots are about to be taken again.
+    unsafe mutating func fold(_ bound: u64) {
+        var k = self.tracked.count()
+        while k > 0 {
+            k -= 1
+            let query = self.tracked.span()[k]
+            if query.pointee.first < bound { self.read(query) }
+        }
+    }
+}

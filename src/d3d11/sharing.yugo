@@ -1,0 +1,267 @@
+import conversion.sharing
+import conversion.target as target
+import core
+import d3d11_api as dx
+import raw
+import sync
+
+// Shared resources: D3D11's (and Direct3D 10's) resources
+// made with MISC_SHARED or MISC_SHARED_KEYEDMUTEX, opened by another Tezhip device of the process, on
+// Metal and on host Vulkan where it exports memory (src/conversion/vulkan/external.yugo). libtezhip_dxgi's registry (src/dxgi/sharing.yugo) holds each one's entry: here a texture's
+// payload, a native record of its image (target.share_native), which an opening device's texture object
+// wraps with the creator's description, whichever library made it (Direct3D 9Ex's too, src/d3d9/sharing.yugo);
+// the handles; and the keyed mutex.
+
+let misc_shared_nthandle: u32 = 0x800
+// The registry's kinds of entry, and its flags.
+let share_texture: u32 = 1
+let share_buffer: u32 = 2
+let share_keyed: u32 = 1
+let share_nt: u32 = 2
+
+@extern("C", name: "tezhip_dxgi_share_create_nt")
+unsafe func dxgi_share_create_nt(_ token: u64, _ name: *u16, _ output: *mut *mut Void) -> i32
+@extern("C", name: "tezhip_dxgi_share_open_name")
+unsafe func dxgi_share_open_name(_ name: *u16, _ payload: *mut *mut Void, _ kind: *mut u32, _ desc: *mut u8, _ flags: *mut u32) -> u64
+@extern("C", name: "tezhip_dxgi_share_acquire")
+unsafe func dxgi_share_acquire(_ token: u64, _ holder: u64, _ key: u64, _ milliseconds: u32) -> i32
+@extern("C", name: "tezhip_dxgi_share_release_sync")
+unsafe func dxgi_share_release_sync(_ token: u64, _ holder: u64, _ key: u64) -> i32
+
+// A shared texture's payload: a native record of its image (target.share_native), alive while the entry is.
+unsafe func release_shared_image(_ payload: *mut Void) -> u32 {
+    target.drop_shared_native(payload)
+    return 0
+}
+// A shared buffer's payload: a native record of its buffer (target.share_native_buffer), alive while the entry is.
+unsafe func release_shared_buffer(_ payload: *mut Void) -> u32 {
+    target.drop_shared_buffer(payload)
+    return 0
+}
+
+// A shared texture's description in the registry (64 bytes): its dimensions and depth, then its
+// description; then, for one Direct3D 9Ex made, its D3DFORMAT, its kind and its usage (src/d3d9/sharing.yugo's
+// SharedDesc, laid out alike), 0 for D3D11's.
+@repr(ordered) struct SharedDesc {
+    var dims: u32
+    var depth: u32
+    var desc: dx.D3D11_TEXTURE2D_DESC
+    var d3d9: [u32; 3]
+}
+
+// Whether a description's misc flags make a shared resource, and their sharing is valid: exactly one of
+// SHARED and SHARED_KEYEDMUTEX, NTHANDLE only with one, default usage, at feature level 10_0 or above, on
+// a device that shares (target.Device.shares). 0 unshared, 1 shared, -1 invalid.
+unsafe func sharing_of(_ owner: *mut dx.ID3D11Device, _ device: *target.Device, _ misc: u32, _ usage: u32) -> i32 {
+    let sharing = misc & (misc_shared | misc_shared_keyed_mutex)
+    if sharing == 0 { return if misc & misc_shared_nthandle != 0 { -1 } else { 0 } }
+    if sharing == misc_shared | misc_shared_keyed_mutex || usage != dx.D3D11_USAGE_DEFAULT || rules_level(owner) < 0xa000 ||
+        !device.pointee.shares() { return -1 }
+    return 1
+}
+func share_flags(_ misc: u32) -> u32 {
+    return (if misc & misc_shared_keyed_mutex != 0 { share_keyed } else { 0 }) | (if misc & misc_shared_nthandle != 0 { share_nt } else { 0 })
+}
+
+// Registers a new shared texture (object `object` over `texture`): its entry's token, kept in the texture,
+// with the object as the keyed mutex's holder. False when the registry cannot take it.
+unsafe func register_texture(_ object: *mut TextureObject, _ dims: u32, _ depth: u32) -> Bool {
+    let texture = object.pointee.data.handle
+    let payload = target.share_native(texture.pointee.resource.pointee)
+    if payload == nil { return false }
+    var desc = SharedDesc(dims: dims, depth: depth, desc: texture.pointee.desc, d3d9: [0, 0, 0])
+    let token = sharing.dxgi_share_register(payload, release_shared_image, share_texture, raw.as_const(raw.cast<SharedDesc, u8>(&desc)),
+        u32(raw.size_of<SharedDesc>()), share_flags(texture.pointee.desc.MiscFlags))
+    if token == 0 { target.drop_shared_native(payload); return false }
+    texture.pointee.share = token
+    texture.pointee.share_holder = u64(raw.distance(raw.as_const(raw.cast<TextureObject, u8>(object)), from: nil))
+    return true
+}
+
+// Registers a new shared buffer: its payload a native record of its storage, which it keeps (a shared buffer never
+// renames), its description its BufferDesc (D3D12 reads it too: src/d3d12/sharing.yugo).
+unsafe func register_buffer(_ buffer: *mut BufferData) -> Bool {
+    let payload = target.share_native_buffer(buffer.pointee.storage.pointee)
+    if payload == nil { return false }
+    var desc = buffer.pointee.desc
+    let token = sharing.dxgi_share_register(payload, release_shared_buffer, share_buffer, raw.as_const(raw.cast<BufferDesc, u8>(&desc)),
+        u32(raw.size_of<BufferDesc>()), share_flags(buffer.pointee.desc.misc))
+    if token == 0 {
+        target.drop_shared_buffer(payload)
+        return false
+    }
+    buffer.pointee.share = token
+    return true
+}
+
+// A resource face's resource's entry token and misc flags (0 and 0 for an unshared one).
+unsafe func shared_token(_ owner: *mut dx.IUnknown, _ misc: *mut u32) -> u64 {
+    let buffer = raw.cast<dx.IUnknown, dx.ID3D11Buffer>(owner)
+    if target.is_table(buffer.pointee.lpVtbl, &buffer_methods) {
+        let data = buffer_data(buffer)
+        misc.pointee = data.pointee.desc.misc
+        return data.pointee.share
+    }
+    let texture = texture_of(raw.cast<dx.IUnknown, dx.ID3D11Texture2D>(owner))
+    misc.pointee = texture.pointee.desc.MiscFlags
+    return texture.pointee.share
+}
+
+// IDXGIResource::GetSharedHandle: a shared resource's legacy handle; NULL for an unshared one;
+// E_INVALIDARG for one shared by NT handle (the output untouched, as Windows leaves it).
+unsafe func shared_handle(_ object: *mut dx.IDXGIResource1, _ output: *mut *mut Void) -> i32 {
+    if output == nil { return dx.E_INVALIDARG }
+    var misc: u32 = 0
+    let token = shared_token(resource_of(object).pointee.owner, &misc)
+    if token == 0 { output.pointee = nil; return 0 }
+    if misc & misc_shared_nthandle != 0 { return dx.E_INVALIDARG }
+    output.pointee = sharing.dxgi_share_kmt(token)
+    return 0
+}
+
+// IDXGIResource1::CreateSharedHandle: a new NT handle of a resource shared by NT handle, named `name`;
+// E_INVALIDARG (and NULL) for another. Security attributes and access are not kept.
+unsafe func create_shared_handle(_ object: *mut dx.IDXGIResource1, _ attributes: *dx._SECURITY_ATTRIBUTES, _ access: u32, _ name: *u16,
+    _ output: *mut *mut Void) -> i32 {
+    if output == nil { return dx.E_INVALIDARG }
+    output.pointee = nil
+    var misc: u32 = 0
+    let token = shared_token(resource_of(object).pointee.owner, &misc)
+    if token == 0 || misc & misc_shared_nthandle == 0 { return dx.E_INVALIDARG }
+    return dxgi_share_create_nt(token, name, output)
+}
+
+// IDXGIResource1::CreateSubresourceSurface: not offered.
+unsafe func create_subresource_surface(_ object: *mut dx.IDXGIResource1, _ index: u32, _ output: *mut *mut dx.IDXGISurface2) -> i32 {
+    if output != nil { output.pointee = nil }
+    return dx.E_NOTIMPL
+}
+
+// Opens a shared resource on `owner` (OpenSharedResource with `nt` 0, OpenSharedResource1 with 1, or by
+// `name`): a texture object of this device over the shared image, with the creator's description,
+// answering `id` (a shared buffer: open_shared_buffer). E_INVALIDARG for a handle of the other kind, a closed or unknown one,
+// a Direct3D 9Ex resource whose format has no DXGI twin (its description's format is 0), or a device that
+// shares nothing.
+// `flags11`, for 11on12's wrapping (on12.yugo): the bind, misc and CPU access flags (and a buffer's stride) the object
+// takes in place of the entry's; nil otherwise.
+public unsafe func open_shared(_ owner: *mut dx.ID3D11Device, _ device: *target.Device, _ queue: *mut ImmediateQueue, _ handle: *mut Void,
+    _ nt: u32, _ name: *u16, _ id: *dx.GUID, _ output: *mut *mut Void, _ flags11: *dx.D3D11_RESOURCE_FLAGS) -> i32 {
+    if output == nil { return dx.E_INVALIDARG }
+    output.pointee = nil
+    if !device.pointee.shares() { return dx.E_INVALIDARG }
+    var payload: *mut Void = nil
+    var kind: u32 = 0
+    var flags: u32 = 0
+    var desc = SharedDesc(dims: 0, depth: 0, desc: raw.assume_init(raw.zeroed<dx.D3D11_TEXTURE2D_DESC>()), d3d9: [0, 0, 0])
+    let token = if name != nil { dxgi_share_open_name(name, &payload, &kind, raw.cast<SharedDesc, u8>(&desc), &flags) }
+        else { sharing.dxgi_share_open(handle, nt, &payload, &kind, raw.cast<SharedDesc, u8>(&desc), &flags) }
+    if token == 0 { return dx.E_INVALIDARG }
+    if kind == share_buffer { return open_shared_buffer(owner, device, queue, token, payload, raw.cast<SharedDesc, u8>(&desc), id, output, flags11) }
+    if kind != share_texture { sharing.dxgi_share_release(token, 0); return dx.E_INVALIDARG }
+    if flags11 != nil {
+        desc.desc.BindFlags = flags11.pointee.BindFlags
+        desc.desc.MiscFlags = flags11.pointee.MiscFlags
+        desc.desc.CPUAccessFlags = flags11.pointee.CPUAccessFlags
+    }
+    let image = device.pointee.open_shared_native(payload)
+    if image == nil { sharing.dxgi_share_release(token, 0); return dx.E_OUTOFMEMORY }
+    var texture: *mut dx.ID3D11Texture2D = nil
+    let status = open_texture_object(owner, device, raw.as_const(&desc.desc), desc.dims, desc.depth, image, token, &texture)
+    if status != 0 { return status }
+    // This device's submissions now keep the resource's order with the others'.
+    if !queue.pointee.add_share(token) { let _ = texture.pointee.lpVtbl.pointee.Release(texture); return dx.E_OUTOFMEMORY }
+    let result = texture.pointee.lpVtbl.pointee.QueryInterface(texture, id, output)
+    let _ = texture.pointee.lpVtbl.pointee.Release(texture)
+    return result
+}
+
+// Opens a shared buffer (D3D11's or D3D12's): a buffer object of this device over the entry's native buffer, with its
+// description (its BufferDesc), holding the entry (`token`, the open's reference). The CPU does not see it, as a tiled
+// buffer's: its updates are staged and it never renames.
+unsafe func open_shared_buffer(_ owner: *mut dx.ID3D11Device, _ device: *target.Device, _ queue: *mut ImmediateQueue, _ token: u64,
+    _ payload: *mut Void, _ words: *mut u8, _ id: *dx.GUID, _ output: *mut *mut Void, _ flags11: *dx.D3D11_RESOURCE_FLAGS) -> i32 {
+    let entry = raw.cast<u8, BufferDesc>(words).pointee
+    let desc = if flags11 == nil { entry } else {
+        BufferDesc(bytes: entry.bytes, usage: entry.usage, bind: flags11.pointee.BindFlags, cpu: flags11.pointee.CPUAccessFlags,
+            misc: flags11.pointee.MiscFlags, stride: flags11.pointee.StructureByteStride) }
+    let storage = device.pointee.open_shared_buffer(payload)
+    if storage == nil { sharing.dxgi_share_release(token, 0); return dx.E_INVALIDARG }
+    let object = target.box_object(BufferObject(interface: dx.ID3D11Buffer(lpVtbl: &buffer_methods), owner: owner,
+        refs: sync.atomic(public_ref), private_data: nil, face10: face10(buffer_face10(desc.misc)),
+        data: OwnedResource<BufferData>(handle: nil, dxgi_resource: resource_face(), dxgi_surface: surface_face(), dxgi_keyed: keyed_face())))
+    if object == nil { target.drop_box(storage); sharing.dxgi_share_release(token, 0); return dx.E_OUTOFMEMORY }
+    object.pointee.face10.owner = raw.cast<BufferObject, dx.IUnknown>(object)
+    object.pointee.data.dxgi_resource.owner = raw.cast<BufferObject, dx.IUnknown>(object)
+    object.pointee.data.dxgi_surface.owner = raw.cast<BufferObject, dx.IUnknown>(object)
+    // A constant buffer's binding, as create_buffer makes it.
+    let uniform = if desc.bind == constant_binding { device.pointee.uniform(storage.pointee, 0, desc.bytes) } else { nil }
+    if desc.bind == constant_binding && uniform == nil { target.drop_box(storage); target.drop_object(object); sharing.dxgi_share_release(token, 0); return dx.E_OUTOFMEMORY }
+    let data = target.box(BufferData(desc: desc, storage: storage, uniform: uniform, chunk: nil, view: nil, contents: nil,
+        storage_id: storage_ids.fetch_add(1, ordering: .relaxed), graves: queue.pointee.graves, stream_counter: nil,
+        versions: core.buffer<Version>(capacity: 0), versions_lock: sync.atomic(u32(0)), tiles: nil, pool: nil, wrapped: nil))
+    if data == nil { target.drop_box(storage); target.drop_object(object); sharing.dxgi_share_release(token, 0); return dx.E_OUTOFMEMORY }
+    data.pointee.share = token
+    object.pointee.data.handle = data
+    device_add_ref(owner)
+    let buffer = raw.cast<BufferObject, dx.ID3D11Buffer>(object)
+    if !queue.pointee.add_share(token) { let _ = buffer.pointee.lpVtbl.pointee.Release(buffer); return dx.E_OUTOFMEMORY }
+    let result = buffer.pointee.lpVtbl.pointee.QueryInterface(buffer, id, output)
+    let _ = buffer.pointee.lpVtbl.pointee.Release(buffer)
+    return result
+}
+
+// The keyed mutex face of a texture made with MISC_SHARED_KEYEDMUTEX (one per texture object, its holder
+// in the registry).
+@repr(ordered) struct KeyedFace {
+    let interface: dx.IDXGIKeyedMutex
+    var owner: *mut dx.IUnknown
+}
+unsafe func no_keyed() -> *mut KeyedFace { return nil }
+unsafe func keyed_face() -> KeyedFace { return KeyedFace(interface: dx.IDXGIKeyedMutex(lpVtbl: &keyed_methods), owner: nil) }
+unsafe func keyed_of(_ object: *mut dx.IDXGIKeyedMutex) -> *mut KeyedFace { return raw.cast<dx.IDXGIKeyedMutex, KeyedFace>(object) }
+unsafe func keyed_texture(_ object: *mut dx.IDXGIKeyedMutex) -> *mut TextureData {
+    return texture_of(raw.cast<dx.IUnknown, dx.ID3D11Texture2D>(keyed_of(object).pointee.owner))
+}
+unsafe func keyed_query(_ object: *mut dx.IDXGIKeyedMutex, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return forward_query(keyed_of(object).pointee.owner, id, output)
+}
+unsafe func keyed_add_ref(_ object: *mut dx.IDXGIKeyedMutex) -> u32 { return forward_add_ref(keyed_of(object).pointee.owner) }
+unsafe func keyed_release(_ object: *mut dx.IDXGIKeyedMutex) -> u32 { return forward_release(keyed_of(object).pointee.owner) }
+unsafe func keyed_set_private(_ object: *mut dx.IDXGIKeyedMutex, _ id: *dx.GUID, _ size: u32, _ data: *Void) -> i32 {
+    return set_private<dx.IUnknown>(keyed_of(object).pointee.owner, id, size, data)
+}
+unsafe func keyed_set_private_interface(_ object: *mut dx.IDXGIKeyedMutex, _ id: *dx.GUID, _ value: *dx.IUnknown) -> i32 {
+    return set_private_interface<dx.IUnknown>(keyed_of(object).pointee.owner, id, value)
+}
+unsafe func keyed_get_private(_ object: *mut dx.IDXGIKeyedMutex, _ id: *dx.GUID, _ size: *mut u32, _ data: *mut Void) -> i32 {
+    return get_private<dx.IUnknown>(keyed_of(object).pointee.owner, id, size, data)
+}
+unsafe func keyed_device(_ object: *mut dx.IDXGIKeyedMutex, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if output == nil { return dx.E_INVALIDARG }
+    let device = owner_device(keyed_of(object).pointee.owner)
+    return device.pointee.lpVtbl.pointee.QueryInterface(device, id, output)
+}
+// AcquireSync: Windows' results (sharing.yugo in libtezhip_dxgi): S_OK, WAIT_TIMEOUT, WAIT_ABANDONED, or
+// DXGI_ERROR_INVALID_CALL when this object holds it already.
+unsafe func acquire_sync(_ object: *mut dx.IDXGIKeyedMutex, _ key: UInt, _ milliseconds: u32) -> i32 {
+    let texture = keyed_texture(object)
+    return dxgi_share_acquire(texture.pointee.share, texture.pointee.share_holder, u64(key), milliseconds)
+}
+// ReleaseSync: the device's work so far is submitted first, so the next holder's comes after it.
+unsafe func release_sync(_ object: *mut dx.IDXGIKeyedMutex, _ key: UInt) -> i32 {
+    let texture = keyed_texture(object)
+    flush_device(owner_device(keyed_of(object).pointee.owner))
+    return dxgi_share_release_sync(texture.pointee.share, texture.pointee.share_holder, u64(key))
+}
+static let keyed_methods: dx.IDXGIKeyedMutexVtbl = dx.IDXGIKeyedMutexVtbl(QueryInterface: keyed_query, AddRef: keyed_add_ref,
+    Release: keyed_release, SetPrivateData: keyed_set_private, SetPrivateDataInterface: keyed_set_private_interface,
+    GetPrivateData: keyed_get_private, GetParent: keyed_device, GetDevice: keyed_device, AcquireSync: acquire_sync, ReleaseSync: release_sync)
+
+// Submits a device's work (its immediate context's Flush).
+unsafe func flush_device(_ device: *mut dx.ID3D11Device) {
+    var context: *mut dx.ID3D11DeviceContext = nil
+    device.pointee.lpVtbl.pointee.GetImmediateContext(device, &context)
+    if context == nil { return }
+    context.pointee.lpVtbl.pointee.Flush(context)
+    let _ = context.pointee.lpVtbl.pointee.Release(context)
+}

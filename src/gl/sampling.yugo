@@ -1,0 +1,1334 @@
+import conversion.neutral
+import conversion.target
+import core
+import raw
+import recording
+import rumi
+import sync
+
+// Textures in draws (GL ES 2.0, 3.7 and 3.8; ES 3.0, 3.8): a program's samplers (set 1, one
+// combined image-sampler a binding, as the link numbered them) read the texture of their target on their unit, with the
+// unit's sampler object's state when one is bound (ES 3.0) and the texture's own otherwise.
+//
+// - A texture is complete as ES 3.0's 3.8.13 says (complete_mips): its base level defined and, under a mipmapped
+//   minification filter, its levels to the maximum one; ES 2.0's rule is the same with base level 0. Non-power-of-two
+//   textures are complete under any filter and wrap (GL_OES_texture_npot). Integer formats and ES's unfilterable ones
+//   (32-bit floats) filtered linearly are incomplete, and so are ES's depth formats without comparison. An incomplete
+//   texture, or one of another class than its sampler (floats read by an integer sampler, colors by a shadow one: GL's
+//   undefined), reads (0, 0, 0, 1): a 1x1 image of the context's of the sampler's target and class (black_view).
+// - A texture's view covers its image's levels from its base level to its last complete one, swizzled for its format (L
+//   as rrr1, A as 000r, LA as rrrg, RGB as rgb1) and then by its swizzle parameters (ES 3.0). The image's allocation keeps
+//   each view it is read with (texture_view) and lets them go with it; their ids are never reused.
+// - Samplers are made once a context for each state (filters, wraps, LOD clamps, comparison), and named by small ids.
+// - Sets are cached by content (each binding's view id and sampler id) per context and never rewritten; a full cache leaves
+//   its pools to the recording and starts again (usage.yugo's retire_pools). A bind keeps the textures' allocations (their views with them) for its
+//   submission. The pools, samplers and incomplete textures' views live until the context goes, which waits for its work
+//   first (context.yugo's free_context).
+// - A draw finds its set among the context's recent ones (RecentTable) by the program's units and the textures bound to
+//   them, while no texture, sampler object or renderbuffer has changed since (image_epoch): no completeness checks, keys
+//   or lookups.
+
+static let view_ids: sync.Atomic<u64> = sync.atomic(u64(1))
+// Ids naming a program's sampler units as they are (GlCode.units_id), from 1.
+static let units_ids: sync.Atomic<u64> = sync.atomic(u64(1))
+// Moves after every change to a texture (its levels, image, parameters or kind, or its release), a sampler object (its
+// parameters, binding or release) or a renderbuffer (its storage, or its release); the changing call moves it as it
+// returns. Recent sets resolved before it are not used, nor a draw destination remembered before it (draw.yugo's
+// draw_destination).
+static let image_epoch: sync.Atomic<u64> = sync.atomic(u64(1))
+
+@inline(.always)
+func images_changed() { unsafe { _ = image_epoch.fetch_add(1, ordering: .relaxed) } }
+
+let recent_units: Int = 4
+// Two ways in each of 8 sets, a draw's textures and program naming its set: a draw looks at two at most.
+let recent_tables: Int = 16
+let no_slot: u32 = 0xffff_ffff
+
+// A recent draw's set: its program's units (GlCode.units_id) with these textures bound to its bindings, at
+// image_epoch `epoch`; its slot, and the textures' allocations its binds keep.
+struct RecentTable {
+    var program: u64
+    var epoch: u64
+    var buffers: u64             // buffer_epoch when it reads a buffer texture (whose storage a write may move), 0 otherwise
+    var count: u32
+    var slot: u32
+    var textures: [*mut GlTexture; 4]
+    var images: [*mut Allocation; 4]
+}
+
+func no_recent_table() -> RecentTable { return RecentTable(program: 0, epoch: 0, buffers: 0, count: 0, slot: no_slot, textures: [nil; 4], images: [nil; 4]) }
+
+let table_pool_sets: u32 = 64
+let table_pools_most: Int = 64
+let table_bindings_most: Int = 32
+
+struct TableKey: core.Hashable {
+    var count: u32
+    var bordered: Bool = false       // a bordered program's (GlCode.bordered): its set has the borders' bindings too
+    var ids: [u64; 32]
+
+    func hash_into(_ hasher: inout core.Hasher) {
+        var word = UInt(self.count) | (if self.bordered { UInt(64) } else { 0 })
+        for i in 0..<Int(self.count) { word = (word ^ UInt(self.ids[i])) &* 0x9E37_79B9_7F4A_7C15 }
+        hasher.combine_uint(word)
+    }
+
+    func equals(_ other: borrowing Self) -> Bool {
+        if self.count != other.count || self.bordered != other.bordered { return false }
+        for i in 0..<Int(self.count) { if self.ids[i] != other.ids[i] { return false } }
+        return true
+    }
+}
+
+func empty_table_key() -> TableKey { return TableKey(count: 0, ids: [0; 32]) }
+
+// A sampler's state as a key: `word` (sampler_word's) and the LOD clamps' bits.
+struct SamplerKey: core.Hashable {
+    var word: u32
+    var min_lod: u32
+    var max_lod: u32
+    // The swizzle a border goes through where samplers name it (Device.swizzles_borders), else 0.
+    var swizzle: u32 = 0
+
+    func hash_into(_ hasher: inout core.Hasher) {
+        hasher.combine_uint(UInt(self.word) ^ (UInt(self.min_lod) << 16) ^ (UInt(self.max_lod) << 40) ^ (UInt(self.swizzle) << 24))
+    }
+
+    func equals(_ other: borrowing Self) -> Bool { return self.word == other.word && self.min_lod == other.min_lod && self.max_lod == other.max_lod &&
+        self.swizzle == other.swizzle }
+}
+
+// A context's sampler for a key, and its id (from 1, below 2^16: TableKey's ids keep 16 bits for it).
+struct MadeSampler {
+    var handle: *mut target.ResourceHandle
+    var id: u32
+}
+
+// A sampler with a border color the targets lack: its state with a black border, and its color and mode as the
+// border block holds them (rumi's glsl_border_block; border_of).
+struct BorderKey: core.Hashable {
+    var sampler: SamplerKey
+    var words: [u32; 8]
+
+    func hash_into(_ hasher: inout core.Hasher) {
+        self.sampler.hash_into(&hasher)
+        for i in 0..<4 { hasher.combine_uint(UInt(self.words[2 * i]) ^ (UInt(self.words[2 * i + 1]) << 32)) }
+    }
+
+    func equals(_ other: borrowing Self) -> Bool {
+        if !self.sampler.equals(other.sampler) { return false }
+        for i in 0..<8 { if self.words[i] != other.words[i] { return false } }
+        return true
+    }
+}
+
+// Its samplers of a black and of a white border (Sampling.samplers' own), and its id among TableKey's sampler ids: from
+// border_ids, which the plain samplers' stay below.
+struct MadeBorder {
+    var black: *mut target.ResourceHandle
+    var white: *mut target.ResourceHandle
+    var id: u32
+}
+
+let border_ids: u32 = 0x8000
+// The border colors a context keeps ids for: past them it starts its sets again (restart_tables), so an app that never
+// stops making colors keeps drawing.
+let border_colors_most: Int = 4096
+
+// The bytes a set's border block takes: two uvec4 for each of table_bindings_most bindings.
+let border_block_bytes: u32 = 1024
+
+// Sampler objects (ES 3.0, 3.8.2): sampling state a unit's textures take in place of their own, shared in a share group.
+public struct GlSampler {
+    var refs: u32
+    var named: Bool
+    var name: GLuint
+    var params: SamplerParams
+}
+
+// The sampler classes' black views (black_view): one of each target (a texture kind less one) and class (float, int,
+// uint, depth), index target * 4 + class.
+let black_kinds: Int = 40
+
+public struct Sampling {
+    var pools: core.Buffer<*mut target.ResourceHandle>
+    var sets: core.Buffer<*mut Void>
+    var map: core.HashMap<TableKey, u32>
+    var samplers: core.HashMap<SamplerKey, MadeSampler>
+    var black: [*mut target.ResourceHandle; 44]      // the incomplete textures' views, by target and class
+    var black_ids: [u64; 44]
+    var black_buffer: *mut Allocation                // the zeros buffer textures' black views read
+    var bound: u32                                   // the slot of the set bound in the current pass (DrawState.bound_pass)
+    var recent: [RecentTable; 16]                    // recent_tables: set k's ways at 2k (the later) and 2k + 1
+    var last: Int = 0                                // the way recent_table found last
+    // A program of more than recent_units samplers: its set's slot and allocations, for the draw resolving it.
+    var wide_slot: u32
+    var wide_count: u32
+    var wide_images: [*mut Allocation; 32]
+    // The borders the targets lack. `bordered` once a program reads one: from then on pools take the borders' bindings,
+    // and each has a buffer of its sets' border blocks. What resolve_textures found of each binding, for table_slot.
+    var bordered: Bool = false
+    // ... and `texels` once a program reads a buffer texture: pools count uniform texel buffers.
+    var texels: Bool = false
+    var borders: core.HashMap<BorderKey, MadeBorder>
+    var border_buffers: core.Buffer<*mut Allocation>
+    var border_twins: [*mut target.ResourceHandle; 32]
+    var border_words: [[u32; 8]; 32]
+}
+
+func open_sampling() -> Optional<Sampling> {
+    guard let pools = core.try_buffer<*mut target.ResourceHandle>(capacity: 1, allocator: core.system_allocator()),
+        let sets = core.try_buffer<*mut Void>(capacity: 64, allocator: core.system_allocator()),
+        let map = core.try_hash_map<TableKey, u32>(capacity: 16, allocator: core.system_allocator()),
+        let samplers = core.try_hash_map<SamplerKey, MadeSampler>(capacity: 4, allocator: core.system_allocator()),
+        let borders = core.try_hash_map<BorderKey, MadeBorder>(capacity: 0, allocator: core.system_allocator()),
+        let border_buffers = core.try_buffer<*mut Allocation>(capacity: 0, allocator: core.system_allocator()) else { return .none }
+    return .some(Sampling(pools: consume pools, sets: consume sets, map: consume map, samplers: consume samplers, black: [nil; 44], black_ids: [0; 44], black_buffer: nil,
+        bound: no_slot, recent: [no_recent_table(); 16], wide_slot: no_slot, wide_count: 0, wide_images: [nil; 32],
+        borders: consume borders, border_buffers: consume border_buffers, border_twins: [nil; 32], border_words: [[0; 8]; 32]))
+}
+
+// The context's sampling objects let go (submissions in flight hold copies).
+unsafe func close_sampling(_ s: *mut Sampling) {
+    for pool in s.pointee.pools.span() { target.drop_box(pool) }
+    s.pointee.pools.clear()
+    var cursor = s.pointee.samplers.make_cursor()
+    while let pair = s.pointee.samplers.next(&cursor) { target.drop_box(pair.pointee.1.handle) }
+    s.pointee.samplers.clear()
+    s.pointee.borders.clear()
+    for buffer in s.pointee.border_buffers.span() { storage_release(buffer) }
+    s.pointee.border_buffers.clear()
+    for k in 0..<black_kinds { target.drop_box(s.pointee.black[k]) }
+    s.pointee.black = [nil; 44]
+    storage_release(s.pointee.black_buffer)
+    s.pointee.black_buffer = nil
+}
+
+func is_mipmapped(_ filter: GLenum) -> Bool { return filter != GL_NEAREST && filter != GL_LINEAR }
+
+// A program's sampler binding's kind (GlCode.sampler_kinds): its target (bits 0-3: 0 2D, 1 cube, 2 3D, 3 2D array, 4 1D,
+// 5 1D array, 6 rectangle, 7 buffer; a texture kind less one) and class (bits 4-5: class_float, class_int, class_uint, or
+// class_depth for shadow samplers), from its GLSL type.
+func sampler_kind(_ t: GLenum) -> u8 {
+    switch t {
+        case GL_SAMPLER_1D: return 4
+        case GL_SAMPLER_1D_ARRAY: return 5
+        case GL_SAMPLER_2D_RECT: return 6
+        case GL_SAMPLER_BUFFER: return 7
+        case GL_SAMPLER_1D_SHADOW: return 0x34
+        case GL_SAMPLER_1D_ARRAY_SHADOW: return 0x35
+        case GL_SAMPLER_2D_RECT_SHADOW: return 0x36
+        case GL_INT_SAMPLER_1D: return 0x14
+        case GL_INT_SAMPLER_1D_ARRAY: return 0x15
+        case GL_INT_SAMPLER_2D_RECT: return 0x16
+        case GL_INT_SAMPLER_BUFFER: return 0x17
+        case GL_UNSIGNED_INT_SAMPLER_1D: return 0x24
+        case GL_UNSIGNED_INT_SAMPLER_1D_ARRAY: return 0x25
+        case GL_UNSIGNED_INT_SAMPLER_2D_RECT: return 0x26
+        case GL_UNSIGNED_INT_SAMPLER_BUFFER: return 0x27
+        case GL_SAMPLER_2D_MULTISAMPLE: return 8
+        case GL_SAMPLER_2D_MULTISAMPLE_ARRAY: return 9
+        case GL_INT_SAMPLER_2D_MULTISAMPLE: return 0x18
+        case GL_INT_SAMPLER_2D_MULTISAMPLE_ARRAY: return 0x19
+        case GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE: return 0x28
+        case GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE_ARRAY: return 0x29
+        case GL_SAMPLER_CUBE: return 1
+        case GL_SAMPLER_CUBE_MAP_ARRAY: return 10
+        case GL_SAMPLER_CUBE_MAP_ARRAY_SHADOW: return 0x3a
+        case GL_INT_SAMPLER_CUBE_MAP_ARRAY: return 0x1a
+        case GL_UNSIGNED_INT_SAMPLER_CUBE_MAP_ARRAY: return 0x2a
+        case GL_SAMPLER_3D: return 2
+        case GL_SAMPLER_2D_ARRAY: return 3
+        case GL_SAMPLER_2D_SHADOW: return 0x30
+        case GL_SAMPLER_CUBE_SHADOW: return 0x31
+        case GL_SAMPLER_2D_ARRAY_SHADOW: return 0x33
+        case GL_INT_SAMPLER_2D: return 0x10
+        case GL_INT_SAMPLER_CUBE: return 0x11
+        case GL_INT_SAMPLER_3D: return 0x12
+        case GL_INT_SAMPLER_2D_ARRAY: return 0x13
+        case GL_UNSIGNED_INT_SAMPLER_2D: return 0x20
+        case GL_UNSIGNED_INT_SAMPLER_CUBE: return 0x21
+        case GL_UNSIGNED_INT_SAMPLER_3D: return 0x22
+        case GL_UNSIGNED_INT_SAMPLER_2D_ARRAY: return 0x23
+        default: return 0
+    }
+}
+
+// A sampler kind's bit for one texelFetch reads: sRGB texels are decoded whatever GL_TEXTURE_SRGB_DECODE_EXT says (its table X.1).
+let sampler_kind_fetched: u8 = 128
+
+// The mips a texture's view takes for sampling with `params` by a sampler of `class` (the levels from its base to its
+// last complete one), 0 when it is incomplete or of another class (above). Share lock held.
+unsafe func complete_mips(_ c: *mut Context, _ t: *mut GlTexture, _ params: SamplerParams, _ sample: u32) -> u32 {
+    if t.pointee.kind == 0 || t.pointee.image == nil { return 0 }
+    let immutable = t.pointee.immutable_levels
+    // The base and maximum levels, an immutable texture's clamped to its levels (ES 3.0, 3.8.10).
+    var b = t.pointee.base_level
+    var most = t.pointee.max_level
+    if immutable != 0 {
+        b = core.min(b, immutable - 1)
+        most = core.min(core.max(most, b), immutable - 1)
+    } else if b >= u32(max_levels) || b > most { return 0 }
+    let base = t.pointee.levels[Int(b)]
+    if base.format == 0 || base.width == 0 || base.height == 0 || base.depth == 0 || !base.in_image { return 0 }
+    // The format's class against the sampler's: depth formats read by float samplers too.
+    // The context's own description: ES filters no 32-bit floats.
+    let x = if let found = tex_format(base.format, c.pointee.api) { found } else { level_format(base.format) }
+    // ... or, in stencil mode, a depth-stencil texture's stencil, or a stencil texture's: unsigned integers (ES 3.1, 8.16).
+    let held = if views_stencil(t, x) { class_uint } else { x.sample }
+    let shadow = sample == class_depth
+    if shadow != (held == class_depth) && !(sample == class_float && held == class_depth) { return 0 }
+    if !shadow && held != class_depth && held != sample { return 0 }
+    // A multisample texture's one level, whatever its filters (texelFetch reads it).
+    if multisample_kind(t.pointee.kind) { return 1 }
+    // Linear filtering of formats that take none (ES 3.0, 3.8.13): integers, 32-bit floats in ES, depths without comparison in ES.
+    let linear = params.mag_filter == GL_LINEAR || (params.min_filter != GL_NEAREST && params.min_filter != GL_NEAREST_MIPMAP_NEAREST)
+    if linear {
+        if held == class_int || held == class_uint { return 0 }
+        if x.flags & format_float32 != 0 && x.flags & format_filterable == 0 { return 0 }
+        if held == class_depth && c.pointee.api != api_core && params.compare_mode == GL_NONE { return 0 }
+    }
+    // The view takes every level in the image from the base to the maximum (texelFetch and textureLod read them all; a
+    // non-mipmapped filter's sampler clamps its LOD to the base); a mipmapped filter needs each of them.
+    let last = core.min(b + chain_of(t.pointee.kind, base.width, base.height, base.depth) - 1, most)
+    var levels: u32 = 0
+    for level in Int(b)...Int(last) {
+        if !faces_in_image(t, level) { break }
+        levels += 1
+    }
+    if levels == 0 || (is_mipmapped(params.min_filter) && levels != last - b + 1) { return 0 }
+    return levels
+}
+
+// Whether level `level` of every face is in the texture's image.
+unsafe func faces_in_image(_ t: *mut GlTexture, _ level: Int) -> Bool {
+    for face in 0..<faces_of(t.pointee.kind) { if !t.pointee.levels[face * max_levels + level].in_image { return false } }
+    return true
+}
+
+// A format's view swizzle (neutral.swizzle_of's packing: a VkComponentSwizzle a byte).
+func format_swizzle(_ format: GLenum) -> u32 {
+    let base = level_format(format).base
+    let made: Optional<u32> = switch base {
+        case GL_RGB: neutral.swizzle_of(0, 0, 0, 2)
+        case GL_LUMINANCE: neutral.swizzle_of(3, 3, 3, 2)
+        case GL_ALPHA: neutral.swizzle_of(1, 1, 1, 3)
+        case GL_LUMINANCE_ALPHA: neutral.swizzle_of(3, 3, 3, 4)
+        case GL_INTENSITY: neutral.swizzle_of(3, 3, 3, 3)
+        default: .some(neutral.identity_swizzle)
+    }
+    return made ?? neutral.identity_swizzle
+}
+
+// The format's swizzle then the texture's swizzle parameters (ES 3.0, 3.8.14): each component the format-swizzled
+// component the parameter names, or zero or one.
+// (`old`: in a compatibility context, whose depth textures read as GL_DEPTH_TEXTURE_MODE says.)
+unsafe func texture_swizzle(_ t: *mut GlTexture, _ format: GLenum, _ old: Bool) -> u32 {
+    var own = format_swizzle(format)
+    if old && t.pointee.depth_mode != GL_RED && level_format(format).sample == class_depth && !t.pointee.reads_stencil {
+        own = format_swizzle(t.pointee.depth_mode)
+    }
+    var packed: u32 = 0
+    for k in 0..<4 {
+        let s = t.pointee.swizzle[k]
+        // GL_RED to GL_ALPHA are consecutive.
+        let value: u32 = if s == GL_ZERO { 1 } else if s == GL_ONE { 2 } else { (own >> (8 * (s - GL_RED))) & 0xff }
+        packed |= value << u32(8 * k)
+    }
+    return packed
+}
+
+// The view kind of a texture kind.
+func view_kind_of(_ kind: u32) -> u32 {
+    return if kind == texture_kind_cube { neutral.view_cube } else if kind == texture_kind_cube_array { neutral.view_cube_array } else if kind == texture_kind_3d { neutral.view_3d }
+        else if kind == texture_kind_2d_array { neutral.view_2d_array } else if kind == texture_kind_1d { neutral.view_1d }
+        else if kind == texture_kind_1d_array { neutral.view_1d_array } else if kind == texture_kind_2d_multisample_array { neutral.view_2d_array }
+        else { neutral.view_2d }
+}
+
+// The most texels a buffer texture reads (GL_MAX_TEXTURE_BUFFER_SIZE): 2^26, within both targets' texel buffers.
+let max_buffer_texels: u32 = 1 << 26
+
+// The offsets glTexBufferRange takes (GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT): Metal's texel buffers' alignment on Apple's GPUs.
+let texel_offset_alignment: u64 = 16
+
+// Buffer texture `t`'s texels as they are now, in `format` (its own, or an image unit's), for samplers or (`stores`) images:
+// one of its buffer's memory's views, and in `storage_out` that memory. nil for a buffer without texels, or without memory.
+unsafe func buffer_texture_view(_ c: *mut Context, _ t: *mut GlTexture, _ format: GLenum, _ stores: Bool, _ id: *mut u64, _ storage_out: *mut *mut Allocation)
+    -> *mut target.ResourceHandle {
+    let b = t.pointee.buffer
+    if b == nil || b.pointee.storage == nil || b.pointee.mapped { return nil }
+    let storage = b.pointee.storage
+    let x = level_format(format)
+    let words = texel_words(format)
+    let texels = u32(core.min(buffer_texture_bytes(t) / buffer_texel_bytes(format), u64(max_buffer_texels))) * (if words { 3 } else { 1 })
+    if texels == 0 { return nil }
+    // The format read: 96-bit texels' words are R32's of the class.
+    let read = if words { level_format(if format == GL_RGB32F { GL_R32F } else if format == GL_RGB32I { GL_R32I } else { GL_R32UI }).storage } else { x.storage }
+    // Texel views key apart from image views: bit 63, the use, the format and the offset (buffers are below 4 GiB).
+    let key = (u64(1) << 63) | (if stores { u64(1) << 62 } else { 0 }) | (if words { u64(1) << 61 } else { 0 }) | (u64(read) << 32) | t.pointee.buffer_offset
+    storage_out.pointee = storage
+    var v = storage.pointee.views
+    while v != nil {
+        if v.pointee.key == key && v.pointee.texels == texels { id.pointee = v.pointee.id; return v.pointee.view }
+        v = v.pointee.next
+    }
+    let view = device_of(c).pointee.buffer_view(raw.as_const(storage.pointee.handle), t.pointee.buffer_offset, texels, read, stores)
+    if view == nil { return nil }
+    let made = target.box(ImageView(key: key, view: view, id: view_ids.fetch_add(1, ordering: .relaxed), next: storage.pointee.views, texels: texels))
+    if made == nil { target.drop_box(view); return nil }
+    storage.pointee.views = made
+    id.pointee = made.pointee.id
+    return view
+}
+
+// Whether texture `t` of a format described `x` is read as its stencil.
+@inline(.always)
+unsafe func views_stencil(_ t: *mut GlTexture, _ x: TexFormat) -> Bool {
+    return x.base == GL_STENCIL_INDEX || (t.pointee.reads_stencil && x.base == GL_DEPTH_STENCIL)
+}
+
+// The texture's view of `mips` levels from its base level, swizzled: one its image's allocation keeps (made on first use),
+// and its id; `plain`: an sRGB image's undecoded_twin, to read its texels undecoded, else 0. nil without memory.
+unsafe func sampled_view(_ c: *mut Context, _ t: *mut GlTexture, _ mips: u32, _ plain: u32, _ id: *mut u64) -> *mut target.ResourceHandle {
+    let image = t.pointee.image
+    let first = (if t.pointee.immutable_levels != 0 { core.min(t.pointee.base_level, t.pointee.immutable_levels - 1) } else { t.pointee.base_level }) -
+        t.pointee.image_base + t.pointee.first_mip
+    // A depth view's swizzle parameters apply over the targets' (d, 0, 0, 1) as a color view's over its texels (KHR-GL33
+    // swizzles depth textures).
+    let swizzle = texture_swizzle(t, t.pointee.image_format, c.pointee.compat != nil)
+    let stencil = views_stencil(t, level_format(t.pointee.image_format))
+    let key = u64(swizzle) | (u64(first) << 32) | (u64(mips) << 40) | (if stencil { u64(1) << 62 } else { 0 }) |
+        (if plain != 0 { u64(1) << 61 } else { 0 })
+    let kind = t.pointee.kind
+    let layers = if arrayed_kind(kind) { t.pointee.image_depth }
+        else { u32(faces_of(kind)) }
+    // A texture view's kind, layers and format beside the key; 0 for the texture whose image it is.
+    let own = if t.pointee.immutable_told != 0 { level_format(t.pointee.image_format).storage } else { 0 }
+    let part = if own != 0 { u64(kind) | (u64(t.pointee.first_layer) << 8) | (u64(layers) << 24) | (u64(own) << 40) } else { u64(0) }
+    var v = image.pointee.views
+    while v != nil {
+        if v.pointee.key == key && v.pointee.part == part { id.pointee = v.pointee.id; return v.pointee.view }
+        v = v.pointee.next
+    }
+    let format = if plain == 0 && own != image.pointee.format { own } else { plain }
+    let view = device_of(c).pointee.view(image.pointee.handle.pointee, view_kind_of(kind), first, mips, t.pointee.first_layer, layers, stencil, swizzle, format)
+    if view == nil { return nil }
+    let made = target.box(ImageView(key: key, view: view, id: view_ids.fetch_add(1, ordering: .relaxed), next: image.pointee.views, part: part))
+    if made == nil { target.drop_box(view); return nil }
+    image.pointee.views = made
+    id.pointee = made.pointee.id
+    return view
+}
+
+// A sampler's state word: minification (bit 0) and magnification (bit 1) linear, the mip filter (bits 2-3: 0 none, 1
+// nearest, 2 linear), the wraps (2 bits each from bit 4: s, t, r; 0 repeat, 1 mirrored repeat, 2 clamp to edge, 3 clamp to
+// border, as VkSamplerAddressMode), a shadow sampler's comparison (bits 10-13: its VkCompareOp plus 1), and, with a wrap
+// clamping to the border, its VkBorderColor `border` (bits 14-16; border_of). Mirror clamp to edge (4) has its high bit apart,
+// at bits 17-19. A linear minification's anisotropy, less one, is in bits 20-23.
+// GL_MAX_TEXTURE_MAX_ANISOTROPY, Metal's most.
+let max_anisotropy: f32 = 16
+
+func sampler_word(_ p: SamplerParams, _ shadow: Bool, _ border: u32) -> u32 {
+    let min = p.min_filter
+    let min_linear: u32 = if min == GL_LINEAR || min == GL_LINEAR_MIPMAP_NEAREST || min == GL_LINEAR_MIPMAP_LINEAR { 1 } else { 0 }
+    let mip: u32 = if min == GL_NEAREST_MIPMAP_NEAREST || min == GL_LINEAR_MIPMAP_NEAREST { 1 }
+        else if min == GL_NEAREST_MIPMAP_LINEAR || min == GL_LINEAR_MIPMAP_LINEAR { 2 } else { 0 }
+    let mag_linear: u32 = if p.mag_filter == GL_LINEAR { 1 } else { 0 }
+    // A shadow sampler compares whatever the texture's mode (GL leaves NONE's lookups undefined).
+    let compare: u32 = if shadow { compare_function(p.compare_func) + 1 } else { 0 }
+    var wraps: u32 = 0
+    for k in 0..<3 {
+        let wrap = wrap_of(p.wrap[k])
+        wraps |= ((wrap & 3) << u32(4 + 2 * k)) | ((wrap >> 2) << u32(17 + k))
+    }
+    let samples: u32 = if min_linear == 0 || p.anisotropy < 2 { 0 } else { u32(core.min(p.anisotropy, max_anisotropy)) - 1 }
+    return (samples << 20) | min_linear | (mag_linear << 1) | (mip << 2) | wraps | ((compare & 15) << 10) | (border << 14)
+}
+
+// Whether a lookup may reach the border.
+func clamps_to_border(_ p: SamplerParams) -> Bool {
+    return p.wrap[0] == GL_CLAMP_TO_BORDER || p.wrap[1] == GL_CLAMP_TO_BORDER || p.wrap[2] == GL_CLAMP_TO_BORDER
+}
+
+func wrap_of(_ wrap: GLenum) -> u32 {
+    // (GL_CLAMP, the compatibility profile's: half the border at an edge filtered linearly, which no target has; the edge here.)
+    return if wrap == GL_MIRRORED_REPEAT { 1 } else if wrap == GL_CLAMP_TO_EDGE || wrap == GL_CLAMP { 2 } else if wrap == GL_CLAMP_TO_BORDER { 3 }
+        else if wrap == GL_MIRROR_CLAMP_TO_EDGE { neutral.address_mirror_clamp } else { 0 }
+}
+
+// A sampler's key: its word and LOD clamps as the target takes them. Without mipmaps, the base level alone: nearest mip
+// selection with a maximum LOD of 0.25, which rounds to the base and still lets LODs above 0 minify (a minimum LOD above 0
+// minifies everywhere, a maximum at or below 0 magnifies everywhere). A maximum of 0 would magnify everywhere, as Vulkan
+// and Metal choose the magnification filter for a clamped LOD of 0 or less (the Vulkan specification's emulation of
+// non-mipmapped filtering). Metal takes no negative clamps: a LOD below 0 magnifies as one of 0 does.
+func sampler_key(_ p: SamplerParams, _ shadow: Bool, border: u32 = 0, swizzle: u32 = 0) -> SamplerKey {
+    let word = sampler_word(p, shadow, border)
+    var lo = if p.min_lod != p.min_lod || p.min_lod < 0 { f32(0) } else { p.min_lod }
+    var hi = if p.max_lod != p.max_lod || p.max_lod < 0 { f32(0) } else { p.max_lod }
+    if (word >> 2) & 3 == 0 {
+        lo = if lo > 0 { 0.25 } else { 0 }
+        hi = if hi > 0 { 0.25 } else { 0 }
+    }
+    if hi > 1000 { hi = 1000 }
+    if lo > hi { lo = hi }
+    return SamplerKey(word: word, min_lod: core.bit_pattern32(lo), max_lod: core.bit_pattern32(hi), swizzle: swizzle)
+}
+
+// The context's sampler for `key`, made on first use. Its handle nil without memory.
+unsafe func sampler_for(_ c: *mut Context, _ key: SamplerKey) -> MadeSampler {
+    let s = &c.pointee.sampling
+    if let found = s.pointee.samplers.get(key) { return found.pointee }
+    let none = MadeSampler(handle: nil, id: 0)
+    let count = s.pointee.samplers.count()
+    if count + 1 >= Int(border_ids) { return none }
+    let w = key.word
+    let mip = (w >> 2) & 3
+    var desc = neutral.SamplerDesc(min_filter: w & 1, mag_filter: (w >> 1) & 1, mip_filter: if mip == 2 { 1 } else { 0 },
+        address: [(w >> 4) & 3 | (w >> 15) & 4, (w >> 6) & 3 | (w >> 16) & 4, (w >> 8) & 3 | (w >> 17) & 4], min_lod: core.f32_from_bits(key.min_lod), max_lod: core.f32_from_bits(key.max_lod),
+        border: (w >> 14) & 7, anisotropy: ((w >> 20) & 15) + 1, compare: (w >> 10) & 15, unnormalized: 0)
+    desc.swizzle = key.swizzle
+    let made = device_of(c).pointee.sampler_state(raw.as_const(&desc))
+    if made == nil { return none }
+    let entry = MadeSampler(handle: made, id: u32(count + 1))
+    if case .err(_) = s.pointee.samplers.try_insert(key, entry) { target.drop_box(made); return none }
+    return entry
+}
+
+// The incomplete textures' view for a sampler of target `kind_index` (a texture kind less one) and `class`: a 1x1 image of
+// (0, 0, 0, 1) (a depth of 0 for shadow samplers), made (and cleared, in the recording, outside a pass) on first use. nil
+// without memory.
+unsafe func black_view(_ c: *mut Context, _ kind_index: Int, _ sample: u32, _ id: *mut u64) -> *mut target.ResourceHandle {
+    let s = &c.pointee.sampling
+    let k = kind_index * 4 + Int(sample)
+    if s.pointee.black[k] != nil { id.pointee = s.pointee.black_ids[k]; return s.pointee.black[k] }
+    let device = device_of(c)
+    let kind = u32(kind_index) + 1
+    // A buffer texture's: a texel of zeros (GL leaves a buffer texture without a buffer undefined), RGBA32 of the class.
+    if kind == texture_kind_buffer {
+        if s.pointee.black_buffer == nil {
+            s.pointee.black_buffer = buffer_memory(device, 16)
+            if s.pointee.black_buffer == nil { return nil }
+            for k in 0..<16 { raw.offset(s.pointee.black_buffer.pointee.mapping, by: k).pointee = 0 }
+        }
+        let format: u32 = if sample == class_int { 108 } else if sample == class_uint { 107 } else { 109 }
+        let view = device.pointee.buffer_view(raw.as_const(s.pointee.black_buffer.pointee.handle), 0, 1, format, false)
+        if view == nil { return nil }
+        s.pointee.black[k] = view
+        s.pointee.black_ids[k] = view_ids.fetch_add(1, ordering: .relaxed)
+        id.pointee = s.pointee.black_ids[k]
+        return view
+    }
+    let cube = kind == texture_kind_cube || kind == texture_kind_cube_array
+    let layers: u32 = if cube { 6 } else { 1 }
+    let format: u32 = if sample == class_int { 42 } else if sample == class_uint { 41 } else if sample == class_depth { neutral.format_d32 } else { neutral.format_rgba8 }
+    let dims: u32 = if kind == texture_kind_3d { 3 } else if is_one_d(kind) { 1 } else { 2 }
+    // A multisample kind's: of 2 samples.
+    let shape = neutral.ImageShape(mips: 1, layers: layers, cube: if cube { 1 } else { 0 }, dims: dims, depth: 1,
+        samples: if multisample_kind(kind) { 2 } else { 1 }, storage: 0, formats: 0, host: 0)
+    var bytes: u64 = 0
+    var alignment: u64 = 0
+    let color = sample != class_depth
+    if !device.pointee.image_requirements(1, 1, format, color, true, shape, &bytes, &alignment) { return nil }
+    let image = device.pointee.whole_image(bytes, 1, 1, format, color, true, shape)
+    if image == nil { return nil }
+    end_pass(c)
+    if !c.pointee.recorder.hold(image) { target.drop_box(image); return nil }
+    let one: u32 = if sample == class_float { core.bit_pattern32(f32(1)) } else { 1 }
+    for layer in 0..<layers {
+        let values: [u32; 8] = if color { [0, 0, 0, one, 0, layer, 0, 0] } else { [0, 0, 0, 0, 0, layer, 1, 1] }
+        c.pointee.recorder.stream.pointee.push(recording.Packet(op: recording.Opcode.clear_image.raw_value(), repeats: 1, first: image.pointee.packet(),
+            second: nil, offset: 0, length: 0, values: values))
+    }
+    let view = device.pointee.view(image.pointee, view_kind_of(kind), 0, 1, 0, layers, false, neutral.identity_swizzle, 0)
+    target.drop_box(image)
+    if view == nil { return nil }
+    s.pointee.black[k] = view
+    s.pointee.black_ids[k] = view_ids.fetch_add(1, ordering: .relaxed)
+    id.pointee = s.pointee.black_ids[k]
+    return view
+}
+
+// What a program's samplers read now: each binding's view and sampler, the key naming them, and the textures' memory.
+// 0, or the GL error (GL_INVALID_OPERATION for samplers of two types on one unit, ES 3.0's 2.11.7). Recorded outside a
+// pass (an image made from a moved base level, the incomplete textures' first clears, a full cache's wait). Share lock
+// held.
+unsafe func resolve_textures(_ c: *mut Context, _ p: *mut GlCode, _ key: *mut TableKey, _ views: *mut [*mut target.ResourceHandle; 32],
+    _ samplers: *mut [*mut target.ResourceHandle; 32], _ images: *mut [*mut Allocation; 32]) -> GLenum {
+    let count = p.pointee.units.count()
+    if count > table_bindings_most { return GL_INVALID_OPERATION }
+    var unit_kinds: [u8; 96] = [0xff; 96]
+    for b in 0..<count {
+        let unit = Int(p.pointee.units.span()[b])
+        let kind = p.pointee.sampler_kinds.span()[b] & ~sampler_kind_fetched
+        if unit_kinds[unit] == 0xff { unit_kinds[unit] = kind } else if unit_kinds[unit] != kind { return GL_INVALID_OPERATION }
+    }
+    let bordered = p.pointee.language & rumi.gl_border_program != 0
+    key.pointee = TableKey(count: u32(count), bordered: bordered, ids: [0; 32])
+    if bordered && !ready_borders(c, count) { return GL_OUT_OF_MEMORY }
+    for b in 0..<count {
+        let unit = Int(p.pointee.units.span()[b])
+        let fetched = p.pointee.sampler_kinds.span()[b] & sampler_kind_fetched != 0
+        let kind = p.pointee.sampler_kinds.span()[b] & ~sampler_kind_fetched
+        let kind_index = Int(kind & 15)
+        let sample = u32(kind >> 4)
+        let t = unit_texture(c, u32(kind_index) + 1, unit)
+        let object = c.pointee.sampler_units[unit]
+        let params = if object != nil { object.pointee.params } else { t.pointee.params }
+        var view: *mut target.ResourceHandle = nil
+        var id: u64 = 0
+        var skey = SamplerKey(word: 0, min_lod: 0, max_lod: 0)
+        if u32(kind_index) + 1 == texture_kind_buffer {
+            // A buffer texture: its buffer's texels as they are now, of the sampler's class (no sampler reads them).
+            if !c.pointee.sampling.texels {
+                if !restart_tables(c) { return GL_OUT_OF_MEMORY }
+                c.pointee.sampling.texels = true
+            }
+            var storage: *mut Allocation = nil
+            var mode = rumi.glsl_border_off
+            if t.pointee.buffer != nil && level_format(t.pointee.buffer_format).sample == sample {
+                let words = texel_words(t.pointee.buffer_format)
+                if words && !bordered { return if border_program(p) { draw_again } else { GL_OUT_OF_MEMORY } }
+                view = buffer_texture_view(c, t, t.pointee.buffer_format, false, &id, &storage)
+                if view != nil && words { mode = rumi.glsl_border_words }
+            }
+            images.pointee[b] = storage
+            if view == nil { view = black_view(c, kind_index, sample, &id) }
+            if view == nil { return GL_OUT_OF_MEMORY }
+            views.pointee[b] = view
+            samplers.pointee[b] = nil
+            if bordered { c.pointee.sampling.border_twins[b] = nil; c.pointee.sampling.border_words[b] = [0, 0, 0, 0, mode, 0, 0, 0] }
+            key.pointee.ids[b] = id << 16
+            continue
+        }
+        let ensured = ensure_image(c, t)
+        if ensured != 0 { return ensured }
+        let mips = complete_mips(c, t, params, sample)
+        if mips != 0 {
+            var plain: u32 = 0
+            if params.skip_decode && !fetched {
+                plain = undecoded_twin(level_format(t.pointee.image_format).storage)
+                if plain != 0 && !t.pointee.image.pointee.linear_views {
+                    // Its first undecoded sampling: an image whose views take the linear twin.
+                    t.pointee.skips_decode = true
+                    let error = remake_image(c, t, t.pointee.image_format, t.pointee.image_base, t.pointee.image_width, t.pointee.image_height,
+                        t.pointee.image_depth, t.pointee.image_mips)
+                    if error != 0 { return error }
+                }
+            }
+            view = sampled_view(c, t, mips, plain, &id)
+            // A cube map is sampled seamlessly (ES 3.0 always, core's always too: a recorded deviation), which wraps do not
+            // apply to: clamped to the edge, as Metal's and Vulkan's seamless cube sampling expects.
+            var sampled = params
+            if u32(kind_index) + 1 == texture_kind_cube || u32(kind_index) + 1 == texture_kind_cube_array { sampled.wrap = [GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE] }
+            // texelFetch alone reads a multisample texture, whose default linear filter integer formats refuse on Vulkan.
+            if multisample_kind(u32(kind_index) + 1) { sampled.min_filter = GL_NEAREST; sampled.mag_filter = GL_NEAREST }
+            skey = sampler_key(sampled, sample == class_depth)
+            if clamps_to_border(sampled) {
+                var words: [u32; 8] = [0; 8]
+                let native = border_of(t, sampled, sample, &words)
+                skey = sampler_key(sampled, sample == class_depth, border: native, swizzle: border_swizzle(c, t))
+                if words[4] != rumi.glsl_border_off {
+                    if !bordered { return if border_program(p) { draw_again } else { GL_OUT_OF_MEMORY } }
+                    let made = border_samplers(c, sampled, sample, skey, words)
+                    if view == nil || made.black == nil { return GL_OUT_OF_MEMORY }
+                    c.pointee.sampling.border_twins[b] = made.white
+                    c.pointee.sampling.border_words[b] = words
+                    views.pointee[b] = view
+                    samplers.pointee[b] = made.black
+                    images.pointee[b] = t.pointee.image
+                    key.pointee.ids[b] = (id << 16) | u64(made.id)
+                    continue
+                }
+            }
+            images.pointee[b] = t.pointee.image
+        } else {
+            view = black_view(c, kind_index, sample, &id)
+            // Black views read with nearest filters (integer images filter no other way); a shadow sampler's comparison fails (0).
+            skey = sampler_key(SamplerParams(min_filter: GL_NEAREST, mag_filter: GL_NEAREST, wrap: [GL_REPEAT, GL_REPEAT, GL_REPEAT], min_lod: 0, max_lod: 0,
+                compare_mode: GL_NONE, compare_func: GL_NEVER, border: [0; 4], border_kind: 0, lod_bias: 0), sample == class_depth)
+            images.pointee[b] = nil
+        }
+        if view == nil { return GL_OUT_OF_MEMORY }
+        let sampler = sampler_for(c, skey)
+        if sampler.handle == nil { return GL_OUT_OF_MEMORY }
+        views.pointee[b] = view
+        samplers.pointee[b] = sampler.handle
+        if bordered { c.pointee.sampling.border_twins[b] = sampler.handle; c.pointee.sampling.border_words[b] = [0; 8] }
+        key.pointee.ids[b] = (id << 16) | u64(sampler.id)
+    }
+    return 0
+}
+
+// draw_again: resolve_textures' answer when the program's stages have just been let go for ones that read border colors
+// (border_program): no GL error, but a draw or dispatch to record from its start.
+let draw_again: GLenum = 0xffff_fffe
+
+// A sampling's border for texture `t` read by a sampler of class `sample`: the target's border color that gives it
+// (its VkBorderColor), or else, with `words` the border block's words for the binding (its color in the shader's
+// components, its mode), 0. The color's components are the format's own: those it stores compared with the target's
+// colors, which both targets take before the view's swizzle and the components a format lacks.
+@inline(.never)
+unsafe func border_of(_ t: *mut GlTexture, _ p: SamplerParams, _ sample: u32, _ words: *mut [u32; 8]) -> u32 {
+    let x = level_format(t.pointee.image_format)
+    let integer = sample == class_int || sample == class_uint
+    var given: [u32; 4] = p.border
+    if !integer {
+        let (lo, hi) = border_range(t.pointee.image_format, x)
+        for k in 0..<4 {
+            let v = border_value(p, k)
+            given[k] = core.bit_pattern32(if v != v { 0 } else { core.min(core.max(v, lo), hi) })
+        }
+    }
+    let one: u32 = if integer { 1 } else { core.bit_pattern32(f32(1)) }
+    // The stored components, and how many.
+    var stored: [u32; 4] = [0, 0, 0, one]
+    var count = 4
+    switch x.base {
+        case GL_ALPHA: { stored[0] = given[3]; count = 1 }
+        case GL_LUMINANCE_ALPHA: { stored[0] = given[0]; stored[1] = given[3]; count = 2 }
+        case GL_RGBA: stored = given
+        case GL_RGB: { stored[0] = given[0]; stored[1] = given[1]; stored[2] = given[2]; count = 3 }
+        case GL_RG: { stored[0] = given[0]; stored[1] = given[1]; count = 2 }
+        default: { stored[0] = given[0]; count = 1 }
+    }
+    // -0 is 0 here.
+    if !integer { for k in 0..<4 { if stored[k] == 0x8000_0000 { stored[k] = 0 } } }
+    var zeros = true
+    var ones = true
+    for k in 0..<count {
+        if stored[k] != 0 && k < 3 { zeros = false }
+        if stored[k] != one { ones = false }
+    }
+    let kind: u32 = if integer { 1 } else { 0 }
+    if zeros && (count < 4 || stored[3] == 0) { return kind }
+    if zeros && stored[3] == one { return 2 + kind }
+    if ones { return 4 + kind }
+    if sample == class_depth {
+        words.pointee[0] = stored[0]
+        words.pointee[4] = rumi.glsl_border_compare
+        words.pointee[5] = compare_function(p.compare_func)
+        words.pointee[6] = if border_range(t.pointee.image_format, x).1 == 1 { 1 } else { 0 }
+        // 0 < 1 but not 0 < 0, and 0 >= 0 but not 0 >= 1; the other comparisons tell 0 and 1 apart from 1 (or never do).
+        words.pointee[7] = if p.compare_func == GL_LESS || p.compare_func == GL_GEQUAL { 0 } else { one }
+        return 0
+    }
+    let swizzle = texture_swizzle(t, t.pointee.image_format, false)
+    for k in 0..<4 {
+        // VkComponentSwizzle: identity, zero, one, r, g, b, a.
+        let s = (swizzle >> u32(8 * k)) & 0xff
+        words.pointee[k] = if s == 0 { stored[k] } else if s == 1 { 0 } else if s == 2 { one } else { stored[Int(s) - 3] }
+    }
+    words.pointee[4] = rumi.glsl_border_color
+    return 0
+}
+
+// The swizzle a sampler of `t`'s borders names (SamplerKey.swizzle), 0 for none.
+unsafe func border_swizzle(_ c: *mut Context, _ t: *mut GlTexture) -> u32 {
+    if !device_of(c).pointee.swizzles_borders() { return 0 }
+    let swizzle = texture_swizzle(t, t.pointee.image_format, c.pointee.compat != nil)
+    return if swizzle == neutral.identity_swizzle { 0 } else { swizzle }
+}
+
+// The values a border's components clamp to in `format` (described `x`): a normalized format's range, or a float one's.
+func border_range(_ format: GLenum, _ x: TexFormat) -> (f32, f32) {
+    let most: f32 = 3.4028234e38
+    if x.sample == class_depth { return if format == GL_DEPTH_COMPONENT32F || format == GL_DEPTH32F_STENCIL8 { (-most, most) } else { (0, 1) } }
+    switch x.storage {
+        // VkFormat's signed normalized formats: R8, RG8, RGBA8, R16, RG16, RGBA16, BC4, BC5, EAC R11, EAC RG11.
+        case 10, 17, 38, 71, 78, 92, 140, 142, 154, 156: return (-1, 1)
+        // ... its float ones: R16, RG16, RGBA16, R32, RG32, RGBA32; and the unsigned B10G11R11 and E5B9G9R9.
+        case 76, 83, 97, 100, 103, 109: return (-most, most)
+        case 122, 123: return (0, most)
+        default: return (0, 1)
+    }
+}
+
+// Turns program `p` to stages that read border colors from its sets (rumi.gl_border_program), for good: a program that
+// used one is likely to again, and pays little for the bindings that do not. Its executable is a new one, made by the
+// next draw. False without memory.
+@inline(.never)
+unsafe func border_program(_ p: *mut GlCode) -> Bool {
+    drop_stages(p)
+    p.pointee.language |= rumi.gl_border_program
+    p.pointee.executable_id = executable_ids.fetch_add(1, ordering: .relaxed)
+    return true
+}
+
+// Readies the context for a bordered program's set of `count` samplers: pools with the borders' bindings, and ids for as
+// many more colors. False without memory.
+unsafe func ready_borders(_ c: *mut Context, _ count: Int) -> Bool {
+    let s = &c.pointee.sampling
+    if s.pointee.bordered && s.pointee.borders.count() + count <= border_colors_most { return true }
+    if !restart_tables(c) { return false }
+    s.pointee.borders.clear()
+    s.pointee.bordered = true
+    return true
+}
+
+// The samplers for a border of `words` over sampler state `key` (of a black border). `black` nil without memory.
+unsafe func border_samplers(_ c: *mut Context, _ p: SamplerParams, _ sample: u32, _ key: SamplerKey, _ words: [u32; 8]) -> MadeBorder {
+    let s = &c.pointee.sampling
+    let border = BorderKey(sampler: key, words: words)
+    if let found = s.pointee.borders.get(border) { return found.pointee }
+    let integer = sample == class_int || sample == class_uint
+    let none = MadeBorder(black: nil, white: nil, id: 0)
+    let black = sampler_for(c, sampler_key(p, sample == class_depth, border: if integer { 1 } else { 0 }, swizzle: key.swizzle))
+    let white = sampler_for(c, sampler_key(p, sample == class_depth, border: if integer { 5 } else { 4 }, swizzle: key.swizzle))
+    if black.handle == nil || white.handle == nil { return none }
+    let made = MadeBorder(black: black.handle, white: white.handle, id: border_ids + u32(s.pointee.borders.count()))
+    if case .err(_) = s.pointee.borders.try_insert(border, made) { return none }
+    return made
+}
+
+// A bordered program's set's own bindings: its samplers' twins, and its border block in its pool's buffer. False when
+// they cannot be written.
+unsafe func write_borders(_ c: *mut Context, _ pool: *mut target.ResourceHandle, _ set: u32, _ pool_index: Int, _ count: Int,
+    _ layout: *neutral.SetLayoutDesc, _ views: [*mut target.ResourceHandle; 32]) -> Bool {
+    let s = &c.pointee.sampling
+    let twins = layout.pointee.bindings[0] >> u64(rumi.glsl_border_twins)
+    for b in 0..<count {
+        if twins & (u64(1) << u64(b)) == 0 { continue }
+        if !pool.pointee.write_image(set, u32(b + rumi.glsl_border_twins), 0, neutral.kind_combined, raw.as_const(views[b]),
+            raw.as_const(s.pointee.border_twins[b])) { return false }
+    }
+    if layout.pointee.bindings[1] & 1 == 0 { return true }
+    let blocks = s.pointee.border_buffers.span()[pool_index]
+    let at = set * border_block_bytes
+    raw.copy_bytes(raw.offset(blocks.pointee.mapping, by: Int(at)), from: raw.cast_const<[u32; 8], u8>(raw.as_const(&s.pointee.border_words[0])),
+        count: Int(border_block_bytes))
+    return pool.pointee.write_buffer(set, u32(rumi.glsl_border_block), 0, blocks.pointee.handle.pointee, u64(at), u64(border_block_bytes),
+        neutral.kind_uniform_buffer)
+}
+
+// Leaves the sets' pools (and their border blocks) to the recording and starts again. False without memory.
+@inline(.never)
+unsafe func restart_tables(_ c: *mut Context) -> Bool {
+    let s = &c.pointee.sampling
+    for blocks in s.pointee.border_buffers.span() { if !c.pointee.recorder.keep_allocation(blocks) { return false } }
+    if !c.pointee.recorder.retire_pools(&s.pointee.pools) { return false }
+    for blocks in s.pointee.border_buffers.span() { storage_release(blocks) }
+    s.pointee.border_buffers.clear()
+    s.pointee.sets.clear()
+    s.pointee.map.clear()
+    s.pointee.bound = no_slot
+    s.pointee.recent = [no_recent_table(); 16]
+    return true
+}
+
+// The cached set for `key` (slot), made when new; a full cache leaves its pools to the recording and starts
+// again (never submitting: the draw has kept its buffers by now). 0xffff_ffff without memory. Outside a pass.
+unsafe func table_slot(_ c: *mut Context, _ vertex: *mut target.ShaderHandle, _ fragment: *mut target.ShaderHandle, _ key: TableKey,
+    _ views: [*mut target.ResourceHandle; 32],
+    _ samplers: [*mut target.ResourceHandle; 32]) -> u32 {
+    let s = &c.pointee.sampling
+    if let found = s.pointee.map.get(key) { return found.pointee }
+    var slot = u32(s.pointee.sets.count())
+    if slot >= table_pool_sets * u32(table_pools_most) {
+        if !restart_tables(c) { return 0xffff_ffff }
+        slot = 0
+    }
+    if slot % table_pool_sets == 0 {
+        var sizes: [u32; 11] = [0; 11]
+        sizes[1] = table_pool_sets * u32(table_bindings_most)
+        if s.pointee.texels { sizes[neutral.set_pool_slot(neutral.kind_uniform_texel)] = sizes[1] }
+        // The borders' twins and blocks; the blocks' memory comes with the pool.
+        if s.pointee.bordered {
+            sizes[1] *= 2
+            sizes[neutral.set_pool_slot(neutral.kind_uniform_buffer)] = table_pool_sets
+        }
+        let pool = device_of(c).pointee.set_pool(table_pool_sets, sizes)
+        if pool == nil { return 0xffff_ffff }
+        // (One left by a pool that then failed serves the next.)
+        if s.pointee.bordered && s.pointee.border_buffers.count() == s.pointee.pools.count() {
+            let blocks = buffer_memory(device_of(c), u64(table_pool_sets * border_block_bytes))
+            if blocks == nil { target.drop_box(pool); return 0xffff_ffff }
+            if case .err(_) = s.pointee.border_buffers.try_append(blocks) { storage_release(blocks); target.drop_box(pool); return 0xffff_ffff }
+        }
+        if case .err(_) = s.pointee.pools.try_append(pool) { target.drop_box(pool); return 0xffff_ffff }
+    }
+    let pool = s.pointee.pools.span()[Int(slot / table_pool_sets)]
+    let set = slot % table_pool_sets
+    // Set 1's layout, as the program's stages read it.
+    var layouts = [neutral.empty_set_layout(); 4]
+    _ = stage_layouts(vertex.pointee, &layouts) | stage_layouts(fragment.pointee, &layouts)
+    if !pool.pointee.allocate_set(set, layouts[1], false) { return 0xffff_ffff }
+    // Only the bindings the stages read: a program's sampler no stage reads (an array element a function bound
+    // to other elements never samples) has no binding in the layout, and host Vulkan refuses writing one.
+    for b in 0..<Int(key.count) {
+        if layouts[1].bindings[b / 64] & (u64(1) << u64(b % 64)) == 0 { continue }
+        // A buffer sampler's binding is a uniform texel buffer (its texel view, no sampler); the rest combined image-samplers.
+        let kind = u32(layouts[1].kinds[b])
+        let texel = kind == neutral.kind_uniform_texel
+        if !pool.pointee.write_image(set, u32(b), 0, if texel { kind } else { neutral.kind_combined }, raw.as_const(views[b]),
+            if texel { nil } else { raw.as_const(samplers[b]) }) { return 0xffff_ffff }
+    }
+    if key.bordered && !write_borders(c, pool, set, Int(slot / table_pool_sets), Int(key.count), raw.as_const(&layouts[1]), views) { return 0xffff_ffff }
+    if case .err(_) = s.pointee.sets.try_append(pool.pointee.pool_set(set)) { return 0xffff_ffff }
+    if case .err(_) = s.pointee.map.try_insert(key, slot) { return 0xffff_ffff }
+    return slot
+}
+
+// The textures bound to each of a program's sampler bindings (of at most recent_units).
+@inline(.always)
+unsafe func bound_textures(_ c: *mut Context, _ p: *mut GlCode, _ out: *mut [*mut GlTexture; 4]) {
+    let units = p.pointee.units.span()
+    let kinds = p.pointee.sampler_kinds.span()
+    for b in 0..<units.count {
+        out.pointee[b] = c.pointee.units[Int(kinds[b] & 15)][Int(units[b])]
+    }
+}
+
+// The recent set of a program's units and textures: its first way.
+@inline(.always)
+unsafe func recent_set(_ program: u64, _ textures: [*mut GlTexture; 4]) -> Int {
+    var h = program
+    for b in 0..<4 { h = (h ^ u64(raw.address(raw.as_const(raw.cast<GlTexture, u8>(textures[b]))))) &* 0x9E37_79B9_7F4A_7C15 }
+    return 2 * Int(h >> 61)
+}
+
+@inline(.always)
+unsafe func recent_matches(_ e: *RecentTable, _ program: u64, _ epoch: u64, _ textures: [*mut GlTexture; 4]) -> Bool {
+    return e.pointee.program == program && e.pointee.epoch == epoch && e.pointee.textures[0] == textures[0] && e.pointee.textures[1] == textures[1] &&
+        e.pointee.textures[2] == textures[2] && e.pointee.textures[3] == textures[3] &&
+        (e.pointee.buffers == 0 || e.pointee.buffers == buffer_epoch.load(ordering: .relaxed))
+}
+
+// The recent set for the program's samplers as they are bound now, -1 for none. Share lock held.
+@inline(.always)
+unsafe func recent_table(_ c: *mut Context, _ p: *mut GlCode) -> Int {
+    let count = p.pointee.units.count()
+    if count > recent_units { return -1 }
+    var textures: [*mut GlTexture; 4] = [nil; 4]
+    bound_textures(c, p, &textures)
+    let epoch = image_epoch.load(ordering: .relaxed)
+    let program = p.pointee.units_id
+    let s = &c.pointee.sampling
+    // The last draw's set first, which a repeated draw takes without a hash.
+    let last = s.pointee.last
+    if recent_matches(raw.as_const(&s.pointee.recent[last]), program, epoch, textures) { return last }
+    let k = recent_set(program, textures)
+    if recent_matches(raw.as_const(&s.pointee.recent[k]), program, epoch, textures) { s.pointee.last = k; return k }
+    if recent_matches(raw.as_const(&s.pointee.recent[k + 1]), program, epoch, textures) { s.pointee.last = k + 1; return k + 1 }
+    return -1
+}
+
+// The program's set resolved (and made) for its samplers as they are bound now, and remembered as recent: its
+// recent index (recent_tables for a program of more samplers, whose set the context keeps for this draw alone), or
+// -1 with the GL error in `error`. Outside a pass: resolving may record or wait. Share lock held.
+@inline(.never)
+unsafe func resolve_table(_ c: *mut Context, _ p: *mut GlCode, _ vertex: *mut target.ShaderHandle, _ fragment: *mut target.ShaderHandle,
+    _ error: *mut GLenum) -> Int {
+    var table = empty_table_key()
+    var views: [*mut target.ResourceHandle; 32] = [nil; 32]
+    var samplers: [*mut target.ResourceHandle; 32] = [nil; 32]
+    var images: [*mut Allocation; 32] = [nil; 32]
+    let resolved = resolve_textures(c, p, &table, &views, &samplers, &images)
+    if resolved != 0 { error.pointee = resolved; return -1 }
+    // The epoch after resolving: making an image from a moved base level moved it.
+    let epoch = image_epoch.load(ordering: .relaxed)
+    let slot = table_slot(c, vertex, fragment, table, views, samplers)
+    if slot == no_slot { error.pointee = GL_OUT_OF_MEMORY; return -1 }
+    let s = &c.pointee.sampling
+    let count = p.pointee.units.count()
+    if count > recent_units {
+        s.pointee.wide_slot = slot
+        s.pointee.wide_count = u32(count)
+        s.pointee.wide_images = images
+        return recent_tables
+    }
+    // A set reading a buffer texture stands while no buffer's storage or contents change (buffer_epoch).
+    var buffers: u64 = 0
+    for b in 0..<count { if Int(p.pointee.sampler_kinds.span()[b] & 15) + 1 == Int(texture_kind_buffer) { buffers = buffer_epoch.load(ordering: .relaxed) } }
+    var entry = RecentTable(program: p.pointee.units_id, epoch: epoch, buffers: buffers, count: u32(count), slot: slot, textures: [nil; 4], images: [nil; 4])
+    bound_textures(c, p, &entry.textures)
+    for b in 0..<count { entry.images[b] = images[b] }
+    // The set's later way moves to the earlier, and this one takes its place.
+    let k = recent_set(entry.program, entry.textures)
+    s.pointee.recent[k + 1] = s.pointee.recent[k]
+    s.pointee.recent[k] = entry
+    return k
+}
+
+// GL 4.5's draws that read a texture while it is attached to the framebuffer they draw to (glTextureBarrier's; defined
+// where no texel is both read and written between barriers): the textures of `p`'s samplers that are, at a level the
+// sampler may read, get images made for it (ImageShape.looped) the first time. Whether any did, when the draw is to be recorded
+// from its start (draw_again). Earlier versions leave these reads undefined. (Texture views share an image, which
+// stays: read as it is. Host Vulkan refuses these draws' submission: its attachments' layout is not one to sample.) Share lock held.
+@inline(.never)
+unsafe func part_loops(_ c: *mut Context, _ p: *mut GlCode, _ error: *mut GLenum) -> Bool {
+    if !c.pointee.display.pointee.metal { return false }
+    let fb = c.pointee.framebuffer
+    var parted = false
+    for b in 0..<p.pointee.units.count() {
+        let kind = u32(p.pointee.sampler_kinds.span()[b] & 15) + 1
+        if kind == texture_kind_buffer || multisample_kind(kind) { continue }
+        let t = unit_texture(c, kind, Int(p.pointee.units.span()[b]))
+        if t == nil || t.pointee.looped || t.pointee.viewed || t.pointee.image == nil { continue }
+        for k in 0..<attachment_points {
+            let a = fb.pointee.points[k]
+            if a.texture != t || u32(a.level) < t.pointee.base_level || u32(a.level) > t.pointee.max_level { continue }
+            t.pointee.looped = true
+            let made = remake_image(c, t, t.pointee.image_format, t.pointee.image_base, t.pointee.image_width, t.pointee.image_height,
+                t.pointee.image_depth, t.pointee.image_mips)
+            if made != 0 { error.pointee = made; return true }
+            parted = true
+            break
+        }
+    }
+    return parted
+}
+
+// Whether a draw with the set `k` may be the first to read an attached texture (part_loops): GL 4.5 on, to a
+// framebuffer object, with a set or in a pass its last draw had not.
+@inline(.always)
+unsafe func may_loop(_ c: *mut Context, _ k: Int) -> Bool {
+    if c.pointee.core < 45 || c.pointee.framebuffer == nil { return false }
+    let s = &c.pointee.sampling
+    return c.pointee.pass == nil || c.pointee.draw_state.bound_pass != c.pointee.passes || k == recent_tables || s.pointee.recent[k].slot != s.pointee.bound
+}
+
+// Binds set 1 for the program's samplers (recent table `k`, or the wide one) in the current pass when it is not
+// bound already, keeping the textures' allocations for the submission. False without memory.
+@inline(.always)
+unsafe func bind_table(_ c: *mut Context, _ k: Int, _ fresh_pass: Bool) -> Bool {
+    let s = &c.pointee.sampling
+    let wide = k == recent_tables
+    let slot = if wide { s.pointee.wide_slot } else { s.pointee.recent[k].slot }
+    if !fresh_pass && s.pointee.bound == slot { return true }
+    return bind_table_now(c, k, slot)
+}
+
+@inline(.never)
+unsafe func bind_table_now(_ c: *mut Context, _ k: Int, _ slot: u32) -> Bool {
+    let s = &c.pointee.sampling
+    let r = &c.pointee.recorder
+    if k == recent_tables {
+        for b in 0..<Int(s.pointee.wide_count) {
+            let image = s.pointee.wide_images[b]
+            if image != nil && !r.pointee.keep_allocation(image) { return false }
+        }
+    } else {
+        let e = &s.pointee.recent[k]
+        for b in 0..<Int(e.pointee.count) {
+            let image = e.pointee.images[b]
+            if image != nil && !r.pointee.keep_allocation(image) { return false }
+        }
+    }
+    r.pointee.stream.pointee.bind(.bind_set, s.pointee.sets.span()[Int(slot)], 1, 0)
+    s.pointee.bound = slot
+    return true
+}
+
+// glGenerateMipmap: every level above the base level to the maximum one (of each face), each a filtered halving of the one
+// below it, the image grown to hold them first. The base level must be defined (a cube's faces square, alike), of an
+// unsized format or a sized one both color-renderable and filterable (ES 3.0, 3.8.11).
+public unsafe func generate_mipmap(_ c: *mut Context, _ target_: GLenum) {
+    defer { images_changed() }
+    var face = 0
+    let t = bound_texture(c, target_, false, &face)
+    if t == nil { record_error(c, GL_INVALID_ENUM); return }
+    let g = c.pointee.share
+    lock_share(g)
+    let error = mipmaps(c, t)
+    unlock_share(g)
+    if error != 0 { record_error(c, error) }
+}
+
+unsafe func mipmaps(_ c: *mut Context, _ t: *mut GlTexture) -> GLenum {
+    let faces = faces_of(t.pointee.kind)
+    let immutable = t.pointee.immutable_levels
+    let b = Int(if immutable != 0 { core.min(t.pointee.base_level, immutable - 1) } else { t.pointee.base_level })
+    if b >= max_levels { return GL_INVALID_OPERATION }
+    let base = t.pointee.levels[b]
+    if base.format == 0 || base.width == 0 || base.height == 0 || is_compressed(base.format) { return GL_INVALID_OPERATION }
+    let x = level_format(base.format)
+    // (32-bit floats filter in core alone: level_format describes formats as core has them.)
+    let filtered = filters(x) && (c.pointee.api == api_core || x.flags & format_float32 == 0)
+    // Core derives depth levels too (GL 4.3, 8.14.4), each texel one of those it covers.
+    let deep = x.sample == class_depth && c.pointee.api == api_core && neutral.has_depth(x.storage)
+    if (x.sample == class_depth && !deep) || (!deep && x.flags & format_sized != 0 && (!color_renderable(base.format, c.pointee.api) || !filtered)) { return GL_INVALID_OPERATION }
+    for f in 1..<faces {
+        let l = t.pointee.levels[f * max_levels + b]
+        if l.format != base.format || l.width != base.width || l.height != base.height { return GL_INVALID_OPERATION }
+    }
+    let kind = t.pointee.kind
+    let top = if immutable != 0 { immutable - 1 } else { core.min(t.pointee.max_level, u32(max_levels - 1)) }
+    let chain = chain_of(kind, base.width, base.height, base.depth)
+    let last = Int(core.min(u32(b) + chain - 1, top))
+    if last <= b { return 0 }
+    if immutable == 0 {
+        for f in 0..<faces {
+            for level in (b + 1)...last {
+                let k = f * max_levels + level
+                storage_release(t.pointee.levels[k].staged)
+                t.pointee.levels[k] = Level(width: chain_size(base.width, level - b), height: chain_size(base.height, level - b),
+                    depth: level_depth(kind, base.depth, level - b), format: base.format, in_image: false, staged: nil, blank: false)
+            }
+        }
+        if t.pointee.image == nil || t.pointee.image_base != u32(b) || t.pointee.image_mips < u32(last - b + 1) || t.pointee.image_format != base.format ||
+            t.pointee.image_width != base.width || t.pointee.image_height != base.height || t.pointee.image_depth != base.depth ||
+            !t.pointee.levels[b].in_image {
+            let error = remake_image(c, t, base.format, u32(b), base.width, base.height, base.depth, chain)
+            if error != 0 { return error }
+        } else {
+            for f in 0..<faces { for level in (b + 1)...last { t.pointee.levels[f * max_levels + level].in_image = true } }
+        }
+    } else {
+        for f in 0..<faces { for level in (b + 1)...last { t.pointee.levels[f * max_levels + level].blank = false } }
+    }
+    end_pass(c)
+    let image = t.pointee.image
+    if !c.pointee.recorder.keep_allocation(image) { return GL_OUT_OF_MEMORY }
+    var packet = image.pointee.handle.pointee.packet()
+    // Undecoded, texels are averaged as they are stored (GL_EXT_texture_sRGB_decode, issue 10): in a linear image of the
+    // same shape, which takes the base level and gives back the others.
+    // (A texture view of another format than its image's is averaged in its own, the same way.)
+    let plain = if t.pointee.params.skip_decode { undecoded_twin(x.storage) } else if image.pointee.format != x.storage { x.storage } else { 0 }
+    // Where the texture starts in the image blitted.
+    let mip0: u32 = if plain != 0 { t.pointee.first_mip } else { 0 }
+    let layer0: u32 = if plain != 0 { t.pointee.first_layer } else { 0 }
+    if plain != 0 {
+        packet = plain_image(c, t, plain)
+        if packet == nil { return GL_OUT_OF_MEMORY }
+        for f in 0..<faces { copy_level(c, t, f, b, image.pointee.handle.pointee.packet(), packet, false) }
+    }
+    let aspects: u32 = if !deep { 0 } else if neutral.has_stencil(x.storage) { 3 } else { 1 }
+    // Each level from the one below it: a face or layer at a time, a 3D level whole (its blit filtering its slices too).
+    let three = kind == texture_kind_3d
+    for f in 0..<faces {
+        for level in (b + 1)...last {
+            let above = t.pointee.levels[f * max_levels + level - 1]
+            let below = t.pointee.levels[f * max_levels + level]
+            let layers = if three { u32(1) } else { below.depth }
+            for layer in 0..<layers {
+                let from = u64((image_mip(t, level - 1) - mip0) | ((image_layer(t, f) + layer - layer0) << 16))
+                let to = u64((image_mip(t, level) - mip0) | ((image_layer(t, f) + layer - layer0) << 16))
+                let depths_above: [u32; 2] = if three { [0, above.depth] } else { [0, 1] }
+                let depths_below: [u32; 2] = if three { [0, below.depth] } else { [0, 1] }
+                c.pointee.recorder.stream.pointee.push(recording.Packet(op: recording.Opcode.blit_image.raw_value(), repeats: 1, first: packet,
+                    second: packet, offset: from | (to << 32), length: recording.blit_length(if deep { 0 } else { 1 }, depths_above, depths_below, aspects: aspects),
+                    values: [0, 0, above.width, above.height, 0, 0, below.width, below.height]))
+            }
+            if plain != 0 { copy_level(c, t, f, level, packet, image.pointee.handle.pointee.packet(), true) }
+        }
+    }
+    return 0
+}
+
+// An image shaped as `t`'s (a color one, of one sample) in `format`, for the recording alone: its packet, nil without memory.
+@inline(.never)
+unsafe func plain_image(_ c: *mut Context, _ t: *mut GlTexture, _ format: u32) -> *mut Void {
+    let kind = t.pointee.kind
+    let three = kind == texture_kind_3d
+    let layers: u32 = if kind == texture_kind_cube { 6 } else if arrayed_kind(kind) { t.pointee.image_depth } else { 1 }
+    return shaped_image(c, t.pointee.image_width, t.pointee.image_height, format, neutral.ImageShape(mips: t.pointee.image_mips, layers: layers, cube: 0,
+        dims: if three { 3 } else { 2 }, depth: if three { t.pointee.image_depth } else { 1 }, samples: 1, storage: 0, formats: 0, host: 0))
+}
+
+// One level's 2D image, the same way.
+@inline(.never)
+unsafe func flat_stand(_ c: *mut Context, _ width: u32, _ height: u32, _ format: u32) -> *mut Void {
+    return shaped_image(c, width, height, format, neutral.ImageShape(mips: 1, layers: 1, cube: 0, dims: 2, depth: 1, samples: 1, storage: 0, formats: 0, host: 0))
+}
+
+unsafe func shaped_image(_ c: *mut Context, _ width: u32, _ height: u32, _ format: u32, _ shape: neutral.ImageShape) -> *mut Void {
+    let device = device_of(c)
+    var bytes: u64 = 0
+    var alignment: u64 = 0
+    if !device.pointee.image_requirements(width, height, format, true, true, shape, &bytes, &alignment) { return nil }
+    let image = device.pointee.whole_image(bytes, width, height, format, true, true, shape)
+    if image == nil { return nil }
+    let held = c.pointee.recorder.hold(image)
+    let packet = image.pointee.packet()
+    target.drop_box(image)
+    return if held { packet } else { nil }
+}
+
+// Copies level `level` of face `face` between `t`'s image and plain_image's (`back`: into `t`'s), its layers or slices one at a time.
+unsafe func copy_level(_ c: *mut Context, _ t: *mut GlTexture, _ face: Int, _ level: Int, _ from: *mut Void, _ to: *mut Void, _ back: Bool) {
+    let l = t.pointee.levels[face * max_levels + level]
+    let mip = image_mip(t, level)
+    for slice in 0..<l.depth {
+        let at = mip | ((image_layer(t, face) + slice) << 16)
+        let plain = (mip - t.pointee.first_mip) | ((u32(face) + slice) << 16)
+        c.pointee.recorder.stream.pointee.push(recording.Packet(op: recording.Opcode.copy_image.raw_value(), repeats: 1, first: from, second: to,
+            offset: 0, length: u64(neutral.copy_all), values: [0, 0, l.width, l.height, 0, 0, if back { plain } else { at }, if back { at } else { plain }]))
+    }
+}
+
+// Sampler objects (ES 3.0, 3.8.2): glGenSamplers makes them; a unit's binds its state in place of its textures' own.
+public unsafe func gen_samplers(_ c: *mut Context, _ n: GLsizei, _ names: *mut GLuint) {
+    if !newer_api(c) { return }
+    if n < 0 { record_error(c, GL_INVALID_VALUE); return }
+    let g = c.pointee.share
+    lock_share(g)
+    var error: GLenum = 0
+    if !g.pointee.samplers.generate(Int(n), names) { error = GL_OUT_OF_MEMORY } else {
+        for k in 0..<Int(n) {
+            let name = raw.offset(names, by: k).pointee
+            let made = target.box(GlSampler(refs: 1, named: true, name: name, params: default_sampler_params()))
+            if made == nil || !g.pointee.samplers.put(name, made) { target.drop_box(made); error = GL_OUT_OF_MEMORY; break }
+        }
+    }
+    unlock_share(g)
+    if error != 0 { record_error(c, error) }
+}
+
+unsafe func release_sampler(_ s: *mut GlSampler) {
+    s.pointee.refs -= 1
+    if s.pointee.refs == 0 { target.drop_box(s) }
+}
+
+// Deleting a sampler unbinds it from this context's units (ES 3.0, 3.8.2); other contexts' keep it until they let go.
+public unsafe func delete_samplers(_ c: *mut Context, _ n: GLsizei, _ names: *GLuint) {
+    if !newer_api(c) { return }
+    if n < 0 { record_error(c, GL_INVALID_VALUE); return }
+    defer { images_changed() }
+    let g = c.pointee.share
+    lock_share(g)
+    for k in 0..<Int(n) {
+        let s = g.pointee.samplers.free(raw.offset_const(names, by: k).pointee)
+        if s == nil { continue }
+        s.pointee.named = false
+        for u in 0..<texture_units {
+            if c.pointee.sampler_units[u] == s { c.pointee.sampler_units[u] = nil; release_sampler(s) }
+        }
+        release_sampler(s)
+    }
+    unlock_share(g)
+}
+
+public unsafe func is_sampler(_ c: *mut Context, _ name: GLuint) -> GLboolean {
+    if !newer_api(c) { return 0 }
+    let g = c.pointee.share
+    lock_share(g)
+    let found = g.pointee.samplers.object(name) != nil
+    unlock_share(g)
+    return if found { 1 } else { 0 }
+}
+
+public unsafe func bind_sampler(_ c: *mut Context, _ unit: GLuint, _ name: GLuint) {
+    if !newer_api(c) { return }
+    if unit >= GLuint(texture_units) { record_error(c, GL_INVALID_VALUE); return }
+    defer { images_changed() }
+    let g = c.pointee.share
+    lock_share(g)
+    var s: *mut GlSampler = nil
+    if name != 0 {
+        s = g.pointee.samplers.object(name)
+        if s == nil { unlock_share(g); record_error(c, GL_INVALID_OPERATION); return }
+        s.pointee.refs += 1
+    }
+    let old = c.pointee.sampler_units[Int(unit)]
+    c.pointee.sampler_units[Int(unit)] = s
+    if old != nil { release_sampler(old) }
+    unlock_share(g)
+}
+
+// The sampler `name` names, nil (GL_INVALID_OPERATION recorded) for none. Share lock held.
+unsafe func named_sampler(_ c: *mut Context, _ name: GLuint) -> *mut GlSampler {
+    let s = c.pointee.share.pointee.samplers.object(name)
+    if s == nil { record_locked_error(c, GL_INVALID_OPERATION) }
+    return s
+}
+
+unsafe func set_sampler_parameter(_ c: *mut Context, _ name: GLuint, _ pname: GLenum, _ v: ParamValue) {
+    if !newer_api(c) { return }
+    defer { images_changed() }
+    let g = c.pointee.share
+    lock_share(g)
+    let s = named_sampler(c, name)
+    if s != nil {
+        let error = set_sampler_param(&s.pointee.params, pname, v, c.pointee.api, taken_wraps(c))
+        if error != 0 { record_locked_error(c, if error == 1 { GL_INVALID_ENUM } else { error }) }
+    }
+    unlock_share(g)
+}
+
+public unsafe func sampler_parameteri(_ c: *mut Context, _ sampler: GLuint, _ pname: GLenum, _ param: GLint) {
+    set_sampler_parameter(c, sampler, pname, int_value(param))
+}
+public unsafe func sampler_parameteriv(_ c: *mut Context, _ sampler: GLuint, _ pname: GLenum, _ params: *GLint) {
+    if params == nil || sampler_border(c, sampler, pname, raw.cast_const<GLint, u32>(params), 1, true) { return }
+    set_sampler_parameter(c, sampler, pname, int_value(params.pointee))
+}
+public unsafe func sampler_parameter_iiv(_ c: *mut Context, _ sampler: GLuint, _ pname: GLenum, _ params: *GLint) {
+    if !indexed_api(c) || params == nil || sampler_border(c, sampler, pname, raw.cast_const<GLint, u32>(params), 1, false) { return }
+    set_sampler_parameter(c, sampler, pname, int_value(params.pointee))
+}
+public unsafe func sampler_parameter_iuiv(_ c: *mut Context, _ sampler: GLuint, _ pname: GLenum, _ params: *GLuint) {
+    if !indexed_api(c) || params == nil || sampler_border(c, sampler, pname, params, 2, false) { return }
+    set_sampler_parameter(c, sampler, pname, int_value(GLint(truncating: params.pointee)))
+}
+
+// A sampler's border color (GL 3.3 core, and ES 3.1's GL_EXT_texture_border_clamp): true when `pname` names it (its error recorded).
+unsafe func sampler_border(_ c: *mut Context, _ name: GLuint, _ pname: GLenum, _ words: *u32, _ kind: u32, _ normalized: Bool) -> Bool {
+    if pname != GL_TEXTURE_BORDER_COLOR { return false }
+    if !takes_borders(c) { record_error(c, GL_INVALID_ENUM); return true }
+    defer { images_changed() }
+    let g = c.pointee.share
+    lock_share(g)
+    let s = named_sampler(c, name)
+    if s != nil { set_border(&s.pointee.params, words, kind, normalized) }
+    unlock_share(g)
+    return true
+}
+
+// A sampler's border color read as `kind` (get_border's): true when `pname` names it.
+unsafe func sampler_border_query(_ c: *mut Context, _ name: GLuint, _ pname: GLenum, _ out: *mut u32, _ kind: u32) -> Bool {
+    if pname != GL_TEXTURE_BORDER_COLOR || !takes_borders(c) { return false }
+    let g = c.pointee.share
+    lock_share(g)
+    let s = named_sampler(c, name)
+    if s != nil && out != nil { get_border(s.pointee.params, kind, out) }
+    unlock_share(g)
+    return true
+}
+
+public unsafe func get_sampler_parameter_iiv(_ c: *mut Context, _ sampler: GLuint, _ pname: GLenum, _ params: *mut GLint) {
+    if !indexed_api(c) || sampler_border_query(c, sampler, pname, raw.cast<GLint, u32>(params), 1) { return }
+    get_sampler_parameteriv(c, sampler, pname, params)
+}
+public unsafe func get_sampler_parameter_iuiv(_ c: *mut Context, _ sampler: GLuint, _ pname: GLenum, _ params: *mut GLuint) {
+    if !indexed_api(c) || sampler_border_query(c, sampler, pname, params, 2) { return }
+    get_sampler_parameteriv(c, sampler, pname, raw.cast<GLuint, GLint>(params))
+}
+public unsafe func sampler_parameterf(_ c: *mut Context, _ sampler: GLuint, _ pname: GLenum, _ param: GLfloat) {
+    set_sampler_parameter(c, sampler, pname, float_value(param))
+}
+public unsafe func sampler_parameterfv(_ c: *mut Context, _ sampler: GLuint, _ pname: GLenum, _ params: *GLfloat) {
+    if params == nil || sampler_border(c, sampler, pname, raw.cast_const<GLfloat, u32>(params), 0, false) { return }
+    set_sampler_parameter(c, sampler, pname, float_value(params.pointee))
+}
+
+unsafe func sampler_parameter(_ c: *mut Context, _ name: GLuint, _ pname: GLenum) -> ParamValue? {
+    if !newer_api(c) { return .none }
+    let g = c.pointee.share
+    lock_share(g)
+    let s = named_sampler(c, name)
+    var found: ParamValue? = .none
+    if s != nil {
+        found = sampler_param(s.pointee.params, pname, c.pointee.api)
+        if case .none = found { record_locked_error(c, GL_INVALID_ENUM) }
+    }
+    unlock_share(g)
+    return found
+}
+
+public unsafe func get_sampler_parameteriv(_ c: *mut Context, _ sampler: GLuint, _ pname: GLenum, _ params: *mut GLint) {
+    if sampler_border_query(c, sampler, pname, raw.cast<GLint, u32>(params), 3) { return }
+    guard let v = sampler_parameter(c, sampler, pname) else { return }
+    if params == nil { return }
+    let lod = pname == GL_TEXTURE_MIN_LOD || pname == GL_TEXTURE_MAX_LOD || pname == GL_TEXTURE_LOD_BIAS || pname == GL_TEXTURE_MAX_ANISOTROPY
+    params.pointee = if lod { GLint(truncating: float_value(v.real).integer) } else { GLint(truncating: v.integer) }
+}
+
+public unsafe func get_sampler_parameterfv(_ c: *mut Context, _ sampler: GLuint, _ pname: GLenum, _ params: *mut GLfloat) {
+    if sampler_border_query(c, sampler, pname, raw.cast<GLfloat, u32>(params), 0) { return }
+    guard let v = sampler_parameter(c, sampler, pname) else { return }
+    if params == nil { return }
+    let lod = pname == GL_TEXTURE_MIN_LOD || pname == GL_TEXTURE_MAX_LOD || pname == GL_TEXTURE_LOD_BIAS || pname == GL_TEXTURE_MAX_ANISOTROPY
+    params.pointee = if lod { v.real } else { GLfloat(v.integer) }
+}

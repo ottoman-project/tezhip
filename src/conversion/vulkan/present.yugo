@@ -1,0 +1,270 @@
+import core
+import raw
+import sync
+import vk
+
+// Presentation on host Vulkan. A frontend surface holds a host surface on its
+// CAMetalLayer, and a frontend swapchain a Presenter: a host swapchain on that surface.
+// A present packet copies the frontend's image into a host swapchain image within its
+// submission, which then waits for the host image's acquisition and signals its
+// readiness, and the host image is presented after the submission.
+
+// The most host swapchain images a presenter takes.
+const presenter_images = 8
+
+// The host surface for `layer`, or false when the host instance cannot present.
+public unsafe func open_surface(_ source: borrowing sync.Shared<HostInstance>, _ layer: *Void, _ output: *mut *mut Void) -> Bool {
+    output.pointee = nil
+    guard case .some(let present) = source.pointee.present else { return false }
+    return layer_surface(source, present, layer, output)
+}
+
+// The same, through the host instance `device` was opened from.
+public unsafe func open_device_surface(_ device: *mut Device, _ layer: *Void, _ output: *mut *mut Void) -> Bool {
+    return open_surface(device.pointee.source, layer, output)
+}
+public unsafe func close_device_surface(_ device: *mut Device, _ surface: *mut Void) { close_surface(device.pointee.source, surface) }
+
+public unsafe func close_surface(_ source: borrowing sync.Shared<HostInstance>, _ surface: *mut Void) {
+    guard case .some(let present) = source.pointee.present else { return }
+    present.vkDestroySurfaceKHR(source.pointee.instance, raw.from_void<vk.VkSurfaceKHR_T>(surface), nil)
+}
+
+// A host swapchain and the semaphores its presents use. Each acquisition signals a
+// spare semaphore, which then belongs to the acquired image, and the image's previous
+// one becomes the spare: the image's present, and so the submission that waited on its
+// previous semaphore, finished before the image could be acquired again. Each image has
+// its own semaphore that the copying submission signals and its present waits on.
+public struct Presenter {
+    let device: *mut Device
+    // The surface, nil for a headless window's presenter, which shows nothing; its images' format and how many it asks for.
+    let surface: vk.VkSurfaceKHR
+    let format: u32
+    let least: u32
+    // Whether frames wait for vertical sync.
+    let sync: Bool
+    // The window system's connection its presents flush, or nil (layer_connection).
+    let connection: *mut Void
+    var swapchain: vk.VkSwapchainKHR
+    var images: [vk.VkImage; presenter_images]
+    var count: u32
+    // The frames' size, and the host images'.
+    var width: u32
+    var height: u32
+    var shown_width: u32
+    var shown_height: u32
+    var spare: vk.VkSemaphore
+    var acquired: [vk.VkSemaphore; presenter_images]
+    var ready: [vk.VkSemaphore; presenter_images]
+    // A frame came with word that the window is another size (VK_SUBOPTIMAL_KHR): the next looks (acquire).
+    var stale: Bool
+    // Presents dropped because no host image came within acquire_timeout.
+    var dropped: u64
+    // What its host images show over the frames; no buffer without (logo.yugo).
+    var logo: PlacedLogo
+
+    deinit {
+        unsafe {
+            let target = self.device
+            // Pending presents wait on the semaphores this destroys.
+            finish_sends(target)
+            if case .some(let chain) = target.pointee.swapchains { let _ = chain.vkQueueWaitIdle(target.pointee.queue) }
+            let fns = raw.as_const(&target.pointee.fns)
+            if self.spare != nil { fns.pointee.vkDestroySemaphore(target.pointee.handle, self.spare, nil) }
+            for i in 0..<presenter_images {
+                if self.acquired[i] != nil { fns.pointee.vkDestroySemaphore(target.pointee.handle, self.acquired[i], nil) }
+                if self.ready[i] != nil { fns.pointee.vkDestroySemaphore(target.pointee.handle, self.ready[i], nil) }
+            }
+            drop_logo(target, self.logo)
+            if self.swapchain != nil {
+                if case .some(let chain) = target.pointee.swapchains {
+                    chain.vkDestroySwapchainKHR(target.pointee.handle, self.swapchain, nil)
+                }
+            }
+        }
+    }
+}
+
+// How long a present waits for a host swapchain image before dropping the frame, in
+// nanoseconds; the drawable a Metal layer gives waits about as long.
+let acquire_timeout: u64 = 1_000_000_000
+
+unsafe func semaphore(_ target: *mut Device) -> vk.VkSemaphore {
+    var info = zero<vk.VkSemaphoreCreateInfo>()
+    info.sType = vk.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO
+    var value: vk.VkSemaphore = nil
+    if target.pointee.fns.vkCreateSemaphore(target.pointee.handle, raw.as_const(&info), nil, &value) != vk.VK_SUCCESS { return nil }
+    return value
+}
+
+// A presenter of B8G8R8A8 (`format`) frames of `width` by `height` on the host surface
+// `surface` of window `layer`, with at least `images` host images, replacing `old`'s swapchain when given.
+public unsafe func create_presenter(_ target: *mut Device, _ layer: *Void, _ surface: *mut Void, _ format: u32, _ width: u32, _ height: u32,
+    _ images: u32, _ old: *mut Presenter, sync: Bool = true) -> *mut Presenter {
+    let host_surface = raw.from_void<vk.VkSurfaceKHR_T>(surface)
+    // The sender may replace the old one's swapchain, and presents to it.
+    finish_sends(target)
+    if format != vk.VK_FORMAT_B8G8R8A8_UNORM && format != vk.VK_FORMAT_B8G8R8A8_SRGB { return nil }
+    var result = Presenter(device: target, surface: host_surface, format: format, least: images, sync: sync || !presents_unsynced, connection: layer_connection(layer), swapchain: nil, images: [nil; presenter_images],
+        count: 0, width: width, height: height, shown_width: width, shown_height: height, spare: nil, acquired: [nil; presenter_images],
+        ready: [nil; presenter_images], stale: false, dropped: 0, logo: no_logo())
+    if host_surface == nil { return if presents_headless { host_object(consume result) } else { nil } }
+    result.spare = semaphore(target)
+    if result.spare == nil { return nil }
+    // A window that shows nothing now (minimized) takes none: its frames are dropped until it does (acquire).
+    if !result.open_swapchain(if old != nil { old.pointee.swapchain } else { nil }) && (result.swapchain != nil || !result.hidden()) { return nil }
+    return host_object(consume result)
+}
+
+extension Presenter {
+    // Makes the swapchain, replacing `old`, its images and their semaphores. False when the surface takes none now.
+    unsafe mutating func open_swapchain(_ old: vk.VkSwapchainKHR) -> Bool {
+        let target = self.device
+        guard case .some(let chain) = target.pointee.swapchains else { return false }
+        guard case .some(let present) = target.pointee.source.pointee.present else { return false }
+        // The host must present this queue family on the surface, with these images.
+        var supported: u32 = 0
+        if present.vkGetPhysicalDeviceSurfaceSupportKHR(target.pointee.adapter, target.pointee.family, self.surface, &supported) !=
+            vk.VK_SUCCESS || supported == 0 { return false }
+        var caps = zero<vk.VkSurfaceCapabilitiesKHR>()
+        if present.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(target.pointee.adapter, self.surface, &caps) != vk.VK_SUCCESS ||
+            caps.supportedUsageFlags & vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT == 0 ||
+            caps.supportedCompositeAlpha & vk.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR == 0 { return false }
+        // Where the window's size is the images' (X11), frames of another are scaled to it (Encoder.present), as a
+        // CAMetalLayer scales its drawables. A window of no size (minimized) takes none.
+        self.shown_width = core.max(core.min(self.width, caps.maxImageExtent.width), caps.minImageExtent.width)
+        self.shown_height = core.max(core.min(self.height, caps.maxImageExtent.height), caps.minImageExtent.height)
+        if self.shown_width == 0 || self.shown_height == 0 { return false }
+        var wanted = core.max(self.least, caps.minImageCount)
+        if caps.maxImageCount != 0 { wanted = core.min(wanted, caps.maxImageCount) }
+        var info = zero<vk.VkSwapchainCreateInfoKHR>()
+        info.sType = vk.VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR
+        info.surface = self.surface
+        info.minImageCount = wanted
+        info.imageFormat = self.format
+        info.imageColorSpace = vk.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
+        info.imageExtent = vk.VkExtent2D(width: self.shown_width, height: self.shown_height)
+        info.imageArrayLayers = 1
+        let marked = caps.supportedUsageFlags & vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT != 0 && has_logo(target)
+        info.imageUsage = vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT | (if marked { vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT } else { 0 })
+        info.imageSharingMode = vk.VK_SHARING_MODE_EXCLUSIVE
+        info.preTransform = caps.currentTransform
+        info.compositeAlpha = vk.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+        info.presentMode = if self.sync { vk.VK_PRESENT_MODE_FIFO_KHR } else { self.unsynced_mode() }
+        info.clipped = vk.VK_TRUE
+        info.oldSwapchain = old
+        if chain.vkCreateSwapchainKHR(target.pointee.handle, raw.as_const(&info), nil, &self.swapchain) != vk.VK_SUCCESS { return false }
+        var count: u32 = 0
+        if chain.vkGetSwapchainImagesKHR(target.pointee.handle, self.swapchain, &count, nil) != vk.VK_SUCCESS || count == 0 ||
+            Int(count) > presenter_images { return false }
+        if chain.vkGetSwapchainImagesKHR(target.pointee.handle, self.swapchain, &count, &self.images[0]) != vk.VK_SUCCESS { return false }
+        self.count = count
+        for i in 0..<Int(count) {
+            if self.acquired[i] == nil { self.acquired[i] = semaphore(target) }
+            if self.ready[i] == nil { self.ready[i] = semaphore(target) }
+            if self.acquired[i] == nil || self.ready[i] == nil { return false }
+        }
+        // Nothing uses the last swapchain's here (reopen_swapchain).
+        drop_logo(target, self.logo)
+        self.logo = if marked { place_logo(target, self.shown_width, self.shown_height) } else { no_logo() }
+        return true
+    }
+
+    // The surface's size now; .none when it cannot be asked.
+    unsafe func extent() -> vk.VkExtent2D? {
+        guard case .some(let present) = self.device.pointee.source.pointee.present else { return .none }
+        var caps = zero<vk.VkSurfaceCapabilitiesKHR>()
+        if present.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(self.device.pointee.adapter, self.surface, &caps) != vk.VK_SUCCESS { return .none }
+        return .some(caps.currentExtent)
+    }
+
+    // Whether the surface's window has no size, or is gone (VK_ERROR_SURFACE_LOST_KHR).
+    unsafe func hidden() -> Bool {
+        guard case .some(let size) = self.extent() else { return true }
+        return size.width == 0 || size.height == 0
+    }
+
+    // Whether the surface is another size than its swapchain. One that takes any size (0xffffffff, Wayland's) is not.
+    unsafe func resized() -> Bool {
+        guard case .some(let size) = self.extent() else { return false }
+        return size.width != u32.max_value && (size.width != self.shown_width || size.height != self.shown_height)
+    }
+
+    // The surface's mode that shows a frame at once, else the one that keeps the newest for the next refresh, else FIFO, which every surface has.
+    unsafe func unsynced_mode() -> u32 {
+        guard case .some(let present) = self.device.pointee.source.pointee.present else { return vk.VK_PRESENT_MODE_FIFO_KHR }
+        var modes: [u32; 16] = [vk.VK_PRESENT_MODE_FIFO_KHR; 16]
+        var count: u32 = 16
+        let status = present.vkGetPhysicalDeviceSurfacePresentModesKHR(self.device.pointee.adapter, self.surface, &count, &modes[0])
+        if status != vk.VK_SUCCESS && status != vk.VK_INCOMPLETE { return vk.VK_PRESENT_MODE_FIFO_KHR }
+        var chosen = vk.VK_PRESENT_MODE_FIFO_KHR
+        for k in 0..<Int(count) {
+            if modes[k] == vk.VK_PRESENT_MODE_IMMEDIATE_KHR { return modes[k] }
+            if modes[k] == vk.VK_PRESENT_MODE_MAILBOX_KHR { chosen = modes[k] }
+        }
+        return chosen
+    }
+
+    // A swapchain for the surface as it now is (a resized X11 window's is out of date for good), once nothing uses the old one.
+    // False when the window takes none now; a later frame tries again.
+    unsafe mutating func reopen_swapchain() -> Bool {
+        let target = self.device
+        guard case .some(let chain) = target.pointee.swapchains else { return false }
+        let _ = chain.vkQueueWaitIdle(target.pointee.queue)
+        let old = self.swapchain
+        self.swapchain = nil
+        self.count = 0
+        let opened = self.open_swapchain(old)
+        if old != nil { chain.vkDestroySwapchainKHR(target.pointee.handle, old, nil) }
+        if !opened && self.swapchain != nil {
+            chain.vkDestroySwapchainKHR(target.pointee.handle, self.swapchain, nil)
+            self.swapchain = nil
+        }
+        return opened
+    }
+}
+
+// A host present the submission makes after it is queued: it waits on `acquired` at the
+// transfer stage, signals `ready`, and then presents image `index` of `swapchain`.
+struct PendingPresent {
+    let swapchain: vk.VkSwapchainKHR
+    let index: u32
+    let acquired: vk.VkSemaphore
+    let ready: vk.VkSemaphore
+    // Flushed after it, unless nil.
+    let connection: *mut Void
+}
+
+// The most presents one submission makes: one per swapchain a vkQueuePresentKHR names.
+const presents_per_submission = 16
+// A submission signals the timeline and each present's readiness.
+const present_signals = 17
+
+extension Presenter {
+    // Acquires the next host image, or .none when none came in time or the surface
+    // changed, which drops the frame. `caller`: not on the sender's thread.
+    unsafe mutating func acquire(_ caller: Bool) -> PendingPresent? {
+        guard case .some(let chain) = self.device.pointee.swapchains else { return .none }
+        // The queue and the swapchain are the sender's until its last frame is presented.
+        if caller { finish_sends(self.device) }
+        var index: u32 = 0
+        var status: i32 = vk.VK_ERROR_OUT_OF_DATE_KHR
+        let old = self.stale && self.resized()
+        self.stale = false
+        if self.swapchain != nil && !old {
+            status = chain.vkAcquireNextImageKHR(self.device.pointee.handle, self.swapchain, acquire_timeout, self.spare, nil, &index)
+        }
+        if status == vk.VK_ERROR_OUT_OF_DATE_KHR && self.reopen_swapchain() {
+            status = chain.vkAcquireNextImageKHR(self.device.pointee.handle, self.swapchain, acquire_timeout, self.spare, nil, &index)
+        }
+        if (status != vk.VK_SUCCESS && status != vk.VK_SUBOPTIMAL_KHR) || index >= self.count {
+            self.dropped += 1
+            return .none
+        }
+        if status == vk.VK_SUBOPTIMAL_KHR { self.stale = true }
+        let signaled = self.spare
+        self.spare = self.acquired[Int(index)]
+        self.acquired[Int(index)] = signaled
+        return .some(PendingPresent(swapchain: self.swapchain, index: index, acquired: signaled, ready: self.ready[Int(index)], connection: self.connection))
+    }
+}

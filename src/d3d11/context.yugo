@@ -1,0 +1,331 @@
+import conversion.target
+import core
+import d3d11_api as dx
+import raw
+import recording
+
+// The device serializes access to the immediate context. Resource creation
+// that only needs the immutable owner and platform may run without that lock.
+public struct ImmediateContext {
+    public let owner: *mut dx.ID3D11Device
+    let platform: *mut target.Device
+    let queue: *mut ImmediateQueue
+    let stream: *mut recording.Stream
+    let pipelines: *mut PipelineCache
+    let tables: *mut TableCache
+    let targets: *mut TargetsCache
+    public var draw: ImmediateBindings
+    // Queries (queries.yugo): occlusion counting, pipeline statistics while `statistics_active`
+    // queries build, and the predicate SetPredication set (held).
+    let occlusion: *mut Occlusion
+    // Timestamp queries' GPU timestamps.
+    let timestamps: *mut Timestamps
+    var statistics: [u64; 11] = [0; 11]
+    var statistics_active: u32 = 0
+    var predicate: *mut QueryObject
+    var predicate_value: i32 = 0
+    // The draws the GPU predicates (predication.yugo), and whether the context works for a Present, which no predicate skips.
+    var slab: PredicateSlab
+    var presenting: Bool = false
+    // ID3D11Device4's device-removed events (device2.yugo), each with its cookie; whether they were signaled.
+    var removal_events: core.Buffer<RemovalEvent>
+    var removal_cookie: u32 = 0
+    var removal_signaled: Bool = false
+    // Fences (fences.yugo): whether the device signaled or waited for one (and so drains them as it goes), and the
+    // context's own fence for Flush1's events, with the last value signaled on it.
+    var fences_used: Bool = false
+    var flush_fence: *mut Void
+    var flush_count: u64 = 0
+
+    deinit {
+        unsafe {
+            // Fences' queued signals applied while the device is whole.
+            if self.fences_used {
+                let _ = self.queue.pointee.retire(u64.max_value, true)
+                dxgi_fence_drain(raw.erase(self.platform))
+                if self.flush_fence != nil { dxgi_fence_release(self.flush_fence) }
+            }
+            target.drop_box(self.draw.so)
+            if self.predicate != nil { release_binding(self.predicate) }
+            target.drop_box(self.occlusion)
+            target.drop_box(self.timestamps)
+            target.drop_box(self.pipelines)
+            target.drop_box(self.tables)
+            target.drop_box(self.targets)
+            target.drop_box(self.queue)
+            recording.destroy_stream(self.stream)
+            target.drop_box(self.platform)
+        }
+    }
+
+    unsafe mutating func clear() {
+        self.draw.end_pass(self.stream)
+        self.draw.reset()
+        self.set_predication(nil, 0)
+    }
+}
+
+// `variable`: the environment variable naming the target (TEZHIP_D3D11_TARGET, or 11on12's TEZHIP_D3D12_TARGET).
+public unsafe func open_context(_ owner: *mut dx.ID3D11Device, _ output: *mut *mut ImmediateContext, _ variable: *u8) -> i32 {
+    // Every access is bounded.
+    let device = target.open_robust(variable, stages: true)
+    if device == nil { return unsupported }
+    device.pointee.constant_rows = true
+    device.pointee.constants_come_first()
+    device.pointee.encode_on_sender()
+    let queue = create_queue()
+    let stream = recording.allocate_stream()
+    let pipelines = create_pipeline_cache(nil)
+    let tables = create_table_cache(raw.as_const(device))
+    let targets = create_targets_cache()
+    let occlusion = create_occlusion(raw.as_const(device))
+    let timestamps = create_timestamps(raw.as_const(device))
+    var draw = empty_bindings()
+    draw.occlusion = occlusion
+    draw.viewport_floor = rules_level(owner) >= 0xb000
+    draw.host_streams = !device.pointee.uses_metal()
+    draw.host_nulls = draw.host_streams && device.pointee.reads_nulls()
+    let context = ImmediateContext(owner: owner, platform: device, queue: queue, stream: stream, pipelines: pipelines,
+        tables: tables, targets: targets, draw: consume draw, occlusion: occlusion, timestamps: timestamps, predicate: nil, slab: empty_slab(),
+        removal_events: core.buffer<RemovalEvent>(capacity: 0), flush_fence: nil)
+    if queue == nil || stream == nil || pipelines == nil || tables == nil || targets == nil || occlusion == nil || timestamps == nil { return dx.E_OUTOFMEMORY }
+    let _ = stream.pointee.begin()
+    let published = target.box(consume context)
+    if published == nil { return dx.E_OUTOFMEMORY }
+    output.pointee = published
+    return 0
+}
+
+public unsafe func close_context(_ context: *mut ImmediateContext) {
+    if context == nil { return }
+    context.pointee.clear()
+    context.pointee.flush()
+    let _ = context.pointee.queue.pointee.retire(u64.max_value, true)
+    target.drop_box(context)
+}
+
+extension ImmediateContext {
+    public unsafe func device() -> *target.Device { return raw.as_const(self.platform) }
+
+    public unsafe mutating func reason() -> i32 {
+        let _ = self.queue.pointee.retire(u64.max_value, false)
+        self.note_removal()
+        return if self.queue.pointee.lost { device_removed } else { 0 }
+    }
+
+    // ID3D11Device4's events: once the device is seen removed, each signaled, once.
+    @inline(.never)
+    unsafe mutating func note_removal() {
+        if !self.queue.pointee.lost || self.removal_signaled { return }
+        self.removal_signaled = true
+        for e in self.removal_events.span() { dxgi_signal_event(e.event) }
+    }
+    unsafe mutating func register_removal(_ event: *mut Void, _ cookie: *mut u32) -> i32 {
+        self.removal_cookie &+= 1
+        if case .err(_) = self.removal_events.try_append(RemovalEvent(cookie: self.removal_cookie, event: event)) { return dx.E_OUTOFMEMORY }
+        cookie.pointee = self.removal_cookie
+        if self.removal_signaled || self.queue.pointee.lost { dxgi_signal_event(event) }
+        return 0
+    }
+    unsafe mutating func unregister_removal(_ cookie: u32) {
+        var k = 0
+        while k < self.removal_events.count() {
+            if self.removal_events.span()[k].cookie == cookie {
+                let last = self.removal_events.count() - 1
+                if k != last { let moved = self.removal_events.span()[last]; self.removal_events.mutable_span()[k] = moved }
+                let _ = self.removal_events.pop()
+                return
+            }
+            k += 1
+        }
+    }
+
+    public unsafe mutating func reset() { self.clear() }
+
+    public unsafe mutating func flush() {
+        let _ = self.draw.flush(self.queue, self.stream, self.device())
+        if self.queue.pointee.lost { self.note_removal() }
+    }
+
+    unsafe mutating func create_buffer(_ input: *dx.D3D11_BUFFER_DESC, _ initial: *dx.D3D11_SUBRESOURCE_DATA,
+        _ output: *mut *mut dx.ID3D11Buffer) -> i32 {
+        var desc = BufferDesc(bytes: 0, usage: 0, bind: 0, cpu: 0, misc: 0, stride: 0)
+        if input != nil {
+            let d = input.pointee
+            desc = BufferDesc(bytes: d.ByteWidth, usage: d.Usage, bind: d.BindFlags, cpu: d.CPUAccessFlags,
+                misc: d.MiscFlags, stride: d.StructureByteStride)
+        }
+        let value: *BufferDesc = if input == nil { nil } else { raw.as_const(&desc) }
+        let status = create_buffer_object(self.owner, self.queue, self.device(), value, initial, output)
+        if status != 0 || initial == nil || output == nil || desc.misc & (misc_tiled | misc_tile_pool) != 0 { return status }
+        let made = buffer_data(output.pointee)
+        if made.pointee.contents != nil { return 0 }
+        let filled = fill_unseen(&self.draw, self.queue, self.stream, self.device(), made, raw.cast_const<Void, u8>(initial.pointee.pSysMem))
+        if filled != 0 {
+            _ = output.pointee.pointee.lpVtbl.pointee.Release(output.pointee)
+            output.pointee = nil
+        }
+        return filled
+    }
+
+    public unsafe mutating func create_texture(_ input: *dx.D3D11_TEXTURE2D_DESC, _ initial: *dx.D3D11_SUBRESOURCE_DATA,
+        _ output: *mut *mut dx.ID3D11Texture2D) -> i32 {
+        return create_texture_object(self.owner, &self.draw, self.queue, self.stream, self.device(), input, 2, 1, initial, output)
+    }
+
+    // A 1D or 3D texture, from its description as a 2D one.
+    public unsafe mutating func create_shaped_texture(_ input: *dx.D3D11_TEXTURE2D_DESC, _ dims: u32, _ depth: u32,
+        _ initial: *dx.D3D11_SUBRESOURCE_DATA, _ output: *mut *mut dx.ID3D11Texture2D) -> i32 {
+        return create_texture_object(self.owner, &self.draw, self.queue, self.stream, self.device(), input, dims, depth, initial, output)
+    }
+
+    public unsafe mutating func map(_ resource: *mut dx.ID3D11Resource, _ sub: u32, _ mode: u32, _ flags: u32,
+        _ output: *mut dx.D3D11_MAPPED_SUBRESOURCE) -> i32 {
+        if output == nil { return invalid }
+        // A failed map leaves the pitches as they were (D3D11 sets the pointer alone).
+        output.pointee.pData = nil
+        let buffer = resolve_buffer(resource, self.owner)
+        if buffer != nil {
+            var renamed: u32 = 0
+            let status = buffer.pointee.map(&self.draw, self.queue, self.stream, self.device(), sub, mode, flags, output, &renamed)
+            if renamed != 0 { self.draw.renamed_buffer(buffer) }
+            return status
+        }
+        let texture = resolve_texture(resource, self.owner)
+        if texture != nil { return texture.pointee.map(&self.draw, self.queue, self.stream, self.device(), sub, mode, flags, output) }
+        return invalid
+    }
+
+    public unsafe mutating func unmap(_ resource: *mut dx.ID3D11Resource, _ sub: u32) {
+        let buffer = resolve_buffer(resource, self.owner)
+        if buffer != nil { buffer.pointee.unmap(sub); return }
+        let texture = resolve_texture(resource, self.owner)
+        if texture != nil { texture.pointee.unmap(&self.draw, self.queue, self.stream, self.device(), sub) }
+    }
+
+    // UpdateSubresource, and UpdateSubresource1 with `flags` (update_one and its own).
+    public unsafe mutating func update(_ dst: *mut dx.ID3D11Resource, _ sub: u32, _ box: *recording.Box, _ data: *u8, _ pitch: u32,
+        _ slice_pitch: u32, _ flags: u32) {
+        if self.predicate != nil && self.skips() { return }
+        let buffer = resolve_buffer(dst, self.owner)
+        if buffer != nil {
+            update_buffer(&self.draw, self.queue, self.stream, self.device(), buffer, sub, box, data, flags)
+            return
+        }
+        let texture = resolve_texture(dst, self.owner)
+        update_texture(&self.draw, self.queue, self.stream, self.device(), raw.as_const(texture), sub, box, data, pitch, slice_pitch)
+    }
+
+    public unsafe mutating func copy(_ dest: *mut dx.ID3D11Resource, _ dst_sub: u32, _ x: u32, _ y: u32, _ z: u32,
+        _ src: *mut dx.ID3D11Resource, _ src_sub: u32, _ box: *recording.Box, _ full: Bool) {
+        if self.predicate != nil && self.skips() { return }
+        let to_buffer = resolve_buffer(dest, self.owner)
+        let from_buffer = resolve_buffer(src, self.owner)
+        if to_buffer != nil || from_buffer != nil {
+            copy_buffer(&self.draw, self.queue, self.stream, self.device(), to_buffer, dst_sub, x, y, z,
+                from_buffer, src_sub, box, full)
+            return
+        }
+        let to_texture = resolve_texture(dest, self.owner)
+        let from_texture = resolve_texture(src, self.owner)
+        // Below 10_1, copies between a block-compressed format and a colour format of its block's size (10.1's
+        // reinterpretation) are not made (Wine's d3d11 tests, test_compressed_format_compatibility).
+        if to_texture != nil && from_texture != nil && block_side_of(to_texture.pointee.format) != block_side_of(from_texture.pointee.format) &&
+            rules_level(self.owner) < 0xa100 { return }
+        copy_texture(&self.draw, self.queue, self.stream, self.device(), raw.as_const(to_texture), dst_sub, x, y, z,
+            raw.as_const(from_texture), src_sub, box, full)
+    }
+
+    public unsafe mutating func resolve(_ dest: *mut dx.ID3D11Resource, _ dst_sub: u32, _ src: *mut dx.ID3D11Resource, _ src_sub: u32,
+        _ format: u32) {
+        if self.predicate != nil && self.skips() { return }
+        resolve_samples(&self.draw, self.queue, self.stream, self.device(), self.targets, raw.as_const(resolve_texture(dest, self.owner)), dst_sub,
+            raw.as_const(resolve_texture(src, self.owner)), src_sub, format)
+    }
+
+    // SetResourceMinLOD: a RESOURCE_CLAMP texture's minimum LOD, kept
+    // within its levels, which its views' bindings carry from the next draw; other resources ignore it, as D3D11
+    // asks for the flag.
+    public unsafe mutating func set_min_lod(_ resource: *mut dx.ID3D11Resource, _ value: f32) {
+        let texture = resolve_texture(resource, self.owner)
+        if texture == nil || !texture.pointee.clamped() { return }
+        let last = f32(texture.pointee.shape.mips - 1)
+        let kept = if !(value > 0) { f32(0) } else if value > last { last } else { value }
+        if kept == texture.pointee.min_lod { return }
+        texture.pointee.min_lod = kept
+        self.draw.min_lod_changed()
+    }
+
+    // GetResourceMinLOD: a RESOURCE_CLAMP texture's minimum LOD, 0 for other resources.
+    public unsafe func min_lod_of(_ resource: *mut dx.ID3D11Resource) -> f32 {
+        let texture = resolve_texture(resource, self.owner)
+        return if texture != nil && texture.pointee.clamped() { texture.pointee.min_lod } else { 0 }
+    }
+
+    public unsafe mutating func generate_mips(_ input: *mut dx.ID3D11ShaderResourceView) {
+        if self.predicate != nil && self.skips() { return }
+        let view: *mut SampleView = local_child<dx.ID3D11ShaderResourceView, View<dx.D3D11_SHADER_RESOURCE_VIEW_DESC>,
+            dx.ID3D11ShaderResourceViewVtbl>(input, self.owner, shader_resource_view_vtable())
+        if view == nil || view.pointee.data.texture == nil { return }
+        blit_levels(&self.draw, self.queue, self.stream, self.device(), raw.as_const(texture_data(view.pointee.data.texture)),
+            view.pointee.data.plan)
+    }
+
+    public unsafe mutating func draw(_ command: recording.Draw, _ indexed: Bool) {
+        if self.predicate != nil && self.predicated_draw(command, indexed) { return }
+        self.count_draw(command.indices, command.instances)
+        self.draw.draw(self.queue, self.stream, self.device(), self.pipelines, self.tables, self.targets, command, indexed)
+    }
+
+    public unsafe mutating func set_uavs(_ stage: Int, _ first: u32, _ count: u32, _ views: **mut dx.ID3D11UnorderedAccessView, _ initial: *u32) {
+        self.draw.set_uavs(self.owner, self.queue, self.stream, stage, first, count, views, initial)
+    }
+
+    public unsafe mutating func dispatch(_ x: u32, _ y: u32, _ z: u32) {
+        if self.predicate != nil && self.skips() { return }
+        self.count_dispatch(x, y, z)
+        self.draw.dispatch(self.queue, self.stream, self.device(), self.tables, x, y, z)
+    }
+
+    public unsafe mutating func dispatch_indirect(_ args: *mut dx.ID3D11Buffer, _ offset: u32) {
+        if self.predicate != nil && self.skips() { return }
+        self.draw.dispatch_indirect(self.queue, self.stream, self.device(), self.tables,
+            resolve_buffer(raw.cast<dx.ID3D11Buffer, dx.ID3D11Resource>(args), self.owner), offset)
+    }
+
+    public unsafe mutating func draw_indirect(_ args: *mut dx.ID3D11Buffer, _ offset: u32, _ indexed: Bool) {
+        if self.predicate != nil && self.skips() { return }
+        self.draw.draw_indirect(self.queue, self.stream, self.device(), self.pipelines, self.tables, self.targets,
+            resolve_buffer(raw.cast<dx.ID3D11Buffer, dx.ID3D11Resource>(args), self.owner), offset, indexed)
+    }
+
+    public unsafe mutating func clear_uav(_ view: *mut dx.ID3D11UnorderedAccessView, _ values: *u32, _ floats: Bool) {
+        if self.predicate != nil && self.skips() { return }
+        self.draw.clear_uav(self.owner, self.queue, self.stream, self.device(), view, values, floats)
+    }
+
+    public unsafe mutating func copy_structure_count(_ buffer: *mut dx.ID3D11Buffer, _ offset: u32, _ view: *mut dx.ID3D11UnorderedAccessView) {
+        if self.predicate != nil && self.skips() { return }
+        self.draw.copy_structure_count(self.owner, self.queue, self.stream, self.device(), buffer, offset, view)
+    }
+
+    public unsafe mutating func set_targets(_ count: u32, _ views: **mut dx.ID3D11RenderTargetView, _ depth: *mut dx.ID3D11DepthStencilView) {
+        self.draw.set_targets(self.owner, self.stream, self.device(), self.pipelines, self.targets, count, views, depth)
+    }
+
+    public unsafe mutating func clear_depth(_ view: *mut dx.ID3D11DepthStencilView, _ flags: u32, _ depth: f32, _ stencil: u8) {
+        if self.predicate != nil && self.skips() { return }
+        self.draw.clear_depth(self.owner, self.queue, self.stream, self.device(), view, flags, depth, stencil)
+    }
+
+    public unsafe mutating func clear_color(_ view: *mut dx.ID3D11RenderTargetView, _ color: *f32) {
+        if self.predicate != nil && self.skips() { return }
+        self.draw.clear_color(self.owner, self.queue, self.stream, self.device(), view, color)
+    }
+}
+
+// A device-removed event (ID3D11Device4::RegisterDeviceRemovedEvent) and its cookie.
+struct RemovalEvent {
+    let cookie: u32
+    let event: *mut Void
+}

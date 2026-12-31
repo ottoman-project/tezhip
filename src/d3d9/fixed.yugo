@@ -1,0 +1,1149 @@
+import conversion.neutral as neutral
+import conversion.target
+import core
+import d3d9_api as dx
+import math
+import raw
+
+// Without a bound shader, draws use a program generated from a packed key of the state it reads.
+// The device keeps one program per key. Vertex constants c0-c3 hold the columns of World x View x Projection.
+// For pre-transformed positions, c4 and c5 map screen coordinates back to clip space.
+// Pixel constants c0 and c1-c8 hold TFACTOR and the per-stage CONSTANT values.
+
+// Transform slots: VIEW, PROJECTION, TEXTURE0-7, then WORLDMATRIX(0) to (255).
+let transform_slots: Int = 266
+
+func transform_slot(_ state: u32) -> Int {
+    if state == dx.D3DTS_VIEW { return 0 }
+    if state == dx.D3DTS_PROJECTION { return 1 }
+    if state >= dx.D3DTS_TEXTURE0 && state <= dx.D3DTS_TEXTURE0 + 7 { return 2 + Int(state - dx.D3DTS_TEXTURE0) }
+    if state >= dx.D3DTS_WORLD && state < dx.D3DTS_WORLD + 256 { return 10 + Int(state - dx.D3DTS_WORLD) }
+    return -1
+}
+
+func identity_matrix() -> [f32; 16] { return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] }
+
+// `m`'s inverse (row-major), by Gauss-Jordan elimination with partial pivoting; none for a singular matrix.
+func invert(_ m: [f32; 16]) -> [f32; 16]? {
+    var a = m
+    var b = identity_matrix()
+    for c in 0..<4 {
+        var pivot = c
+        for r in (c + 1)..<4 { if core.abs(a[r * 4 + c]) > core.abs(a[pivot * 4 + c]) { pivot = r } }
+        if a[pivot * 4 + c] == 0 { return .none }
+        if pivot != c {
+            for k in 0..<4 {
+                let t = a[c * 4 + k]; a[c * 4 + k] = a[pivot * 4 + k]; a[pivot * 4 + k] = t
+                let u = b[c * 4 + k]; b[c * 4 + k] = b[pivot * 4 + k]; b[pivot * 4 + k] = u
+            }
+        }
+        let scale = 1 / a[c * 4 + c]
+        for k in 0..<4 {
+            a[c * 4 + k] *= scale
+            b[c * 4 + k] *= scale
+        }
+        for r in 0..<4 {
+            if r == c { continue }
+            let f = a[r * 4 + c]
+            if f == 0 { continue }
+            for k in 0..<4 {
+                a[r * 4 + k] -= f * a[c * 4 + k]
+                b[r * 4 + k] -= f * b[c * 4 + k]
+            }
+        }
+    }
+    return .some(b)
+}
+
+func multiply(_ a: [f32; 16], _ b: [f32; 16]) -> [f32; 16] {
+    var out: [f32; 16] = [0; 16]
+    for r in 0..<4 {
+        for c in 0..<4 {
+            var sum: f32 = 0
+            for k in 0..<4 { sum += a[r * 4 + k] * b[k * 4 + c] }
+            out[r * 4 + c] = sum
+        }
+    }
+    return out
+}
+
+// Texture stage states as a device starts with them: stage 0 MODULATEs its texture by the diffuse colour and
+// takes the texture's alpha; later stages are DISABLEd; each stage reads the texture coordinates of its number.
+func default_stage_states(_ stage: Int) -> [u32; 33] {
+    var states: [u32; 33] = [0; 33]
+    states[Int(dx.D3DTSS_COLOROP)] = if stage == 0 { dx.D3DTOP_MODULATE } else { dx.D3DTOP_DISABLE }
+    states[Int(dx.D3DTSS_COLORARG1)] = dx.D3DTA_TEXTURE
+    states[Int(dx.D3DTSS_COLORARG2)] = dx.D3DTA_CURRENT
+    states[Int(dx.D3DTSS_ALPHAOP)] = if stage == 0 { dx.D3DTOP_SELECTARG1 } else { dx.D3DTOP_DISABLE }
+    states[Int(dx.D3DTSS_ALPHAARG1)] = dx.D3DTA_TEXTURE
+    states[Int(dx.D3DTSS_ALPHAARG2)] = dx.D3DTA_CURRENT
+    states[Int(dx.D3DTSS_TEXCOORDINDEX)] = u32(stage)
+    states[Int(dx.D3DTSS_COLORARG0)] = dx.D3DTA_CURRENT
+    states[Int(dx.D3DTSS_ALPHAARG0)] = dx.D3DTA_CURRENT
+    states[Int(dx.D3DTSS_RESULTARG)] = dx.D3DTA_CURRENT
+    return states
+}
+
+// A fixed-function program's key: its stage (1 vertex, 2 pixel) and words of the state it reads.
+struct FixedKey: core.Hashable {
+    var stage: u32
+    var words: [u64; 8]
+
+    func hash_into(_ hasher: inout core.Hasher) {
+        var word = UInt(self.stage)
+        for i in 0..<8 { word = (word ^ UInt(self.words[i])) &* 0x9E37_79B9_7F4A_7C15 }
+        hasher.combine_uint(word)
+    }
+
+    func equals(_ other: borrowing Self) -> Bool {
+        if self.stage != other.stage { return false }
+        for i in 0..<8 { if self.words[i] != other.words[i] { return false } }
+        return true
+    }
+}
+
+// The vertex program's key word: bit 0 pre-transformed positions, 1 a diffuse colour, 2 a specular one, 3
+// LIGHTING (and COLORVERTEX at bit 4); bits 8-15 the texture coordinate sets the declaration has; bits 16-39
+// each stage's coordinate set (3 bits a stage). 0 when the declaration has no position.
+unsafe func vertex_key(_ declaration: *mut DeclarationObject, _ stages: *[[u32; 33]; 8], _ lighting: Bool, _ color_vertex: Bool) -> u64 {
+    var word: u64 = 0
+    var positioned = false
+    for k in 0..<Int(declaration.pointee.size) {
+        let e = declaration.pointee.elements[k]
+        let usage = u32(e.Usage)
+        if usage == dx.D3DDECLUSAGE_POSITION && e.UsageIndex == 0 { positioned = true }
+        if usage == dx.D3DDECLUSAGE_POSITIONT && e.UsageIndex == 0 { positioned = true; word |= 1 }
+        if usage == dx.D3DDECLUSAGE_COLOR && e.UsageIndex == 0 { word |= 2 }
+        if usage == dx.D3DDECLUSAGE_COLOR && e.UsageIndex == 1 { word |= 4 }
+        if usage == dx.D3DDECLUSAGE_TEXCOORD && e.UsageIndex < 8 { word |= u64(1) << u64(8 + Int(e.UsageIndex)) }
+        if usage == dx.D3DDECLUSAGE_PSIZE && e.UsageIndex == 0 { word |= u64(1) << 44 }
+    }
+    if !positioned { return 0 }
+    if lighting && word & 1 == 0 { word |= 8 | (if color_vertex { u64(16) } else { 0 }) }
+    for s in 0..<8 { word |= u64(stages.pointee[s][Int(dx.D3DTSS_TEXCOORDINDEX)] & 7) << u64(16 + 3 * s) }
+    return word | (u64(1) << 63)
+}
+
+// Fog in the vertex program's key (bits 40-42; bit 43 range fog): the FOG varying written as the specular
+// colour's alpha, or as the factor of vertex fog's equation (linear, exp, exp2) of the eye-space depth or, with range
+// fog, the distance from the eye (fog_eye_depth, the depth itself, is the equations' base; table fog reads the
+// pixel's z or w, Rumi's d9_fog).
+let fog_specular: u64 = 1
+let fog_eye_depth: u64 = 2
+let fog_linear: u64 = 3
+let fog_range: u64 = u64(1) << 43
+
+// Fog's parameters for `mode` (D3DFOGMODE) as the pixel and vertex stages evaluate it (d9_fog_on's comment in
+// Rumi): linear f = d p0 + p1, exp f = 2^(d p0), exp2 f = 2^(d^2 p0). Linear fog with start = end, as Windows
+// has it (Wine's fog_special_test): vertex fog fogs fully; table fog steps at end (nothing nearer, everything from end
+// on), as a slope steep enough to saturate either side, kept finite (an infinite one makes NaN at d = end).
+func fog_parameters(_ mode: u32, _ start: f32, _ end: f32, _ density: f32, _ table: Bool) -> [f32; 2] {
+    let log2e: f32 = 1.442695
+    if mode == dx.D3DFOG_LINEAR {
+        if end == start {
+            if !table { return [0, 0] }
+            let steep: f32 = 1e30 / core.max(core.abs(end), f32(1))
+            return [-steep, end * steep]
+        }
+        let scale = 1 / (end - start)
+        return [-scale, end * scale]
+    }
+    if mode == dx.D3DFOG_EXP { return [-density * log2e, 0] }
+    if mode == dx.D3DFOG_EXP2 { return [-density * density * log2e, 0] }
+    return [0, 0]
+}
+
+// Texture coordinate processing in the vertex program's second and third key words (untransformed vertices only):
+// each stage's 7 bits in the second, its count (TEXTURETRANSFORMFLAGS' COUNT2 to COUNT4, else 0: passed through),
+// PROJECTED (bit 3) and its generated coordinates (bits 4-6: TEXCOORDINDEX's CAMERASPACENORMAL 1, CAMERASPACEPOSITION
+// 2, CAMERASPACEREFLECTIONVECTOR 3, SPHEREMAP 4); the third, each texture coordinate set's components less one (2
+// bits a set), then a NORMAL (bit 16), NORMALIZENORMALS (17) and LOCALVIEWER (18).
+//
+// As Windows does (Wine's texture transform and generated coordinate tests pin it): a stage with a count takes its
+// source (the set's components, or the generated vector's 3 or 2) with 1 in its first missing component through the
+// stage's texture matrix and keeps that many components, the rest 0, PROJECTED copying the last kept one to w; one
+// without passes its source through, zero-padded, PROJECTED copying its last component to w. Generated vectors are in
+// camera space: the normal (through World x View's inverse transpose, normalized with NORMALIZENORMALS), the position,
+// the reflection R = I - 2 (N.I) N of I, the normalized position (LOCALVIEWER) or (0, 0, 1), and the sphere map's
+// R.xy / m + 0.5, m = 2 |(Rx, Ry, Rz - 1)|, all per vertex.
+unsafe func texture_words(_ declaration: *mut DeclarationObject, _ stages: *[[u32; 33]; 8], _ normalize: Bool, _ local: Bool) -> [u64; 2] {
+    var stage_word: u64 = 0
+    for s in 0..<8 {
+        let flags = stages.pointee[s][Int(dx.D3DTSS_TEXTURETRANSFORMFLAGS)]
+        let count = flags & ~dx.D3DTTFF_PROJECTED
+        var bits: u64 = if count >= 2 && count <= 4 { u64(count) } else { 0 }
+        if flags & dx.D3DTTFF_PROJECTED != 0 { bits |= 8 }
+        let generated = stages.pointee[s][Int(dx.D3DTSS_TEXCOORDINDEX)] >> 16
+        if generated >= 1 && generated <= 4 { bits |= u64(generated) << 4 }
+        stage_word |= bits << u64(7 * s)
+    }
+    var set_word: u64 = 0
+    for k in 0..<Int(declaration.pointee.size) {
+        let e = declaration.pointee.elements[k]
+        let usage = u32(e.Usage)
+        if usage == dx.D3DDECLUSAGE_TEXCOORD && e.UsageIndex < 8 {
+            let components: u32 = if let format = declaration_format(u32(e.Type)), let read = neutral.vertex_format(format) { read.components } else { 4 }
+            set_word |= u64(core.max(core.min(components, u32(4)), u32(1)) - 1) << u64(2 * Int(e.UsageIndex))
+        }
+        if usage == dx.D3DDECLUSAGE_NORMAL && e.UsageIndex == 0 { set_word |= u64(1) << 16 }
+    }
+    if normalize { set_word |= u64(1) << 17 }
+    if local { set_word |= u64(1) << 18 }
+    return [stage_word, set_word]
+}
+
+// A mask of the first `n` components.
+func first_components(_ n: u32) -> u32 { return (u32(1) << n) - 1 }
+// A swizzle replicating component `c`.
+func replicate(_ c: u32) -> u32 { return c | (c << 2) | (c << 4) | (c << 6) }
+
+// The texture coordinate stage `s` writes (texture_words' comment): its source vector `g` of `n` components.
+func texture_output(_ p: inout Program, _ s: u32, _ bits: u64, _ g: Operand, _ n: u32, _ matrix: u32) {
+    let count = u32(bits & 7)
+    let projected = bits & 8 != 0
+    let out = reg_texcrdout
+    p.op1(op_mov, write_to(out, s), read_from(reg_const, 10))
+    if count >= 2 {
+        // (g, 1, 0...) through the stage's matrix (its columns at `matrix`: fixed_layout), its first `count` components kept.
+        p.op1(op_mov, write_to(reg_temp, 15), read_from(reg_const, 10))
+        if n > 0 { p.op1(op_mov, write_to(reg_temp, 15, first_components(n)), g) }
+        if n < 4 { p.op1(op_mov, write_to(reg_temp, 15, u32(1) << n), read_from(reg_const, 8)) }
+        for c in 0..<4 { p.op2(op_dp4, write_to(reg_temp, 13, u32(1) << u32(c)), read_from(reg_temp, 15), read_from(reg_const, matrix + u32(c))) }
+        p.op1(op_mov, write_to(out, s, first_components(count)), read_from(reg_temp, 13))
+        if projected && count < 4 { p.op1(op_mov, write_to(out, s, mask_w), read_from(reg_temp, 13, replicate(count - 1))) }
+        return
+    }
+    if n > 0 { p.op1(op_mov, write_to(out, s, first_components(n)), g) }
+    if projected && n > 0 && n < 4 { p.op1(op_mov, write_to(out, s, mask_w), Operand(kind: g.kind, index: g.index, mask: replicate(n - 1), modifier: g.modifier)) }
+}
+
+// Lighting in the vertex program's fourth key word (LIGHTING with untransformed vertices): each of the first eight
+// enabled lights' type (2 bits: 1 point, 2 spot, 3 directional; 0 none), then the diffuse, specular, ambient and
+// emissive colours' sources (2 bits each from bit 16: 0 the material, 1 the vertex's diffuse colour, 2 its specular
+// one; a vertex colour only with COLORVERTEX and the colour present), SPECULARENABLE (bit 24), and without it whether
+// the vertex's specular colour passes unlit (bit 25).
+//
+// Direct3D 9's lighting, in camera space, per vertex (Wine's lighting and specular tests pin it): for each light, L
+// toward it (a directional light's -Direction), attenuation 1 / (a0 + a1 d + a2 d^2) within its range (0 past it; 1
+// for a directional light), a spot light's factor ((rho - cos(phi / 2)) / (cos(theta / 2) - cos(phi / 2)))^falloff
+// clamped to [0, 1] of rho = L.(-Direction); diffuse += Diffuse max(N.L, 0) f, specular += Specular (N.H)^Power f
+// where N.L > 0 and N.H > 0 (H = normalize(L + V), V toward the eye with LOCALVIEWER or (0, 0, -1)), ambient += Ambient
+// f, f the attenuation and spot factor. The diffuse colour is emissive + ambient colour x (AMBIENT + ambient) +
+// diffuse colour x diffuse, its alpha the diffuse colour's; the specular colour is the specular colour x specular
+// (0 without SPECULARENABLE), its alpha the specular colour's. Constants: each light's seven rows at c56 + 7 i
+// (diffuse, specular, ambient, position and range, -direction and falloff, attenuation, the spot's cosines and
+// their difference's reciprocal) from fixed_layout's `lights`, the material's diffuse, ambient, specular and emissive
+// colours and power, then AMBIENT, from its `material`.
+//
+// The rows past c20 (a literal) are placed by the key, in order and only where it reads them (fixed_layout), so a
+// block holds the rows its program reads and no more.
+
+// The vertex program's keyed constant rows: the material's diffuse, ambient, specular and emissive colours, its
+// power and AMBIENT (6 rows) and each enabled light's 7 when lit; each transforming stage's texture matrix (4: its
+// columns); the blended matrices' World i x View columns (3 each), then their normal matrices (3 each). 0 for a
+// section the key does not read.
+struct FixedLayout {
+    var material: u32
+    var lights: u32
+    var textures: [u32; 8]
+    var blend_views: u32
+    var blend_normals: u32
+}
+
+func empty_fixed_layout() -> FixedLayout { return FixedLayout(material: 0, lights: 0, textures: [0; 8], blend_views: 0, blend_normals: 0) }
+
+// The layout for a vertex key (vertex_key's word, texture_words' first, light_word).
+func fixed_layout(_ key: u64, _ stage_word: u64, _ lighting_word: u64) -> FixedLayout {
+    var layout = empty_fixed_layout()
+    var next: u32 = 21
+    if key & 1 != 0 || key == 0 { return layout }
+    if key & 8 != 0 {
+        layout.material = next
+        next += 6
+        layout.lights = next
+        for i in 0..<8 { if (lighting_word >> u64(2 * i)) & 3 != 0 { next += 7 } }
+    }
+    for s in 0..<8 {
+        if (stage_word >> u64(7 * s)) & 7 >= 2 {
+            layout.textures[s] = next
+            next += 4
+        }
+    }
+    let blend = u32((key >> 47) & 3)
+    if blend > 0 {
+        layout.blend_views = next
+        next += 3 * (blend + 1)
+        layout.blend_normals = next
+    }
+    return layout
+}
+
+unsafe func light_word(_ lights: borrowing core.Buffer<StoredLight>, _ key: u64, _ color_vertex: Bool, _ sources: [u32; 4], _ specular: Bool) -> u64 {
+    var word: u64 = 0
+    var count = 0
+    for light in lights.span() {
+        if !light.enabled || count == 8 { continue }
+        let kind: u64 = if light.light.Type == dx.D3DLIGHT_POINT { 1 } else if light.light.Type == dx.D3DLIGHT_SPOT { 2 } else { 3 }
+        word |= kind << u64(2 * count)
+        count += 1
+    }
+    for k in 0..<4 {
+        var source: u64 = 0
+        if color_vertex && sources[k] == dx.D3DMCS_COLOR1 && key & 2 != 0 { source = 1 }
+        if color_vertex && sources[k] == dx.D3DMCS_COLOR2 && key & 4 != 0 { source = 2 }
+        word |= source << u64(16 + 2 * k)
+    }
+    if specular { word |= u64(1) << 24 }
+    // Without SPECULARENABLE a vertex's specular colour passes to oD1 unlit, as a pixel shader reads it (Windows;
+    // Direct3D 8's visual.c, test_specular_shaders): bit 25.
+    if !specular && key & 4 != 0 { word |= u64(1) << 25 }
+    return word
+}
+
+// A material colour per its source: the material's row `which` (diffuse 0, ambient 1, specular 2, emissive 3) from
+// `material`, or a vertex colour.
+func material_colour(_ source: u64, _ which: u32, _ material: u32) -> Operand {
+    if source == 1 { return read_from(reg_input, 1) }
+    if source == 2 { return read_from(reg_input, 2) }
+    return read_from(reg_const, material + which)
+}
+
+// The lit colours (light_word's comment) into oD0 and oD1, from the normal (r10) and position (r11) in camera space.
+func emit_lighting(_ p: inout Program, _ set_word: u64, _ word: u64, _ normal: Operand, _ layout: borrowing FixedLayout) {
+    if set_word & (u64(1) << 16) != 0 {
+        for c in 0..<3 { p.op2(op_dp3, write_to(reg_temp, 10, u32(1) << u32(c)), normal, read_from(reg_const, u32(17 + c))) }
+        if set_word & (u64(1) << 17) != 0 { p.op1(op_nrm, write_to(reg_temp, 10, mask_xyz), read_from(reg_temp, 10)) }
+    } else {
+        p.op1(op_mov, write_to(reg_temp, 10), read_from(reg_const, 10))
+    }
+    for c in 0..<3 { p.op2(op_dp4, write_to(reg_temp, 11, u32(1) << u32(c)), read_from(reg_temp, 9), read_from(reg_const, u32(12 + c))) }
+    let specular = word & (u64(1) << 24) != 0
+    // V (r17) toward the eye: the negated position normalized, or (0, 0, -1).
+    if specular {
+        if set_word & (u64(1) << 18) != 0 {
+            p.op1(op_nrm, write_to(reg_temp, 17, mask_xyz), read_from(reg_temp, 11, swizzle_xyzw, source_negate))
+        } else {
+            p.op1(op_mov, write_to(reg_temp, 17), read_from(reg_const, 10))
+            p.op1(op_mov, write_to(reg_temp, 17, 4), read_from(reg_const, 20, swizzle_wwww))
+        }
+    }
+    // Sums: diffuse r18, specular r19, ambient r20.
+    for r in 18..<21 { p.op1(op_mov, write_to(reg_temp, u32(r)), read_from(reg_const, 10)) }
+    for i in 0..<8 {
+        let kind = (word >> u64(2 * i)) & 3
+        if kind == 0 { continue }
+        let base = layout.lights + 7 * u32(i)
+        if kind == 3 {
+            p.op1(op_mov, write_to(reg_temp, 16, mask_xyz), read_from(reg_const, base + 4))
+            p.op1(op_mov, write_to(reg_temp, 21, 1), read_from(reg_const, 8))
+        } else {
+            // L = (position - P) / d; attenuation 1 / (a0 + a1 d + a2 d^2), 0 past the range.
+            p.op2(op_add, write_to(reg_temp, 16, mask_xyz), read_from(reg_const, base + 3), read_from(reg_temp, 11, swizzle_xyzw, source_negate))
+            p.op2(op_dp3, write_to(reg_temp, 22, 1), read_from(reg_temp, 16), read_from(reg_temp, 16))
+            p.op1(op_rsq, write_to(reg_temp, 22, 2), read_from(reg_temp, 22, swizzle_xxxx))
+            p.op2(op_mul, write_to(reg_temp, 16, mask_xyz), read_from(reg_temp, 16), read_from(reg_temp, 22, swizzle_yyyy))
+            p.op1(op_rcp, write_to(reg_temp, 22, 4), read_from(reg_temp, 22, swizzle_yyyy))
+            p.op3(op_mad, write_to(reg_temp, 22, 8), read_from(reg_const, base + 5, swizzle_yyyy), read_from(reg_temp, 22, swizzle_zzzz),
+                read_from(reg_const, base + 5, swizzle_xxxx))
+            p.op3(op_mad, write_to(reg_temp, 22, 8), read_from(reg_const, base + 5, swizzle_zzzz), read_from(reg_temp, 22, swizzle_xxxx),
+                read_from(reg_temp, 22, swizzle_wwww))
+            p.op1(op_rcp, write_to(reg_temp, 21, 1), read_from(reg_temp, 22, swizzle_wwww))
+            p.op2(op_sge, write_to(reg_temp, 22, 8), read_from(reg_const, base + 3, swizzle_wwww), read_from(reg_temp, 22, swizzle_zzzz))
+            p.op2(op_mul, write_to(reg_temp, 21, 1), read_from(reg_temp, 21, swizzle_xxxx), read_from(reg_temp, 22, swizzle_wwww))
+            if kind == 2 {
+                // The spot factor: lit's z of t = min((rho - cos(phi / 2)) x inverse, 1) to the falloff (0 for t <= 0).
+                p.op2(op_dp3, write_to(reg_temp, 22, 1), read_from(reg_temp, 16), read_from(reg_const, base + 4))
+                p.op2(op_add, write_to(reg_temp, 22, 1), read_from(reg_temp, 22, swizzle_xxxx), read_from(reg_const, base + 6, swizzle_yyyy, source_negate))
+                p.op2(op_mul, write_to(reg_temp, 22, 1), read_from(reg_temp, 22, swizzle_xxxx), read_from(reg_const, base + 6, swizzle_zzzz))
+                p.op2(op_min, write_to(reg_temp, 23, 3), read_from(reg_temp, 22, swizzle_xxxx), read_from(reg_const, 8))
+                p.op1(op_mov, write_to(reg_temp, 23, 4), read_from(reg_const, 10))
+                p.op1(op_mov, write_to(reg_temp, 23, mask_w), read_from(reg_const, base + 4, swizzle_wwww))
+                p.op1(op_lit, write_to(reg_temp, 23), read_from(reg_temp, 23))
+                p.op2(op_mul, write_to(reg_temp, 21, 1), read_from(reg_temp, 21, swizzle_xxxx), read_from(reg_temp, 23, swizzle_zzzz))
+            }
+        }
+        p.op3(op_mad, write_to(reg_temp, 20, mask_xyz), read_from(reg_const, base + 2), read_from(reg_temp, 21, swizzle_xxxx), read_from(reg_temp, 20))
+        // lit(N.L, N.H, Power): y the diffuse factor, z the specular.
+        p.op2(op_dp3, write_to(reg_temp, 23, 1), read_from(reg_temp, 10), read_from(reg_temp, 16))
+        if specular {
+            p.op2(op_add, write_to(reg_temp, 24, mask_xyz), read_from(reg_temp, 16), read_from(reg_temp, 17))
+            p.op1(op_nrm, write_to(reg_temp, 24, mask_xyz), read_from(reg_temp, 24))
+            p.op2(op_dp3, write_to(reg_temp, 23, 2), read_from(reg_temp, 10), read_from(reg_temp, 24))
+            p.op1(op_mov, write_to(reg_temp, 23, mask_w), read_from(reg_const, layout.material + 4, swizzle_xxxx))
+        } else {
+            p.op1(op_mov, write_to(reg_temp, 23, 2 | 8), read_from(reg_const, 10))
+        }
+        p.op1(op_mov, write_to(reg_temp, 23, 4), read_from(reg_const, 10))
+        p.op1(op_lit, write_to(reg_temp, 24), read_from(reg_temp, 23))
+        p.op2(op_mul, write_to(reg_temp, 24, 2 | 4), read_from(reg_temp, 24), read_from(reg_temp, 21, swizzle_xxxx))
+        p.op3(op_mad, write_to(reg_temp, 18, mask_xyz), read_from(reg_const, base), read_from(reg_temp, 24, swizzle_yyyy), read_from(reg_temp, 18))
+        if specular {
+            p.op3(op_mad, write_to(reg_temp, 19, mask_xyz), read_from(reg_const, base + 1), read_from(reg_temp, 24, swizzle_zzzz), read_from(reg_temp, 19))
+        }
+    }
+    let diffuse = material_colour((word >> 16) & 3, 0, layout.material)
+    let specular_colour = material_colour((word >> 18) & 3, 2, layout.material)
+    let ambient = material_colour((word >> 20) & 3, 1, layout.material)
+    let emissive = material_colour((word >> 22) & 3, 3, layout.material)
+    // emissive + ambient colour x (AMBIENT + ambient) + diffuse colour x diffuse; the diffuse colour's alpha.
+    p.op2(op_add, write_to(reg_temp, 25, mask_xyz), read_from(reg_const, layout.material + 5), read_from(reg_temp, 20))
+    p.op3(op_mad, write_to(reg_temp, 25, mask_xyz), read_from(reg_temp, 25), ambient, emissive)
+    p.op3(op_mad, write_to(reg_attrout, 0, mask_xyz), diffuse, read_from(reg_temp, 18), read_from(reg_temp, 25))
+    p.op1(op_mov, write_to(reg_attrout, 0, mask_w), diffuse)
+    if specular { p.op2(op_mul, write_to(reg_attrout, 1, mask_xyz), specular_colour, read_from(reg_temp, 19)) }
+    else if word & (u64(1) << 25) != 0 { p.op1(op_mov, write_to(reg_attrout, 1, mask_xyz), read_from(reg_input, 2)) }
+    else { p.op1(op_mov, write_to(reg_attrout, 1, mask_xyz), read_from(reg_const, 10)) }
+    p.op1(op_mov, write_to(reg_attrout, 1, mask_w), specular_colour)
+}
+
+// Pre-transformed vertices drawn with a Shader Model 3 pixel shader (vertex key bit 46): Windows passes every
+// element of the declaration through to the pixel shader's inputs of its usage, which vs_2_0's fixed outputs cannot
+// say. The program is vs_3_0's instead: the position as pre-transformed positions take it, and each other element
+// (key words 4 and 5: 8 bits each, usage and index, up to 16; word 6 their count) moved to an output of its usage.
+unsafe func passed_usages(_ declaration: *mut DeclarationObject) -> [u64; 3] {
+    var words: [u64; 2] = [0, 0]
+    var count: u64 = 0
+    for k in 0..<Int(declaration.pointee.size) {
+        let e = declaration.pointee.elements[k]
+        let usage = u32(e.Usage)
+        if usage == dx.D3DDECLUSAGE_POSITIONT || u32(e.Type) == dx.D3DDECLTYPE_UNUSED || count == 11 { continue }
+        let bits = u64(usage & 15) | (u64(u32(e.UsageIndex) & 15) << 4)
+        words[Int(count / 8)] |= bits << u64(8 * (count % 8))
+        count += 1
+    }
+    return [words[0], words[1], count]
+}
+
+// r1.x = 1 / rhw of a pre-transformed position (v0.w), an rhw of 0 taken as 1, as Windows draws it (Wine's
+// test_table_fog_zw): rhw + (|rhw| <= 0), by c10's zero.
+func pretransformed_w(_ p: inout Program) {
+    p.op1(op_abs, write_to(reg_temp, 1, 2), read_from(reg_input, 0, swizzle_wwww))
+    p.op2(op_sge, write_to(reg_temp, 1, 2), read_from(reg_temp, 1, swizzle_yyyy, source_negate), read_from(reg_const, 10, swizzle_xxxx))
+    p.op2(op_add, write_to(reg_temp, 1, 2), read_from(reg_input, 0, swizzle_wwww), read_from(reg_temp, 1, swizzle_yyyy))
+    p.op1(op_rcp, write_to(reg_temp, 1, 1), read_from(reg_temp, 1, swizzle_yyyy))
+}
+
+func passing_program(_ words: borrowing [u64; 8]) -> Program {
+    var p = Program(tokens: core.buffer<u32>(capacity: 96))
+    p.token(0xfffe_0300)
+    let count = Int(words[6])
+    p.dcl_input(0, dx.D3DDECLUSAGE_POSITIONT, 0)
+    p.dcl_output(0, dx.D3DDECLUSAGE_POSITION, 0)
+    for k in 0..<count {
+        let bits = (words[4 + k / 8] >> u64(8 * (k % 8))) & 0xff
+        p.dcl_input(u32(1 + k), u32(bits & 15), u32(bits >> 4))
+        p.dcl_output(u32(1 + k), u32(bits & 15), u32(bits >> 4))
+    }
+    p.def(8, 1, 1, 1, 1)
+    p.def(10, 0, 0, 0, 0)
+    // (x, y) through the viewport's inverse, z kept, and w = 1 / rhw (vertex_program's pre-transformed position).
+    p.op3(op_mad, write_to(reg_temp, 0), read_from(reg_input, 0), read_from(reg_const, 4), read_from(reg_const, 5))
+    pretransformed_w(&p)
+    p.op2(op_mul, write_to(reg_texcrdout, 0), read_from(reg_temp, 0), read_from(reg_temp, 1, swizzle_xxxx))
+    for k in 0..<count { p.op1(op_mov, write_to(reg_texcrdout, u32(1 + k)), read_from(reg_input, u32(1 + k))) }
+    p.end()
+    return consume p
+}
+
+// Vertex blending (vertex key bits 47-48: VERTEXBLEND's 1 to 3 weights, from BLENDWEIGHT v13): `blend` + 1 matrices,
+// the last weighted 1 less the others, as Windows blends. r9 becomes the blended camera-space position (World i x
+// View's columns, fixed_layout's blend_views + 3 i), and r26 the blended camera-space normal (their normal matrices,
+// blend_normals + 3 i); the program
+// goes on through constants written for camera space (fixed_vertex_program: Projection in c0-c3, identity in
+// c12-c14 and c17-c19).
+func emit_blending(_ p: inout Program, _ blend: Int, _ normal_present: Bool, _ layout: borrowing FixedLayout) {
+    let lanes: [u32; 4] = [swizzle_xxxx, swizzle_yyyy, swizzle_zzzz, swizzle_wwww]
+    // r27.x: the last weight.
+    p.op1(op_mov, write_to(reg_temp, 27, 1), read_from(reg_const, 8, swizzle_xxxx))
+    for j in 0..<blend { p.op2(op_add, write_to(reg_temp, 27, 1), read_from(reg_temp, 27, swizzle_xxxx), read_from(reg_input, 13, lanes[j], source_negate)) }
+    for i in 0...blend {
+        let weight = if i < blend { read_from(reg_input, 13, lanes[i]) } else { read_from(reg_temp, 27, swizzle_xxxx) }
+        for c in 0..<3 { p.op2(op_dp4, write_to(reg_temp, 28, u32(1) << u32(c)), read_from(reg_temp, 9), read_from(reg_const, layout.blend_views + u32(3 * i + c))) }
+        if i == 0 { p.op2(op_mul, write_to(reg_temp, 25, mask_xyz), read_from(reg_temp, 28), weight) }
+        else { p.op3(op_mad, write_to(reg_temp, 25, mask_xyz), read_from(reg_temp, 28), weight, read_from(reg_temp, 25)) }
+        if normal_present {
+            for c in 0..<3 { p.op2(op_dp3, write_to(reg_temp, 28, u32(1) << u32(c)), read_from(reg_input, 12), read_from(reg_const, layout.blend_normals + u32(3 * i + c))) }
+            if i == 0 { p.op2(op_mul, write_to(reg_temp, 26, mask_xyz), read_from(reg_temp, 28), weight) }
+            else { p.op3(op_mad, write_to(reg_temp, 26, mask_xyz), read_from(reg_temp, 28), weight, read_from(reg_temp, 26)) }
+        }
+    }
+    p.op1(op_mov, write_to(reg_temp, 9, mask_xyz), read_from(reg_temp, 25))
+}
+
+// The vertex program for `key` (vertex_key's word; texture_words' two and light_word for untransformed vertices).
+func vertex_program(_ key: u64, _ stage_word: u64, _ set_word: u64, _ lighting_word: u64) -> Program {
+    var p = open_program(false)
+    let layout = fixed_layout(key, stage_word, lighting_word)
+    let pretransformed = key & 1 != 0
+    p.dcl_input(0, if pretransformed { dx.D3DDECLUSAGE_POSITIONT } else { dx.D3DDECLUSAGE_POSITION }, 0)
+    if key & 2 != 0 { p.dcl_input(1, dx.D3DDECLUSAGE_COLOR, 0) }
+    if key & 4 != 0 { p.dcl_input(2, dx.D3DDECLUSAGE_COLOR, 1) }
+    for t in 0..<8 { if key & (u64(1) << u64(8 + t)) != 0 { p.dcl_input(u32(3 + t), dx.D3DDECLUSAGE_TEXCOORD, u32(t)) } }
+    let normal_present = set_word & (u64(1) << 16) != 0
+    if normal_present { p.dcl_input(12, dx.D3DDECLUSAGE_NORMAL, 0) }
+    let sized = key & (u64(1) << 44) != 0
+    if sized { p.dcl_input(11, dx.D3DDECLUSAGE_PSIZE, 0) }
+    let blend = Int((key >> 47) & 3)
+    if blend > 0 && !pretransformed { p.dcl_input(13, dx.D3DDECLUSAGE_BLENDWEIGHT, 0) }
+    p.def(8, 1, 1, 1, 1)
+    p.def(9, 0, 0, 0, 1)
+    p.def(10, 0, 0, 0, 0)
+    p.def(20, -2, 0.5, 1, -1)
+    if pretransformed {
+        // (x, y) through the viewport's inverse, z kept, and w = 1 / rhw (pretransformed_w).
+        p.op3(op_mad, write_to(reg_temp, 0), read_from(reg_input, 0), read_from(reg_const, 4), read_from(reg_const, 5))
+        pretransformed_w(&p)
+        p.op2(op_mul, write_to(reg_rastout, 0), read_from(reg_temp, 0), read_from(reg_temp, 1, swizzle_xxxx))
+    } else {
+        // The position's w is taken as 1 (fixed function ignores an XYZW position's w): r9 = (x, y, z, 1).
+        p.op1(op_mov, write_to(reg_temp, 9, mask_xyz), read_from(reg_input, 0))
+        p.op1(op_mov, write_to(reg_temp, 9, mask_w), read_from(reg_const, 8))
+        if blend > 0 { emit_blending(&p, blend, normal_present, layout) }
+        for c in 0..<4 { p.op2(op_dp4, write_to(reg_rastout, 0, u32(1) << u32(c)), read_from(reg_temp, 9), read_from(reg_const, u32(c))) }
+    }
+    let diffuse = if key & 2 != 0 { read_from(reg_input, 1) } else { read_from(reg_const, 8) }
+    // The normal the lights and generated coordinates take: the vertex's, or blended into camera space (r26).
+    let normal = if blend > 0 && !pretransformed { read_from(reg_temp, 26) } else { read_from(reg_input, 12) }
+    if key & 8 != 0 {
+        emit_lighting(&p, set_word, lighting_word, normal, layout)
+    } else {
+        p.op1(op_mov, write_to(reg_attrout, 0), diffuse)
+        p.op1(op_mov, write_to(reg_attrout, 1), if key & 4 != 0 { read_from(reg_input, 2) } else { read_from(reg_const, 10) })
+    }
+    if pretransformed {
+        for s in 0..<8 {
+            let set = Int((key >> u64(16 + 3 * s)) & 7)
+            let present = key & (u64(1) << u64(8 + set)) != 0
+            p.op1(op_mov, write_to(reg_texcrdout, u32(s)), if present { read_from(reg_input, u32(3 + set)) } else { read_from(reg_const, 9) })
+        }
+    } else {
+        // Camera-space vectors the stages generate: the normal (r10), the position (r11), the reflection (r14) and
+        // the sphere map's coordinates (r12.xy).
+        var generates: u32 = 0
+        for s in 0..<8 { generates |= u32(1) << u32((stage_word >> u64(7 * s + 4)) & 7) }
+        let reflects = generates & (8 | 16) != 0
+        if generates & (2 | 8 | 16) != 0 {
+            if normal_present {
+                for c in 0..<3 { p.op2(op_dp3, write_to(reg_temp, 10, u32(1) << u32(c)), normal, read_from(reg_const, u32(17 + c))) }
+                if set_word & (u64(1) << 17) != 0 { p.op1(op_nrm, write_to(reg_temp, 10, mask_xyz), read_from(reg_temp, 10)) }
+            } else {
+                p.op1(op_mov, write_to(reg_temp, 10), read_from(reg_const, 10))
+            }
+        }
+        if generates & (4 | 8 | 16) != 0 {
+            for c in 0..<3 { p.op2(op_dp4, write_to(reg_temp, 11, u32(1) << u32(c)), read_from(reg_temp, 9), read_from(reg_const, u32(12 + c))) }
+        }
+        if reflects {
+            // I (r12): the normalized position, or (0, 0, 1) for a distant viewer; R = I - 2 (N.I) N.
+            if set_word & (u64(1) << 18) != 0 { p.op1(op_nrm, write_to(reg_temp, 12, mask_xyz), read_from(reg_temp, 11)) }
+            else { p.op1(op_mov, write_to(reg_temp, 12, mask_xyz), read_from(reg_const, 9, 0x30)) }
+            p.op2(op_dp3, write_to(reg_temp, 13, 1), read_from(reg_temp, 10), read_from(reg_temp, 12))
+            p.op2(op_mul, write_to(reg_temp, 13, 1), read_from(reg_temp, 13, swizzle_xxxx), read_from(reg_const, 20, swizzle_xxxx))
+            p.op3(op_mad, write_to(reg_temp, 14, mask_xyz), read_from(reg_temp, 10), read_from(reg_temp, 13, swizzle_xxxx), read_from(reg_temp, 12))
+            if generates & 16 != 0 {
+                // m = 2 |(Rx, Ry, Rz - 1)|; (Rx / m + 0.5, Ry / m + 0.5).
+                p.op1(op_mov, write_to(reg_temp, 12, mask_xyz), read_from(reg_temp, 14))
+                p.op2(op_add, write_to(reg_temp, 12, 4), read_from(reg_temp, 14, swizzle_zzzz), read_from(reg_const, 20, swizzle_wwww))
+                p.op2(op_dp3, write_to(reg_temp, 12, 8), read_from(reg_temp, 12), read_from(reg_temp, 12))
+                p.op1(op_rsq, write_to(reg_temp, 12, 8), read_from(reg_temp, 12, swizzle_wwww))
+                p.op2(op_mul, write_to(reg_temp, 12, 8), read_from(reg_temp, 12, swizzle_wwww), read_from(reg_const, 20, swizzle_yyyy))
+                p.op3(op_mad, write_to(reg_temp, 12, 3), read_from(reg_temp, 14), read_from(reg_temp, 12, swizzle_wwww), read_from(reg_const, 20, swizzle_yyyy))
+            }
+        }
+        for s in 0..<8 {
+            let bits = (stage_word >> u64(7 * s)) & 0x7f
+            let generated = (bits >> 4) & 7
+            if generated == 1 { texture_output(&p, u32(s), bits, read_from(reg_temp, 10), 3, layout.textures[s]); continue }
+            if generated == 2 { texture_output(&p, u32(s), bits, read_from(reg_temp, 11), 3, layout.textures[s]); continue }
+            if generated == 3 { texture_output(&p, u32(s), bits, read_from(reg_temp, 14), 3, layout.textures[s]); continue }
+            if generated == 4 { texture_output(&p, u32(s), bits, read_from(reg_temp, 12), 2, layout.textures[s]); continue }
+            let set = Int((key >> u64(16 + 3 * s)) & 7)
+            let present = key & (u64(1) << u64(8 + set)) != 0
+            let n: u32 = if present { u32((set_word >> u64(2 * set)) & 3) + 1 } else { 0 }
+            texture_output(&p, u32(s), bits, read_from(reg_input, u32(3 + set)), n, layout.textures[s])
+        }
+    }
+    // Point size (bit 44 a PSIZE input, bit 45 POINTSCALEENABLE): the vertex's size or POINTSIZE (c15.x), scaled by
+    // the viewport's height (c16.x) x sqrt(1 / (A + B d + C d^2)) of the eye distance d (A, B, C c15.yzw). Unwritten,
+    // the draw's point variant takes POINTSIZE (Rumi's d9_points); either way clamped there.
+    let scaled = key & (u64(1) << 45) != 0
+    if sized || scaled {
+        let size = if sized { read_from(reg_input, 11, swizzle_xxxx) } else { read_from(reg_const, 15, swizzle_xxxx) }
+        if scaled {
+            for c in 0..<3 { p.op2(op_dp4, write_to(reg_temp, 6, u32(1) << u32(c)), read_from(reg_temp, 9), read_from(reg_const, u32(12 + c))) }
+            p.op2(op_dp3, write_to(reg_temp, 7, 1), read_from(reg_temp, 6), read_from(reg_temp, 6))
+            p.op1(op_rsq, write_to(reg_temp, 7, 2), read_from(reg_temp, 7, swizzle_xxxx))
+            p.op1(op_rcp, write_to(reg_temp, 7, 2), read_from(reg_temp, 7, swizzle_yyyy))
+            // A + B d + C d^2, then its reciprocal square root.
+            p.op3(op_mad, write_to(reg_temp, 7, 4), read_from(reg_temp, 7, swizzle_yyyy), read_from(reg_const, 15, swizzle_zzzz), read_from(reg_const, 15, swizzle_yyyy))
+            p.op3(op_mad, write_to(reg_temp, 7, 4), read_from(reg_temp, 7, swizzle_xxxx), read_from(reg_const, 15, swizzle_wwww), read_from(reg_temp, 7, swizzle_zzzz))
+            p.op1(op_rsq, write_to(reg_temp, 7, 4), read_from(reg_temp, 7, swizzle_zzzz))
+            p.op2(op_mul, write_to(reg_temp, 7, 4), read_from(reg_temp, 7, swizzle_zzzz), size)
+            p.op2(op_mul, write_to(reg_rastout, 2, 1), read_from(reg_temp, 7, swizzle_zzzz), read_from(reg_const, 16, swizzle_xxxx))
+        } else {
+            p.op1(op_mov, write_to(reg_rastout, 2, 1), size)
+        }
+    }
+    // Fog (c11 its parameters, c12-c14 world x view's columns).
+    let fog = (key >> 40) & 7
+    let fog_out = write_to(reg_rastout, 1, 1)
+    if fog == fog_specular {
+        p.op1(op_mov, fog_out, if key & 4 != 0 { read_from(reg_input, 2, swizzle_wwww) } else { read_from(reg_const, 10) })
+    } else if fog >= fog_eye_depth {
+        for c in 0..<3 { p.op2(op_dp4, write_to(reg_temp, 3, u32(1) << u32(c)), read_from(reg_temp, 9), read_from(reg_const, u32(12 + c))) }
+        if key & fog_range != 0 {
+            p.op2(op_dp3, write_to(reg_temp, 4, 1), read_from(reg_temp, 3), read_from(reg_temp, 3))
+            p.op1(op_rsq, write_to(reg_temp, 4, 1), read_from(reg_temp, 4, swizzle_xxxx))
+            p.op1(op_rcp, write_to(reg_temp, 4, 1), read_from(reg_temp, 4, swizzle_xxxx))
+        } else {
+            p.op1(op_abs, write_to(reg_temp, 4, 1), read_from(reg_temp, 3, swizzle_zzzz))
+        }
+        let depth = read_from(reg_temp, 4, swizzle_xxxx)
+        if fog == fog_eye_depth {
+            p.op1(op_mov, fog_out, depth)
+        } else if fog == fog_linear {
+            p.op3(op_mad, fog_out, depth, read_from(reg_const, 11, swizzle_xxxx), read_from(reg_const, 11, swizzle_yyyy))
+        } else {
+            if fog == fog_linear + 2 { p.op2(op_mul, write_to(reg_temp, 4, 1), depth, depth) }
+            p.op2(op_mul, write_to(reg_temp, 4, 1), depth, read_from(reg_const, 11, swizzle_xxxx))
+            p.op1(op_exp, fog_out, depth)
+        }
+    }
+    p.end()
+    return consume p
+}
+
+// A stage's key: COLOROP (5 bits), COLORARG1, COLORARG2 and COLORARG0 (6 each: the argument and its two
+// modifier bits), its texture's kind (2 bits from bit 23: 2D, cube, volume) and whether one is bound (bit 31);
+// then the same for alpha in the high half of the word, with bit 63 RESULTARG's TEMP.
+// RESULTARG is TEMP only when it is exactly that: any other value, stray bits and all, is CURRENT (18 Wheels of Steel:
+// Across America sets 0x5f737365, whose low bits are TEMP's).
+func arg_bits(_ value: u32) -> u64 { return u64(value & 7) | (u64((value >> 4) & 3) << 3) }
+
+func stage_key(_ states: borrowing [u32; 33], _ bound: Bool, _ kind: u32) -> u64 {
+    // Bit 25: TEXTURETRANSFORMFLAGS' PROJECTED, the texture sampled at its coordinates divided by w.
+    let projected = states[Int(dx.D3DTSS_TEXTURETRANSFORMFLAGS)] & dx.D3DTTFF_PROJECTED != 0
+    let color = operation_bits(states[Int(dx.D3DTSS_COLOROP)], states[Int(dx.D3DTSS_COLORARG1)], states[Int(dx.D3DTSS_COLORARG2)],
+        states[Int(dx.D3DTSS_COLORARG0)], bound) | (if bound { u64(1) << 31 } else { 0 }) | (u64(kind & 3) << 23) |
+        (if projected { u64(1) << 25 } else { 0 })
+    let alpha = operation_bits(states[Int(dx.D3DTSS_ALPHAOP)], states[Int(dx.D3DTSS_ALPHAARG1)], states[Int(dx.D3DTSS_ALPHAARG2)],
+        states[Int(dx.D3DTSS_ALPHAARG0)], bound) | (if states[Int(dx.D3DTSS_RESULTARG)] == dx.D3DTA_TEMP { u64(1) << 31 } else { 0 })
+    return color | (alpha << 32)
+}
+
+// An operation and its arguments' key bits. Without a texture bound, an operation reading the stage's texture is
+// SELECTARG1 of CURRENT instead, as Windows' drivers do (stage 0's default alpha, SELECTARG1 of TEXTURE, so passes
+// the diffuse alpha untextured).
+func operation_bits(_ op: u32, _ arg1: u32, _ arg2: u32, _ arg0: u32, _ bound: Bool) -> u64 {
+    let texture = dx.D3DTA_TEXTURE
+    let reads = op != dx.D3DTOP_DISABLE && ((arg1 & 7 == texture && op != dx.D3DTOP_SELECTARG2) || (arg2 & 7 == texture && op != dx.D3DTOP_SELECTARG1) ||
+        (arg0 & 7 == texture && (op == dx.D3DTOP_MULTIPLYADD || op == dx.D3DTOP_LERP)))
+    if !bound && reads { return u64(dx.D3DTOP_SELECTARG1) | (arg_bits(dx.D3DTA_CURRENT) << 5) }
+    return u64(op & 31) | (arg_bits(arg1) << 5) | (arg_bits(arg2) << 11) | (arg_bits(arg0) << 17)
+}
+
+// A stage argument's 6 bits (arg_bits) as the register it reads: DIFFUSE v0, CURRENT r0 (stage 0's the diffuse
+// colour), TEXTURE r1, TFACTOR c0, SPECULAR v1, TEMP r2, CONSTANT c1 plus the stage; COMPLEMENT complements it
+// and ALPHAREPLICATE reads its alpha.
+func stage_argument(_ bits: u64, _ stage: Int) -> Operand {
+    let which = u32(bits & 7)
+    let modifier: u32 = if bits & 8 != 0 { source_complement } else { 0 }
+    let swizzle: u32 = if bits & 16 != 0 { swizzle_wwww } else { swizzle_xyzw }
+    switch which {
+        case 0: return read_from(reg_input, 0, swizzle, modifier)
+        case 1: return if stage == 0 { read_from(reg_input, 0, swizzle, modifier) } else { read_from(reg_temp, 0, swizzle, modifier) }
+        case 2: return read_from(reg_temp, 1, swizzle, modifier)
+        case 3: return read_from(reg_const, 0, swizzle, modifier)
+        case 4: return read_from(reg_input, 1, swizzle, modifier)
+        case 5: return read_from(reg_temp, 2, swizzle, modifier)
+        case 6: return read_from(reg_const, u32(1 + stage), swizzle, modifier)
+        default: return read_from(reg_const, 20, swizzle, modifier)
+    }
+}
+
+// Whether a stage's 32-bit half (colour or alpha) reads its texture.
+func reads_texture(_ half: u64) -> Bool {
+    let op = half & 31
+    if op == u64(dx.D3DTOP_BLENDTEXTUREALPHA) || op == u64(dx.D3DTOP_BLENDTEXTUREALPHAPM) { return true }
+    if op == u64(dx.D3DTOP_BUMPENVMAP) || op == u64(dx.D3DTOP_BUMPENVMAPLUMINANCE) { return true }
+    return (half >> 5) & 7 == 2 || (half >> 11) & 7 == 2 || (half >> 17) & 7 == 2
+}
+
+// One operation (D3DTEXTUREOP) of a stage on its arguments, materialized in r4 (arg 1), r5 (arg 2) and r6
+// (arg 0), into r3 under `mask`, clamped. PREMODULATE (not reported) reads as SELECTARG1; the bump mapping operations
+// are pixel_program's.
+func stage_operation(_ p: inout Program, _ op: u32, _ mask: u32) {
+    let d = write_to(reg_temp, 3, mask, result_saturate)
+    let a1 = read_from(reg_temp, 4)
+    let a2 = read_from(reg_temp, 5)
+    let a0 = read_from(reg_temp, 6)
+    let scratch = write_to(reg_temp, 7, mask)
+    let s7 = read_from(reg_temp, 7)
+    switch op {
+        case 3: p.op1(op_mov, d, a2)
+        case 4: p.op2(op_mul, d, a1, a2)
+        case 5:
+            p.op2(op_mul, scratch, a1, a2)
+            p.op2(op_add, d, s7, s7)
+        case 6:
+            p.op2(op_mul, scratch, a1, a2)
+            p.op2(op_add, scratch, s7, s7)
+            p.op2(op_add, d, s7, s7)
+        case 7: p.op2(op_add, d, a1, a2)
+        case 8:
+            p.op2(op_add, scratch, a1, a2)
+            p.op2(op_add, d, s7, read_from(reg_const, 17, swizzle_xyzw, source_negate))
+        case 9:
+            p.op2(op_add, scratch, a1, a2)
+            p.op2(op_add, scratch, s7, read_from(reg_const, 17, swizzle_xyzw, source_negate))
+            p.op2(op_add, d, s7, s7)
+        case 10: p.op2(op_add, d, a1, read_from(reg_temp, 5, swizzle_xyzw, source_negate))
+        case 11: p.op3(op_mad, d, read_from(reg_temp, 4, swizzle_xyzw, source_complement), a2, a1)
+        case 12: p.op3(op_lrp, d, read_from(reg_input, 0, swizzle_wwww), a1, a2)
+        case 13: p.op3(op_lrp, d, read_from(reg_temp, 1, swizzle_wwww), a1, a2)
+        case 14: p.op3(op_lrp, d, read_from(reg_const, 0, swizzle_wwww), a1, a2)
+        case 15: p.op3(op_mad, d, a2, read_from(reg_temp, 1, swizzle_wwww, source_complement), a1)
+        case 16: p.op3(op_lrp, d, read_from(reg_temp, 0, swizzle_wwww), a1, a2)
+        // MODULATEALPHA_ADDCOLOR: arg1 + arg1.a arg2; MODULATECOLOR_ADDALPHA: arg1 arg2 + arg1.a; the INV forms
+        // with 1 - arg1.a and 1 - arg1.
+        case 18: p.op3(op_mad, d, a2, read_from(reg_temp, 4, swizzle_wwww), a1)
+        case 19: p.op3(op_mad, d, a1, a2, read_from(reg_temp, 4, swizzle_wwww))
+        case 20: p.op3(op_mad, d, a2, read_from(reg_temp, 4, swizzle_wwww, source_complement), a1)
+        case 21: p.op3(op_mad, d, read_from(reg_temp, 4, swizzle_xyzw, source_complement), a2, read_from(reg_temp, 4, swizzle_wwww))
+        case 24:
+            p.op3(op_mad, write_to(reg_temp, 4), a1, read_from(reg_const, 18), read_from(reg_const, 19))
+            p.op3(op_mad, write_to(reg_temp, 5), a2, read_from(reg_const, 18), read_from(reg_const, 19))
+            p.op2(op_dp3, write_to(reg_temp, 3, mask_all, result_saturate), a1, a2)
+        case 25: p.op3(op_mad, d, a1, a2, a0)
+        case 26: p.op3(op_lrp, d, a0, a1, a2)
+        default: p.op1(op_mov, d, a1)
+    }
+}
+
+// The pixel program for `count` stages' keys (stage_key's words).
+func pixel_program(_ words: borrowing [u64; 8], _ count: Int, _ specular: Bool) -> Program {
+    var p = open_program(true)
+    p.dcl_pixel_input(reg_input, 0)
+    p.dcl_pixel_input(reg_input, 1)
+    for s in 0..<count {
+        let w = words[s]
+        if w & (u64(1) << 31) != 0 && (reads_texture(w & 0xffff_ffff) || reads_texture(w >> 32)) {
+            p.dcl_pixel_input(reg_texture, u32(s))
+            p.dcl_sampler(u32(s), u32((w >> 23) & 3))
+        }
+    }
+    p.def(16, 1, 1, 1, 1)
+    p.def(17, 0.5, 0.5, 0.5, 0.5)
+    p.def(18, 2, 2, 2, 2)
+    p.def(19, -1, -1, -1, -1)
+    p.def(20, 0, 0, 0, 0)
+    p.op1(op_mov, write_to(reg_temp, 0), read_from(reg_input, 0))
+    p.op1(op_mov, write_to(reg_temp, 2), read_from(reg_const, 20))
+    for s in 0..<count {
+        let w = words[s]
+        let color = w & 0xffff_ffff
+        let alpha = w >> 32
+        let bound = w & (u64(1) << 31) != 0
+        // After a bump mapping stage (BUMPENVMAP, BUMPENVMAPLUMINANCE: its sample's du, dv and luminance in r10), this
+        // stage samples at its coordinates plus BUMPENVMAT x (du, dv) (the bump stage's row c9 + s: m00, m01, m10,
+        // m11); with luminance, its sample's colour scaled by saturate(L LSCALE + LOFFSET) (row c21 + s).
+        let previous = if s > 0 { u32(words[s - 1] & 31) } else { u32(0) }
+        let bumped = s > 0 && words[s - 1] & (u64(1) << 31) != 0 && (previous == dx.D3DTOP_BUMPENVMAP || previous == dx.D3DTOP_BUMPENVMAPLUMINANCE)
+        if reads_texture(color) || reads_texture(alpha) {
+            if bound && bumped {
+                let row = u32(9 + s - 1)
+                p.op1(op_mov, write_to(reg_temp, 8), read_from(reg_texture, u32(s)))
+                p.op3(op_mad, write_to(reg_temp, 8, 3), read_from(reg_temp, 10, swizzle_xxxx), read_from(reg_const, row, 0x54), read_from(reg_temp, 8))
+                p.op3(op_mad, write_to(reg_temp, 8, 3), read_from(reg_temp, 10, swizzle_yyyy), read_from(reg_const, row, 0xfe), read_from(reg_temp, 8))
+                p.texld_at(write_to(reg_temp, 1), read_from(reg_temp, 8), u32(s), w & (u64(1) << 25) != 0)
+                if previous == dx.D3DTOP_BUMPENVMAPLUMINANCE {
+                    let lum = u32(21 + s - 1)
+                    p.op3(op_mad, write_to(reg_temp, 11, 1, result_saturate), read_from(reg_temp, 10, swizzle_zzzz), read_from(reg_const, lum, swizzle_xxxx),
+                        read_from(reg_const, lum, swizzle_yyyy))
+                    p.op2(op_mul, write_to(reg_temp, 1, mask_xyz), read_from(reg_temp, 1), read_from(reg_temp, 11, swizzle_xxxx))
+                }
+            } else if bound {
+                if w & (u64(1) << 25) != 0 { p.texld_projected(write_to(reg_temp, 1), u32(s), u32(s)) } else { p.texld(write_to(reg_temp, 1), u32(s), u32(s)) }
+            } else { p.op1(op_mov, write_to(reg_temp, 1), read_from(reg_const, 16)) }
+        }
+        // A bump mapping stage keeps its sample for the next stage and does nothing else: its alpha operation and result register are
+        // ignored (visual.c's test_texture_blending).
+        let bump_stage = u32(color & 31) == dx.D3DTOP_BUMPENVMAP || u32(color & 31) == dx.D3DTOP_BUMPENVMAPLUMINANCE
+        if bump_stage {
+            if bound { p.op1(op_mov, write_to(reg_temp, 10), read_from(reg_temp, 1)) } else { p.op1(op_mov, write_to(reg_temp, 10), read_from(reg_const, 20)) }
+            continue
+        }
+        // Colour, then alpha (whose DISABLE keeps the current alpha); DOTPRODUCT3 writes alpha too.
+        let color_op = u32(color & 31)
+        for half in 0..<2 {
+            let bits = if half == 0 { color } else { alpha }
+            var op = u32(bits & 31)
+            if half == 1 && color_op == dx.D3DTOP_DOTPRODUCT3 { break }
+            var first = (bits >> 5) & 63
+            if half == 1 && op == dx.D3DTOP_DISABLE {
+                op = dx.D3DTOP_SELECTARG1
+                first = 1
+            }
+            p.op1(op_mov, write_to(reg_temp, 4), stage_argument(first, s))
+            p.op1(op_mov, write_to(reg_temp, 5), stage_argument((bits >> 11) & 63, s))
+            if op == dx.D3DTOP_MULTIPLYADD || op == dx.D3DTOP_LERP { p.op1(op_mov, write_to(reg_temp, 6), stage_argument((bits >> 17) & 63, s)) }
+            stage_operation(&p, op, if half == 0 { mask_xyz } else { mask_w })
+        }
+        let result = if alpha & (u64(1) << 31) != 0 { u32(2) } else { u32(0) }
+        p.op1(op_mov, write_to(reg_temp, result), read_from(reg_temp, 3))
+    }
+    // SPECULARENABLE adds the specular colour after the stages.
+    if specular { p.op2(op_add, write_to(reg_temp, 0, mask_xyz, result_saturate), read_from(reg_temp, 0), read_from(reg_input, 1)) }
+    p.op1(op_mov, write_to(reg_colorout, 0), read_from(reg_temp, 0))
+    p.end()
+    return consume p
+}
+
+extension DeviceState {
+    // The vertex program drawing now when no vertex shader is bound, its key found again when the declaration or
+    // the state it reads changed, and its constants (World x View x Projection's columns in c0-c3, the
+    // viewport's inverse in c4 and c5) written again when the transforms or viewport did; nil when the
+    // declaration has no position, or without memory (`failed`).
+    unsafe mutating func fixed_vertex_program(_ declaration: *mut DeclarationObject, _ failed: *mut Bool) -> *mut ShaderObject {
+        failed.pointee = false
+        if self.dirty & dirty_fixed_vertex != 0 {
+            self.dirty &= ~dirty_fixed_vertex
+            var word = vertex_key(declaration, raw.as_const(&self.stage_states), self.render(dx.D3DRS_LIGHTING) != 0,
+                self.render(dx.D3DRS_COLORVERTEX) != 0)
+            if word != 0 { word |= self.vertex_fog(word & 1 != 0) }
+            if word != 0 && word & 1 == 0 && self.render(dx.D3DRS_POINTSCALEENABLE) != 0 { word |= u64(1) << 45 }
+            // VERTEXBLEND's 1 to 3 weights (emit_blending); its constants follow the key.
+            let blending = self.render(dx.D3DRS_VERTEXBLEND)
+            if word != 0 && word & 1 == 0 && blending >= 1 && blending <= 3 { word |= u64(blending) << 47 }
+            if (word ^ self.fixed_vertex_word) & (u64(3) << 47) != 0 { self.dirty |= dirty_transforms }
+            self.fixed_vertex_word = word
+            var program: *mut ShaderObject = nil
+            let texture = if word & 1 == 0 && word != 0 {
+                texture_words(declaration, raw.as_const(&self.stage_states), self.render(dx.D3DRS_NORMALIZENORMALS) != 0, self.render(dx.D3DRS_LOCALVIEWER) != 0)
+            } else { [u64(0), 0] }
+            let lit = if word & 8 != 0 {
+                light_word(self.lights, word, self.render(dx.D3DRS_COLORVERTEX) != 0, [self.render(dx.D3DRS_DIFFUSEMATERIALSOURCE),
+                    self.render(dx.D3DRS_SPECULARMATERIALSOURCE), self.render(dx.D3DRS_AMBIENTMATERIALSOURCE), self.render(dx.D3DRS_EMISSIVEMATERIALSOURCE)],
+                    self.render(dx.D3DRS_SPECULARENABLE) != 0)
+            } else { u64(0) }
+            // Pre-transformed vertices for a Shader Model 3 pixel shader pass their elements through (passing_program).
+            var passed: [u64; 3] = [0, 0, 0]
+            let shader = self.pixel_shader
+            if word & 1 != 0 && shader != nil && shader.pointee.tokens.span()[0] & 0xffff >= 0x0300 {
+                word |= u64(1) << 46
+                passed = passed_usages(declaration)
+            }
+            if word != 0 {
+                program = self.fixed_program(FixedKey(stage: vertex_stage, words: [word, texture[0], texture[1], lit, passed[0], passed[1], passed[2], 0]))
+                if program == nil { failed.pointee = true; return nil }
+            }
+            if program != self.fixed_vertex {
+                self.fixed_vertex = program
+                // A new key places its rows anew (fixed_layout): all are written again.
+                self.fixed_layout = fixed_layout(word, texture[0], lit)
+                self.dirty |= dirty_key | dirty_vertex_constants | dirty_transforms
+            }
+        }
+        if self.fixed_vertex != nil && self.dirty & (dirty_transforms | dirty_viewport) != 0 {
+            self.dirty &= ~(dirty_transforms | dirty_world)
+            self.world_rows()
+            let v = self.viewport
+            let w = f32(v.Width)
+            let h = f32(v.Height)
+            let scale: [f32; 4] = [2 / w, -2 / h, 1, 0]
+            let offset: [f32; 4] = [-1 - 2 * f32(v.X) / w, 1 + 2 * f32(v.Y) / h, 0, 1]
+            for k in 0..<4 {
+                self.fixed_vertex_constants[16 + k] = scale[k]
+                self.fixed_vertex_constants[20 + k] = offset[k]
+            }
+            // Vertex fog's parameters (c11) and world x view's first three columns (c12-c14).
+            let fog = fog_parameters(self.render(dx.D3DRS_FOGVERTEXMODE), core.f32_from_bits(self.render(dx.D3DRS_FOGSTART)),
+                core.f32_from_bits(self.render(dx.D3DRS_FOGEND)), core.f32_from_bits(self.render(dx.D3DRS_FOGDENSITY)), false)
+            self.fixed_vertex_constants[44] = fog[0]
+            self.fixed_vertex_constants[45] = fog[1]
+            // Point size and scale (c15: POINTSIZE, A, B, C; c16.x: the viewport's height).
+            self.fixed_vertex_constants[60] = core.f32_from_bits(self.render(dx.D3DRS_POINTSIZE))
+            self.fixed_vertex_constants[61] = core.f32_from_bits(self.render(dx.D3DRS_POINTSCALE_A))
+            self.fixed_vertex_constants[62] = core.f32_from_bits(self.render(dx.D3DRS_POINTSCALE_B))
+            self.fixed_vertex_constants[63] = core.f32_from_bits(self.render(dx.D3DRS_POINTSCALE_C))
+            self.fixed_vertex_constants[64] = f32(self.viewport.Height)
+            // Each transforming stage's texture matrix's columns (fixed_layout's).
+            for s in 0..<8 {
+                let row = Int(self.fixed_layout.textures[s])
+                if row == 0 { continue }
+                let m = self.transforms[2 + s]
+                for c in 0..<4 { for r in 0..<4 { self.fixed_vertex_constants[(row + c) * 4 + r] = m[r * 4 + c] } }
+            }
+            if self.fixed_layout.material != 0 { self.light_constants() }
+            self.vertex_low = 0
+        } else if self.fixed_vertex != nil && self.dirty & dirty_world != 0 {
+            // A world matrix alone changed (SetTransform's dirty_world): only its rows.
+            self.dirty &= ~dirty_world
+            self.world_rows()
+            self.vertex_low = 0
+        }
+        return self.fixed_vertex
+    }
+
+    // The rows a world matrix reads: World x View x Projection's columns (c0-c3), World x View's first three (c12-c14)
+    // and its inverse transpose (c17-c19: the normal's rows for dp3), and with blending each blended matrix's World i
+    // x View columns and normal matrix (fixed_layout's); blending goes to camera space itself, so then Projection
+    // alone and identities.
+    unsafe mutating func world_rows() {
+        let blend = Int((self.fixed_vertex_word >> 47) & 3)
+        let eye = if blend > 0 { identity_matrix() } else { multiply(self.transforms[10], self.transforms[0]) }
+        let m = if blend > 0 { self.transforms[1] } else { multiply(eye, self.transforms[1]) }
+        for c in 0..<4 { for r in 0..<4 { self.fixed_vertex_constants[c * 4 + r] = m[r * 4 + c] } }
+        for c in 0..<3 { for r in 0..<4 { self.fixed_vertex_constants[(12 + c) * 4 + r] = eye[r * 4 + c] } }
+        let normal_matrix = invert(eye) ?? identity_matrix()
+        for c in 0..<3 { for r in 0..<3 { self.fixed_vertex_constants[(17 + c) * 4 + r] = normal_matrix[c * 4 + r] } }
+        let views = Int(self.fixed_layout.blend_views)
+        let normal_rows = Int(self.fixed_layout.blend_normals)
+        for i in 0...blend {
+            if blend == 0 || views == 0 { break }
+            let world_view = multiply(self.transforms[10 + i], self.transforms[0])
+            let normals = invert(world_view) ?? identity_matrix()
+            for c in 0..<3 {
+                for r in 0..<4 { self.fixed_vertex_constants[(views + 3 * i + c) * 4 + r] = world_view[r * 4 + c] }
+                for r in 0..<3 { self.fixed_vertex_constants[(normal_rows + 3 * i + c) * 4 + r] = normals[c * 4 + r] }
+                self.fixed_vertex_constants[(normal_rows + 3 * i + c) * 4 + 3] = 0
+            }
+        }
+    }
+
+    // The lights' and material's constants (light_word's comment): the first eight enabled lights in camera space.
+    unsafe mutating func light_constants() {
+        let view = self.transforms[0]
+        var count = 0
+        for light in self.lights.span() {
+            if !light.enabled || count == 8 { continue }
+            let l = light.light
+            let base = Int(self.fixed_layout.lights) + 7 * count
+            let colours = [l.Diffuse, l.Specular, l.Ambient]
+            for k in 0..<3 {
+                let c = colours[k]
+                let values: [f32; 4] = [c.r, c.g, c.b, c.a]
+                for j in 0..<4 { self.fixed_vertex_constants[(base + k) * 4 + j] = values[j] }
+            }
+            let p = l.Position
+            let d = l.Direction
+            for j in 0..<3 {
+                self.fixed_vertex_constants[(base + 3) * 4 + j] = p.x * view[j] + p.y * view[4 + j] + p.z * view[8 + j] + view[12 + j]
+            }
+            self.fixed_vertex_constants[(base + 3) * 4 + 3] = l.Range
+            var direction: [f32; 3] = [0, 0, 0]
+            for j in 0..<3 { direction[j] = d.x * view[j] + d.y * view[4 + j] + d.z * view[8 + j] }
+            let length = core.sqrt(direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2])
+            for j in 0..<3 { self.fixed_vertex_constants[(base + 4) * 4 + j] = if length > 0 { -direction[j] / length } else { 0 } }
+            self.fixed_vertex_constants[(base + 4) * 4 + 3] = l.Falloff
+            let attenuation: [f32; 4] = [l.Attenuation0, l.Attenuation1, l.Attenuation2, 0]
+            for j in 0..<4 { self.fixed_vertex_constants[(base + 5) * 4 + j] = attenuation[j] }
+            let inner = math.cos(l.Theta / 2)
+            let outer = math.cos(l.Phi / 2)
+            let spread = inner - outer
+            let spot: [f32; 4] = [inner, outer, if spread > 0 { 1 / spread } else { f32(1e30) }, 0]
+            for j in 0..<4 { self.fixed_vertex_constants[(base + 6) * 4 + j] = spot[j] }
+            count += 1
+        }
+        let m = self.material
+        let colours = [m.Diffuse, m.Ambient, m.Specular, m.Emissive]
+        for k in 0..<4 {
+            let c = colours[k]
+            let values: [f32; 4] = [c.r, c.g, c.b, c.a]
+            for j in 0..<4 { self.fixed_vertex_constants[(Int(self.fixed_layout.material) + k) * 4 + j] = values[j] }
+        }
+        let power_row = Int(self.fixed_layout.material + 4) * 4
+        self.fixed_vertex_constants[power_row] = m.Power
+        let ambient = self.render(dx.D3DRS_AMBIENT)
+        let global: [f32; 4] = [f32((ambient >> 16) & 0xff) / 255, f32((ambient >> 8) & 0xff) / 255, f32(ambient & 0xff) / 255, f32(ambient >> 24) / 255]
+        for j in 0..<4 { self.fixed_vertex_constants[(Int(self.fixed_layout.material) + 5) * 4 + j] = global[j] }
+    }
+
+    // The vertex program's fog bits (fog_specular's comment) for the render states: none without FOGENABLE or with
+    // table fog (the pixel stage's); vertex fog's equation, or the specular alpha with FOGVERTEXMODE NONE or
+    // pre-transformed vertices.
+    func vertex_fog(_ pretransformed: Bool) -> u64 {
+        if self.render(dx.D3DRS_FOGENABLE) == 0 { return 0 }
+        let table = self.render(dx.D3DRS_FOGTABLEMODE)
+        if table >= dx.D3DFOG_EXP && table <= dx.D3DFOG_LINEAR { return 0 }
+        let mode = self.render(dx.D3DRS_FOGVERTEXMODE)
+        if pretransformed || mode < dx.D3DFOG_EXP || mode > dx.D3DFOG_LINEAR { return fog_specular << 40 }
+        let equation: u64 = if mode == dx.D3DFOG_LINEAR { fog_linear } else if mode == dx.D3DFOG_EXP { fog_linear + 1 } else { fog_linear + 2 }
+        return (equation << 40) | (if self.render(dx.D3DRS_RANGEFOGENABLE) != 0 { fog_range } else { 0 })
+    }
+
+    // The pixel program drawing now when no pixel shader is bound: its stages' keys up to the first DISABLEd
+    // colour operation, found again when the stage states, textures or TEXTUREFACTOR changed, and its
+    // constants (TEXTUREFACTOR in c0, each stage's CONSTANT in c1-c8). Nil without memory.
+    unsafe mutating func fixed_pixel_program() -> *mut ShaderObject {
+        if self.dirty & dirty_fixed_pixel != 0 {
+            self.dirty &= ~dirty_fixed_pixel
+            var key = FixedKey(stage: pixel_stage, words: [0; 8])
+            var count: u32 = 0
+            while count < 8 && self.stage_states[Int(count)][Int(dx.D3DTSS_COLOROP)] != dx.D3DTOP_DISABLE {
+                let texture = self.textures[Int(count)]
+                key.words[Int(count)] = stage_key(self.stage_states[Int(count)], texture != nil, if texture != nil { texture.pointee.kind } else { 0 })
+                count += 1
+            }
+            key.stage |= count << 8
+            if self.render(dx.D3DRS_SPECULARENABLE) != 0 { key.stage |= u32(1) << 16 }
+            let program = self.fixed_program(key)
+            if program == nil { return nil }
+            if program != self.fixed_pixel {
+                self.fixed_pixel = program
+                self.dirty |= dirty_key | dirty_pixel_constants | dirty_pixel_textures
+            }
+            let colors: [u32; 9] = [self.render(dx.D3DRS_TEXTUREFACTOR), self.stage_states[0][Int(dx.D3DTSS_CONSTANT)],
+                self.stage_states[1][Int(dx.D3DTSS_CONSTANT)], self.stage_states[2][Int(dx.D3DTSS_CONSTANT)],
+                self.stage_states[3][Int(dx.D3DTSS_CONSTANT)], self.stage_states[4][Int(dx.D3DTSS_CONSTANT)],
+                self.stage_states[5][Int(dx.D3DTSS_CONSTANT)], self.stage_states[6][Int(dx.D3DTSS_CONSTANT)],
+                self.stage_states[7][Int(dx.D3DTSS_CONSTANT)]]
+            for k in 0..<9 {
+                let color = colors[k]
+                self.fixed_pixel_constants[4 * k] = f32((color >> 16) & 0xff) / 255
+                self.fixed_pixel_constants[4 * k + 1] = f32((color >> 8) & 0xff) / 255
+                self.fixed_pixel_constants[4 * k + 2] = f32(color & 0xff) / 255
+                self.fixed_pixel_constants[4 * k + 3] = f32(color >> 24) / 255
+            }
+            // Stages 0 to 6's bump matrices (c9 + s: BUMPENVMAT00, 01, 10, 11) and luminance scale and offset (c21 + s).
+            for s in 0..<7 {
+                let states = self.stage_states[s]
+                let matrix = [dx.D3DTSS_BUMPENVMAT00, dx.D3DTSS_BUMPENVMAT01, dx.D3DTSS_BUMPENVMAT10, dx.D3DTSS_BUMPENVMAT11]
+                for j in 0..<4 { self.fixed_pixel_constants[(9 + s) * 4 + j] = core.f32_from_bits(states[Int(matrix[j])]) }
+                self.fixed_pixel_constants[(21 + s) * 4] = core.f32_from_bits(states[Int(dx.D3DTSS_BUMPENVLSCALE)])
+                self.fixed_pixel_constants[(21 + s) * 4 + 1] = core.f32_from_bits(states[Int(dx.D3DTSS_BUMPENVLOFFSET)])
+            }
+            self.pixel_low = 0
+        }
+        return self.fixed_pixel
+    }
+
+    // The program for `key`, generated and translated on its first use and kept by the device.
+    @cold
+    unsafe mutating func fixed_program(_ key: FixedKey) -> *mut ShaderObject {
+        if let found = self.fixed_programs.get(key) { return found.pointee }
+        let program = if key.stage == vertex_stage {
+            if key.words[0] & (u64(1) << 46) != 0 { passing_program(key.words) } else { vertex_program(key.words[0], key.words[1], key.words[2], key.words[3]) }
+        } else { pixel_program(key.words, Int((key.stage >> 8) & 0xff), key.stage & (u32(1) << 16) != 0) }
+        var status = ok
+        let tokens = program.tokens.span()
+        let shader = new_shader(self.device, &tokens[0], tokens.count, key.stage & 0xff, true, &status)
+        if shader == nil { return nil }
+        shader.pointee.fixed = true
+        if case .err(_) = self.fixed_programs.try_insert(key, shader) {
+            unhold_resource(raw.erase(shader))
+            return nil
+        }
+        return shader
+    }
+
+    // SetTransform and MultiplyTransform (the transform times `matrix`); GetTransform.
+    unsafe mutating func set_transform(_ state: u32, _ matrix: *dx._D3DMATRIX, _ multiplied: Bool) -> i32 {
+        let slot = transform_slot(state)
+        if matrix == nil { return invalid_call }
+        if slot < 0 { return ok }
+        var given: [f32; 16] = [0; 16]
+        let values = raw.cast_const<dx._D3DMATRIX, f32>(matrix)
+        for k in 0..<16 { given[k] = raw.offset_const(values, by: k).pointee }
+        let result = if multiplied { multiply(self.transforms[slot], given) } else { given }
+        // MultiplyTransform goes to the device's state even while a state block records, and is not recorded (Windows).
+        if self.recording != nil && !multiplied { self.recording.pointee.record_transform(slot, result); return ok }
+        self.transforms[slot] = result
+        // View and Projection take fixed function's clip planes to clip space (draw.yugo's write_clip_planes); a world
+        // matrix reaches its rows alone (world_rows).
+        self.dirty |= if slot >= 10 { dirty_world } else { dirty_transforms | (if slot <= 1 { dirty_clip } else { 0 }) | (if slot == 1 { dirty_pixel_flags } else { 0 }) }
+        return ok
+    }
+
+    unsafe func get_transform(_ state: u32, _ output: *mut dx._D3DMATRIX) -> i32 {
+        let slot = transform_slot(state)
+        if output == nil { return invalid_call }
+        let values = raw.cast<dx._D3DMATRIX, f32>(output)
+        let m = if slot < 0 { identity_matrix() } else { self.transforms[slot] }
+        for k in 0..<16 { raw.offset(values, by: k).pointee = m[k] }
+        return ok
+    }
+
+    // SetTextureStageState: stage `stage`'s state `kind` (1 to 32); stages past 7 and unknown states are taken
+    // and read by nothing.
+    unsafe mutating func set_stage_state(_ stage: u32, _ kind: u32, _ value: u32) {
+        if stage >= 8 || kind == 0 || kind > dx.D3DTSS_CONSTANT { return }
+        if self.recording != nil { self.recording.pointee.record_stage(stage, kind, value); return }
+        if self.stage_states[Int(stage)][Int(kind)] == value { return }
+        self.stage_states[Int(stage)][Int(kind)] = value
+        if kind == dx.D3DTSS_TEXTURETRANSFORMFLAGS && stage < 6 {
+            let bit = u32(1) << stage
+            self.variant_projected = if value & dx.D3DTTFF_PROJECTED != 0 { self.variant_projected | bit } else { self.variant_projected & ~bit }
+        }
+        let vertex_state = kind == dx.D3DTSS_TEXCOORDINDEX || kind == dx.D3DTSS_TEXTURETRANSFORMFLAGS
+        self.dirty |= dirty_fixed_pixel | (if vertex_state { dirty_fixed_vertex } else { 0 }) | dirty_pixel_textures |
+            (if (kind >= dx.D3DTSS_BUMPENVMAT00 && kind <= dx.D3DTSS_BUMPENVMAT11) || kind == dx.D3DTSS_BUMPENVLSCALE ||
+                kind == dx.D3DTSS_BUMPENVLOFFSET { dirty_pixel_constants } else { 0 })
+    }
+}
+
+// A light SetLight or LightEnable made: its index, description and whether it is enabled.
+struct StoredLight {
+    let index: u32
+    var light: dx._D3DLIGHT9
+    var enabled: Bool
+}
+
+// The light D3D9 makes when LightEnable names an index never set: a white directional light along +z.
+unsafe func default_light() -> dx._D3DLIGHT9 {
+    var light = raw.assume_init(raw.zeroed<dx._D3DLIGHT9>())
+    light.Type = dx.D3DLIGHT_DIRECTIONAL
+    light.Diffuse.r = 1
+    light.Diffuse.g = 1
+    light.Diffuse.b = 1
+    light.Direction.z = 1
+    return light
+}
+
+extension DeviceState {
+    func light_at(_ index: u32) -> Int {
+        let lights = self.lights.span()
+        for k in 0..<lights.count { if lights[k].index == index { return k } }
+        return -1
+    }
+
+    // SetLight: a point, spot or directional light at any index.
+    unsafe mutating func set_light(_ index: u32, _ light: *dx._D3DLIGHT9) -> i32 {
+        if light == nil || light.pointee.Type < dx.D3DLIGHT_POINT || light.pointee.Type > dx.D3DLIGHT_DIRECTIONAL { return invalid_call }
+        if self.recording != nil { self.recording.pointee.record_light(index, .some(light.pointee), .none); return ok }
+        // A light's type keys the vertex program; its values are constants.
+        self.dirty |= dirty_fixed_vertex | dirty_transforms
+        let at = self.light_at(index)
+        if at >= 0 { self.lights.mutable_span()[at].light = light.pointee; return ok }
+        if case .err(_) = self.lights.try_append(StoredLight(index: index, light: light.pointee, enabled: false)) { return out_of_memory }
+        return ok
+    }
+
+    unsafe func get_light(_ index: u32, _ output: *mut dx._D3DLIGHT9) -> i32 {
+        let at = self.light_at(index)
+        if output == nil || at < 0 { return invalid_call }
+        output.pointee = self.lights.span()[at].light
+        return ok
+    }
+
+    // LightEnable: an index never set takes the default light first.
+    unsafe mutating func enable_light(_ index: u32, _ enable: Bool) -> i32 {
+        if self.recording != nil { self.recording.pointee.record_light(index, .none, .some(enable)); return ok }
+        self.dirty |= dirty_fixed_vertex | dirty_transforms
+        var at = self.light_at(index)
+        if at < 0 {
+            if case .err(_) = self.lights.try_append(StoredLight(index: index, light: default_light(), enabled: false)) { return out_of_memory }
+            at = self.lights.count() - 1
+        }
+        self.lights.mutable_span()[at].enabled = enable
+        return ok
+    }
+
+    // GetLightEnable: 128 for an enabled light, as Direct3D 9 answers.
+    unsafe func light_enabled(_ index: u32, _ output: *mut i32) -> i32 {
+        let at = self.light_at(index)
+        if output == nil || at < 0 { return invalid_call }
+        output.pointee = if self.lights.span()[at].enabled { 128 } else { 0 }
+        return ok
+    }
+}

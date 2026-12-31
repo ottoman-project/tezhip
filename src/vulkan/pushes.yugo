@@ -1,0 +1,115 @@
+import core
+import raw
+import vk_icd as vk
+
+// Push descriptors (VK_KHR_push_descriptor). Each vkCmdPushDescriptorSetKHR takes a fresh set
+// from pools the command buffer keeps, holding the descriptors earlier pushes in this command
+// buffer wrote at that set (pushes update only the bindings they name), then the push's own
+// writes, and binds it as vkCmdBindDescriptorSets would. A command buffer's sets live until it
+// is reset or freed, which Vulkan allows only once its work completes; its pools are reused
+// across recordings, so pushing allocates nothing once they have grown.
+
+// maxPushDescriptors.
+let push_descriptor_limit: u32 = 32
+
+// Sets a push pool holds; each type's descriptors cover that many full push sets.
+let push_pool_sets: u32 = 16
+
+// A recorder's pools, empty again for a new recording. No other command buffer names their
+// sets, so their generations stay (submissions need not check their references again).
+unsafe func reset_pushes(_ r: *mut Recorder) {
+    for pool in r.pointee.push_pools.span() {
+        for i in 0..<Int(pool.pointee.capacity) { raw.offset(pool.pointee.free, by: i).pointee = pool.pointee.capacity - 1 - u32(i) }
+        pool.pointee.available = pool.pointee.capacity
+        pool.pointee.remaining = pool.pointee.sizes
+    }
+    r.pointee.push_current = 0
+    r.pointee.pushed = [nil; 12]
+    r.pointee.pushed_written = [0; 12]
+}
+
+// A set of `summary`'s layout from `pool`, or nil when it has no room.
+unsafe func push_set_from(_ pool: *mut DescriptorPool, _ summary: *mut LayoutSummary, _ samplers: *mut SamplerTable) -> *mut DescriptorSet {
+    if pool.pointee.available == 0 { return nil }
+    let layout = summary.pointee
+    // Push layouts have no inline uniform blocks (push_layout_fits), so only Vulkan 1.0's types count.
+    for kind in 0..<descriptor_type_count { if layout.count(u32(kind)) > pool.pointee.remaining[kind] { return nil } }
+    let index = raw.offset(pool.pointee.free, by: Int(pool.pointee.available - 1)).pointee
+    if !pool.pointee.native.pointee.allocate_set(index, layout_desc(layout), binds_directly(layout, pool.pointee.robust)) { return nil }
+    pool.pointee.available -= 1
+    for kind in 0..<descriptor_type_count { pool.pointee.remaining[kind] -= layout.count(u32(kind)) }
+    let set = raw.offset(pool.pointee.sets, by: Int(index))
+    prepare_set(set, summary, pool.pointee.robust)
+    set_samplers(pool, index, set, samplers)
+    store_header(header(set), kind_descriptor_set, load_generation(header(set)))
+    return set
+}
+
+// A set for a push, from the recorder's pools, adding one when they are full.
+unsafe func push_set(_ r: *mut Recorder, _ summary: *mut LayoutSummary, _ samplers: *mut SamplerTable) -> *mut DescriptorSet {
+    while true {
+        if r.pointee.push_current >= r.pointee.push_pools.count() {
+            // Push layouts have no inline uniform blocks (push_layout_fits).
+            var sizes: [u32; accounted_kinds] = [0; accounted_kinds]
+            for kind in 0..<descriptor_type_count { sizes[kind] = push_pool_sets * push_descriptor_limit }
+            var pool: *mut DescriptorPool = nil
+            if make_pool(r.pointee.device, push_pool_sets, 0, sizes, &pool) != vk.VK_SUCCESS { return nil }
+            if case .err(_) = r.pointee.push_pools.try_append(pool) {
+                drop_descriptor_pool(r.pointee.device, pool)
+                return nil
+            }
+        }
+        let pool = r.pointee.push_pools.span()[r.pointee.push_current]
+        let set = push_set_from(pool, summary, samplers)
+        if set != nil { return set }
+        // A fresh pool always has room for one set.
+        if pool.pointee.available == pool.pointee.capacity { return nil }
+        r.pointee.push_current += 1
+    }
+}
+
+unsafe func cmd_push_descriptor_set(_ handle: vk.VkCommandBuffer, _ point: u32, _ value: vk.VkPipelineLayout, _ index: u32,
+    _ count: u32, _ writes: *vk.VkWriteDescriptorSet) {
+    let r = recorder(handle)
+    if r == nil { return }
+    let layout = live<PipelineLayout, vk.VkPipelineLayout_T>(value, kind_pipeline_layout)
+    if (point != vk.VK_PIPELINE_BIND_POINT_GRAPHICS && point != vk.VK_PIPELINE_BIND_POINT_COMPUTE && point != vk.VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) ||
+        layout == nil ||
+        layout.pointee.push_set != index + 1 || (count != 0 && writes == nil) {
+        r.pointee.refuse(refused)
+        return
+    }
+    let summary = layout.pointee.sets[Int(index)]
+    let set = push_set(r, summary, layout.pointee.push_samplers)
+    if set == nil {
+        r.pointee.refuse(out_of_host_memory)
+        return
+    }
+    // The descriptors earlier pushes wrote at this set, when they had its layout (the graphics, compute
+    // and ray tracing points' four sets each).
+    let slot = Int(index) + (if point == vk.VK_PIPELINE_BIND_POINT_COMPUTE { 4 } else if point == vk.VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR { 8 } else { 0 })
+    let previous = r.pointee.pushed[slot]
+    var written: u32 = 0
+    if previous != nil && previous.pointee.key == set.pointee.key {
+        written = r.pointee.pushed_written[slot]
+        var mask = written
+        while mask != 0 {
+            let binding = u32(core.trailing_zeros(mask))
+            mask &= mask - 1
+            for element in 0..<summary.pointee.elements(binding) {
+                if !set.pointee.pool.pointee.native.pointee.copy_binding(set.pointee.index, binding, element,
+                    previous.pointee.pool.pointee.native.pointee, previous.pointee.index, binding, element) { set.pointee.valid = 0 }
+            }
+        }
+    }
+    let storage_range = r.pointee.device.pointee.storage_range
+    for i in 0..<Int(count) {
+        let wrote = write_descriptors(set, storage_range, raw.offset_const(writes, by: i).pointee)
+        if wrote == 0 { set.pointee.valid = 0 }
+        written |= wrote & 0x7fff_ffff
+    }
+    r.pointee.pushed[slot] = set
+    r.pointee.pushed_written[slot] = written
+    var bound = raw.cast<DescriptorSet, vk.VkDescriptorSet_T>(set)
+    bind_sets(handle, point, value, index, 1, raw.as_const(&bound), 0, nil)
+}

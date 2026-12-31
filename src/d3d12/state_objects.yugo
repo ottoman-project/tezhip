@@ -1,0 +1,800 @@
+import conversion.d3d
+import conversion.target
+import core
+import d3d12_api as dx
+import raw
+import rumi
+import sync
+
+// State objects: ray tracing pipelines and collections. A collection keeps its libraries' code and its
+// exports, hit groups and associations, which a state object naming it takes as its own; nothing is compiled before a pipeline is
+// made. An export's shader is made once for each local root signature it is used with.
+
+let object_collection: u32 = 0
+let object_pipeline: u32 = 3
+// An export's or hit group's local root signature: none associated yet, or an index into its state object's.
+let no_local: Int = -1
+
+struct RayLibrary {
+    var code: core.Buffer<u8>
+    let library: rumi.D3D12Library
+}
+
+struct RayExport {
+    // Its name without mangling (plain_name).
+    let name: sync.Array<u16>
+    let library: Int
+    let entry: u32
+    // DXIL's shader kind: 7 ray generation, 8 intersection, 9 any-hit, 10 closest hit, 11 miss, 12 callable.
+    let kind: u32
+    var local: Int
+    // What its Metal identifier holds, no other export's in the process.
+    let key: u32
+}
+
+struct RayHitGroup {
+    let name: sync.Array<u16>
+    // 1 triangles, 2 procedural primitives, and its closest hit, any-hit and intersection shaders' names (empty for none).
+    let kind: u32
+    let parts: [sync.Array<u16>; 3]
+    // The library that declares it, or -1.
+    let library: Int
+    var local: Int
+    let key: u32
+}
+
+static let next_ray_key: sync.Atomic<u32> = zeroed
+
+struct NamedGroup {
+    let name: sync.Array<u16>
+    let hit: Bool
+}
+
+// A subobject a library declares, by the name it is exported under: a local root signature's index in `locals`, or -1 for another.
+struct NamedSubobject {
+    let name: sync.Array<u16>
+    let library: Int
+    let local: Int
+    // Whether an association names it: where none does, it is every export's of its library with no other.
+    var linked: Bool
+}
+
+// A library's own association of subobject `name` with `export`, which one outside the libraries comes before.
+struct LibraryLink {
+    let name: sync.Array<u16>
+    let export: sync.Array<u16>
+}
+
+struct StateObject {
+    let kind: u32
+    var libraries: core.Buffer<sync.Shared<RayLibrary>>
+    var exports: core.Buffer<RayExport>
+    var groups: core.Buffer<RayHitGroup>
+    var locals: core.Buffer<RootHandle>
+    var global: RootHandle?
+    var recursion: u32
+    // Whether it has a pipeline configuration of its own.
+    var configured: Bool
+    var subobjects: core.Buffer<NamedSubobject>
+    var links: core.Buffer<LibraryLink>
+    // The ray flags its pipeline configuration gives every trace, and its object configuration (D3D12_STATE_OBJECT_FLAGS).
+    var ray_flags: u32
+    var flags: u32
+    // Shader config maxima (D3D12_RAYTRACING_SHADER_CONFIG) for Vulkan pipeline library interfaces.
+    var payload_bytes: u32
+    var attribute_bytes: u32
+    // Vulkan pipeline libraries retained for AddToStateObject handle stability, plus parent state already compiled into them.
+    var ray_libraries: core.Buffer<sync.Shared<NativePipeline>>
+    var parent_exports: Int
+    var parent_groups: Int
+    var parent_sets: u32
+    var parent_root_words: u64
+    var group_shapes: core.Buffer<u32>
+    // A pipeline's: what lists bind, its groups' names in identifiers' order, their identifiers, and its stack size.
+    var compute: ComputeHandle?
+    var named: core.Buffer<NamedGroup>
+    var identifiers: core.Buffer<u8>
+    var stack: sync.Shared<RayStack>?
+    // ID3D12StateObjectProperties, and the object it is an interface of.
+    var properties: PropertiesFace
+}
+
+@repr(ordered) struct PropertiesFace {
+    var interface: dx.ID3D12StateObjectProperties
+    var object: *mut Void
+}
+
+typealias StateObjectObject = ChildObject<dx.ID3D12StateObject, StateObject>
+
+// A name as exports compare: a mangled C++ name ("\01?name@scope@@...") is what stands before its "@@".
+func plain_name(_ given: ReadSpan<u16>) -> sync.Array<u16> {
+    var out = core.buffer<u16>(capacity: given.count)
+    var k = if given.count != 0 && given[0] == 1 { 1 } else { 0 }
+    let mangled = k < given.count && given[k] == 63
+    if mangled { k += 1 }
+    while k < given.count {
+        if mangled && given[k] == 64 && k + 1 < given.count && given[k + 1] == 64 { break }
+        out.append(given[k])
+        k += 1
+    }
+    return sync.freeze(consume out)
+}
+
+func same_name(_ a: ReadSpan<u16>, _ b: ReadSpan<u16>) -> Bool {
+    if a.count != b.count { return false }
+    for k in 0..<a.count { if a[k] != b[k] { return false } }
+    return true
+}
+
+unsafe func wide(_ name: *u16) -> sync.Array<u16> {
+    var length = 0
+    if name != nil { while length < 65536 && raw.offset_const(name, by: length).pointee != 0 { length += 1 } }
+    if length == 0 { return sync.freeze(core.buffer<u16>(capacity: 0)) }
+    return plain_name(raw.anchored_read_span(name, anchor: name, count: length))
+}
+
+func library_name(_ library: borrowing rumi.D3D12Library, _ index: Int) -> sync.Array<u16> {
+    let export = library.exports.span()[index]
+    return library_text(library, export.name, export.name_bytes)
+}
+
+func library_text(_ library: borrowing rumi.D3D12Library, _ first: u32, _ count: u32) -> sync.Array<u16> {
+    var out = core.buffer<u16>(capacity: Int(count))
+    for k in 0..<Int(count) { out.append(u16(library.names.span()[Int(first) + k])) }
+    return plain_name(out.span())
+}
+
+unsafe func empty_object(_ kind: u32) -> StateObject {
+    return StateObject(kind: kind, libraries: core.buffer<sync.Shared<RayLibrary>>(capacity: 0), exports: core.buffer<RayExport>(capacity: 0),
+        groups: core.buffer<RayHitGroup>(capacity: 0), locals: core.buffer<RootHandle>(capacity: 0), global: .none, recursion: 0, configured: false,
+        subobjects: core.buffer<NamedSubobject>(capacity: 0), links: core.buffer<LibraryLink>(capacity: 0), ray_flags: 0, flags: 0,
+        payload_bytes: 0, attribute_bytes: 0, ray_libraries: core.buffer<sync.Shared<NativePipeline>>(capacity: 0),
+        parent_exports: 0, parent_groups: 0, parent_sets: 0, parent_root_words: 0, group_shapes: core.buffer<u32>(capacity: 0), compute: .none,
+        named: core.buffer<NamedGroup>(capacity: 0), identifiers: core.buffer<u8>(capacity: 0), stack: .none,
+        properties: PropertiesFace(interface: dx.ID3D12StateObjectProperties(lpVtbl: nil), object: nil))
+}
+
+extension StateObject {
+    func export_named(_ name: ReadSpan<u16>) -> Int {
+        for k in 0..<self.exports.count() { if same_name(self.exports.at(k).pointee.name.span(), name) { return k } }
+        return -1
+    }
+
+    // Whether an export or hit group may take `name`.
+    func free_name(_ name: ReadSpan<u16>) -> Bool {
+        if name.count == 0 || self.export_named(name) >= 0 { return false }
+        for k in 0..<self.groups.count() { if same_name(self.groups.at(k).pointee.name.span(), name) { return false } }
+        return true
+    }
+
+    func subobject_named(_ name: ReadSpan<u16>) -> Int {
+        for k in 0..<self.subobjects.count() { if same_name(self.subobjects.at(k).pointee.name.span(), name) { return k } }
+        return -1
+    }
+
+    // What the library's own `name` is exported as: the name a list of exports gives it, its own otherwise.
+    unsafe func exported_name(_ d: *dx.D3D12_DXIL_LIBRARY_DESC, _ name: borrowing sync.Array<u16>) -> sync.Array<u16> {
+        return renamed(name, d.pointee.NumExports, d.pointee.pExports)
+    }
+
+    // Library `at`'s subobjects, all of them or those `d` lists. A hit group's shaders and an association's exports may be other libraries'.
+    unsafe mutating func add_declared(_ owner: *mut dx.ID3D12Device, _ tier: u32, _ d: *dx.D3D12_DXIL_LIBRARY_DESC, _ at: Int, _ library: borrowing rumi.D3D12Library) -> i32 {
+        for s in library.subobjects.span() {
+            let own = library_text(library, s.name.first, s.name.count)
+            if d.pointee.NumExports != 0 && !lists(d, own.span()) { continue }
+            let name = self.exported_name(d, own)
+            if s.kind == 11 {
+                if s.words[0] > 1 || !self.free_name(name.span()) { return invalid_argument }
+                let t = library.texts.span()
+                let f = Int(s.first)
+                self.groups.append(RayHitGroup(name: name, kind: s.words[0] + 1, parts: [
+                    self.exported_name(d, library_text(library, t[f].first, t[f].count)), self.exported_name(d, library_text(library, t[f + 1].first, t[f + 1].count)),
+                    self.exported_name(d, library_text(library, t[f + 2].first, t[f + 2].count))], library: at, local: no_local, key: next_ray_key.fetch_add(1, ordering: .relaxed) + 1))
+                continue
+            }
+            if self.subobject_named(name.span()) >= 0 { return invalid_argument }
+            var local = no_local
+            switch s.kind {
+                case 0: self.flags |= s.words[0]
+                case 1, 2:
+                    if s.data.count == 0 { return invalid_argument }
+                    let device = device_object(owner)
+                    let tables = core.lock_mutex(device.pointee.registry)
+                    let made = load_root(&library.names.span()[Int(s.data.first)], Int(s.data.count), device.pointee.backend.device(), &tables.pointee)
+                    drop(tables)
+                    guard case .ok(let root) = made else { return invalid_argument }
+                    if s.kind == 2 {
+                        local = self.locals.count()
+                        self.locals.append(root)
+                    } else if case .none = self.global { self.global = .some(root) }
+                case 8:
+                    let subject = self.exported_name(d, library_text(library, s.data.first, s.data.count))
+                    for k in 0..<Int(s.count) {
+                        let e = library.texts.span()[Int(s.first) + k]
+                        self.links.append(LibraryLink(name: subject, export: self.exported_name(d, library_text(library, e.first, e.count))))
+                    }
+                case 9:
+                    self.payload_bytes = core.max(self.payload_bytes, s.words[0])
+                    self.attribute_bytes = core.max(self.attribute_bytes, s.words[1])
+                case 10, 12:
+                    let given = if s.kind == 12 { s.words[1] } else { 0 }
+                    if given == 0x300 || given & ~u32(0x300) != 0 || (given != 0 && tier < 11) { return invalid_argument }
+                    if !self.configured {
+                        self.recursion = s.words[0]
+                        self.ray_flags = given
+                        self.configured = true
+                    } else if given != self.ray_flags { return invalid_argument }
+                default: {}
+            }
+            self.subobjects.append(NamedSubobject(name: name, library: at, local: local, linked: false))
+        }
+        return 0
+    }
+
+    // The libraries' own associations, before any other's. An export a library names and the object has not is another object's to have.
+    mutating func link_declared() {
+        for k in 0..<self.links.count() {
+            let link = self.links.at(k)
+            let subject = self.subobject_named(link.pointee.name.span())
+            if subject < 0 || self.subobjects.at(subject).pointee.local < 0 { continue }
+            let local = self.subobjects.at(subject).pointee.local
+            let export = link.pointee.export
+            self.subobjects.at_mut(subject).pointee.linked = true
+            let _ = self.associate_name(local, export.span())
+        }
+    }
+
+    // A library's local root signature no association names is every export's of the library, and its hit groups', that has none.
+    mutating func default_declared(_ exports: Int, _ groups: Int) {
+        for k in 0..<self.subobjects.count() {
+            let s = self.subobjects.at(k)
+            let local = s.pointee.local
+            let library = s.pointee.library
+            if local < 0 || s.pointee.linked { continue }
+            for e in exports..<self.exports.count() {
+                let x = self.exports.at(e)
+                if x.pointee.library != library || x.pointee.local >= 0 || (x.pointee.kind >= 8 && x.pointee.kind <= 10) { continue }
+                self.exports.at_mut(e).pointee.local = local
+            }
+            for g in groups..<self.groups.count() {
+                if self.groups.at(g).pointee.local >= 0 || self.groups.at(g).pointee.library != library { continue }
+                self.groups.at_mut(g).pointee.local = local
+            }
+        }
+    }
+
+    unsafe mutating func add_library(_ owner: *mut dx.ID3D12Device, _ tier: u32, _ desc: *dx.D3D12_DXIL_LIBRARY_DESC) -> i32 {
+        if desc == nil { return invalid_argument }
+        let d = desc.pointee
+        let bytes = raw.cast_const<Void, u8>(d.DXILLibrary.pShaderBytecode)
+        let count = Int(d.DXILLibrary.BytecodeLength)
+        if bytes == nil || count <= 0 || (d.NumExports != 0 && d.pExports == nil) { return invalid_argument }
+        guard let library = target.d3d12_library(bytes, count) else { return invalid_argument }
+        let at = self.libraries.count()
+        let all = library.exports.count()
+        for k in 0..<(if d.NumExports == 0 { all } else { Int(d.NumExports) }) {
+            var entry = k
+            var name = library_name_or_empty(library, k, d.NumExports == 0)
+            if d.NumExports != 0 {
+                let e = raw.offset_const(d.pExports, by: k).pointee
+                name = wide(e.Name)
+                let wanted = if e.ExportToRename != nil { wide(e.ExportToRename) } else { name }
+                entry = -1
+                for i in 0..<all { if same_name(library_name(library, i).span(), wanted.span()) { entry = i } }
+                if entry < 0 && declares(library, wanted.span()) { continue }
+                if entry < 0 { return invalid_argument }
+            }
+            if !self.free_name(name.span()) { return invalid_argument }
+            let exp = library.exports.span()[entry]
+            self.payload_bytes = core.max(self.payload_bytes, exp.payload)
+            self.attribute_bytes = core.max(self.attribute_bytes, exp.attributes)
+            self.exports.append(RayExport(name: name, library: at, entry: u32(entry), kind: exp.kind, local: no_local,
+                key: next_ray_key.fetch_add(1, ordering: .relaxed) + 1))
+        }
+        let status = self.add_declared(owner, tier, desc, at, library)
+        if status != 0 { return status }
+        var code = core.buffer<u8>(capacity: count)
+        if !core.try_append_bytes(&code, raw.anchored_read_span(bytes, anchor: bytes, count: count)) { return out_of_memory }
+        guard case .ok(let held) = sync.try_shared(RayLibrary(code: consume code, library: consume library), allocator: core.system_allocator()) else { return out_of_memory }
+        self.libraries.append(held)
+        return 0
+    }
+
+    unsafe mutating func add_group(_ desc: *dx.D3D12_HIT_GROUP_DESC) -> i32 {
+        if desc == nil { return invalid_argument }
+        let d = desc.pointee
+        let name = wide(d.HitGroupExport)
+        if d.Type > 1 || !self.free_name(name.span()) { return invalid_argument }
+        self.groups.append(RayHitGroup(name: name, kind: u32(d.Type) + 1, parts: [wide(d.ClosestHitShaderImport), wide(d.AnyHitShaderImport), wide(d.IntersectionShaderImport)],
+            library: -1, local: no_local, key: next_ray_key.fetch_add(1, ordering: .relaxed) + 1))
+        return 0
+    }
+
+    // A collection's contents: every export of its, or those named, renamed where asked.
+    unsafe mutating func add_collection(_ from: *StateObject, _ count: u32, _ exports: *dx.D3D12_EXPORT_DESC) -> i32 {
+        if count != 0 && exports == nil { return invalid_argument }
+        let libraries = self.libraries.count()
+        let locals = self.locals.count()
+        for l in from.pointee.libraries.span() { self.libraries.append(l) }
+        for r in from.pointee.locals.span() { self.locals.append(r) }
+        if case .none = self.global { self.global = from.pointee.global }
+        for k in 0..<from.pointee.subobjects.count() {
+            let s = from.pointee.subobjects.at(k)
+            if count == 0 && self.subobject_named(s.pointee.name.span()) < 0 {
+                self.subobjects.append(NamedSubobject(name: s.pointee.name, library: libraries + s.pointee.library,
+                    local: if s.pointee.local < 0 { no_local } else { locals + s.pointee.local }, linked: true))
+            }
+        }
+        self.recursion = core.max(self.recursion, from.pointee.recursion)
+        self.payload_bytes = core.max(self.payload_bytes, from.pointee.payload_bytes)
+        self.attribute_bytes = core.max(self.attribute_bytes, from.pointee.attribute_bytes)
+        if from.pointee.ray_flags != 0 {
+            if self.configured && self.ray_flags != from.pointee.ray_flags { return invalid_argument }
+            self.ray_flags = from.pointee.ray_flags
+        }
+        for k in 0..<from.pointee.exports.count() {
+            let e = from.pointee.exports.at(k)
+            // A shader only its hit groups name stays, under its own name.
+            let name = renamed(e.pointee.name, count, exports)
+            if !self.free_name(name.span()) { return invalid_argument }
+            self.exports.append(RayExport(name: name, library: libraries + e.pointee.library, entry: e.pointee.entry, kind: e.pointee.kind,
+                local: if e.pointee.local < 0 { no_local } else { locals + e.pointee.local }, key: e.pointee.key))
+        }
+        for k in 0..<from.pointee.groups.count() {
+            let g = from.pointee.groups.at(k)
+            let name = renamed(g.pointee.name, count, exports)
+            if !self.free_name(name.span()) { return invalid_argument }
+            self.groups.append(RayHitGroup(name: name, kind: g.pointee.kind, parts: [renamed(g.pointee.parts[0], count, exports), renamed(g.pointee.parts[1], count, exports),
+                renamed(g.pointee.parts[2], count, exports)],
+                library: if g.pointee.library < 0 { -1 } else { libraries + g.pointee.library }, local: if g.pointee.local < 0 { no_local } else { locals + g.pointee.local }, key: g.pointee.key))
+        }
+        return 0
+    }
+
+    // Associates local root signature `local` with the exports and hit groups named; false for a name of neither.
+    unsafe mutating func associate(_ local: Int, _ count: u32, _ names: *mut *u16) -> Bool {
+        for k in 0..<Int(count) {
+            let name = wide(raw.offset(names, by: k).pointee)
+            if !self.associate_name(local, name.span()) { return false }
+        }
+        return true
+    }
+
+    mutating func associate_name(_ local: Int, _ name: ReadSpan<u16>) -> Bool {
+        var found = false
+        for e in 0..<self.exports.count() {
+            if same_name(self.exports.at(e).pointee.name.span(), name) {
+                self.exports.at_mut(e).pointee.local = local
+                found = true
+            }
+        }
+        for g in 0..<self.groups.count() {
+            if same_name(self.groups.at(g).pointee.name.span(), name) {
+                self.groups.at_mut(g).pointee.local = local
+                found = true
+            }
+        }
+        return found
+    }
+}
+
+func library_name_or_empty(_ library: borrowing rumi.D3D12Library, _ index: Int, _ named: Bool) -> sync.Array<u16> {
+    return if named { library_name(library, index) } else { sync.freeze(core.buffer<u16>(capacity: 0)) }
+}
+
+func declares(_ library: borrowing rumi.D3D12Library, _ name: ReadSpan<u16>) -> Bool {
+    for s in library.subobjects.span() { if same_name(library_text(library, s.name.first, s.name.count).span(), name) { return true } }
+    return false
+}
+
+// Whether a library's list of exports has `name`, as the library calls it.
+unsafe func lists(_ d: *dx.D3D12_DXIL_LIBRARY_DESC, _ name: ReadSpan<u16>) -> Bool {
+    for k in 0..<Int(d.pointee.NumExports) {
+        let e = raw.offset_const(d.pointee.pExports, by: k).pointee
+        if same_name(wide(if e.ExportToRename != nil { e.ExportToRename } else { e.Name }).span(), name) { return true }
+    }
+    return false
+}
+
+unsafe func renamed(_ name: borrowing sync.Array<u16>, _ count: u32, _ exports: *dx.D3D12_EXPORT_DESC) -> sync.Array<u16> {
+    for k in 0..<Int(count) {
+        let e = raw.offset_const(exports, by: k).pointee
+        if e.ExportToRename != nil && same_name(wide(e.ExportToRename).span(), name.span()) { return wide(e.Name) }
+    }
+    return name
+}
+
+// A root signature of no parameters, for a pipeline without a global one: version 1.0, its counts 0, its arrays past its header.
+let empty_root: [u8; 24] = [1, 0, 0, 0, 0, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0]
+
+unsafe func state_object_of(_ owner: *mut dx.ID3D12Device, _ given: *mut dx.ID3D12StateObject) -> *mut StateObjectObject {
+    if given == nil || given.pointee.lpVtbl != &state_object_methods { return nil }
+    let object = raw.cast<dx.ID3D12StateObject, StateObjectObject>(given)
+    return if object.pointee.owner == owner { object } else { nil }
+}
+
+// A state object's subobjects: libraries, collections and root signatures first, then hit groups, then associations.
+unsafe func read_object(_ owner: *mut dx.ID3D12Device, _ tier: u32, _ desc: *dx.D3D12_STATE_OBJECT_DESC, _ made: *mut StateObject) -> i32 {
+    let count = Int(desc.pointee.NumSubobjects)
+    if count != 0 && desc.pointee.pSubobjects == nil { return invalid_argument }
+    // Each local root signature subobject's index in `locals`, or -1.
+    var local_of = core.buffer<Int>(capacity: count)
+    // What an object added to has already: its associations stay as they are.
+    let had_exports = made.pointee.exports.count()
+    let had_groups = made.pointee.groups.count()
+    for k in 0..<count {
+        let sub = raw.offset_const(desc.pointee.pSubobjects, by: k).pointee
+        var local = -1
+        var status: i32 = 0
+        if sub.pDesc == nil { return invalid_argument }
+        switch u32(truncating: i64(sub.Type)) {
+            case 0: made.pointee.flags |= u32(truncating: i64(raw.cast_const<Void, dx.D3D12_STATE_OBJECT_CONFIG>(sub.pDesc).pointee.Flags))
+            case 3, 7, 8, 11: {}  // A node mask; associations and hit groups below.
+            case 9:
+                let sc = raw.cast_const<Void, dx.D3D12_RAYTRACING_SHADER_CONFIG>(sub.pDesc).pointee
+                made.pointee.payload_bytes = core.max(made.pointee.payload_bytes, sc.MaxPayloadSizeInBytes)
+                made.pointee.attribute_bytes = core.max(made.pointee.attribute_bytes, sc.MaxAttributeSizeInBytes)
+            case 1, 2:
+                let root = pipeline_root(owner, raw.cast_const<Void, dx.D3D12_GLOBAL_ROOT_SIGNATURE>(sub.pDesc).pointee.pGlobalRootSignature)
+                if root == nil { return invalid_argument }
+                let is_local = root.pointee.data.layout.pointee.flags & rumi.d3d12_root_local != 0
+                if is_local != (sub.Type == 2) { return invalid_argument }
+                if is_local {
+                    local = made.pointee.locals.count()
+                    made.pointee.locals.append(root.pointee.data)
+                } else { made.pointee.global = .some(root.pointee.data) }
+            case 5: status = made.pointee.add_library(owner, tier, raw.cast_const<Void, dx.D3D12_DXIL_LIBRARY_DESC>(sub.pDesc))
+            case 6:
+                let c = raw.cast_const<Void, dx.D3D12_EXISTING_COLLECTION_DESC>(sub.pDesc).pointee
+                let from = state_object_of(owner, c.pExistingCollection)
+                if from == nil || from.pointee.data.kind != object_collection { return invalid_argument }
+                status = made.pointee.add_collection(raw.as_const(&from.pointee.data), c.NumExports, c.pExports)
+            case 10:
+                made.pointee.recursion = raw.cast_const<Void, dx.D3D12_RAYTRACING_PIPELINE_CONFIG>(sub.pDesc).pointee.MaxTraceRecursionDepth
+                made.pointee.configured = true
+            case 12:
+                let config = raw.cast_const<Void, dx.D3D12_RAYTRACING_PIPELINE_CONFIG1>(sub.pDesc).pointee
+                // SKIP_TRIANGLES and SKIP_PROCEDURAL_PRIMITIVES, the ray flags' values: tier 1.1's; setting both is invalid.
+                let flags = u32(truncating: i64(config.Flags))
+                if flags == 0x300 || flags & ~u32(0x300) != 0 || (flags != 0 && tier < 11) { return invalid_argument }
+                if made.pointee.configured && flags != made.pointee.ray_flags { return invalid_argument }
+                made.pointee.ray_flags = flags
+                made.pointee.recursion = config.MaxTraceRecursionDepth
+                made.pointee.configured = true
+            default: return invalid_argument
+        }
+        if status != 0 { return status }
+        local_of.append(local)
+    }
+    for k in 0..<count {
+        let sub = raw.offset_const(desc.pointee.pSubobjects, by: k).pointee
+        if sub.Type != 11 { continue }
+        let status = made.pointee.add_group(raw.cast_const<Void, dx.D3D12_HIT_GROUP_DESC>(sub.pDesc))
+        if status != 0 { return status }
+    }
+    made.pointee.link_declared()
+    // A local root signature associated with no export by name is every other export's.
+    var fallback = -1
+    var named = core.buffer_repeating(false, count: count + 1)
+    for k in 0..<count {
+        let sub = raw.offset_const(desc.pointee.pSubobjects, by: k).pointee
+        if sub.Type == 8 {
+            // One of a library's subobjects, by name.
+            let a = raw.cast_const<Void, dx.D3D12_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION>(sub.pDesc).pointee
+            let at = made.pointee.subobject_named(wide(a.SubobjectToAssociate).span())
+            if at < 0 || (a.NumExports != 0 && a.pExports == nil) { return invalid_argument }
+            let local = made.pointee.subobjects.at(at).pointee.local
+            if local < 0 { continue }
+            if a.NumExports == 0 { fallback = local }
+            else if !made.pointee.associate(local, a.NumExports, a.pExports) { return invalid_argument }
+            made.pointee.subobjects.at_mut(at).pointee.linked = true
+            continue
+        }
+        if sub.Type != 7 { continue }
+        let a = raw.cast_const<Void, dx.D3D12_SUBOBJECT_TO_EXPORTS_ASSOCIATION>(sub.pDesc).pointee
+        var at = -1
+        for i in 0..<count { if raw.offset_const(desc.pointee.pSubobjects, by: i) == a.pSubobjectToAssociate { at = i } }
+        if at < 0 || (a.NumExports != 0 && a.pExports == nil) { return invalid_argument }
+        // Shader and pipeline configurations' associations change nothing here.
+        if local_of.span()[at] < 0 { continue }
+        if a.NumExports == 0 { fallback = local_of.span()[at] }
+        else {
+            named.mutable_span()[at] = true
+            if !made.pointee.associate(local_of.span()[at], a.NumExports, a.pExports) { return invalid_argument }
+        }
+    }
+    for k in 0..<count { if fallback < 0 && local_of.span()[k] >= 0 && !named.span()[k] { fallback = local_of.span()[k] } }
+    made.pointee.default_declared(had_exports, had_groups)
+    if fallback >= 0 {
+        for e in had_exports..<made.pointee.exports.count() { if made.pointee.exports.at(e).pointee.local < 0 && !in_group(made, e) { made.pointee.exports.at_mut(e).pointee.local = fallback } }
+        for g in had_groups..<made.pointee.groups.count() { if made.pointee.groups.at(g).pointee.local < 0 { made.pointee.groups.at_mut(g).pointee.local = fallback } }
+    }
+    if made.pointee.kind == object_pipeline && (!made.pointee.configured && made.pointee.recursion == 0 && made.pointee.exports.count() == 0) { return invalid_argument }
+    return 0
+}
+
+// Whether export `index` is a hit group's shader, whose local root signature may be its group's.
+func in_group(_ made: *mut StateObject, _ index: Int) -> Bool {
+    let kind = unsafe_kind(made, index)
+    return kind >= 8 && kind <= 10
+}
+func unsafe_kind(_ made: *mut StateObject, _ index: Int) -> u32 { unsafe { return made.pointee.exports.at(index).pointee.kind } }
+
+// Stage (`export`, `local`) of a program, added where it is not yet.
+func program_stage(_ program: inout rumi.D3D12RayProgram, _ export: borrowing RayExport, _ local: Int) -> u32 {
+    let words = program.stages.span()
+    let wanted = if local < 0 { rumi.d3d12_ray_unused } else { u32(local) }
+    for k in 0..<words.count / 3 {
+        if words[3 * k] == u32(export.library) && words[3 * k + 1] == export.entry && words[3 * k + 2] == wanted { return u32(k) }
+    }
+    program.stages.append(u32(export.library))
+    program.stages.append(export.entry)
+    program.stages.append(wanted)
+    return u32(program.stages.count() / 3 - 1)
+}
+
+// Makes a pipeline of what was read.
+unsafe func make_pipeline(_ device: *target.Device, _ registry: *mut ResourceRegistry, _ made: *mut StateObject) -> i32 {
+    if case .none = made.pointee.global {
+        switch load_root(&empty_root[0], 24, device, registry) {
+            case .err(let status): return status
+            case .ok(let root): made.pointee.global = .some(root)
+        }
+    }
+    guard case .some(let global) = made.pointee.global else { return invalid_argument }
+    let unused = rumi.d3d12_ray_unused
+    var program = rumi.d3d12_ray_program()
+    program.recursion = made.pointee.recursion
+    program.flags = made.pointee.ray_flags
+    program.payload_bytes = made.pointee.payload_bytes
+    program.attribute_bytes = made.pointee.attribute_bytes
+    for l in made.pointee.libraries.span() {
+        if !core.try_append_bytes(&program.code, l.pointee.code.span()) { return out_of_memory }
+        program.lengths.append(u32(l.pointee.code.count()))
+    }
+    let _ = core.try_append_bytes(&program.root, global.layout.pointee.bytes.span())
+    program.static_counts.append(u32(global.layout.pointee.statics.count()))
+    for s in global.layout.pointee.statics.span() { program.statics.append(s) }
+    for r in made.pointee.locals.span() {
+        let _ = core.try_append_bytes(&program.locals, r.layout.pointee.bytes.span())
+        program.local_lengths.append(u32(r.layout.pointee.bytes.count()))
+        program.static_counts.append(u32(r.layout.pointee.statics.count()))
+        for s in r.layout.pointee.statics.span() { program.statics.append(s) }
+    }
+    let incremental = !device.pointee.uses_metal() && made.pointee.ray_libraries.count() != 0
+    let first_export = if incremental { made.pointee.parent_exports } else { 0 }
+    let first_group = if incremental { made.pointee.parent_groups } else { 0 }
+    for k in first_export..<made.pointee.exports.count() {
+        let e = made.pointee.exports.at(k)
+        if e.pointee.kind >= 8 && e.pointee.kind <= 10 { continue }
+        let stage = program_stage(&program, e.pointee, e.pointee.local)
+        for w in [u32(0), stage, unused, unused, unused, e.pointee.key] {
+            program.groups.append(w)
+            made.pointee.group_shapes.append(w)
+        }
+        made.pointee.named.append(NamedGroup(name: e.pointee.name, hit: false))
+    }
+    for k in first_group..<made.pointee.groups.count() {
+        let g = made.pointee.groups.at(k)
+        var stages: [u32; 3] = [unused, unused, unused]
+        let kinds: [u32; 3] = [10, 9, 8]
+        for p in 0..<3 {
+            if g.pointee.parts[p].count() == 0 { continue }
+            let at = made.pointee.export_named(g.pointee.parts[p].span())
+            if at < 0 { return invalid_argument }
+            let e = made.pointee.exports.at(at)
+            if e.pointee.kind != kinds[p] { return invalid_argument }
+            stages[p] = program_stage(&program, e.pointee, if e.pointee.local >= 0 { e.pointee.local } else { g.pointee.local })
+        }
+        if (g.pointee.kind == 2) != (stages[2] != unused) { return invalid_argument }
+        for w in [g.pointee.kind, unused, stages[0], stages[1], stages[2], g.pointee.key] {
+            program.groups.append(w)
+            made.pointee.group_shapes.append(w)
+        }
+        made.pointee.named.append(NamedGroup(name: g.pointee.name, hit: true))
+    }
+    var parent_ptrs = core.buffer<*mut target.ResourceHandle>(capacity: made.pointee.ray_libraries.count())
+    for lib in made.pointee.ray_libraries.span() { parent_ptrs.append(lib.pointee.handle) }
+    let as_library = !device.pointee.uses_metal() && (made.pointee.flags & 4 != 0)
+    switch device.pointee.d3d12_ray_pipeline(&program, parent_ptrs.span(), total_groups: u32(made.pointee.named.count()),
+        parent_sets: made.pointee.parent_sets, as_library: as_library) {
+        case .err(let status): return if status == 5 { out_of_memory } else if status == 3 { unsupported } else { invalid_argument }
+        case .ok(let pipeline):
+            let target.RayPipeline(handle: handle, library: new_lib, root_words: new_words, sets: sets, identifiers: identifiers) = consume pipeline
+            let root_words = made.pointee.parent_root_words | new_words
+            made.pointee.parent_sets = sets
+            made.pointee.parent_root_words = root_words
+            if new_lib != nil {
+                guard case .ok(let held_lib) = sync.try_shared(NativePipeline(handle: new_lib, module: nil), allocator: core.system_allocator()) else {
+                    target.drop_box(handle)
+                    target.drop_box(new_lib)
+                    return out_of_memory
+                }
+                made.pointee.ray_libraries.append(held_lib)
+            }
+            made.pointee.identifiers = consume identifiers
+            let stack = default_stack(device, handle.pointee, made.pointee.group_shapes.span(), made.pointee.recursion)
+            guard case .ok(let held) = sync.try_shared(RayStack(bytes: sync.atomic(stack), flags: made.pointee.ray_flags), allocator: core.system_allocator()) else {
+                target.drop_box(handle)
+                return out_of_memory
+            }
+            made.pointee.stack = .some(held)
+            let none: NativePipeline? = .none
+            guard case .ok(let generated) = core.try_mutex(consume none, allocator: core.system_allocator()) else {
+                target.drop_box(handle)
+                return out_of_memory
+            }
+            guard case .ok(let state) = sync.try_shared(ComputeState(root: global.layout, kernel: Kernel(stage: nil),
+                pipeline: NativePipeline(handle: handle, module: nil), root_words: root_words, used_sets: sets, generated: consume generated, rays: true),
+                allocator: core.system_allocator()) else {
+                target.drop_box(handle)
+                return out_of_memory
+            }
+            made.pointee.compute = .some(ComputeHandle(state: state))
+            return 0
+    }
+}
+
+// The stack a pipeline starts with: its ray generation shader, then as many levels of traces as it declares, each its deepest hit,
+// miss or any-hit within intersection shader, and two levels of callables (Direct3D's default, and Vulkan's).
+unsafe func default_stack(_ device: *target.Device, _ pipeline: borrowing target.ResourceHandle, _ groups: ReadSpan<u32>, _ recursion: u32) -> u64 {
+    var general: u64 = 0
+    var closest: u64 = 0
+    var candidate: u64 = 0
+    for g in 0..<groups.count / 6 {
+        // General groups' kinds are not told apart: the largest stands for each.
+        if groups[6 * g] == 0 { general = core.max(general, target.ray_stack(device, pipeline, u32(g), 0)) }
+        else {
+            if groups[6 * g + 2] != rumi.d3d12_ray_unused { closest = core.max(closest, target.ray_stack(device, pipeline, u32(g), 1)) }
+            var both: u64 = 0
+            if groups[6 * g + 3] != rumi.d3d12_ray_unused { both += target.ray_stack(device, pipeline, u32(g), 2) }
+            if groups[6 * g + 4] != rumi.d3d12_ray_unused { both += target.ray_stack(device, pipeline, u32(g), 3) }
+            candidate = core.max(candidate, both)
+        }
+    }
+    let deep = core.max(closest, general)
+    return general + u64(core.min(recursion, 1)) * core.max(deep, candidate) + u64(if recursion > 1 { recursion - 1 } else { 0 }) * deep + 2 * general
+}
+
+unsafe func create_state_object(_ owner: *mut dx.ID3D12Device, _ desc: *dx.D3D12_STATE_OBJECT_DESC, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    if desc == nil || (desc.pointee.Type != object_collection && desc.pointee.Type != object_pipeline) { return invalid_argument }
+    if !create_iid(id, dx.IID_ID3D12StateObject) { return dx.E_NOINTERFACE }
+    return finish_object(owner, desc, empty_object(desc.pointee.Type), output)
+}
+
+// AddToStateObject: a pipeline of all `parent` has and `desc` adds. Its parent shaders'
+// identifiers remain bitwise identical (by key on Metal; by VK_KHR_pipeline_library and
+// VK_EXT_pipeline_library_group_handles on Vulkan).
+unsafe func extend_state_object(_ owner: *mut dx.ID3D12Device, _ desc: *dx.D3D12_STATE_OBJECT_DESC, _ parent: *mut dx.ID3D12StateObject, _ id: *dx.GUID,
+    _ output: *mut *mut Void) -> i32 {
+    let from = state_object_of(owner, parent)
+    // D3D12_STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS (4), of the parent.
+    if desc == nil || desc.pointee.Type != object_pipeline || from == nil || from.pointee.data.kind != object_pipeline || from.pointee.data.flags & 4 == 0 { return invalid_argument }
+    if !create_iid(id, dx.IID_ID3D12StateObject) { return dx.E_NOINTERFACE }
+    var made = empty_object(object_pipeline)
+    made.flags = from.pointee.data.flags
+    made.ray_flags = from.pointee.data.ray_flags
+    made.configured = from.pointee.data.configured
+    let status = made.add_collection(raw.as_const(&from.pointee.data), 0, nil)
+    if status != 0 { return status }
+    if !device_object(owner).pointee.backend.device().pointee.uses_metal() && from.pointee.data.ray_libraries.count() != 0 {
+        for lib in from.pointee.data.ray_libraries.span() { made.ray_libraries.append(lib) }
+        for k in 0..<from.pointee.data.named.count() {
+            let n = from.pointee.data.named.at(k)
+            made.named.append(NamedGroup(name: n.pointee.name, hit: n.pointee.hit))
+        }
+        for w in from.pointee.data.group_shapes.span() { made.group_shapes.append(w) }
+        made.parent_exports = from.pointee.data.exports.count()
+        made.parent_groups = from.pointee.data.groups.count()
+        made.parent_sets = from.pointee.data.parent_sets
+        made.parent_root_words = from.pointee.data.parent_root_words
+    }
+    return finish_object(owner, desc, consume made, output)
+}
+
+unsafe func finish_object(_ owner: *mut dx.ID3D12Device, _ desc: *dx.D3D12_STATE_OBJECT_DESC, _ begun: StateObject, _ output: *mut *mut Void) -> i32 {
+    var made = consume begun
+    let status = read_object(owner, device_object(owner).pointee.backend.device().pointee.ray_tier(), desc, &made)
+    if status != 0 { return status }
+    if desc.pointee.Type == object_pipeline {
+        let device = device_object(owner)
+        let held = core.lock_mutex(device.pointee.state)
+        let tables = core.lock_mutex(device.pointee.registry)
+        let result = make_pipeline(device.pointee.backend.device(), &tables.pointee, &made)
+        drop(tables)
+        drop(held)
+        if result != 0 { return result }
+    }
+    if output == nil { return 1 }
+    let object = new_child(dx.ID3D12StateObject(lpVtbl: &state_object_methods), owner, consume made)
+    if object == nil { return out_of_memory }
+    object.pointee.data.properties.interface.lpVtbl = &properties_methods
+    object.pointee.data.properties.object = raw.erase(object)
+    return publish_child(object, output)
+}
+
+unsafe func state_object_query(_ interface: *mut dx.ID3D12StateObject, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    let status = child_query<dx.ID3D12StateObject, StateObject>(interface, id, output, dx.IID_ID3D12StateObject, dx.IID_ID3D12Pageable)
+    if status != dx.E_NOINTERFACE || output == nil || id == nil || !equal_guid(id.pointee, dx.IID_ID3D12StateObjectProperties) { return status }
+    let _ = child_add_ref<dx.ID3D12StateObject, StateObject>(interface)
+    output.pointee = raw.erase(&raw.cast<dx.ID3D12StateObject, StateObjectObject>(interface).pointee.data.properties)
+    return 0
+}
+
+static var state_object_methods: dx.ID3D12StateObjectVtbl = dx.ID3D12StateObjectVtbl(QueryInterface: state_object_query,
+    AddRef: child_add_ref<dx.ID3D12StateObject, StateObject>, Release: child_release<dx.ID3D12StateObject, StateObject>,
+    GetPrivateData: get_private<dx.ID3D12StateObject>, SetPrivateData: set_private<dx.ID3D12StateObject>,
+    SetPrivateDataInterface: set_private_interface<dx.ID3D12StateObject>, SetName: set_name<dx.ID3D12StateObject>,
+    GetDevice: child_device<dx.ID3D12StateObject, StateObject>)
+
+unsafe func properties_object(_ interface: *mut dx.ID3D12StateObjectProperties) -> *mut StateObjectObject {
+    return raw.from_void<StateObjectObject>(raw.cast<dx.ID3D12StateObjectProperties, PropertiesFace>(interface).pointee.object)
+}
+unsafe func properties_query(_ interface: *mut dx.ID3D12StateObjectProperties, _ id: *dx.GUID, _ output: *mut *mut Void) -> i32 {
+    return state_object_query(raw.cast<StateObjectObject, dx.ID3D12StateObject>(properties_object(interface)), id, output)
+}
+unsafe func properties_add_ref(_ interface: *mut dx.ID3D12StateObjectProperties) -> u32 {
+    return child_add_ref<dx.ID3D12StateObject, StateObject>(raw.cast<StateObjectObject, dx.ID3D12StateObject>(properties_object(interface)))
+}
+unsafe func properties_release(_ interface: *mut dx.ID3D12StateObjectProperties) -> u32 {
+    return child_release<dx.ID3D12StateObject, StateObject>(raw.cast<StateObjectObject, dx.ID3D12StateObject>(properties_object(interface)))
+}
+
+// Where the group of an export's name is in the identifiers, and for a hit group's shader ("group::closesthit", "::anyhit" or
+// "::intersection") the part named (target.ray_stack's); a group of -1 for no such name.
+struct NamedPart { let group: Int; let part: u32 }
+unsafe func named_part(_ object: *mut StateObjectObject, _ name: *u16) -> NamedPart {
+    let given = wide(name)
+    let all = given.span()
+    var end = all.count
+    for k in 0..<all.count { if k + 1 < all.count && all[k] == 58 && all[k + 1] == 58 { end = k } }
+    // The parts by their first letter past the colons: closesthit, anyhit, intersection.
+    let letter: u16 = if end + 2 < all.count { all[end + 2] } else { 0 }
+    let part: u32 = if letter == 99 { 1 } else if letter == 97 { 2 } else if letter == 105 { 3 } else { 0 }
+    let count = object.pointee.data.named.count()
+    for k in 0..<count {
+        let n = object.pointee.data.named.at(k)
+        if same_name(n.pointee.name.span(), all) { return NamedPart(group: k, part: 0) }
+        guard let front = core.slice_read(all, start: 0, count: end) else { continue }
+        if n.pointee.hit && part != 0 && same_name(n.pointee.name.span(), front) { return NamedPart(group: k, part: part) }
+    }
+    return NamedPart(group: -1, part: 0)
+}
+
+unsafe func shader_identifier(_ interface: *mut dx.ID3D12StateObjectProperties, _ name: *u16) -> *mut Void {
+    let object = properties_object(interface)
+    if name == nil { return nil }
+    let found = named_part(object, name)
+    if found.group < 0 || found.part != 0 || object.pointee.data.identifiers.count() == 0 { return nil }
+    return raw.erase(&object.pointee.data.identifiers.mutable_span()[32 * found.group])
+}
+unsafe func shader_stack(_ interface: *mut dx.ID3D12StateObjectProperties, _ name: *u16) -> UInt {
+    let object = properties_object(interface)
+    guard name != nil, case .some(let compute) = object.pointee.data.compute else { return 0xffff_ffff }
+    let found = named_part(object, name)
+    if found.group < 0 || (object.pointee.data.named.at(found.group).pointee.hit && found.part == 0) { return 0xffff_ffff }
+    return UInt(target.ray_stack(device_object(object.pointee.owner).pointee.backend.device(), compute.state.pointee.pipeline.handle.pointee, u32(found.group), found.part))
+}
+unsafe func pipeline_stack(_ interface: *mut dx.ID3D12StateObjectProperties) -> UInt {
+    guard case .some(let stack) = properties_object(interface).pointee.data.stack else { return 0 }
+    return UInt(stack.pointee.bytes.load(ordering: .relaxed))
+}
+unsafe func set_pipeline_stack(_ interface: *mut dx.ID3D12StateObjectProperties, _ bytes: UInt) {
+    guard case .some(let stack) = properties_object(interface).pointee.data.stack else { return }
+    if u64(bytes) < 0xffff_ffff { stack.pointee.bytes.store(u64(bytes), ordering: .relaxed) }
+}
+
+static var properties_methods: dx.ID3D12StateObjectPropertiesVtbl = dx.ID3D12StateObjectPropertiesVtbl(QueryInterface: properties_query,
+    AddRef: properties_add_ref, Release: properties_release, GetShaderIdentifier: shader_identifier, GetShaderStackSize: shader_stack,
+    GetPipelineStackSize: pipeline_stack, SetPipelineStackSize: set_pipeline_stack)
+
+// SetPipelineState1: the pipeline takes the compute pipeline's place.
+unsafe func set_rays_object(_ list: *mut RecordedList, _ owner: *dx.ID3D12Device, _ given: *mut dx.ID3D12StateObject) -> i32 {
+    let object = child_local<dx.ID3D12StateObject, StateObject, dx.ID3D12StateObjectVtbl>(given, owner, &state_object_methods)
+    if object == nil { return invalid_argument }
+    guard case .some(let compute) = object.pointee.data.compute else { return invalid_argument }
+    let handle: PipelineHandle = .compute(compute)
+    list.pointee.set_pipeline(&handle)
+    list.pointee.rays = object.pointee.data.stack
+    return 0
+}

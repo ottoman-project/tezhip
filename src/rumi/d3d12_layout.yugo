@@ -1,0 +1,1172 @@
+import core
+import dxil
+import rumi.dxbc
+import rumi.dxil as dxil_front
+import rumi.kir
+import rumi.msl
+import rumi.spirv
+
+// The compute stage (3) takes generated DXIL up to the container budget.
+// Graphics bytecode and root signatures retain their own limits.
+public func d3d12_stage_byte_limit(_ stage: u32) -> Int {
+    return if stage == 3 { dxil.max_container_bytes } else { 1048576 }
+}
+
+// A Direct3D 12 stage laid out for its root signature: Tezhip's bindless
+// model. CBVs, SRVs and UAVs are read from heap set 0, samplers from heap set 1, each resource
+// variable a runtime array of its descriptors indexed by heap index. The root block, the root
+// signature's arguments, is the push-constant block (d3d12_root.yugo); a descriptor table's word
+// is the heap index its descriptors start at.
+// - Metal: a shader-visible descriptor heap is an array of 32-byte entries, which a stage reads
+//   as arrays of descriptors (Vulkan's layout, KirMsl.heap), each variable at a binding of its
+//   own, all of a set's bindings over the same entries.
+// - Host Vulkan: a heap is a descriptor set of one array a descriptor type, each as long as the
+//   heap (d3d12_heap_bindings), the variables reading a type aliases of its binding. A descriptor
+//   written at heap index i is element i of its type's array.
+//
+// Increment 1: resources reached through descriptor tables. Each use of a register reads heap
+// entry push[table word] + the range's offset + (register - the range's base register).
+//
+// UAV counters (Metal): a structured UAV's hidden counter (the front end's set 3 buffer at its
+// UAV's binding + dxbc_kir_counter_offset, which has no register range of its own) is read through
+// the counter word of its UAV's heap entry, its third: a raw view of the entries (one more set 0
+// binding, which Metal points at them as every other) gives the address, used as a root
+// descriptor's is. Host Vulkan refuses them, as it does root descriptors.
+
+// VK_KHR_ray_query is independent of indirect ray launches and state object additions.
+public let d3d12_ray_queries: u32 = 1 << 15
+// Vulkan storage image atomics with a second view in the native resource heap.
+public let d3d12_image_atomics: u32 = 1 << 16
+// Vulkan 64-bit floating-point shader operations (shaderFloat64).
+public let d3d12_float64: u32 = 1 << 17
+// Typed buffer UAVs can have a second view for raw accesses on Vulkan.
+public let d3d12_raw_r32_uavs: u32 = 1 << 18
+
+@repr("C") public struct D3D12LayoutPolicy {
+    // The stage's D3D12_SHADER_VISIBILITY: 1 vertex, 5 pixel; compute stages see every parameter.
+    public var visibility: u32
+    // As D3DLayoutPolicy's (Metal's code alone): bit 0 bounds every buffer access by its range,
+    // bit 1 bounds image accesses and reads zeros from null descriptors, bit 6 leaves texel accesses to a GPU that bounds
+    // them itself. Host Vulkan's code: bit 7 buffers have GPU addresses, which root descriptors are read by, and bit 8 heaps
+    // hold UAV counters' (binding 6); stages reading either are refused without; and bit 9, a pixel
+    // stage's, rasterizer-ordered views' accesses are ordered (KirShader.interlock);
+    // bit 10: residency is read, and samples' minimum levels hold (KirShader.sparse); bit 11: every subgroup operation
+    // (KirShader.groups); bit 12: 64-bit atomics on buffers and shared memory, which stages with any are refused without;
+    // bit 13: resource heaps' descriptors are all at one binding, whatever their type (d3d12_any_binding);
+    // bit 14: the host bounds raw and structured buffers itself, as Direct3D does;
+    // bit 15: the Vulkan device has rayQuery enabled. Bit 16 selects native R64ui texture aliases.
+    // Bit 17 enables doubles. Bit 18 selects optional typed buffer aliases.
+    public var robust: u32 = 3
+    // 1: the stage's SV_Position stays as written (a stage another follows before the rasterizer).
+    public var keep_y: u32 = 0
+    // As D3DLayoutPolicy's (a pixel stage's): 1 makes its second colour output dual-source
+    // blending's second source; input_widths (Metal's alone) gives its vertex stage's output widths where wider than
+    // its inputs (4 bits a location below 16), each such input read as its components of the wider
+    // member. The policy has no padding: its bytes key the shader cache.
+    public var dual: u32 = 0
+    public var input_widths: u64 = 0
+    // A Metal pixel stage's static sample mask (Vulkan's pSampleMask, which Metal pipelines lack):
+    // samples of the first four whose bit is clear are not covered, through its sample mask output
+    // and coverage input; 0xffffffff for none.
+    public var sample_mask: u32 = 0xffff_ffff
+    // A Metal pixel stage's color locations whose render target's scalar kind is not the output's
+    // (bits 8-23, 2 bits a location: 1 float, 2 int, 3 uint; 0 as declared), which Metal refuses:
+    // the output takes the target's kind, its bits kept, as Direct3D writes them.
+    public var target_kinds: u32 = 0
+    // A pixel stage's pipeline's sample count (D3D12_GRAPHICS_PIPELINE_STATE_DESC's SampleDesc.Count),
+    // which the rasterizer's sample queries answer (DXBC's sampleinfo and samplepos of the rasterizer,
+    // DXIL's RenderTargetGetSampleCount and RenderTargetGetSamplePosition); 0 unknown: DXBC reads it
+    // from a pushed word as D3D11's layout pushes it, DXIL refuses the queries.
+    public var raster_samples: u32 = 0
+    // As D3DLayoutPolicy's, both targets: a pixel stage's
+    // locations whose targets are A8_UNORM (a bit a location; made as R8, its alpha written to lane 0), and the cull
+    // distances of the pipeline's rasterized stage, the count in bits 0-3 and, on host Vulkan, the location of their
+    // kept flags in bits 8-12 (a vertex stage's to hand on, a pixel stage's to test: kir_culls.yugo; Metal's pixel stage
+    // tests its rasterized stage's MSL flags by the count alone).
+    public var alpha_targets: u32 = 0
+    public var culls: u32 = 0
+    // A Metal pixel stage's logic operation: D3D12_LOGIC_OP plus 1, 0 for none, applied to its integer
+    // outputs at the locations in `logic_targets` (a bit each, below 8; bits 8-31 their channels' widths and signedness)
+    // with the attachments' values (kir_logic_outputs).
+    public var logic: u32 = 0
+    public var logic_targets: u32 = 0
+    // A Metal pixel stage of grown triangles (msl's KirMsl.grow_test): 1 conservative rasterization,
+    // 0x100 | N a forced sample count N (1, 2, 4, 8 or 16), 0 for none. `grow_reserved` is 0 (the policy has no padding).
+    public var grow: u32 = 0
+    public var grow_reserved: u32 = 0
+    // A DXIL pixel stage of a mesh pipeline (linked 1): its plain inputs read the mesh stage's
+    // outputs that `links` gives (d3d12_mesh_links), per-primitive ones flat. The policy has no
+    // padding.
+    public var linked: u32 = 0
+    public var links: [u8; 128] = [0; 128]
+}
+
+public let d3d12_resource_heap_set: u32 = 0
+public let d3d12_sampler_heap_set: u32 = 1
+// The device's static samplers (a heap of samplers it fills with each distinct static sampler its
+// root signatures declare), which stages read at constant indices: set 2, laid out as set 1.
+public let d3d12_static_sampler_set: u32 = 2
+// Host Vulkan's heap sets: set 0's bindings are its descriptor types' arrays, binding b holding
+// VkDescriptorType b + 2 (sampled images, storage images, uniform texel buffers, storage texel
+// buffers, uniform buffers, storage buffers); set 1's binding 0 its samplers.
+public let d3d12_heap_bindings: u32 = 6
+// Set 0's one array in place of those where a descriptor holds any type (conversion/vulkan/heaps.yugo's heap_any_binding).
+public let d3d12_any_binding: Int = 7
+
+// Reads host Vulkan's resource heaps through that one binding.
+func d3d12_join_bindings(_ s: inout kir.KirShader) {
+    for v in 0..<s.variables.count() {
+        let variable = s.variables.span()[v]
+        if variable.function >= 0 || variable.storage == 9 || variable.set != 0 || variable.binding < 0 || variable.binding >= Int(d3d12_heap_bindings) { continue }
+        s.variables.mutable_span()[v].binding = d3d12_any_binding
+    }
+}
+
+public struct D3D12LayoutStage {
+    // The translated stage; its resources are the heaps' bindings (set, binding, kind, count 0).
+    public var stage: SpirvStage
+    // A vertex stage's input signature, for linking input layouts; empty otherwise.
+    public var signature: dxbc.DxbcSignature
+}
+
+// A resource variable the stage reads, and its register range: its class (0 CBV, 1 SRV, 2
+// sampler, 3 UAV), space and registers, and whether the variable is an array of them.
+struct D3D12Slot { let variable: Int; let class_: u32; let space: u32; let lower: u32; let upper: u32; let array: Bool }
+
+// D3D12_DESCRIPTOR_RANGE_TYPE of a register class.
+func d3d12_range_kind(_ class_: u32) -> u32 {
+    return if class_ == 0 { d3d12_range_cbv } else if class_ == 1 { d3d12_range_srv } else if class_ == 2 { d3d12_range_sampler } else { d3d12_range_uav }
+}
+
+// D3D12_ROOT_SIGNATURE_FLAG_DENY_*_SHADER_ROOT_ACCESS of a stage's visibility; 0 for compute.
+func d3d12_denied(_ visibility: u32) -> u32 {
+    return if visibility == 1 { 0x2 } else if visibility == 2 { 0x4 } else if visibility == 3 { 0x8 } else if visibility == 4 { 0x10 }
+        else if visibility == 5 { 0x20 } else if visibility == 6 { 0x100 } else if visibility == 7 { 0x200 } else { 0 }
+}
+
+func d3d12_layout_error(_ kind: kir.ShaderErrorKind) -> kir.ShaderError { return kir.ShaderError(kind: kind, detail: .interface, word: 0, id: 0) }
+
+// Translates DXBC or DXIL bytecode of program type `stage` (1 vertex, 2 pixel, 3 compute) for
+// Metal or host Vulkan, laid out for the root signature `root` (its RTS0 part or a container of
+// it) as the stage with visibility `policy.visibility` sees it.
+// `statics` gives each of the root signature's static samplers its index in the device's static
+// sampler heap (set 2).
+// A mesh stage's outputs as spirv_varyings gives a vertex stage's (4 bits a location, the
+// components written): its per-vertex and per-primitive arrays' elements.
+func d3d12_mesh_varyings(_ s: borrowing kir.KirShader) -> u64 {
+    var widths: u64 = 0
+    for v in 0..<s.variables.count() {
+        let variable = s.variables.span()[v]
+        if variable.function >= 0 || variable.storage != kir.kir_output || variable.location < 0 || variable.builtin >= 0 { continue }
+        let array = s.types.span()[s.types.span()[variable.type_].element]
+        if array.kind != .array { continue }
+        let (slots, slot_type) = spirv_slots(s, array.element)
+        let t = s.types.span()[slot_type]
+        let width = if t.kind == .vector { t.count } else if t.kind == .float_ || t.kind == .int_ { 1 } else { 0 }
+        if width == 0 { continue }
+        for k in 0..<slots {
+            let location = variable.location + k
+            if location >= 16 { continue }
+            let shift = u64(4 * location)
+            if u64(width) > (widths >> shift) & 0xf { widths = (widths & ~(u64(0xf) << shift)) | (u64(width) << shift) }
+        }
+    }
+    return widths
+}
+
+public func d3d12_layout_stage(_ bytes: ReadSpan<u8>, _ stage: u32, _ metal: Bool, _ root: ReadSpan<u8>, _ statics: ReadSpan<u32>,
+    _ policy: D3D12LayoutPolicy,
+    _ allocator: borrowing Allocator, stream_output: dxbc.DxbcStreamOutput? = .none) -> Result<D3D12LayoutStage, kir.ShaderError> {
+    // Mesh and amplification stages (spirv_mesh_shader, spirv_task_shader).
+    let meshlet = stage == spirv_mesh_shader || stage == spirv_task_shader
+    // Geometry, hull and domain stages of their own: host Vulkan's alone (Metal's run in one module, d3d12_side_stage).
+    let staged = !metal && (stage == spirv_geometry || stage == spirv_tess_control || stage == spirv_tess_evaluation)
+    let supported = u32(32707) | d3d12_ray_queries | d3d12_image_atomics | d3d12_float64 | d3d12_raw_r32_uavs
+    if stage < 1 || (stage > 3 && !meshlet && !staged) || policy.visibility > 7 || policy.robust & ~supported != 0 ||
+        policy.keep_y > 1 || policy.dual > 1 || policy.target_kinds & ~u32(0x00ff_ff00) != 0 ||
+        policy.raster_samples > 64 || policy.linked > 1 || policy.alpha_targets > 0xff || policy.culls & 0xf > 8 ||
+        policy.culls & ~u32(0x1f0f) != 0 || (stage != 2 && policy.alpha_targets != 0) || (stage != 1 && stage != 2 && policy.culls != 0) ||
+        policy.logic > 16 || (policy.logic != 0 && (stage != 2 || !metal)) || policy.grow_reserved != 0 ||
+        (policy.grow != 0 && (stage != 2 || !metal || (policy.grow != 1 && policy.grow & ~u32(0x11f) != 0))) ||
+        (stage != 2 && (policy.dual != 0 || policy.input_widths != 0 || policy.sample_mask != 0xffff_ffff || policy.target_kinds != 0 || policy.raster_samples != 0 ||
+            policy.linked != 0)) {
+        return .err(kir.ShaderError(kind: .malformed, detail: .entry_point, word: 0, id: 0))
+    }
+    let part = d3d12_root_part(root)?
+    let signature_root = d3d12_root(part, allocator)?
+    var signature = dxbc.dxbc_empty_signature()
+    let links: [u8; 128]? = if policy.linked == 1 { .some(policy.links) } else { .none }
+    let (laid, root_words) = d3d12_layout_ir(bytes, stage, metal, signature_root, statics, policy.visibility, policy.keep_y == 1, &signature,
+        allocator, raster_samples: policy.raster_samples, links: links, stream_output: stream_output, addresses: metal || policy.robust & 128 != 0,
+        counted: metal || policy.robust & 256 != 0, wide_atomics: !metal && policy.robust & 4096 != 0,
+        image_atomics: !metal && policy.robust & d3d12_image_atomics != 0,
+        raw_r32_uavs: !metal && policy.robust & d3d12_raw_r32_uavs != 0,
+        doubles: !metal && policy.robust & d3d12_float64 != 0,
+        ordered_heaps: stage == 2 && (metal || policy.robust & 512 != 0),
+        bounded: !metal && policy.robust & 16384 != 0, vertex_waves: !metal && stage == 1 && policy.robust & 2048 != 0)?
+    var ir = consume laid
+    let kind = stage
+    // A8_UNORM targets' alpha, and host Vulkan's cull distances through kept flags (a pixel stage's CullDistance
+    // inputs through the distances handed on past them, or zeros).
+    if kind == 2 && policy.alpha_targets != 0 { kir.kir_retarget_outputs(&ir, 0, policy.alpha_targets)? }
+    // Logic operations through the attachments' values (Metal's framebuffer fetch).
+    if kind == 2 && policy.logic != 0 { kir.kir_logic_outputs(&ir, policy.logic - 1, policy.logic_targets)? }
+    if !metal && policy.robust & 512 != 0 { ir.interlock = true }
+    if !metal && policy.robust & 1024 != 0 { ir.sparse = true }
+    if !metal && policy.robust & 2048 != 0 { ir.groups = true }
+    if !metal && policy.robust & 8192 != 0 { d3d12_join_bindings(&ir) }
+    if !metal && policy.robust & d3d12_ray_queries == 0 && d3d12_queries(ir) {
+        return .err(kir.ShaderError(kind: .unsupported, detail: .instruction, word: 0, id: 0))
+    }
+    if !metal && policy.robust & 4096 == 0 {
+        for c in ir.capabilities.span() { if c == 12 { return .err(kir.ShaderError(kind: .unsupported, detail: .instruction, word: 0, id: 0)) } }   // Int64Atomics
+    }
+    if !metal && kind == 2 { kir.kir_cull_inputs(&ir, Int(policy.culls & 0xf), Int(policy.culls >> 8))? }
+    if !metal && policy.culls != 0 {
+        let location = Int(policy.culls >> 8)
+        if kind == 2 { kir.kir_cull_test(&ir, Int(policy.culls & 0xf), location)? } else { kir.kir_cull_flags(&ir, location)? }
+    }
+    guard let resource_storage = core.try_buffer<SpirvResource>(capacity: 8, allocator: allocator),
+        let input_storage = core.try_buffer<SpirvInput>(capacity: 8, allocator: allocator),
+        let entry_storage = core.try_buffer<u8>(capacity: 8, allocator: allocator)
+    else { return .err(kir.spv_error(.out_of_memory, .allocation)) }
+    var resources = consume resource_storage
+    var inputs = consume input_storage
+    var entry = consume entry_storage
+    let push = d3d12_collect(ir, kind, root_words, &resources, &inputs)?
+    d3d12_entry_name(ir, &entry)
+    let robust = metal && policy.robust & 1 != 0
+    let robust_images = metal && policy.robust & 2 != 0
+    let role = if kind == 1 { msl.kir_msl_raster } else if kind == 2 { msl.kir_msl_fragment } else if kind == spirv_mesh_shader { msl.kir_msl_mesh_shader }
+        else if kind == spirv_task_shader { msl.kir_msl_task_shader } else { msl.kir_msl_compute }
+    let none: [msl.KirMslFetch; 16] = [msl.KirMslFetch(binding: 0, offset: 0, format: 0, stride: 0, step: 0); 16]
+    // Host Vulkan's dual-source blending: the second colour is location 0's index 1.
+    if !metal && kind == 2 && policy.dual == 1 { kir_second_source(&ir) }
+    let code = if !metal { spirv.kir_to_spirv(ir, allocator: allocator)? }
+        else { msl.kir_to_msl_vulkan(ir, role, 0, 0, 0, false, robust, none, allocator,
+            input_widths: if kind == 2 { policy.input_widths } else { 0 }, robust_images: robust_images,
+            output_variant: (if kind == 2 && policy.sample_mask != 0xffff_ffff { (u32(1) << 28) | ((policy.sample_mask & 0xf) << 24) } else { 0 }) |
+                (if kind == 2 && policy.target_kinds != 0 { policy.target_kinds | (u32(1) << 30) } else { 0 }),
+            nulls: robust_images, dual: kind == 2 && policy.dual == 1, heap: true,
+            cull_test: if kind == 2 { Int(policy.culls & 0xf) } else { 0 }, grow_test: if kind == 2 { policy.grow } else { 0 },
+            bounded_texels: policy.robust & 64 != 0, constant_rows: robust)? }
+    var local_size: [u32; 3] = [0, 0, 0]
+    if kind == 3 || meshlet { for k in 0..<3 { local_size[k] = u32(ir.entry.local_size[k]) } }
+    // As spirv_stage's: a mesh stage's primitives (0 points, 1 lines, 2 triangles) in bits 0-7, a mesh
+    // or task stage's payload bytes from bit 8.
+    let outputs: u32 = if kind == 2 { msl.kir_msl_fragment_writes(ir) | msl.kir_msl_fragment_kinds(ir) }
+        else if kind == spirv_mesh_shader { (if ir.entry.mesh_output == 5269 { u32(1) } else { 2 }) | (msl.kir_msl_payload_bytes(ir) << 8) }
+        else if kind == spirv_task_shader { msl.kir_msl_payload_bytes(ir) << 8 } else { 0 }
+    let translated = SpirvStage(code: consume code, resources: consume resources, inputs: consume inputs, entry: consume entry,
+        stage: kind, push_bytes: u32(push), direct_sets: 0, dynamic_bindings: root_words, dynamic_starts: 0, local_size: local_size,
+        varyings: if kind == spirv_mesh_shader { d3d12_mesh_varyings(ir) } else { spirv_varyings(ir, kind) }, outputs: outputs)
+    return .ok(D3D12LayoutStage(stage: consume translated, signature: consume signature))
+}
+
+// The KIR of DXBC or DXIL bytecode of program type `stage` (1 vertex, 2 pixel, 3 compute,
+// spirv_geometry, spirv_tess_control or spirv_tess_evaluation) laid out for the root signature
+// `root` as a stage of `visibility` sees it (compute stages see every parameter), and the root
+// block's words it reads; a vertex stage's input signature into `signature`. DXIL's geometry, hull
+// and domain stages are refused. A DXBC stage declaring stream output takes its capture
+// outputs (kir_from_dxbc's `stream_output`; DXIL's refused) and a geometry stage its rasterized stream.
+func d3d12_layout_ir(_ bytes: ReadSpan<u8>, _ stage: u32, _ metal: Bool, _ root: borrowing D3D12Root, _ statics: ReadSpan<u32>,
+    _ visibility: u32, _ keep_y: Bool, _ signature: inout dxbc.DxbcSignature, _ allocator: borrowing Allocator, raster_samples: u32 = 0,
+    links: [u8; 128]? = .none, stream_output: dxbc.DxbcStreamOutput? = .none, rasterized_stream: Int = 0, addresses: Bool = true, counted: Bool = true,
+    wide_atomics: Bool = false, image_atomics: Bool = false, raw_r32_uavs: Bool = false, doubles: Bool = false, ordered_heaps: Bool = false,
+    bounded: Bool = false, vertex_waves: Bool = false)
+    -> Result<(kir.KirShader, u64), kir.ShaderError> {
+    var ir: kir.KirShader
+    if case .ok(_) = dxil.find_part(bytes, 0x4c49_5844) {
+        if stage > 3 && stage != spirv_geometry && stage != spirv_tess_control && stage != spirv_tess_evaluation && stage != spirv_mesh_shader &&
+            stage != spirv_task_shader {
+            return .err(kir.ShaderError(kind: .unsupported, detail: .entry_point, word: 0, id: 0))
+        }
+        if let _ = stream_output { return .err(kir.ShaderError(kind: .unsupported, detail: .entry_point, word: 0, id: 0)) }
+        ir = dxil_front.import_dxil(bytes, allocator, flip_y: !keep_y, id_bases: stage == 1, id_builtins: true, raster_samples: raster_samples,
+            links: links, windows: metal, wide_atomics: wide_atomics, bounded: bounded, fused: !metal, vertex_waves: vertex_waves,
+            ordered_heaps: ordered_heaps, image_atomics: image_atomics, doubles: doubles)?
+        if stage == 1 {
+            guard case .ok(let found) = dxil.find_part(bytes, dxbc.dxbc_tag_isg1) else { return .err(dxil_front.dx_bad()) }
+            let chunk = dxbc.DxbcChunk(tag: dxbc.dxbc_tag_isg1, offset: found.offset, bytes: found.length)
+            guard case .ok(let sig) = dxbc.dxbc_signature(bytes, chunk, narrow: true) else { return .err(dxil_front.dx_bad()) }
+            signature = consume sig
+        }
+    } else {
+        // Mesh pipelines' pixel stages are DXIL (a mesh stage's linkage, d3d12_mesh_links).
+        if let _ = links { return .err(kir.ShaderError(kind: .unsupported, detail: .entry_point, word: 0, id: 0)) }
+        guard case .ok(var container) = dxbc.dxbc_parse(bytes) else { return .err(kir.ShaderError(kind: .malformed, detail: .header, word: 0, id: 0)) }
+        guard case .ok(let program) = dxbc.dxbc_decode(bytes, container) else {
+            return .err(kir.ShaderError(kind: .malformed, detail: .instruction, word: 0, id: 0))
+        }
+        // SV_VertexID and SV_InstanceID less the draw's bases, read as DrawParameters' builtins:
+        // the push-constant block is the root block's.
+        ir = dxbc.kir_from_dxbc(container, program, flip_y: !keep_y, id_bases: stage == 1, rasterized_stream: rasterized_stream,
+            id_builtins: true, raster_samples: raster_samples, stream_output: stream_output, windows: metal, bounded: bounded, fused: !metal, allocator: allocator)?
+        if stage == 1 { core.swap(&signature, &container.inputs) }
+    }
+    let kind: u32 = switch ir.entry.stage {
+        case .vertex: 1; case .fragment: 2; case .compute: 3; case .geometry: spirv_geometry
+        case .tessellation_control: spirv_tess_control; case .tessellation_evaluation: spirv_tess_evaluation
+        case .mesh: spirv_mesh_shader; case .task: spirv_task_shader; default: 0
+    }
+    if kind == 0 { return .err(kir.ShaderError(kind: .unsupported, detail: .entry_point, word: 0, id: 0)) }
+    if kind != stage { return .err(kir.ShaderError(kind: .malformed, detail: .entry_point, word: 0, id: 0)) }
+    let seen = if kind == 3 { d3d12_visibility_all } else { visibility }
+    if statics.count != root.samplers.count() { return .err(d3d12_layout_error(.malformed)) }
+    let root_words = d3d12_bind(&ir, root, statics, seen, metal, addresses, counted, raw_r32_uavs)?
+    ir.entry.constant_rows = metal
+    kir.kir_validate(ir, allocator: allocator)?
+    return .ok((consume ir, root_words))
+}
+
+// The heap bindings a laid-out stage reads, added to `resources` (each once), a vertex stage's
+// inputs to `inputs`; gives its push bytes, the root block's words up to the last of `root_words` (bit n for word n).
+func d3d12_collect(_ ir: borrowing kir.KirShader, _ kind: u32, _ root_words: u64, _ resources: inout core.Buffer<SpirvResource>,
+    _ inputs: inout core.Buffer<SpirvInput>) -> Result<Int, kir.ShaderError> {
+    var push = 0
+    let referenced = d3d12_references(ir)
+    for v in 0..<ir.variables.count() {
+        let variable = ir.variables.span()[v]
+        if variable.function >= 0 { continue }
+        if variable.storage == 9 {
+            push = 4 * (64 - Int(core.leading_zeros(root_words)))
+            continue
+        }
+        if variable.set >= 0 && variable.binding >= 0 && referenced.span()[v] {
+            let resource = SpirvResource(set: u32(variable.set), binding: u32(variable.binding), kind: spirv_resource_kind(ir, v)?, count: 0)
+            // Host Vulkan's aliases of a binding name it once.
+            var listed = false
+            for r in resources.span() { if r.set == resource.set && r.binding == resource.binding { listed = true } }
+            if !listed { resources.append(resource) }
+        }
+        if variable.storage == 1 && kind == 1 && variable.location >= 0 && variable.builtin < 0 {
+            let pointee = ir.types.span()[variable.type_].element
+            let (count, slot_type) = spirv_slots(ir, pointee)
+            for k in 0..<count { inputs.append(spirv_input(ir, slot_type, variable.location + k)?) }
+        }
+    }
+    return .ok(push)
+}
+
+// Whether a stage has inline ray queries.
+func d3d12_queries(_ ir: borrowing kir.KirShader) -> Bool {
+    for t in ir.types.span() { if t.kind == .ray_query { return true } }
+    return false
+}
+
+// A stage's entry point name, its bytes.
+func d3d12_entry_name(_ ir: borrowing kir.KirShader, _ entry: inout core.Buffer<u8>) {
+    let name = ir.words.span()
+    for w in 0..<ir.entry.name_words {
+        let word = name[ir.entry.name + w]
+        for k in 0..<4 {
+            let byte = u8((word >> u32(8 * k)) & 0xff)
+            if byte == 0 { break }
+            entry.append(byte)
+        }
+    }
+}
+
+// Root words `first` to `first` + `count` - 1, bit n for word n.
+func d3d12_word_bits(_ first: u32, _ count: u32) -> u64 {
+    var bits: u64 = 0
+    if first >= d3d12_root_words { return 0 }   // the shader record's
+    for k in first..<core.min(first + count, d3d12_root_words) { bits |= u64(1) << u64(k) }
+    return bits
+}
+
+// The same test as kir_variable_referenced for every variable, including any operands
+// outside live instructions. Recompute after binding because root arguments replace uses.
+func d3d12_references(_ s: borrowing kir.KirShader) -> core.Buffer<Bool> {
+    var referenced = core.buffer<Bool>(capacity: s.variables.count())
+    for _ in 0..<s.variables.count() { referenced.append(false) }
+    for r in s.operands.span() {
+        if r.kind == .variable && r.index >= 0 && r.index < referenced.count() { referenced.mutable_span()[r.index] = true }
+    }
+    return consume referenced
+}
+
+// Binds a stage's resources through the root signature `root`, as a stage of `visibility` sees
+// it: each resource variable becomes a runtime array in its heap's set, and each use reads it at
+// its register's heap index. A register no visible parameter binds is invalid_binding. Gives the
+// root block's words the stage reads, bit n for word n.
+func d3d12_bind(_ s: inout kir.KirShader, _ root: borrowing D3D12Root, _ statics: ReadSpan<u32>, _ visibility: u32, _ metal: Bool, _ addresses: Bool,
+    _ counted: Bool, _ raw_r32_uavs: Bool)
+    -> Result<u64, kir.ShaderError> {
+    let none = d3d12_no_root()
+    return d3d12_bind_with(&s, root, none, statics, visibility, metal, addresses, counted, raw_r32_uavs)
+}
+
+// d3d12_bind for a ray tracing stage whose local root signature is `local` (d3d12_local_root's; no
+// parameters for none): its registers are bound first, through the shader record. `statics` gives
+// the root signature's static samplers' indices, then the local one's.
+func d3d12_bind_with(_ s: inout kir.KirShader, _ root: borrowing D3D12Root, _ local: borrowing D3D12Root, _ statics: ReadSpan<u32>,
+    _ visibility: u32, _ metal: Bool, _ addresses: Bool, _ counted: Bool, _ raw_r32_uavs: Bool) -> Result<u64, kir.ShaderError> {
+    var slots = core.buffer<D3D12Slot>(capacity: 8)
+    // Reuse the reference flags for the variables retyped by binding. Clear
+    // every consumed flag, including those for locals and non-descriptors.
+    var referenced = d3d12_references(s)
+    // Index the declared ranges by variable, retaining the last match. The
+    // instruction use lists can reuse this storage once slots are resolved.
+    var ranges = core.buffer<Int>(capacity: if s.d3d_ranges.count() == 0 { 0 } else { s.variables.count() })
+    if s.d3d_ranges.count() != 0 {
+        for _ in 0..<s.variables.count() { ranges.append(-1) }
+        for i in 0..<s.d3d_ranges.count() {
+            let v = s.d3d_ranges.span()[i].variable
+            if v >= 0 && v < ranges.count() { ranges.mutable_span()[v] = i }
+        }
+    }
+    // Counter slots (class d3d12_counter_class): their UAV's space and registers.
+    for v in 0..<s.variables.count() {
+        if !referenced.span()[v] { continue }
+        referenced.mutable_span()[v] = false
+        let variable = s.variables.span()[v]
+        if variable.function >= 0 || variable.set < 0 || variable.set > 3 || variable.binding < 0 || variable.storage == 9 { continue }
+        var slot = D3D12Slot(variable: v, class_: u32(variable.set), space: 0, lower: u32(variable.binding), upper: u32(variable.binding), array: false)
+        if ranges.count() != 0 && ranges.span()[v] >= 0 {
+            let r = s.d3d_ranges.span()[ranges.span()[v]]
+            slot = D3D12Slot(variable: v, class_: r.class_, space: r.space, lower: r.lower, upper: r.upper, array: r.lower != r.upper)
+        } else if variable.set == 3 && variable.binding >= dxbc.dxbc_kir_counter_offset {
+            guard let counted = d3d12_counted_uav(s, variable.binding - dxbc.dxbc_kir_counter_offset) else {
+                return .err(d3d12_layout_error(.invalid_binding))
+            }
+            slot = D3D12Slot(variable: v, class_: d3d12_counter_class, space: counted.space, lower: counted.lower, upper: counted.upper, array: false)
+        }
+        slots.append(slot)
+    }
+    if slots.count() == 0 {
+        if metal { d3d12_leave_sets(&s) }
+        return .ok(0)
+    }
+    if root.flags & d3d12_denied(visibility) != 0 { return .err(d3d12_layout_error(.invalid_binding)) }
+    let uint_type = kir.kir_scalar_type(&s, .int_, false)?
+    var b = D3D12Binder(uint_type: uint_type, visibility: visibility, metal: metal, addresses: addresses, counted: counted, raw_r32_uavs: raw_r32_uavs,
+        blocks: D3D12Blocks(push: kir.kir_none(), record: kir.kir_none()), next: [0, 0, 0], words: 0,
+        retyped: consume referenced, entries: kir.kir_none())
+    let shared = root.samplers.count()
+    let uses = d3d12_descriptor_uses(s, consume ranges)
+    for slot in slots.span() {
+        if d3d12_bind_slot(&s, &b, uses, slot, local, statics[shared..<statics.count], true)? { continue }
+        if !d3d12_bind_slot(&s, &b, uses, slot, root, statics[0..<shared], false)? { return .err(d3d12_layout_error(.invalid_binding)) }
+    }
+    s.d3d_ranges.clear()
+    if metal { d3d12_leave_sets(&s) }
+    // SPIR-V requires each variable to follow its type. Slots were visited
+    // in variable order, which is also the order of the moved declarations.
+    if b.has_retyped { kir.kir_declare_marked_last(&s, b.retyped.span()) }
+    return .ok(b.words)
+}
+
+// Resources nothing reads leave the heap sets, whose layouts their registers are no place in: those the shader only declares
+// (DXC leaves them out, Mesa's writer does not) and those root constants or addresses took the place of. The SPIR-V backend
+// omits them by itself.
+func d3d12_leave_sets(_ s: inout kir.KirShader) {
+    let referenced = d3d12_references(s)
+    for v in 0..<s.variables.count() {
+        let variable = s.variables.span()[v]
+        if variable.function >= 0 || variable.set < 0 || variable.set > 3 || variable.storage == 9 || referenced.span()[v] { continue }
+        s.variables.mutable_span()[v].set = -1
+    }
+}
+
+// The blocks stages read root arguments from, made at their first use: the root block (push
+// constants) and, for a local root signature's, the shader record. A root word below
+// d3d12_root_words is the root block's; word d3d12_root_words + n is the record's word n.
+struct D3D12Blocks { var push: kir.KirRef; var record: kir.KirRef }
+
+// d3d12_bind's state: the blocks, each heap set's next binding, the root block's words read, the
+// variables retyped, and the raw view of the resource heap's entries that counters' and
+// acceleration structures' addresses are read through.
+struct D3D12Binder {
+    let uint_type: Int; let visibility: u32; let metal: Bool; let addresses: Bool; let counted: Bool
+    let raw_r32_uavs: Bool
+    var blocks: D3D12Blocks
+    var next: [Int; 3]
+    var words: u64
+    var retyped: core.Buffer<Bool>
+    var has_retyped: Bool = false
+    var entries: kir.KirRef
+}
+
+// KIR insertions append to the instruction buffer. Binding a slot introduces no
+// uses of other slots, so instruction indices stay valid until binding finishes.
+// Prepend in reverse order to preserve emission order. Visit an instruction once
+// per variable even when several of its operands read the same variable.
+struct D3D12Use { let instruction: Int; let next: Int }
+struct D3D12Uses { var first: core.Buffer<Int>; var links: core.Buffer<D3D12Use> }
+
+func d3d12_descriptor_uses(_ s: borrowing kir.KirShader, _ scratch: core.Buffer<Int>) -> D3D12Uses {
+    let count = s.variables.count()
+    var uses = D3D12Uses(first: consume scratch, links: core.buffer<D3D12Use>(capacity: count))
+    if uses.first.count() == 0 { uses.first = core.buffer<Int>(capacity: count) }
+    else { uses.first.clear() }
+    for _ in 0..<count { uses.first.append(-1) }
+    var at = s.instructions.count()
+    while at > 0 {
+        at -= 1
+        let i = s.instructions.span()[at]
+        if i.block < 0 { continue }
+        for j in i.first..<(i.first + i.count) {
+            let r = s.operands.span()[j]
+            if r.kind != .variable || r.index < 0 || r.index >= count { continue }
+            let v = s.variables.span()[r.index]
+            if v.function >= 0 || v.set < 0 || v.set > 3 || v.binding < 0 || v.storage == 9 { continue }
+            let first = uses.first.span()[r.index]
+            if first >= 0 && uses.links.span()[first].instruction == at { continue }
+            uses.first.mutable_span()[r.index] = uses.links.count()
+            uses.links.append(D3D12Use(instruction: at, next: first))
+        }
+    }
+    return consume uses
+}
+
+// Binds a slot through a root signature, `local` the stage's local one; false when no visible
+// parameter of it does.
+func d3d12_bind_slot(_ s: inout kir.KirShader, _ b: inout D3D12Binder, _ uses: borrowing D3D12Uses, _ slot: D3D12Slot, _ root: borrowing D3D12Root, _ statics: ReadSpan<u32>,
+    _ local: Bool) -> Result<Bool, kir.ShaderError> {
+    // A UAV counter: the address in its UAV's heap entry on Metal, in the heap's counters (binding 6) on host Vulkan.
+    if slot.class_ == d3d12_counter_class {
+        if !b.counted { return .err(d3d12_layout_error(.unsupported)) }
+        var located = false
+        for r in root.ranges.span() {
+            let p = root.parameters.span()[Int(r.parameter)]
+            if p.visibility != d3d12_visibility_all && b.visibility != d3d12_visibility_all && p.visibility != b.visibility { continue }
+            if r.kind != d3d12_range_uav || r.space != slot.space || slot.lower < r.base { continue }
+            if r.count != d3d12_unbounded && slot.upper > r.base + (r.count - 1) { continue }
+            if b.entries.kind == .none {
+                b.entries = d3d12_entries_view(&s, b.uint_type, if b.metal { b.next[0] } else { d3d12_counters_binding })?
+                b.next[0] += 1
+            }
+            d3d12_bind_counter(&s, uses, slot.variable, b.entries, p.word, r.offset + (slot.lower - r.base), b.uint_type, &b.blocks, b.metal)?
+            b.words |= d3d12_word_bits(p.word, 1)
+            located = true
+            break
+        }
+        return .ok(located)
+    }
+    if d3d12_is_structure(s, slot.variable) { return d3d12_bind_structure(&s, &b, slot, root, local) }
+    // A CBV of root constants: its reads become reads of the root block's words.
+    if slot.class_ == 0 && !slot.array {
+        var constants = false
+        for p in root.parameters.span() {
+            if p.kind != d3d12_parameter_constants || p.register != slot.lower || p.space != slot.space { continue }
+            if p.visibility != d3d12_visibility_all && b.visibility != d3d12_visibility_all && p.visibility != b.visibility { continue }
+            d3d12_bind_constants(&s, slot.variable, p.word, b.uint_type, &b.blocks)?
+            b.words |= d3d12_word_bits(p.word, p.values)
+            constants = true
+            break
+        }
+        if constants { return .ok(true) }
+    }
+    // A root CBV, SRV or UAV: a buffer read by the address in its parameter's two root words
+    // (physical pointers, where host Vulkan has them).
+    if !slot.array && slot.class_ != 2 {
+        let kind = if slot.class_ == 0 { d3d12_parameter_cbv } else if slot.class_ == 1 { d3d12_parameter_srv } else { d3d12_parameter_uav }
+        var addressed = false
+        for p in root.parameters.span() {
+            if p.kind != kind || p.register != slot.lower || p.space != slot.space { continue }
+            if p.visibility != d3d12_visibility_all && b.visibility != d3d12_visibility_all && p.visibility != b.visibility { continue }
+            if !b.addresses { return .err(d3d12_layout_error(.unsupported)) }
+            d3d12_bind_address(&s, uses, slot.variable, p.word, b.uint_type, &b.blocks, b.metal)?
+            b.words |= d3d12_word_bits(p.word, 2)
+            addressed = true
+            break
+        }
+        if addressed { return .ok(true) }
+    }
+    // The table range holding the slot's registers.
+    var word: u32 = 0
+    var delta: u32 = 0
+    var found = false
+    // A range read straight from a heap at the shader's heap index (Shader Model 6.6), which the
+    // root signature's CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED (0x400) or SAMPLER_HEAP_DIRECTLY_INDEXED
+    // (0x800) allows.
+    let direct = slot.space == kir.kir_d3d_heap_space
+    if direct {
+        if local { return .ok(false) }
+        if root.flags & (if slot.class_ == 2 { u32(0x800) } else { u32(0x400) }) == 0 { return .err(d3d12_layout_error(.invalid_binding)) }
+        found = true
+    }
+    // A static sampler: the device's static heap at its index (-1: a table's descriptors).
+    var fixed: Int = -1
+    if slot.class_ == 2 && !slot.array {
+        for k in 0..<root.samplers.count() {
+            let sampler = root.samplers.span()[k]
+            if sampler.register != slot.lower || sampler.space != slot.space { continue }
+            if sampler.visibility != d3d12_visibility_all && b.visibility != d3d12_visibility_all && sampler.visibility != b.visibility { continue }
+            fixed = Int(statics[k])
+            found = true
+            break
+        }
+    }
+    for r in root.ranges.span() {
+        if found { break }
+        let p = root.parameters.span()[Int(r.parameter)]
+        if p.visibility != d3d12_visibility_all && b.visibility != d3d12_visibility_all && p.visibility != b.visibility { continue }
+        if r.kind != d3d12_range_kind(slot.class_) || r.space != slot.space || slot.lower < r.base { continue }
+        // An unbounded array's registers are those its range has (vkd3d's tests bind one through
+        // a bounded range, as Direct3D allows); a bounded array lies within the range.
+        let last = if r.count == d3d12_unbounded { u32(0xffff_ffff) } else { r.base + (r.count - 1) }
+        if slot.upper != 0xffff_ffff && slot.upper > last { continue }
+        word = p.word; delta = r.offset + (slot.lower - r.base); found = true
+        break
+    }
+    if !found { return .ok(false) }
+    b.retyped.mutable_span()[slot.variable] = true
+    b.has_retyped = true
+    if fixed < 0 && !direct { b.words |= d3d12_word_bits(word, 1) }
+    // The variable becomes a runtime array of its descriptors in its heap's set.
+    let variable = s.variables.span()[slot.variable]
+    let pointer_type = s.types.span()[variable.type_]
+    let pointee = s.types.span()[pointer_type.element]
+    let element = if slot.array { pointee.element } else { pointer_type.element }
+    let array_type = kir.kir_descriptor_array(&s, element)?
+    let array_pointer = kir.kir_pointer_type(&s, pointer_type.storage, array_type)?
+    let element_pointer = kir.kir_pointer_type(&s, pointer_type.storage, element)?
+    let heap = if fixed >= 0 { 2 } else if slot.class_ == 2 { 1 } else { 0 }
+    // A direct range's index is the heap index itself (base 0, as a static sampler's is its own).
+    s.variables.mutable_span()[slot.variable] = kir.KirVar(type_: array_pointer, storage: variable.storage, initializer: variable.initializer,
+        function: variable.function, set: heap, binding: b.next[heap], location: variable.location, builtin: variable.builtin,
+        interpolation: variable.interpolation)
+    b.next[heap] += 1
+    var typed_uav = false
+    if !b.metal {
+        // Its descriptor type's binding, and the capabilities indexing an array of them takes.
+        let kind = spirv_resource_kind(s, slot.variable)?
+        typed_uav = b.raw_r32_uavs && kind == spirv_storage_texel_buffer
+        let binding = if heap >= 1 { 0 } else { Int(kind) - 2 }
+        if (heap >= 1 && kind != 0) || (heap == 0 && (kind < 2 || kind > 7)) { return .err(d3d12_layout_error(.unsupported)) }
+        s.variables.mutable_span()[slot.variable].binding = binding
+        d3d12_capabilities(&s, uses, slot.variable, kind, true)
+    }
+    var aliases = kir.kir_none()
+    if typed_uav || (!b.metal && s.types.span()[element].kind == .image && s.types.span()[element].format == 40) {
+        if b.entries.kind == .none {
+            b.entries = d3d12_entries_view(&s, b.uint_type, d3d12_counters_binding)?
+            b.next[0] += 1
+        }
+        aliases = b.entries
+    }
+    d3d12_bind_uses(&s, uses, slot.variable, slot.array, element_pointer, b.uint_type, &b.blocks, word, delta, if direct { 0 } else { fixed }, aliases, typed_uav)?
+    return .ok(true)
+}
+
+// Whether variable `v` is an acceleration structure or an array of them.
+func d3d12_is_structure(_ s: borrowing kir.KirShader, _ v: Int) -> Bool {
+    let pointee = s.types.span()[s.types.span()[s.variables.span()[v].type_].element]
+    if pointee.kind == .acceleration { return true }
+    return (pointee.kind == .array || pointee.kind == .runtime_array) && s.types.span()[pointee.element].kind == .acceleration
+}
+
+// An acceleration structure's binding: Direct3D names one by its GPU address,
+// in a root SRV's two words or, for a descriptor, in its heap entry's counter word (a UAV's
+// counter's elsewhere). Each load of the variable becomes the structure at that address.
+func d3d12_bind_structure(_ s: inout kir.KirShader, _ b: inout D3D12Binder, _ slot: D3D12Slot, _ root: borrowing D3D12Root, _ local: Bool)
+    -> Result<Bool, kir.ShaderError> {
+    var word: u32 = 0
+    var delta: u32 = 0
+    // 0 none, 1 a root descriptor, 2 a table's, 3 the shader's own heap index.
+    var how = 0
+    if slot.space == kir.kir_d3d_heap_space {
+        if local { return .ok(false) }
+        if root.flags & 0x400 == 0 { return .err(d3d12_layout_error(.invalid_binding)) }
+        how = 3
+    }
+    if how == 0 && !slot.array {
+        for p in root.parameters.span() {
+            if p.kind != d3d12_parameter_srv || p.register != slot.lower || p.space != slot.space { continue }
+            if p.visibility != d3d12_visibility_all && b.visibility != d3d12_visibility_all && p.visibility != b.visibility { continue }
+            word = p.word; how = 1
+            break
+        }
+    }
+    for r in root.ranges.span() {
+        if how != 0 { break }
+        let p = root.parameters.span()[Int(r.parameter)]
+        if p.visibility != d3d12_visibility_all && b.visibility != d3d12_visibility_all && p.visibility != b.visibility { continue }
+        if r.kind != d3d12_range_srv || r.space != slot.space || slot.lower < r.base { continue }
+        let last = if r.count == d3d12_unbounded { u32(0xffff_ffff) } else { r.base + (r.count - 1) }
+        if slot.upper != 0xffff_ffff && slot.upper > last { continue }
+        word = p.word; delta = r.offset + (slot.lower - r.base); how = 2
+    }
+    if how == 0 { return .ok(false) }
+    if !b.addresses || (how != 1 && !b.counted) { return .err(d3d12_layout_error(.unsupported)) }
+    if how != 1 && b.entries.kind == .none {
+        b.entries = d3d12_entries_view(&s, b.uint_type, if b.metal { b.next[0] } else { d3d12_counters_binding })?
+        b.next[0] += 1
+    }
+    if how != 3 { b.words |= d3d12_word_bits(word, if how == 1 { 2 } else { 1 }) }
+    let pair_type = kir.kir_vector_type(&s, b.uint_type, 2)?
+    var dead = core.buffer<Int>(capacity: 4)
+    let count = s.instructions.count()
+    for at in 0..<count {
+        let i = s.instructions.span()[at]
+        if i.block < 0 || i.count != 1 { continue }
+        guard case .intrinsic(.load) = i.op else { continue }
+        let pointer = s.operands.span()[i.first]
+        var element = kir.kir_none()
+        if pointer.kind == .variable {
+            if pointer.index != slot.variable { continue }
+        } else {
+            if pointer.kind != .instruction { continue }
+            let step = s.instructions.span()[pointer.index]
+            guard case .deref(.array) = step.op else { continue }
+            let base = s.operands.span()[step.first]
+            if base.kind != .variable || base.index != slot.variable { continue }
+            element = s.operands.span()[step.first + 1]
+            dead.append(pointer.index)
+        }
+        var low = kir.kir_none()
+        var high = kir.kir_none()
+        if how == 1 {
+            low = d3d12_table_base(&s, at, b.uint_type, &b.blocks, word, 0)?
+            high = d3d12_table_base(&s, at, b.uint_type, &b.blocks, word + 1, 0)?
+        } else {
+            var index = element
+            if how == 2 {
+                index = d3d12_table_base(&s, at, b.uint_type, &b.blocks, word, delta, handle: true)?
+                if element.kind != .none { index = kir.kir_emit(&s, -1, at, .alu(.iadd), b.uint_type, core.read_span([index, element]), 0)? }
+            }
+            (low, high) = d3d12_entry_counter(&s, at, b.uint_type, b.entries, index, b.metal)?
+        }
+        let pair = kir.kir_emit(&s, -1, at, .alu(.construct), pair_type, core.read_span([low, high]), 0)?
+        let first = s.operands.count()
+        s.operands.append(pair)
+        s.instructions.mutable_span()[at].op = .ray(.from_address)
+        s.instructions.mutable_span()[at].first = first
+        s.instructions.mutable_span()[at].count = 1
+    }
+    for at in dead.span() { if s.instructions.span()[at].block >= 0 { kir.kir_unlink(&s, at) } }
+    // The variable is read no more: nothing names it, so neither backend declares it, and no set is needed for it.
+    let operands = s.operands.mutable_span()
+    for k in 0..<operands.count { if operands[k].kind == .variable && operands[k].index == slot.variable { operands[k] = kir.kir_none() } }
+    return .ok(true)
+}
+
+// A slot class beside D3DRange's (0 CBV, 1 SRV, 2 sampler, 3 UAV): a UAV's counter.
+let d3d12_counter_class: u32 = 4
+
+// The register range of the UAV whose front-end binding (set 3) is `binding`: the UAV a counter at
+// that binding + dxbc_kir_counter_offset counts for.
+func d3d12_counted_uav(_ s: borrowing kir.KirShader, _ binding: Int) -> kir.KirD3DRange? {
+    for v in 0..<s.variables.count() {
+        let variable = s.variables.span()[v]
+        if variable.function >= 0 || variable.set != 3 || variable.binding != binding { continue }
+        for r in s.d3d_ranges.span() { if r.variable == v && r.class_ == 3 { return .some(r) } }
+        // Shader model 5.0 gives no ranges: space 0, the register the binding is.
+        return .some(kir.KirD3DRange(variable: v, class_: 3, space: 0, lower: u32(binding), upper: u32(binding)))
+    }
+    return .none
+}
+
+// The raw view of the resource heap's entries, words of eight an entry: a storage buffer at set 0
+// binding `binding`.
+func d3d12_entries_view(_ s: inout kir.KirShader, _ uint_type: Int, _ binding: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    var runtime = kir.kir_empty_type(.runtime_array)
+    runtime.element = uint_type
+    runtime.stride = 4
+    let words_type = kir.kir_add_type(&s, runtime)?
+    let block = kir.kir_make_struct(&s, core.read_span([words_type]), core.read_span([0]), block: false, buffer_block: true)?
+    let pointer = kir.kir_pointer_type(&s, kir.kir_uniform, block)?
+    return kir.kir_make_variable(&s, pointer, set: 0, binding: binding)
+}
+
+// The binding of a resource heap's counters on host Vulkan (conversion/vulkan/heaps.yugo): their addresses, two words an index.
+let d3d12_counters_binding: Int = 6
+
+// Rewrites counter variable `v` into a buffer read through the address in the counter word of heap
+// entry push[word] + delta (Metal's physical pointers), as d3d12_bind_address does a root
+// descriptor's.
+func d3d12_bind_counter(_ s: inout kir.KirShader, _ uses: borrowing D3D12Uses, _ v: Int, _ entries: kir.KirRef, _ word: u32, _ delta: u32, _ uint_type: Int,
+    _ push: inout D3D12Blocks, _ metal: Bool) -> Result<(), kir.ShaderError> {
+    return d3d12_rebind_address(&s, uses, v, word, uint_type, &push, entries, delta, metal)
+}
+
+// Binding 6 has two words per logical slot. Images and typed buffers have no
+// UAV counter, so the low word selects an extra view beyond the logical heap.
+// Offset zero means the shared null image for R64ui and the original descriptor
+// for a typed buffer (including null views and formats with no raw alias).
+func d3d12_alias_index(_ s: inout kir.KirShader, _ at: Int, _ uint_type: Int, _ entries: kir.KirRef, _ index: kir.KirRef, _ typed_uav: Bool)
+    -> Result<kir.KirRef, kir.ShaderError> {
+    let block = s.types.span()[s.types.span()[s.variables.span()[entries.index].type_].element]
+    let words = kir.kir_pointer_type(&s, kir.kir_uniform, s.members.span()[block.first].type_)?
+    let word = kir.kir_pointer_type(&s, kir.kir_uniform, uint_type)?
+    let zero = kir.kir_constant_ref(kir.kir_scalar_constant(&s, uint_type, 0)?)
+    let one = kir.kir_constant_ref(kir.kir_scalar_constant(&s, uint_type, 1)?)
+    let length = kir.kir_emit(&s, -1, at, .intrinsic(.array_length), uint_type, core.read_span([entries, kir.kir_literal(0)]), 0)?
+    let count = kir.kir_emit(&s, -1, at, .alu(.shr), uint_type, core.read_span([length, one]), 0)?
+    let low = kir.kir_emit(&s, -1, at, .alu(.iadd), uint_type, core.read_span([index, index]), 0)?
+    let data = kir.kir_emit(&s, -1, at, .deref(.struct_), words, core.read_span([entries, zero]), 0)?
+    let pointer = kir.kir_emit(&s, -1, at, .deref(.array), word, core.read_span([data, low]), 0)?
+    let offset = kir.kir_emit(&s, -1, at, .intrinsic(.load), uint_type, core.read_span([pointer]), 0)?
+    let alias = kir.kir_emit(&s, -1, at, .alu(.iadd), uint_type, core.read_span([count, offset]), 0)?
+    if !typed_uav { return .ok(alias) }
+    let boolean = kir.kir_scalar_type(&s, .bool_, false)?
+    let original = kir.kir_emit(&s, -1, at, .alu(.ieq), boolean, core.read_span([offset, zero]), 0)?
+    return kir.kir_emit(&s, -1, at, .alu(.select), uint_type, core.read_span([original, index, alias]), 0)
+}
+
+// The two words of heap entry `index`'s counter address (Metal's words 4 and 5 of eight; host Vulkan's only two), read before
+// instruction `before` through the entries' view.
+func d3d12_entry_counter(_ s: inout kir.KirShader, _ before: Int, _ uint_type: Int, _ entries: kir.KirRef, _ index: kir.KirRef, _ metal: Bool)
+    -> Result<(kir.KirRef, kir.KirRef), kir.ShaderError> {
+    let block_type = s.types.span()[s.types.span()[s.variables.span()[entries.index].type_].element]
+    let words_type = s.members.span()[block_type.first].type_
+    let storage = s.types.span()[s.variables.span()[entries.index].type_].storage
+    let words_pointer = kir.kir_pointer_type(&s, storage, words_type)?
+    let word_pointer = kir.kir_pointer_type(&s, storage, uint_type)?
+    let member = kir.KirRef(kind: .constant, index: kir.kir_scalar_constant(&s, uint_type, 0)?)
+    let eight = kir.KirRef(kind: .constant, index: kir.kir_scalar_constant(&s, uint_type, if metal { 8 } else { 2 })?)
+    let four = kir.KirRef(kind: .constant, index: kir.kir_scalar_constant(&s, uint_type, if metal { 4 } else { 0 })?)
+    let five = kir.KirRef(kind: .constant, index: kir.kir_scalar_constant(&s, uint_type, if metal { 5 } else { 1 })?)
+    let first = kir.kir_emit(&s, -1, before, .alu(.imul), uint_type, core.read_span([index, eight]), 0)?
+    let low_at = kir.kir_emit(&s, -1, before, .alu(.iadd), uint_type, core.read_span([first, four]), 0)?
+    let high_at = kir.kir_emit(&s, -1, before, .alu(.iadd), uint_type, core.read_span([first, five]), 0)?
+    let words_at = kir.kir_emit(&s, -1, before, .deref(.struct_), words_pointer, core.read_span([entries, member]), 0)?
+    let low_pointer = kir.kir_emit(&s, -1, before, .deref(.array), word_pointer, core.read_span([words_at, low_at]), 0)?
+    let high_pointer = kir.kir_emit(&s, -1, before, .deref(.array), word_pointer, core.read_span([words_at, high_at]), 0)?
+    let low = kir.kir_emit(&s, -1, before, .intrinsic(.load), uint_type, core.read_span([low_pointer]), 0)?
+    let high = kir.kir_emit(&s, -1, before, .intrinsic(.load), uint_type, core.read_span([high_pointer]), 0)?
+    return .ok((low, high))
+}
+
+// Rewrites the reads of CBV variable `v` (a block of an array of 4-word vectors, as Rumi's DXBC
+// and DXIL front ends read constant buffers) into reads of the root block from word `word`: vector
+// n's component c is word `word` + 4n + c, clamped to the block's 64 words. A vector's load becomes
+// a construct of its words' loads in place, a scalar's a load of its word; the chains go.
+func d3d12_bind_constants(_ s: inout kir.KirShader, _ v: Int, _ word: u32, _ uint_type: Int, _ push: inout D3D12Blocks)
+    -> Result<(), kir.ShaderError> {
+    var dead = core.buffer<Int>(capacity: 8)
+    let count = s.instructions.count()
+    for at in 0..<count {
+        let i = s.instructions.span()[at]
+        if i.block < 0 || i.count != 1 { continue }
+        guard case .intrinsic(.load) = i.op else { continue }
+        // The pointer's chain back to its root: up to member, vector, component.
+        var steps: [Int; 4] = [-1; 4]
+        var depth = 0
+        var current = s.operands.span()[i.first]
+        while current.kind == .instruction && depth < 4 {
+            let d = s.instructions.span()[current.index]
+            guard case .deref(_) = d.op else { break }
+            steps[depth] = current.index
+            depth += 1
+            current = s.operands.span()[d.first]
+        }
+        if current.kind != .variable || current.index != v { continue }
+        // Root first: the member step, the vector step, and a component step if any.
+        if depth < 2 || depth > 3 { return .err(d3d12_layout_error(.unsupported)) }
+        let vector_step = s.instructions.span()[steps[depth - 2]]
+        var index = s.operands.span()[vector_step.first + 1]
+        let four = kir.KirRef(kind: .constant, index: kir.kir_scalar_constant(&s, uint_type, 4)?)
+        index = kir.kir_emit(&s, -1, at, .alu(.imul), uint_type, core.read_span([index, four]), 0)?
+        if depth == 3 {
+            let component = s.operands.span()[s.instructions.span()[steps[0]].first + 1]
+            index = kir.kir_emit(&s, -1, at, .alu(.iadd), uint_type, core.read_span([index, component]), 0)?
+        }
+        let recorded = word >= d3d12_root_words
+        let base = kir.KirRef(kind: .constant, index: kir.kir_scalar_constant(&s, uint_type, if recorded { word - d3d12_root_words } else { word })?)
+        index = kir.kir_emit(&s, -1, at, .alu(.iadd), uint_type, core.read_span([index, base]), 0)?
+        // Words are 32-bit unsigned integers, as the front ends read constant buffers.
+        let result = s.types.span()[i.type_]
+        let element = if result.kind == .vector { s.types.span()[result.element] } else { result }
+        if element.kind != .int_ || element.bits != 32 || element.signed { return .err(d3d12_layout_error(.unsupported)) }
+        if result.kind != .vector {
+            // A scalar's load reads its word.
+            let pointer = d3d12_push_pointer(&s, at, uint_type, &push, index, recorded)?
+            s.operands.mutable_span()[i.first] = pointer
+        } else {
+            var parts = core.buffer<kir.KirRef>(capacity: 4)
+            for k in 0..<result.count {
+                let lane = kir.KirRef(kind: .constant, index: kir.kir_scalar_constant(&s, uint_type, u32(k))?)
+                let at_lane = if k == 0 { index } else { kir.kir_emit(&s, -1, at, .alu(.iadd), uint_type, core.read_span([index, lane]), 0)? }
+                let pointer = d3d12_push_pointer(&s, at, uint_type, &push, at_lane, recorded)?
+                parts.append(kir.kir_emit(&s, -1, at, .intrinsic(.load), uint_type, core.read_span([pointer]), 0)?)
+            }
+            // The vector's load becomes the construct of its words.
+            let first = s.operands.count()
+            for part in parts.span() { s.operands.append(part) }
+            s.instructions.mutable_span()[at].op = .alu(.construct)
+            s.instructions.mutable_span()[at].first = first
+            s.instructions.mutable_span()[at].count = result.count
+        }
+        for k in 0..<depth { dead.append(steps[k]) }
+    }
+    for at in dead.span() { kir.kir_unlink(&s, at) }
+    return .ok(())
+}
+
+// Rewrites the uses of buffer variable `v` (a CBV's block, or a raw or structured SRV's or UAV's)
+// into uses of the address in root block words `word` and `word` + 1, a root descriptor's: a
+// physical storage buffer pointer, from which every chain from the variable then derives. Buffers
+// alone (uniform and storage blocks); a typed view's image is refused, as Direct3D refuses it.
+func d3d12_bind_address(_ s: inout kir.KirShader, _ uses: borrowing D3D12Uses, _ v: Int, _ word: u32, _ uint_type: Int, _ push: inout D3D12Blocks,
+    _ metal: Bool) -> Result<(), kir.ShaderError> {
+    return d3d12_rebind_address(&s, uses, v, word, uint_type, &push, kir.kir_none(), 0, metal)
+}
+
+// d3d12_bind_address's work: the address is root block words `word` and `word` + 1, or with
+// `entries` the counter word of heap entry push[word] + `delta` (d3d12_entry_counter).
+func d3d12_rebind_address(_ s: inout kir.KirShader, _ uses: borrowing D3D12Uses, _ v: Int, _ word: u32, _ uint_type: Int, _ push: inout D3D12Blocks,
+    _ entries: kir.KirRef, _ delta: u32, _ metal: Bool) -> Result<(), kir.ShaderError> {
+    let pointer_type = s.types.span()[s.variables.span()[v].type_]
+    if pointer_type.storage != 2 && pointer_type.storage != 12 { return .err(d3d12_layout_error(.unsupported)) }
+    // SPIR-V's physical blocks are Blocks, never BufferBlocks: a storage block's type is made again as one (its variable is of
+    // the old), its members Coherent where the variable is.
+    var block = pointer_type.element
+    if !metal && s.types.span()[block].buffer_block {
+        let old = s.types.span()[block]
+        var members = core.buffer<Int>(capacity: old.count)
+        var offsets = core.buffer<Int>(capacity: old.count)
+        for m in 0..<old.count {
+            let member = s.members.span()[old.first + m]
+            members.append(member.type_); offsets.append(member.offset)
+        }
+        block = kir.kir_make_struct(&s, members.span(), offsets.span(), block: true, buffer_block: false)?
+        if kir.kir_variable_decorated(s, v, kir.kir_decoration_coherent) {
+            for m in 0..<old.count {
+                s.decorations.append(kir.KirDecoration(target: .member, index: block, member: m, decoration: 23, value: 0))
+            }
+        }
+    }
+    let physical = kir.kir_pointer_type(&s, 5349, block)?
+    var wide = kir.kir_empty_type(.int_)
+    wide.bits = 64
+    let address_type = kir.kir_intern_type(&s, wide)?
+    let pair_type = kir.kir_vector_type(&s, uint_type, 2)?
+    s.physical_buffers = true
+    d3d12_capability(&s, 11)     // Int64
+    d3d12_capability(&s, 5347)   // PhysicalStorageBufferAddresses
+    // Each use reads the address: its low word, then its high one.
+    var cursor = uses.first.span()[v]
+    while cursor >= 0 {
+        let use = uses.links.span()[cursor]
+        cursor = use.next
+        let at = use.instruction
+        let i = s.instructions.span()[at]
+        if i.block < 0 { continue }
+        for j in i.first..<(i.first + i.count) {
+            let operand = s.operands.span()[j]
+            if operand.kind != .variable || operand.index != v { continue }
+            var low = kir.kir_none()
+            var high = kir.kir_none()
+            if entries.kind == .none {
+                low = d3d12_table_base(&s, at, uint_type, &push, word, 0)?
+                high = d3d12_table_base(&s, at, uint_type, &push, word + 1, 0)?
+            } else {
+                let index = d3d12_table_base(&s, at, uint_type, &push, word, delta, handle: true)?
+                (low, high) = d3d12_entry_counter(&s, at, uint_type, entries, index, metal)?
+            }
+            let pair = kir.kir_emit(&s, -1, at, .alu(.construct), pair_type, core.read_span([low, high]), 0)?
+            let address = kir.kir_emit(&s, -1, at, .alu(.bitcast), address_type, core.read_span([pair]), 0)?
+            let pointer = kir.kir_emit(&s, -1, at, .alu(.bitcast), physical, core.read_span([address]), 0)?
+            s.operands.mutable_span()[j] = pointer
+        }
+    }
+    // A deref of a physical pointer is one: each chain's steps take the storage class, until none
+    // changes.
+    var changed = true
+    while changed {
+        changed = false
+        for at in 0..<s.instructions.count() {
+            let i = s.instructions.span()[at]
+            if i.block < 0 || i.count == 0 { continue }
+            guard case .deref(_) = i.op else { continue }
+            let base_type = kir.kir_ref_type(s, s.operands.span()[i.first])
+            if base_type < 0 || s.types.span()[base_type].kind != .pointer || s.types.span()[base_type].storage != 5349 { continue }
+            let result = s.types.span()[i.type_]
+            if result.kind != .pointer || result.storage == 5349 { continue }
+            s.instructions.mutable_span()[at].type_ = kir.kir_pointer_type(&s, 5349, result.element)?
+            changed = true
+        }
+    }
+    // A root descriptor has no size, and Direct3D bounds no access through one: a runtime array's
+    // length read through the address (the front ends' bounds of raw and structured accesses) is
+    // u32's largest.
+    for at in 0..<s.instructions.count() {
+        let i = s.instructions.span()[at]
+        if i.block < 0 || i.count == 0 { continue }
+        guard case .intrinsic(.array_length) = i.op else { continue }
+        let pointer_type = kir.kir_ref_type(s, s.operands.span()[i.first])
+        if pointer_type < 0 || s.types.span()[pointer_type].kind != .pointer || s.types.span()[pointer_type].storage != 5349 { continue }
+        let unbounded = kir.KirRef(kind: .constant, index: kir.kir_scalar_constant(&s, i.type_, 0xffff_ffff)?)
+        let first = s.operands.count()
+        s.operands.append(unbounded)
+        s.instructions.mutable_span()[at].op = .alu(.copy)
+        s.instructions.mutable_span()[at].first = first
+        s.instructions.mutable_span()[at].count = 1
+    }
+    return .ok(())
+}
+
+// The pointer to root block word `index`, or with `record` the shader record's (a uint, clamped to
+// the block's last word), made before instruction `before`.
+func d3d12_push_pointer(_ s: inout kir.KirShader, _ before: Int, _ uint_type: Int, _ blocks: inout D3D12Blocks, _ index: kir.KirRef, _ record: Bool)
+    -> Result<kir.KirRef, kir.ShaderError> {
+    let words = if record { d3d12_record_words } else { d3d12_root_words }
+    let last = kir.KirRef(kind: .constant, index: kir.kir_scalar_constant(&s, uint_type, words - 1)?)
+    let clamped = kir.kir_emit(&s, -1, before, .glsl(.umin), uint_type, core.read_span([index, last]), 0)?
+    return d3d12_word_pointer(&s, before, uint_type, &blocks, clamped, record)
+}
+
+// The pointer to word `index` of the root block, or of the shader record.
+func d3d12_word_pointer(_ s: inout kir.KirShader, _ before: Int, _ uint_type: Int, _ blocks: inout D3D12Blocks, _ index: kir.KirRef, _ record: Bool)
+    -> Result<kir.KirRef, kir.ShaderError> {
+    let storage = if record { d3d12_record_storage } else { kir.kir_push_constant }
+    var block = if record { blocks.record } else { blocks.push }
+    if block.kind == .none {
+        block = d3d12_words_block(&s, uint_type, if record { d3d12_record_words } else { d3d12_root_words }, storage)?
+        if record { blocks.record = block } else { blocks.push = block }
+    }
+    let block_type = s.types.span()[s.types.span()[s.variables.span()[block.index].type_].element]
+    let words_type = s.members.span()[block_type.first].type_
+    let words_pointer = kir.kir_pointer_type(&s, storage, words_type)?
+    let word_pointer = kir.kir_pointer_type(&s, storage, uint_type)?
+    let member = kir.KirRef(kind: .constant, index: kir.kir_scalar_constant(&s, uint_type, 0)?)
+    let words_at = kir.kir_emit(&s, -1, before, .deref(.struct_), words_pointer, core.read_span([block, member]), 0)?
+    return kir.kir_emit(&s, -1, before, .deref(.array), word_pointer, core.read_span([words_at, index]), 0)
+}
+
+// ShaderRecordBufferKHR, and the words of the largest record (4,096 bytes) after its identifier.
+let d3d12_record_storage: Int = 5343
+let d3d12_record_words: u32 = 1016
+
+// A block of `count` words in `storage`: the root block (push constants) or the shader record.
+func d3d12_words_block(_ s: inout kir.KirShader, _ uint_type: Int, _ count: u32, _ storage: Int) -> Result<kir.KirRef, kir.ShaderError> {
+    let length = kir.kir_scalar_constant(&s, uint_type, count)?
+    var words = kir.kir_empty_type(.array)
+    words.element = uint_type; words.count = Int(count); words.length = length; words.stride = 4
+    let words_type = kir.kir_add_type(&s, words)?
+    let block = kir.kir_make_struct(&s, core.read_span([words_type]), core.read_span([0]), block: true, buffer_block: false)?
+    let block_pointer = kir.kir_pointer_type(&s, storage, block)?
+    return kir.kir_make_variable(&s, block_pointer)
+}
+
+// Standalone DXIL keeps its declared array bounds. D3D12 pipelines get runtime
+// arrays instead when their root signatures assign heap bindings (d3d12_bind_slot).
+func dxil_range_capabilities(_ s: inout kir.KirShader) -> Result<(), kir.ShaderError> {
+    let uses = d3d12_descriptor_uses(s, core.buffer<Int>(capacity: 0))
+    for i in 0..<s.d3d_ranges.count() {
+        let v = s.d3d_ranges.span()[i].variable
+        let pointer = s.types.span()[s.variables.span()[v].type_]
+        let range = s.types.span()[pointer.element]
+        if !kir.kir_any_array(range) { continue }
+        let kind = spirv_resource_kind(s, v)?
+        if kind != spirv_acceleration && (kind == spirv_combined_image_sampler || kind > spirv_storage_buffer) {
+            return .err(d3d12_layout_error(.unsupported))
+        }
+        d3d12_capabilities(&s, uses, v, kind, range.kind == .runtime_array)
+    }
+    return .ok(())
+}
+
+// Reading a descriptor array of VkDescriptorType `kind` takes the type's dynamic indexing
+// capability and its non-uniform indexing when a chain into it is marked kir_flag_nonuniform.
+func d3d12_capabilities(_ s: inout kir.KirShader, _ uses: borrowing D3D12Uses, _ v: Int, _ kind: u32, _ runtime: Bool) {
+    if runtime { d3d12_capability(&s, 5302) }   // RuntimeDescriptorArray
+    if kind == spirv_acceleration { return }   // No type-specific indexing capability.
+    // Samplers 0, sampled images 2, storage images 3, uniform and storage texel buffers 4 and 5,
+    // uniform and storage buffers 6 and 7.
+    let dynamic: [u32; 8] = [29, 0, 29, 31, 5304, 5305, 28, 30]
+    let nonuniform: [u32; 8] = [5307, 0, 5307, 5309, 5311, 5312, 5306, 5308]
+    d3d12_capability(&s, dynamic[Int(kind)])
+    s.descriptor_indexing = true
+    var cursor = uses.first.span()[v]
+    while cursor >= 0 {
+        let use = uses.links.span()[cursor]
+        cursor = use.next
+        let i = s.instructions.span()[use.instruction]
+        if i.block < 0 || i.flags & kir.kir_flag_nonuniform == 0 || i.count == 0 { continue }
+        guard case .deref(_) = i.op else { continue }
+        let base = s.operands.span()[i.first]
+        if base.kind == .variable && base.index == v {
+            d3d12_capability(&s, 5301)   // ShaderNonUniform
+            d3d12_capability(&s, nonuniform[Int(kind)])
+            return
+        }
+    }
+}
+
+func d3d12_capability(_ s: inout kir.KirShader, _ capability: u32) {
+    for c in s.capabilities.span() { if c == capability { return } }
+    s.capabilities.append(capability)
+}
+
+// Rewrites the uses of variable `v`, now a runtime array of its descriptors: an array range's
+// element index (the first step of its chains) moves by the table's base, and any other use
+// takes the element at the base.
+func d3d12_bind_uses(_ s: inout kir.KirShader, _ uses: borrowing D3D12Uses, _ v: Int, _ array: Bool, _ element_pointer: Int, _ uint_type: Int, _ push: inout D3D12Blocks,
+    _ word: u32, _ delta: u32, _ fixed: Int, _ aliases: kir.KirRef, _ typed_uav: Bool) -> Result<(), kir.ShaderError> {
+    var cursor = uses.first.span()[v]
+    while cursor >= 0 {
+        let use = uses.links.span()[cursor]
+        cursor = use.next
+        let at = use.instruction
+        let i = s.instructions.span()[at]
+        if i.block < 0 { continue }
+        for j in i.first..<(i.first + i.count) {
+            let operand = s.operands.span()[j]
+            if operand.kind != .variable || operand.index != v { continue }
+            var array_step = false
+            if case .deref(.array) = i.op { array_step = j == i.first }
+            var moved = kir.kir_none()
+            if array && array_step && fixed == 0 {
+                // A direct heap handle already contains the absolute index.
+                moved = s.operands.span()[i.first + 1]
+            } else {
+                moved = if fixed >= 0 { kir.KirRef(kind: .constant, index: kir.kir_scalar_constant(&s, uint_type, u32(fixed))?) }
+                    else { d3d12_table_base(&s, at, uint_type, &push, word, delta, handle: true)? }
+                if array && array_step {
+                    let index = s.operands.span()[i.first + 1]
+                    moved = kir.kir_emit(&s, -1, at, .alu(.iadd), uint_type, core.read_span([index, moved]), 0)?
+                }
+            }
+            if aliases.kind != .none { moved = d3d12_alias_index(&s, at, uint_type, aliases, moved, typed_uav)? }
+            if array && array_step {
+                // Some drivers also look for NonUniform on the final descriptor
+                // index after adding the table base or selecting an alias.
+                if moved.kind == .instruction && i.flags & kir.kir_flag_nonuniform != 0 {
+                    s.instructions.mutable_span()[moved.index].flags |= kir.kir_flag_nonuniform
+                }
+                s.operands.mutable_span()[i.first + 1] = moved
+            } else {
+                let element = kir.kir_emit(&s, -1, at, .deref(.array), element_pointer, core.read_span([operand, moved]), 0)?
+                s.operands.mutable_span()[j] = element
+            }
+        }
+    }
+    return .ok(())
+}
+
+// Root word `word`, plus `delta`, computed before instruction `before`: a table's heap index, or a
+// word of a root descriptor's address. With `handle` it is a table's: the shader record holds the
+// table's GPU handle, whose low word is 32 bytes a descriptor from its heap's start, as the D3D12
+// frontend gives shader-visible heaps' handles (d3d12/descriptors.yugo).
+func d3d12_table_base(_ s: inout kir.KirShader, _ before: Int, _ uint_type: Int, _ push: inout D3D12Blocks, _ word: u32, _ delta: u32,
+    handle: Bool = false) -> Result<kir.KirRef, kir.ShaderError> {
+    let record = word >= d3d12_root_words
+    let index = kir.KirRef(kind: .constant, index: kir.kir_scalar_constant(&s, uint_type, if record { word - d3d12_root_words } else { word })?)
+    let word_at = d3d12_word_pointer(&s, before, uint_type, &push, index, record)?
+    var value = kir.kir_emit(&s, -1, before, .intrinsic(.load), uint_type, core.read_span([word_at]), 0)?
+    if record && handle {
+        let five = kir.KirRef(kind: .constant, index: kir.kir_scalar_constant(&s, uint_type, 5)?)
+        value = kir.kir_emit(&s, -1, before, .alu(.shr), uint_type, core.read_span([value, five]), 0)?
+    }
+    if delta == 0 { return .ok(value) }
+    let offset = kir.KirRef(kind: .constant, index: kir.kir_scalar_constant(&s, uint_type, delta)?)
+    return kir.kir_emit(&s, -1, before, .alu(.iadd), uint_type, core.read_span([value, offset]), 0)
+}
+
+// A pixel program's (DXBC or DXIL) input locations read flat (msl.kir_msl_flat_inputs), which a pipeline growing its
+// triangles for conservative rasterization or forced sample counts keeps its corners' own; 0 for
+// bytecode Rumi cannot read.
+public func d3d12_pixel_flat_inputs(_ bytes: ReadSpan<u8>, _ allocator: borrowing Allocator) -> u32 {
+    if case .ok(_) = dxil.find_part(bytes, 0x4c49_5844) {
+        guard case .ok(let ir) = dxil_front.import_dxil(bytes, allocator, flip_y: false, id_bases: false, id_builtins: true) else { return 0 }
+        return msl.kir_msl_flat_inputs(ir)
+    }
+    guard case .ok(let container) = dxbc.dxbc_parse(bytes), case .ok(let program) = dxbc.dxbc_decode(bytes, container) else { return 0 }
+    guard case .ok(let ir) = dxbc.kir_from_dxbc(container, program, id_builtins: true, allocator: allocator) else { return 0 }
+    return msl.kir_msl_flat_inputs(ir)
+}
+

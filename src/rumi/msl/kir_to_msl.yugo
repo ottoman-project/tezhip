@@ -1,0 +1,971 @@
+import core
+import rumi.kir
+
+// KIR → MSL 2.3. The module binds as
+// the worker's SPIRV-Cross output does, so native/program.m runs it unchanged:
+// - the entry point is `main0`: a capture vertex function returns void, a raster
+//   pass-through flips Y, and a fragment returns padded colour outputs;
+// - push constants are buffer 0, buffers 1..24 sorted by (set, binding), the size
+//   table buffer 25, and textures and samplers 0..15.
+// Buffers are word-addressed (`device uint*`); loads and stores follow the CPU's copy
+// plans, so the layout matches the CPU by construction. Operations follow Tezhip's
+// semantics, the CPU's (the op table): `#pragma clang fp contract(off)` makes every
+// float operation round once, and the forms MSL leaves undefined are guarded. Every SSA
+// value is a variable named by its index, declared where it is made when only its own list of the
+// tree reads it, else at the function's top (kir_to_msl_scope.yugo), so the text is deterministic.
+package let kir_msl_raster: Int = 1
+let kir_msl_capture: Int = 0      // a vertex module for the capture pass (no rasterization)
+
+package let kir_msl_points: Int = 2   // the same, writing point size
+
+package let kir_msl_fragment: Int = 3
+
+package let kir_msl_compute: Int = 4   // a compute module's kernel
+
+// A geometry pipeline's vertex stage, a function its geometry stage's mesh function calls for each
+// input vertex (kir_to_msl_mesh): pulled attributes, positions unflipped, no Metal attributes on
+// its parameters, which it records (KirMsl.params) for the caller to bind and pass.
+package let kir_msl_vertex_call: Int = 5
+
+// A geometry stage as a Metal mesh function (kir_to_msl_mesh): each thread runs one invocation of
+// one input primitive, first the vertex stage for each of the primitive's vertices.
+package let kir_msl_geometry: Int = 6
+
+// A tessellation pipeline's control stage as a compute kernel (kir_to_msl_tess): a threadgroup a
+// patch, a thread an output control point, its vertex stage run for the patch's input control
+// points first, its outputs in threadgroup memory, written as records the evaluation stage reads.
+package let kir_msl_tess_control: Int = 7
+
+// A tessellation pipeline's evaluation stage as Metal's post-tessellation vertex function,
+// reading the control stage's records.
+package let kir_msl_tess_evaluation: Int = 8
+
+// A mesh stage (VK_EXT_mesh_shader) as a Metal mesh function: its outputs held in threadgroup
+// memory while its body runs (Vulkan writes a vertex's attributes one by one, from any invocation;
+// Metal's mesh takes whole vertices), then copied to the mesh (kir_to_msl_meshlet.yugo).
+package let kir_msl_mesh_shader: Int = 9
+
+// A task stage as a Metal object function: its payload the object function's, and the mesh
+// workgroups it emits its mesh grid (kir_to_msl_meshlet.yugo).
+package let kir_msl_task_shader: Int = 10
+// A ray tracing stage inside its pipeline's kernel (kir_to_msl_raypipe): a static function
+// `ray_call` in its own namespace, taking its resources as the kernel passes them (KirMsl.params,
+// no attributes) and the ray's context (`rumi_ray`, a RumiRay) for its built-ins.
+package let kir_msl_ray_call: Int = 11
+
+let kir_msl_max_bytes: Int = 33554432   // a shader's text: about 1 KiB an instruction of Direct3D 11's bytecode
+
+struct KirMslScope { let kind: Int; let node: Int }   // kind: 0 a loop's for, 1 its do-wrapper, 2 a switch
+
+struct KirMsl {
+    var out: core.Buffer<u8>
+    var indent: Int
+    var role: Int
+    var function: Int                      // the function being written
+    var buffers: core.Buffer<Int>          // per variable: Metal buffer index (0 push), or -1
+    var writable: core.Buffer<Bool>        // per variable: a writable device buffer
+    var coherent: core.Buffer<Bool>        // per variable: a globally coherent one (kir.kir_decoration_coherent)
+    var storage: core.Buffer<Bool>         // per variable: a storage buffer, read-only ones `const device`
+    var scopes: core.Buffer<KirMslScope>
+    var sizes: Bool                        // the size table is used
+    var depth: Bool; var stencil: Bool     // fragment: depth and stencil outputs
+    var sample_mask: Bool                  // fragment: the SampleMask output
+    var texel_atomics: Bool = false        // some image's texels are worked on by atomics
+    // Fragment kills inside called functions: Metal at 4x runs code after
+    // discard_fragment(), atomics included (probe), unless the invocation returns at once.
+    // A killing function sets `killed` and returns; each caller checks it after the call
+    // and returns too, so nothing runs after a discard.
+    var killing: Bool
+    // A fragment shader that demotes (OpDemoteToHelperInvocation): main0's `demoted`, passed to
+    // every function, set by a demote beside discard_fragment(); buffer and image stores and
+    // atomics run only while it is false (kir_msl_writes_memory). Metal at 1 sample runs a
+    // discarded fragment as a helper whose writes do nothing, but at 4 samples its stores and
+    // atomics land and simd_is_helper_thread() stays false (probe).
+    var demoting: Bool = false
+    // A fragment stage writing its own [[position]]'s depth as its depth (output variant bit 31):
+    // Apple's GPUs test a fragment that can discard, applies a sample mask or meets alpha to
+    // coverage with its depth clamped to [0, 1] alone under depth clamping, not to the viewport's
+    // range, but clamp a written depth to the range (probed:
+    // build/tools/probe/clamp_discard.m, M2 Pro, macOS 26), so such a stage in a pipeline that may
+    // clamp writes it.
+    var position_depth: Bool = false
+    // A pre-raster stage's clip z taken from [-w, w] (VK_EXT_depth_clip_control's negativeOneToOne) to Metal's
+    // [0, w] where its position leaves the stage, after y's negation (kir_msl_depth_half).
+    var depth_half: Bool = false
+    // Whether each primitive's last vertex provokes its flat outputs (VK_EXT_provoking_vertex's last, GL's convention):
+    // the primitives a mesh function writes (geometry emits, adjacency and fans, mesh shaders) start at it, as
+    // Metal's flat values take a primitive's first (kir_msl_provoking).
+    var provoking_last: Bool = false
+    // A call whose point size is as the stage wrote it, not clamped to the range Metal draws: a transform feedback capture
+    // kernel's vertex call (kir_to_msl_capture), and one a geometry or control stage reads the outputs of.
+    var capture_call: Bool = false
+    // A geometry stage's capture kernel (kir_to_msl_geometry_capture): its emits count or write records rather than
+    // fill a mesh, and the shape its stores take (kir_msl_capture_geometry_helpers).
+    var capture_geometry: Bool = false
+    // A geometry stage's triangle strips' odd triangles as GL has them, (i + 1, i, i + 2), rather than Vulkan's
+    // (i, i + 2, i + 1): its input primitives' (KHR-GLES31's geometry_shader.rendering) and its captured ones
+    // (KHR-GL33's transform_feedback.geometry), and those a vertex stage's capture records (KHR-GL45's
+    // queries_functional).
+    var gl_order: Bool = false
+    var capture_shape: KirMslCaptureShape = KirMslCaptureShape(buffers: 0, strides: [0; 4], streams: 0)
+    var capture_streams: Int = 1
+    // A geometry stage's stream rasterized (transformFeedbackRasterizationStreamSelect): its emits on others are
+    // captured alone.
+    var raster_stream: Int = 0
+    // A pipeline's static sample mask, when it drops a sample: Metal has none, so
+    // the fragment shader kills an invocation with no kept covered sample at entry, before
+    // any side effect, reads its coverage ANDed with the mask, and ANDs the samples it
+    // writes with the mask.
+    var masked: Bool; var mask: u32
+    var textures: core.Buffer<Int>         // per variable: Metal texture index, or -1
+    var samplers: core.Buffer<Int>         // per variable: Metal sampler index, or -1
+    // The semantics of a memory barrier, which the control barrier after it carries out.
+    var fence: u32
+    // Per variable: the element count of a large function array that starts unwritten rather
+    // than zero-filled (kir_msl_find_lazy), else 0.
+    var lazy: core.Buffer<Int>
+    // Per instruction: its variable is declared before its statement, not at the function's top (kir_msl_find_local).
+    var local: core.Buffer<Bool>
+    // Per instruction: how many whole members are read of the structure it is the index of, by it or by its copies
+    // (kir_msl_find_structures); empty for none.
+    var members: core.Buffer<Int>
+    // Per function: whether it stores to a buffer, itself or through the functions it calls
+    // (kir_msl_find_ordered).
+    var storing: core.Buffer<Bool>
+    var dual: Bool = false                 // output 1 is colour 0's second source (index 1)
+    // The fragment function runs once a sample: forced (sample shading), or for SampleId,
+    // SamplePosition or a Sample input. It then takes gl_SampleID, and its coverage input is that
+    // sample's bit alone: Metal's [[sample_mask]] holds every covered sample there (the attachments
+    // probe's sample_rate_mask), Vulkan's only the samples shaded.
+    var per_sample: Bool = false
+    // An emulated 8x pass's half (Tezhip's D3D11 8x MSAA): with the dynamic sample mask, its word holds
+    // the half's 4-bit mask in bits 0-7 and the half's first sample (0 or 4) in bits 8-15. SampleId reads add that base;
+    // the coverage input is the half's samples shifted to it; the sample mask output takes the half's bits.
+    var sample_split: Bool = false
+    // Sample shading a pipeline forces (Vulkan's): smooth inputs that are not centroid then
+    // interpolate at the sample the invocation shades, as Sample inputs do.
+    var sample_inputs: Bool = false
+    // The module holds 16- or 64-bit integers, whose helpers the prelude then writes.
+    var wide16: Bool = false; var wide64: Bool = false; var wide8: Bool = false
+    // The module holds 16-bit floats (16-bit storage), whose conversion helper the prelude writes.
+    var halves: Bool = false
+    // The module uses subgroup operations beyond votes, whose helpers the prelude writes.
+    var subgroups: Bool = false
+    // The module traces rays (ray queries, acceleration structures), whose helpers the prelude writes.
+    // The interpolant inputs (kir_msl_pulled) of a fragment stage of several functions, which take each by reference: a
+    // function other than the entry may interpolate it (GLSL's interpolateAt*).
+    var interpolants: core.Buffer<Int>
+    var rays: Bool = false
+    // A ray tracing stage's ray level (raygen 0, the stages a level's trace runs that level) and its
+    // pipeline's depth (kir_to_msl_raypipe): its traces run the next level's, none past the depth.
+    var ray_level: Int = 0
+    var ray_depth: Int = 1
+    // The text's budget: kir_msl_max_bytes (a field default takes a literal), or a ray tracing pipeline's (its stages, each once a
+    // level, in one kernel: kir_msl_ray_max_bytes).
+    var max_bytes: Int = 33554432
+    // The module takes integer dot products, whose 128-bit sum helpers the prelude then writes.
+    var dots: Bool = false
+    // The module stores to buffers inside a loop, after which it orders later loads (rumi_order);
+    // and per function, whether it stores to a buffer itself or through the functions it calls.
+    var orders: Bool = false
+    // Whether a sample, fetch or gather reads its residency (kir_flag_residency): the prelude's
+    // rumi_resident, through Metal's sparse texture functions.
+    var residency: Bool = false
+    // The module takes a Determinant or MatrixInverse, whose helpers the prelude then writes.
+    var matrices: Bool = false
+    // Polygon point mode's points: FrontFacing is the polygon's, the flat varying at location 31
+    // the polygon form of the points pass-through writes (Metal's points are front-facing).
+    var point_facing: Bool = false
+    // Vulkan's layout (kir_to_msl_vulkan): each set's argument buffer has fixed slots, and
+    // `direct_sets` names the sets bound directly as their one uniform buffer.
+    var fixed_slots: Bool = false
+    var direct_sets: u32 = 0
+    // Vulkan's layout: the pipeline layout's dynamic uniform buffers outside directly bound
+    // sets, bit 16n + b for binding b of set n (kir_msl_dynamic_ordinal).
+    var dynamic_bindings: u64 = 0
+    // Where each dynamic binding's offsets start, when one is an array (spirv_stage), else 0.
+    var dynamic_starts: u32 = 0
+    // Vulkan's robustBufferAccess (Vulkan's layout, no directly bound sets): every access to an
+    // application's uniform, storage or texel buffer is bounded by its descriptor's range
+    // (kir_msl_robust_buffer): reads past it are 0, writes and atomics there do nothing.
+    var robust: Bool = false
+    // Image accesses bounded by their views (robustImageAccess, Vulkan layout only): fetches,
+    // storage reads, writes and atomics outside read zeros or do nothing (kir_msl_image_inside).
+    var robust_images: Bool = false
+    // With robust_images on a GPU whose own texel accesses are bounded (Direct3D's stages): reads
+    // outside a view or of a null texture give the format's zeros and writes there are dropped by the GPU, so fetches and
+    // storage reads and writes, texel buffers' too, go without the guards, and samples without their null check.
+    // Atomics, cube faces, depth fetches and residency keep them.
+    var bounded_texels: Bool = false
+    // Direct3D's robust modules: constant buffers hold whole rows of four words, so a row's read is bounded once, from a
+    // row of zeros (rumi_zero_row) where the buffer ends before it (kir_msl_constant_row).
+    var constant_rows: Bool = false
+    // The module reads several members of a structure (kir_to_msl_structure), whose block of zeros its text then holds.
+    var structures: Bool = false
+    // The module loads windows that may lie partly outside their buffer (kir_msl_window_select): its text holds a word of zero.
+    var zero_word: Bool = false
+    // A robust vertex stage's attributes, by location (format 0 for none): the stage fetches
+    // them itself from its vertex buffers (vertex pulling), each 0 past its binding's bytes.
+    var pulling: Bool = false
+    var fetch: [KirMslFetch; 16] = [KirMslFetch(binding: 0, offset: 0, format: 0, stride: 0, step: 0); 16]
+    // A fragment stage's input widths, 4 bits a location below 16 (0 as declared): the vertex
+    // stage's outputs there, wider than the input reads, which Metal's linking wants the input to
+    // declare (kir_msl_input_width); the input reads its own components of them.
+    var input_widths: u64 = 0
+    // A fragment stage's outputs as its pipeline's attachments take them: bits 0-1 the depth and
+    // stencil reference it has no attachment for, which Metal refuses a function to write, left
+    // local as Vulkan ignores them (kir_msl_fragment_writes); bits 8-23 each color location's
+    // attachment's scalar kind where it is not the output's (2 bits a location: 1 float, 2 int,
+    // 3 uint; kir_msl_fragment_kinds), which Metal refuses too and Vulkan leaves undefined: the
+    // output is declared of that kind and its value converted, or with bit 30 (Direct3D's rule)
+    // its bits kept; bits 24-28 a static sample mask (kir_to_msl_vulkan).
+    var output_variant: u32 = 0
+    // Null descriptors (robustness2's nullDescriptor; Vulkan layout, robust stages): every image,
+    // texel buffer and sampled image operation reads zeros, writes and atomics nothing, and size
+    // queries 0 from a null handle (is_null_texture); buffers' null ranges are 0, which the robust
+    // guards already bound.
+    var nulls: Bool = false
+    // Texel buffers' out-of-bounds texels as robustBufferAccess2 replaces them (robust modules):
+    // (0, 0, 0, 1) for a format without alpha, else zeros. The view's format is the descriptor's,
+    // so each texel buffer takes its binding's part 1 (a `ulong` in a sampler's place: 1 without
+    // alpha) beside its texture.
+    var texel_alpha: Bool = false
+    // The Vulkan driver's texel buffers may be views of RGB32 (R32G32B32 UINT, SINT and SFLOAT),
+    // which Metal has no pixel format for: such a view is a texture of R32's texels, three to one of
+    // the view's, and its binding's part 1 has 2 (tezhip_mtl_host_write_image's bit 6). So each
+    // uniform texel buffer takes its part 1 beside its texture, robust or not (kir_msl_texel_triples).
+    var texel_triples: Bool = false
+    // Direct3D 12's descriptor heaps: arrays of descriptors (Vulkan's layout)
+    // whose elements are heap entries of 32 bytes, {handle, aux, counter, tag}: a buffer's part 1
+    // reads its entry's aux, the buffer's bytes, as its range. Tezhip points both parts of a heap's
+    // every binding at its entries.
+    var heap: Bool = false
+    // Samplers' LOD bias (Direct3D's MipLODBias), which Metal's own lodBias drops on Apple 8 GPUs:
+    // each sampler binding of its own (fixed slots, not an array; never a combined binding's sampler,
+    // which the caller guarantees) carries its sampler's bias as float bits in its part 0, a texture's
+    // place (Tezhip's backend writes it there); every sample through it adds the bias to its level of
+    // detail: an implicit one's bias, an explicit level, gradients scaled by 2^bias. Gathers and LOD
+    // queries are unchanged. The bias reaches functions beside its sampler (`rumi_lodbias<n>`).
+    var sampler_bias: Bool = false
+    // A fragment stage whose pipeline's rasterized stage writes this many cull distances (Direct3D's, which Metal does
+    // not take): each comes as a kept flag (rumi_kept<k>, 1 where the vertex's distance is not negative, which every
+    // rasterized stage writing CullDistance gives), and a fragment where one interpolates to 0 lies in a primitive
+    // every vertex of which has it negative, which is culled: the fragment is discarded first.
+    var cull_test: Int = 0
+    // Direct3D's per-resource minimum LOD (D3D11's RESOURCE_CLAMP textures, SetResourceMinLOD): each sampled texture
+    // binding of its own (fixed slots, not an array) carries its view's minimum LOD as float bits in its part 1, a
+    // sampler's place (Tezhip's backend writes it there, 0 for a texture without one); every sample through it keeps
+    // its level of detail at or above it: implicit and gradient samples by min_lod_clamp, explicit levels by max.
+    // Gathers and fetches are unchanged. The value reaches functions beside its texture (`rumi_minlod<n>`).
+    var texture_min_lod: Bool = false
+    // Tezhip's D3D11 8x MSAA: each multisampled array texture binding of its own (fixed slots, not an
+    // array) carries a shift in the high word of its part 1 (beside texture_min_lod's value; Tezhip's backend writes it
+    // there): 1 for a view of an 8x texture, whose D3D layer L holds samples 0-3 in layer 2L and 4-7 in 2L + 1 of a 4x
+    // array, 0 otherwise, and from its bit 8 the kind of a view of one sample (kir_msl_one_kind). Fetches, sample counts, layer counts and the robust bounds read through it (`rumi_split<n>`).
+    var ms_split: Bool = false
+    // A fragment function writing memory that its API shades once a pixel (not per_sample), where Metal runs any
+    // fragment function writing memory once a sample (Apple M2 Pro, probed: 1024, 2048 and 4096 invocations over 32x32
+    // at 1, 2 and 4 samples): only the pixel's lowest covered sample writes, its others `demoted` from the start
+    // ([[sample_id]] and [[sample_mask]], which holds every covered sample there). Colours still come from every sample.
+    var first_effects: Bool = false
+    // A vertex stage drawn through the mesh path as grown triangles (kir_msl_grow_mesh): the push
+    // block's word where the viewport (x, y, width, height as floats) lies, -1 for none; the fragment stage's flat
+    // input locations (kept their corners' own); the first of the four locations the original triangle's edges and box
+    // reach the fragment stage at, per primitive.
+    var grow_word: Int = -1
+    var grow_flat: u32 = 0
+    // A fragment stage of grown triangles (kir_msl_grow_mesh) keeping what its pipeline asks: 1 the pixels whose
+    // squares the original triangle touches (conservative rasterization), 0x100 | N the pixels where any of Direct3D's
+    // standard N-sample positions lies inside it, its coverage input that mask (forced sample counts); 0 for none.
+    var grow_test: u32 = 0
+    // A vertex call's or a geometry stage's main0 parameters, as written (kir_msl_attribute).
+    var params: core.Buffer<KirMslParam>
+    // A geometry stage's vertex stage (kir_to_msl_mesh): its parameters (their text earlier in
+    // `out`), the buffer indices it writes (bits below 32), its output widths by location (4
+    // bits a location below 32, 0 for none written; kir_msl_width_at), its clip and cull distances, and whether
+    // it writes PointSize.
+    var callee: core.Buffer<KirMslParam>
+    // A merged module's set members (kir_msl_fixed_struct): this stage's as it declares them, and its called stage's.
+    // Where the called stage has a pointer or a handle in a slot the calling stage leaves as padding, the caller's struct
+    // declares one there too: Apple's back end (metal 32023.883, M2 Pro) crashed building a geometry stage's mesh
+    // pipeline whose evaluation call read a constant buffer from a slot main0's struct declared `ulong` (Wine's
+    // test_clip_distance, XPC_ERROR_CONNECTION_INTERRUPTED).
+    var slots: core.Buffer<KirMslSlot>
+    var callee_slots: core.Buffer<KirMslSlot>
+    var callee_writable: u32 = 0
+    var callee_widths: [u64; 2] = [0, 0]
+    var callee_clip: Int = 0; var callee_cull: Int = 0
+    // A geometry stage's mesh (kir_msl_mesh_shape): the invocations a mesh threadgroup runs, and
+    // each one's vertices and primitives; the vertices an input primitive has; and the input
+    // vertex whose outputs an input read takes (-1 outside a geometry stage's inputs).
+    var mesh_group: Int = 1; var mesh_vertices: Int = 0; var mesh_primitives: Int = 0
+    var input_vertices: Int = 0
+    // A control kernel's input patch size is the draw's (RumiTessDraw.control_points), input_vertices its most.
+    var runtime_points: Bool = false
+    var input_vertex: Int = -1
+    // A vertex or evaluation call whose main0_out is its mesh function's vertex (adjacency drawn
+    // without a geometry stage, isolines): no point size, which a mesh of lines or triangles refuses.
+    var mesh_vertex: Bool = false
+    // Tessellation (kir_to_msl_tess): a control stage's output control points a patch and an
+    // evaluation stage's input ones; the words (16 bytes each) of a control point's record and of
+    // a patch's; the record word a control point's location 0 takes (past its position, point size,
+    // clip and cull distances); the control stage's clip and cull distances; and the domain
+    // (SPIR-V's Triangles 22 or Quads 24). `input_source` 1: an evaluation stage's inputs are read
+    // from control point records (rumi_cps), 0 from the vertex call's outputs (rumi_vin).
+    var tess_outputs: Int = 0
+    var tess_point_words: Int = 0; var tess_patch_words: Int = 0; var tess_base: Int = 0
+    var tess_clip: Int = 0; var tess_cull: Int = 0
+    var tess_domain: u32 = 0
+    var input_source: Int = 0
+    // A geometry stage after tessellation (kir_to_msl_tess_mesh): the evaluation stage becomes a
+    // function its mesh function calls for each vertex of a tessellated primitive (`tess_call`, on
+    // the evaluation stage's emitter: tezhip_tes::eval_call), and the geometry stage reads its
+    // primitives from Tezhip's tessellator and its inputs from those calls (`callee_tes`, on the
+    // geometry stage's).
+    var tess_call: Bool = false
+    var callee_tes: Bool = false
+    // A rasterized stage's output widths by location as main0_out declares them (4 bits a location
+    // below 32), which a vertex call's geometry stage reads its inputs by (callee_widths).
+    var output_widths: [u64; 2] = [0, 0]
+}
+
+// A set member a struct declares (KirMsl.slots): its set, its slot (a binding's part 0 or 1: 2 * binding + part) and its
+// declaration `start..<end` in the module's text (its type, then its name).
+struct KirMslSlot {
+    var set: Int
+    var slot: Int
+    var start: Int
+    var end: Int
+}
+
+// A parameter of main0 (KirMsl.params): a value (kind 0), a buffer (1), a texture (2), a sampler
+// (3) or a set's argument buffer (4) at Metal `index`, its declaration `start..<end` in the
+// module's text with its name from `name`.
+struct KirMslParam {
+    var kind: Int
+    var index: Int
+    var start: Int
+    var name: Int
+    var end: Int
+}
+
+// A vertex attribute a pulling stage fetches (KirMsl.fetch): Vulkan binding `binding`, at
+// `offset` bytes in each element, of VkFormat `format`; the binding's elements are `stride`
+// bytes apart, stepping per vertex (`step` 0), per instance (1), or not at all (2, a stride of 0).
+// A pulled attribute (vertex pulling, robust stages); `stride` kir_msl_dynamic_stride for a
+// binding whose stride vertex binds give (read from rumi_vertex_bytes[16 + binding]).
+// With `unaligned` (Vulkan's stages: SpirvFetch.unaligned), the binding's buffer may start, and a
+// stride vertex binds give be, at any multiple of the attribute's component size, so an attribute
+// of bytes or halfwords reads whole words only where its address is a word's (kir_msl_pull_inputs).
+public struct KirMslFetch {
+    public var binding: u32
+    public var offset: u32
+    public var format: u32
+    public var stride: u32
+    public var step: u32
+    public var unaligned: Bool = false
+}
+
+public let kir_msl_dynamic_stride: u32 = 0xffff_ffff
+// A pulled attribute whose binding, offset, format and step the draw gives (dynamic vertex input,
+// VK_EXT_vertex_input_dynamic_state): its `format` kir_msl_generic_fetch. The stage reads the
+// location's entry of rumi_vertex_layout (buffer kir_msl_vertex_layout_buffer, kir_msl_vertex_layout_words
+// words: four a location, VkFormat (0 for none), binding, offset and step as KirMslFetch's, then each
+// binding's stride), bounds it by rumi_vertex_bytes as robust stages do, and decodes the format at
+// run time (kir_msl_generic_fetch_helpers).
+public let kir_msl_generic_fetch: u32 = 0xffff_fffe
+public let kir_msl_vertex_layout_buffer: Int = 22
+// A fragment stage's sample mask from the draw (extended dynamic state 3's, vkCmdSetSampleMaskEXT):
+// its `mask` this, the stage reads the mask (its samples' bits) from `constant uint&
+// rumi_sample_mask` at fragment buffer kir_msl_sample_mask_buffer, as a static mask's literal.
+public let kir_msl_dynamic_mask: u32 = 0xffff_fffe
+// Fragment buffer 19 (which only mesh and tessellation stages take otherwise; 25 holds `sizes`).
+public let kir_msl_sample_mask_buffer: Int = 19
+public let kir_msl_vertex_layout_words: Int = 80
+
+func kir_msl_put(_ m: inout KirMsl, _ text: StaticString) { for b in core.string_bytes(text) { m.out.append(b) } }
+
+func kir_msl_int(_ m: inout KirMsl, _ value: Int) {
+    if value < 0 { m.out.append(45); kir_msl_int(&m, 0 - value); return }
+    if value >= 10 { kir_msl_int(&m, value / 10) }
+    m.out.append(u8(48 + value % 10))
+}
+
+func kir_msl_hex(_ m: inout KirMsl, _ value: u32) {
+    kir_msl_put(&m, "0x")
+    for k in 0..<8 {
+        let nibble = (value >> u32(28 - 4 * k)) & 15
+        m.out.append(if nibble < 10 { u8(48 + nibble) } else { u8(87 + nibble) })
+    }
+    kir_msl_put(&m, "u")
+}
+
+func kir_msl_line(_ m: inout KirMsl) {
+    m.out.append(10)
+    for _ in 0..<m.indent { kir_msl_put(&m, "    ") }
+}
+
+func kir_msl_name(_ m: inout KirMsl, _ prefix: StaticString, _ index: Int) { kir_msl_put(&m, prefix); kir_msl_int(&m, index) }
+
+func kir_msl_component_name(_ m: inout KirMsl, _ k: Int) {
+    kir_msl_put(&m, "["); kir_msl_int(&m, k); kir_msl_put(&m, "]")
+}
+
+// Types. Structs are `t<index>`; arrays `array<T, N>`; matrices `float<columns>x<rows>`.
+// an integer scalar's width (32 for any other type's scalar), and MSL's names for it.
+func kir_msl_bits(_ s: borrowing kir.KirShader, _ type_: Int) -> Int {
+    if type_ < 0 { return 32 }
+    let t = s.types.span()[kir.kir_scalar_of(s, type_)]
+    return if t.kind == .int_ { t.bits } else { 32 }
+}
+
+func kir_msl_signed_name(_ bits: Int) -> StaticString { return switch bits { case 8: "char"; case 16: "short"; case 64: "long"; default: "int" } }
+
+func kir_msl_unsigned_name(_ bits: Int) -> StaticString { return switch bits { case 8: "uchar"; case 16: "ushort"; case 64: "ulong"; default: "uint" } }
+
+// `as_type<name>(`, by width and signedness.
+func kir_msl_as(_ m: inout KirMsl, _ bits: Int, _ signed: Bool) {
+    kir_msl_put(&m, "as_type<"); kir_msl_put(&m, if signed { kir_msl_signed_name(bits) } else { kir_msl_unsigned_name(bits) }); kir_msl_put(&m, ">(")
+}
+
+// A scalar or vector type of `type_`'s lanes as integers of `bits` and `signed`.
+func kir_msl_int_type(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ type_: Int, _ bits: Int, _ signed: Bool) {
+    kir_msl_put(&m, if signed { kir_msl_signed_name(bits) } else { kir_msl_unsigned_name(bits) })
+    let t = s.types.span()[type_]
+    if t.kind == .vector { kir_msl_int(&m, t.count) }
+}
+
+func kir_msl_scalar_name(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ type_: Int) {
+    let t = s.types.span()[type_]
+    switch t.kind {
+        case .float_: kir_msl_put(&m, if t.bits == 16 { "half" } else { "float" })
+        case .int_: kir_msl_put(&m, if t.signed { kir_msl_signed_name(t.bits) } else { kir_msl_unsigned_name(t.bits) })
+        case .bool_: kir_msl_put(&m, "bool")
+        // A physical storage buffer pointer is its address (kir_msl_buffer_of).
+        case .pointer: kir_msl_put(&m, "ulong")
+        // Ray queries (kir_to_msl_ray).
+        case .acceleration: kir_msl_put(&m, "rumi_as")
+        case .ray_query: kir_msl_put(&m, "intersection_query<instancing, triangle_data>")
+        default: kir_msl_put(&m, "void")
+    }
+}
+
+func kir_msl_type(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ type_: Int) {
+    let t = s.types.span()[type_]
+    switch t.kind {
+        case .vector: kir_msl_scalar_name(&m, s, t.element); kir_msl_int(&m, t.count)
+        case .matrix:
+            let column = s.types.span()[t.element]
+            kir_msl_scalar_name(&m, s, column.element); kir_msl_int(&m, t.count); kir_msl_put(&m, "x"); kir_msl_int(&m, column.count)
+        case .array: kir_msl_put(&m, "array<"); kir_msl_type(&m, s, t.element); kir_msl_put(&m, ", "); kir_msl_int(&m, t.count); kir_msl_put(&m, ">")
+        case .struct_: kir_msl_name(&m, "t", type_)
+        default: kir_msl_scalar_name(&m, s, type_)
+    }
+}
+
+// A struct can be an MSL value type: no runtime array, image, sampler or pointer member.
+func kir_msl_value_type(_ s: borrowing kir.KirShader, _ type_: Int) -> Bool {
+    let t = s.types.span()[type_]
+    switch t.kind {
+        case .bool_, .int_, .float_, .vector, .matrix: return true
+        case .pointer: return t.storage == 5349
+        case .array: return kir_msl_value_type(s, t.element)
+        case .struct_:
+            for k in 0..<t.count { if !kir_msl_value_type(s, s.members.span()[t.first + k].type_) { return false } }
+            return true
+        default: return false
+    }
+}
+
+func kir_msl_structs(_ m: inout KirMsl, _ s: borrowing kir.KirShader) {
+    for d in s.decls.span() {
+        if d.kind != .type_ { continue }
+        let t = s.types.span()[d.index]
+        if t.kind != .struct_ || !kir_msl_value_type(s, d.index) { continue }
+        kir_msl_put(&m, "struct "); kir_msl_name(&m, "t", d.index); kir_msl_put(&m, " {")
+        m.indent += 1
+        for k in 0..<t.count {
+            kir_msl_line(&m)
+            kir_msl_type(&m, s, s.members.span()[t.first + k].type_); kir_msl_put(&m, " m"); kir_msl_int(&m, k); kir_msl_put(&m, ";")
+        }
+        m.indent -= 1
+        kir_msl_line(&m); kir_msl_put(&m, "};"); kir_msl_line(&m)
+    }
+}
+
+// A zero value of a type.
+func kir_msl_zero(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ type_: Int) {
+    let kind = s.types.span()[type_].kind
+    if kind == .bool_ { kir_msl_put(&m, "false"); return }
+    kir_msl_type(&m, s, type_)
+    if kind == .int_ || kind == .float_ || kind == .vector { kir_msl_put(&m, "(0)") } else { kir_msl_put(&m, "{}") }
+}
+
+// Constants, written in place: floats by their bits, so no float formatting.
+func kir_msl_scalar_bits(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ type_: Int, _ bits: u32) {
+    let t = s.types.span()[type_]
+    switch t.kind {
+        case .float_:
+            // A 16-bit float from its bits, the word's low half.
+            if t.bits == 16 { kir_msl_put(&m, "as_type<half>(ushort("); kir_msl_hex(&m, bits & 0xffff); kir_msl_put(&m, "))") }
+            else { kir_msl_put(&m, "as_type<float>("); kir_msl_hex(&m, bits); kir_msl_put(&m, ")") }
+        case .int_:
+            // An 8- or 16-bit constant as its type from the low bits; 64-bit ones are kir_msl_wide_bits'.
+            if t.bits == 16 || t.bits == 8 {
+                if t.signed { kir_msl_put(&m, "as_type<"); kir_msl_put(&m, kir_msl_signed_name(t.bits)); kir_msl_put(&m, ">(") }
+                kir_msl_put(&m, kir_msl_unsigned_name(t.bits)); kir_msl_put(&m, "("); kir_msl_hex(&m, bits & (if t.bits == 8 { 0xff } else { 0xffff })); kir_msl_put(&m, ")")
+                if t.signed { kir_msl_put(&m, ")") }
+            } else if t.signed { kir_msl_put(&m, "as_type<int>("); kir_msl_hex(&m, bits); kir_msl_put(&m, ")") } else { kir_msl_hex(&m, bits) }
+        case .bool_: if bits != 0 { kir_msl_put(&m, "true") } else { kir_msl_put(&m, "false") }
+        default: kir_msl_hex(&m, bits)
+    }
+}
+
+func kir_msl_constant(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ index: Int) {
+    let c = s.constants.span()[index]
+    switch c.kind {
+        case .scalar:
+            if c.count == 2 { kir_msl_wide_bits(&m, s, c.type_, s.words.span()[c.first], s.words.span()[c.first + 1]) }
+            else { kir_msl_scalar_bits(&m, s, c.type_, s.words.span()[c.first]) }
+        case .true_: kir_msl_put(&m, "true")
+        case .false_: kir_msl_put(&m, "false")
+        case .null, .undef: kir_msl_zero(&m, s, c.type_)
+        case .composite:
+            let kind = s.types.span()[c.type_].kind
+            kir_msl_type(&m, s, c.type_)
+            let brace = kind == .array || kind == .struct_
+            kir_msl_put(&m, if brace { "{" } else { "(" })
+            for p in 0..<c.count {
+                if p > 0 { kir_msl_put(&m, ", ") }
+                kir_msl_constant(&m, s, Int(s.words.span()[c.first + p]))
+            }
+            kir_msl_put(&m, if brace { "}" } else { ")" })
+    }
+}
+
+// A value reference.
+func kir_msl_value(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ r: kir.KirRef) {
+    switch r.kind {
+        case .instruction: kir_msl_name(&m, "v", r.index)
+        case .constant: kir_msl_constant(&m, s, r.index)
+        case .variable: kir_msl_name(&m, "g", r.index)
+        case .parameter: kir_msl_name(&m, "p", r.index)
+        case .function: kir_msl_name(&m, "f", r.index)
+        case .literal: kir_msl_int(&m, r.index)
+        case .none: kir_msl_put(&m, "0")
+    }
+}
+
+// Component k of a vector value (the value itself for a scalar).
+func kir_msl_lane(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ r: kir.KirRef, _ k: Int) {
+    let type_ = kir.kir_ref_type(s, r)
+    if type_ < 0 || s.types.span()[type_].kind != .vector { kir_msl_value(&m, s, r); return }
+    if r.kind == .constant {
+        let c = s.constants.span()[r.index]
+        if c.kind == .composite { kir_msl_constant(&m, s, Int(s.words.span()[c.first + k])); return }
+        kir_msl_zero(&m, s, s.types.span()[type_].element); return
+    }
+    kir_msl_value(&m, s, r); kir_msl_component_name(&m, k)
+}
+
+// Lanes of a value's type: 1 for a scalar.
+func kir_msl_lanes(_ s: borrowing kir.KirShader, _ type_: Int) -> Int {
+    let t = s.types.span()[type_]
+    return if t.kind == .vector { t.count } else { 1 }
+}
+
+// Buffer slots of the buffer variables: push constants are buffer 0; the
+// others in rumi_buffer_before's order from 1 (Tezhip's own, in the reserved set, first, at
+// their Metal index; the application's, in argument buffers, after).
+func kir_msl_bindings(_ m: inout KirMsl, _ s: borrowing kir.KirShader) {
+    for d in s.decls.span() {
+        if d.kind != .variable { continue }
+        let v = s.variables.span()[d.index]
+        // Push constants the stage never reads take no buffer in Vulkan's fixed layout (spirv_reflect
+        // gives them no range).
+        if v.storage == 9 {
+            if !m.fixed_slots || kir.kir_variable_referenced(s, d.index) { m.buffers.mutable_span()[d.index] = 0 }
+            continue
+        }
+        if v.storage != 2 && v.storage != 12 { continue }
+        // Vulkan's layout places each binding at a fixed byte, so a resource no instruction
+        // names needs no slot, and a pipeline layout may leave it out.
+        if m.fixed_slots && !kir.kir_variable_referenced(s, d.index) { continue }
+        var index = 1
+        for e in s.decls.span() {
+            if e.kind != .variable || e.index == d.index { continue }
+            let w = s.variables.span()[e.index]
+            if w.storage != 2 && w.storage != 12 { continue }
+            if kir.rumi_buffer_before(w.set, w.binding, v.set, v.binding) { index += 1 }
+        }
+        m.buffers.mutable_span()[d.index] = index
+        let block = s.types.span()[kir.kir_buffer_block(s, d.index)]
+        m.writable.mutable_span()[d.index] = kir.kir_buffer_writable(s, d.index)
+        m.coherent.mutable_span()[d.index] = kir.kir_variable_decorated(s, d.index, kir.kir_decoration_coherent)
+        m.storage.mutable_span()[d.index] = v.storage == 12 || block.buffer_block
+    }
+    // A ray tracing stage's shader record (ShaderRecordBufferKHR): a read-only storage block past
+    // the other buffers, at its binding table record's data (kir_to_msl_raypipe), which the stage's
+    // entry declares itself.
+    var after = 1
+    for d in s.decls.span() {
+        if d.kind == .variable && (s.variables.span()[d.index].storage == 2 || s.variables.span()[d.index].storage == 12) { after += 1 }
+    }
+    for d in s.decls.span() {
+        if d.kind != .variable || s.variables.span()[d.index].storage != 5343 || !kir.kir_variable_referenced(s, d.index) { continue }
+        m.buffers.mutable_span()[d.index] = after
+        m.storage.mutable_span()[d.index] = true
+        after += 1
+    }
+    // Blocks aliasing one binding (Vulkan's layout lets several variables name a descriptor) share
+    // its index and so one word pointer, writable where any of them writes (kir_msl_alias).
+    for v in 0..<s.variables.count() {
+        for w in 0..<v {
+            if m.buffers.span()[v] <= 0 || m.buffers.span()[w] != m.buffers.span()[v] { continue }
+            let writable = m.writable.span()[v] || m.writable.span()[w]
+            m.writable.mutable_span()[v] = writable
+            m.writable.mutable_span()[w] = writable
+            let coherent = m.coherent.span()[v] || m.coherent.span()[w]
+            m.coherent.mutable_span()[v] = coherent
+            m.coherent.mutable_span()[w] = coherent
+        }
+    }
+}
+
+// Whether buffer variable `v` aliases an earlier one (their binding's index), which declares,
+// passes and receives their word pointer.
+func kir_msl_alias(_ m: borrowing KirMsl, _ v: Int) -> Bool {
+    let index = m.buffers.span()[v]
+    if index <= 0 { return false }
+    for w in 0..<v { if m.buffers.span()[w] == index { return true } }
+    return false
+}
+
+// A buffer's address space: writable storage `device`, read-only storage `const device`, uniform buffers `constant`.
+func kir_msl_buffer_space(_ m: inout KirMsl, _ v: Int) {
+    let writable = m.writable.span()[v]; let storage = m.storage.span()[v]
+    if m.coherent.span()[v] { kir_msl_put(&m, if writable { "device coherent(device) uint* " } else { "const device coherent(device) uint* " }); return }
+    kir_msl_put(&m, if writable { "device uint* " } else if storage { "const device uint* " } else { "constant uint* " })
+}
+
+func kir_msl_buffer_name(_ m: inout KirMsl, _ index: Int) {
+    if index == 0 { kir_msl_put(&m, "push") } else { kir_msl_name(&m, "b", index) }
+}
+
+// The type of variable v's buffer: a word pointer in its address space, or for an array of
+// buffers (Vulkan's layout) a pointer to its element pointers (kir_msl_array_structs).
+func kir_msl_buffer_type(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ v: Int) {
+    if m.fixed_slots && kir_msl_table(s, v) {
+        kir_msl_put(&m, "constant "); kir_msl_array_name(&m, s, v, 0); kir_msl_put(&m, "* ")
+        return
+    }
+    kir_msl_buffer_space(&m, v)
+}
+
+// Local-space globals: Private, Input and Output variables, which main0 holds and passes
+// to every function by reference, and workgroup variables, which a kernel holds in
+// threadgroup memory.
+func kir_msl_local_global(_ s: borrowing kir.KirShader, _ v: Int) -> Bool {
+    let variable = s.variables.span()[v]
+    // A task stage's payload (TaskPayloadWorkgroupEXT), which its mesh stage reads: Metal's object
+    // data, a parameter of main0 (kir_msl_payload_parameter). An acceleration structure descriptor:
+    // its set's member, a main0 local (kir_to_msl_ray).
+    // A ray tracing stage's payloads and hit attributes too (kir_to_msl_raypipe). An acceleration
+    // structure the module never reads is none (its set has no member for it: kir_msl_fixed_member).
+    return variable.function < 0 && (variable.storage == 1 || variable.storage == 3 || variable.storage == 6 || variable.storage == 4 ||
+        variable.storage == 5402 || variable.storage == 5338 || variable.storage == 5339 || variable.storage == 5342 || variable.storage == 5328 ||
+        variable.storage == 5329 || ((kir_msl_acceleration_variable(s, v) || kir_msl_acceleration_array(s, v)) && kir.kir_variable_referenced(s, v)))
+}
+
+// The address space of a reference into a variable of `storage`.
+func kir_msl_space(_ m: inout KirMsl, _ storage: Int) {
+    // A task stage's payload, which its mesh stage reads (in a pipeline without a task stage, the
+    // payload's memory holds undefined values, as Vulkan leaves them).
+    if storage == 5402 {
+        let task = m.role == kir_msl_task_shader
+        kir_msl_put(&m, if task { "object_data " } else { "const object_data " })
+        return
+    }
+    let shared = storage == 4 || (storage == 3 && (m.role == kir_msl_tess_control || m.role == kir_msl_mesh_shader))
+    kir_msl_put(&m, if shared { "threadgroup " } else { "thread " })
+}
+
+// Whether a global variable lives in threadgroup memory: a kernel's workgroup variables, and a
+// tessellation control or mesh stage's outputs, which its invocations share.
+func kir_msl_threadgroup(_ m: borrowing KirMsl, _ s: borrowing kir.KirShader, _ v: Int) -> Bool {
+    let storage = s.variables.span()[v].storage
+    return storage == 4 || (storage == 3 && (m.role == kir_msl_tess_control || m.role == kir_msl_mesh_shader))
+}
+
+// The parameters every function takes after its own: the globals by reference and the
+// resources.
+func kir_msl_shared_parameters(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ first: Bool) {
+    var separator = !first
+    for v in 0..<s.variables.count() {
+        if !kir_msl_local_global(s, v) { continue }
+        if separator { kir_msl_put(&m, ", ") }
+        separator = true
+        // A ray query (or an array of them) and its state (kir_to_msl_ray).
+        if kir_msl_ray_query_variable(s, v) {
+            kir_msl_query_parameter(&m, s, s.types.span()[s.variables.span()[v].type_].element, "g", "gf", v)
+            continue
+        }
+        kir_msl_space(&m, s.variables.span()[v].storage); kir_msl_type(&m, s, s.types.span()[s.variables.span()[v].type_].element); kir_msl_put(&m, "& ")
+        kir_msl_name(&m, "g", v)
+    }
+    for v in 0..<s.variables.count() {
+        let index = m.buffers.span()[v]
+        if index < 0 || kir_msl_alias(m, v) { continue }
+        if separator { kir_msl_put(&m, ", ") }
+        separator = true
+        kir_msl_buffer_type(&m, s, v); kir_msl_buffer_name(&m, index)
+        // A robust array of buffers' element ranges, and a dynamic array's offsets.
+        if kir_msl_robust_array(m, s, v) {
+            kir_msl_put(&m, ", constant "); kir_msl_array_name(&m, s, v, 1); kir_msl_name(&m, "* r", index)
+        }
+        if kir_msl_dynamic_array(m, s, v) { kir_msl_name(&m, ", constant uint* o", index) }
+    }
+    if separator { kir_msl_put(&m, ", ") }
+    let described = kir_msl_described_sizes(m, s)
+    kir_msl_put(&m, if described { "thread const uint* sizes" } else { "constant uint* sizes" })
+    if m.killing { kir_msl_put(&m, ", thread bool& killed") }
+    if m.demoting { kir_msl_put(&m, ", thread bool& demoted") }
+    for k in 0..<m.interpolants.count() {
+        let v = m.interpolants.span()[k]
+        kir_msl_put(&m, ", thread "); kir_msl_interpolant_type(&m, s, v); kir_msl_name(&m, "& rumi_i", s.variables.span()[v].location)
+    }
+    // A ray tracing stage's ray context (kir_to_msl_raypipe), which traces and built-ins read.
+    if m.role == kir_msl_ray_call { kir_msl_put(&m, ", thread const RumiRay& rumi_ray") }
+    // A geometry stage's emits write its mesh (kir_msl_mesh_helpers); a mesh stage's
+    // OpSetMeshOutputsEXT its counts (kir_msl_meshlet_body), which invocation rumi_lane 0's sets.
+    if m.role == kir_msl_geometry { kir_msl_put(&m, ", thread rumi_mesh_t& rumi_mesh, thread RumiStrip& rumi_strip") }
+    if m.role == kir_msl_mesh_shader { kir_msl_put(&m, ", threadgroup uint2& rumi_counts, uint rumi_lane") }
+    // A task stage's EmitMeshTasksEXT records its grid (kir_msl_task_body), invocation 0's, in that
+    // invocation's own memory (the workgroup's may all be the shader's: maxTaskSharedMemorySize).
+    if m.role == kir_msl_task_shader { kir_msl_put(&m, ", thread uint3& rumi_tasks, uint rumi_lane") }
+    kir_msl_texture_parameters(&m, s)
+}
+
+func kir_msl_shared_arguments(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ first: Bool) {
+    var separator = !first
+    for v in 0..<s.variables.count() {
+        if !kir_msl_local_global(s, v) { continue }
+        if separator { kir_msl_put(&m, ", ") }
+        separator = true
+        kir_msl_name(&m, "g", v)
+        if kir_msl_ray_query_variable(s, v) { kir_msl_name(&m, ", gf", v) }
+    }
+    for v in 0..<s.variables.count() {
+        let index = m.buffers.span()[v]
+        if index < 0 || kir_msl_alias(m, v) { continue }
+        if separator { kir_msl_put(&m, ", ") }
+        separator = true
+        kir_msl_buffer_name(&m, index)
+        if kir_msl_robust_array(m, s, v) { kir_msl_name(&m, ", r", index) }
+        if kir_msl_dynamic_array(m, s, v) { kir_msl_name(&m, ", o", index) }
+    }
+    if separator { kir_msl_put(&m, ", ") }
+    kir_msl_put(&m, "sizes")
+    if m.killing { kir_msl_put(&m, ", killed") }
+    if m.demoting { kir_msl_put(&m, ", demoted") }
+    for k in 0..<m.interpolants.count() {
+        let location = s.variables.span()[m.interpolants.span()[k]].location
+        let entry = m.function == s.entry.function
+        kir_msl_put(&m, if entry { ", in.i" } else { ", rumi_i" }); kir_msl_int(&m, location)
+    }
+    if m.role == kir_msl_ray_call { kir_msl_put(&m, ", rumi_ray") }
+    if m.role == kir_msl_geometry { kir_msl_put(&m, ", rumi_mesh, rumi_strip") }
+    if m.role == kir_msl_mesh_shader { kir_msl_put(&m, ", rumi_counts, rumi_lane") }
+    if m.role == kir_msl_task_shader { kir_msl_put(&m, ", rumi_tasks, rumi_lane") }
+    kir_msl_texture_arguments(&m, s)
+}
+
+// Helpers for operations MSL leaves undefined or computes differently from the CPU, in
+// a fixed order (the op table).
+// a 64-bit integer constant from its low and high words.
+func kir_msl_wide_bits(_ m: inout KirMsl, _ s: borrowing kir.KirShader, _ type_: Int, _ low: u32, _ high: u32) {
+    let signed = s.types.span()[type_].signed
+    if signed { kir_msl_put(&m, "as_type<long>(") }
+    kir_msl_put(&m, "0x"); kir_msl_hex_digits(&m, high); kir_msl_hex_digits(&m, low); kir_msl_put(&m, "ul")
+    if signed { kir_msl_put(&m, ")") }
+}
+
+// Eight hex digits without a prefix.
+func kir_msl_hex_digits(_ m: inout KirMsl, _ value: u32) {
+    for k in 0..<8 {
+        let digit = (value >> u32(28 - 4 * k)) & 15
+        m.out.append(if digit < 10 { u8(48 + digit) } else { u8(87 + digit) })
+    }
+}
+
+// The 32-bit helpers' overloads for 16- or 64-bit integers, `s` and `u` their names: Tezhip's
+// semantics at every width (division by zero 0, the minimum over -1 wrapping, conversions from float
+// saturating, NaN 0), as the integers probe measured Metal's operations.
+func kir_msl_wide_prelude(_ m: inout KirMsl, _ s: StaticString, _ u: StaticString, _ bits: Int) {
+    for line in [
+        "static inline U kir_udiv(U a, U b) { return b == U(0) ? U(0) : U(a / b); }\n",
+        "static inline U kir_umod(U a, U b) { return b == U(0) ? U(0) : U(a % b); }\n",
+        "static inline S kir_sdiv(S a, S b) { return b == S(0) ? S(0) : (b == S(-1) ? as_type<S>(U(U(0) - as_type<U>(a))) : S(a / b)); }\n",
+        "static inline S kir_srem(S a, S b) { return (b == S(0) || b == S(-1)) ? S(0) : S(a % b); }\n",
+        "static inline S kir_smod(S a, S b) { S r = kir_srem(a, b); return (r != S(0) && ((r < S(0)) != (b < S(0)))) ? as_type<S>(U(as_type<U>(r) + as_type<U>(b))) : r; }\n",
+        "static inline S kir_sabs(S x) { return x < S(0) ? as_type<S>(U(U(0) - as_type<U>(x))) : x; }\n",
+        "static inline S kir_ssign(S x) { return x > S(0) ? S(1) : (x < S(0) ? S(-1) : S(0)); }\n",
+        "static inline S kir_smin(S x, S y) { return x < y ? x : y; }\n",
+        "static inline S kir_smax(S x, S y) { return x > y ? x : y; }\n",
+        "static inline S kir_sclamp(S x, S y, S z) { S l = x < y ? y : x; return l > z ? z : l; }\n"] {
+        for b in core.string_bytes(line) {
+            if b == 83 { for c in core.string_bytes(s) { m.out.append(c) } }        // S
+            else if b == 85 { for c in core.string_bytes(u) { m.out.append(c) } }   // U
+            else { m.out.append(b) }
+        }
+    }
+    // Float to integer, saturating at the type's range (named by width: no overloads by result).
+    if bits == 8 {
+        kir_msl_put(&m, "static inline char kir_f2s8(float x) { return x != x ? char(0) : (x >= 127.0f ? char(127) : (x <= -128.0f ? char(-128) : char(x))); }\n")
+        kir_msl_put(&m, "static inline uchar kir_f2u8(float x) { return (x != x || x <= 0.0f) ? uchar(0) : (x >= 255.0f ? uchar(255) : uchar(x)); }\n")
+    } else if bits == 16 {
+        kir_msl_put(&m, "static inline short kir_f2s16(float x) { return x != x ? short(0) : (x >= 32767.0f ? short(32767) : (x <= -32768.0f ? short(-32768) : short(x))); }\n")
+        kir_msl_put(&m, "static inline ushort kir_f2u16(float x) { return (x != x || x <= 0.0f) ? ushort(0) : (x >= 65535.0f ? ushort(65535) : ushort(x)); }\n")
+    } else {
+        kir_msl_put(&m, "static inline long kir_f2s64(float x) { return x != x ? long(0) : (x >= 9223372036854775808.0f ? long(0x7fffffffffffffff) : (x <= -9223372036854775808.0f ? as_type<long>(0x8000000000000000ul) : long(x))); }\n")
+        kir_msl_put(&m, "static inline ulong kir_f2u64(float x) { return (x != x || x <= 0.0f) ? ulong(0) : (x >= 18446744073709551616.0f ? ulong(0xfffffffffffffffful) : ulong(x)); }\n")
+    }
+}
+
+func kir_msl_header(_ m: inout KirMsl) {
+    kir_msl_put(&m, "#pragma clang diagnostic ignored \"-Wunused-variable\"\n")
+    kir_msl_put(&m, "#pragma clang diagnostic ignored \"-Wunused-parameter\"\n")
+    kir_msl_put(&m, "#pragma clang diagnostic ignored \"-Wmissing-prototypes\"\n")
+    kir_msl_put(&m, "#pragma clang fp contract(off)\n")
+    kir_msl_put(&m, "#include <metal_stdlib>\n#include <metal_atomic>\nusing namespace metal;\n\n")
+}
+
+// The helpers every module's code may call (kir_msl_prelude; once in a ray tracing pipeline's
+// kernel, kir_msl_ray_begin).
+func kir_msl_helpers(_ out: inout core.Buffer<u8>) {
+    kir_rp_put(&out, "static inline uint kir_udiv(uint a, uint b) { return b == 0u ? 0u : a / b; }\n")
+    kir_rp_put(&out, "static inline uint kir_umod(uint a, uint b) { return b == 0u ? 0u : a % b; }\n")
+    kir_rp_put(&out, "static inline int kir_sdiv(int a, int b) { return b == 0 ? 0 : (b == -1 ? as_type<int>(0u - as_type<uint>(a)) : a / b); }\n")
+    kir_rp_put(&out, "static inline int kir_srem(int a, int b) { return (b == 0 || b == -1) ? 0 : a % b; }\n")
+    kir_rp_put(&out, "static inline int kir_smod(int a, int b) { int r = kir_srem(a, b); return (r != 0 && ((r < 0) != (b < 0))) ? as_type<int>(as_type<uint>(r) + as_type<uint>(b)) : r; }\n")
+    kir_rp_put(&out, "static inline int kir_f2s(float x) { return x != x ? 0 : (x >= 2147483648.0f ? 2147483647 : (x <= -2147483648.0f ? (-2147483647 - 1) : int(x))); }\n")
+    kir_rp_put(&out, "static inline uint kir_f2u(float x) { return (x != x || x <= 0.0f) ? 0u : (x >= 4294967296.0f ? 0xffffffffu : uint(x)); }\n")
+    kir_rp_put(&out, "static inline float kir_round(float x) { float t = trunc(x); float f = x - t; return f >= 0.5f ? t + 1.0f : (f <= -0.5f ? t - 1.0f : t); }\n")
+    kir_rp_put(&out, "static inline float kir_round_even(float x) { float f = floor(x); float d = x - f; float r = f; if (d > 0.5f) { r = f + 1.0f; } else if (d == 0.5f) { r = (floor(f * 0.5f) * 2.0f == f) ? f : f + 1.0f; } return r == 0.0f ? copysign(0.0f, x) : r; }\n")
+    kir_rp_put(&out, "static inline float kir_fabs(float x) { return x < 0.0f ? -x : (x == 0.0f ? 0.0f : x); }\n")
+    kir_rp_put(&out, "static inline float kir_fsign(float x) { return x > 0.0f ? 1.0f : (x < 0.0f ? -1.0f : 0.0f); }\n")
+    kir_rp_put(&out, "static inline int kir_sabs(int x) { return x < 0 ? as_type<int>(0u - as_type<uint>(x)) : x; }\n")
+    kir_rp_put(&out, "static inline int kir_ssign(int x) { return x > 0 ? 1 : (x < 0 ? -1 : 0); }\n")
+    kir_rp_put(&out, "static inline float kir_fmin(float x, float y) { return y < x ? y : x; }\n")
+    kir_rp_put(&out, "static inline float kir_fmax(float x, float y) { return x < y ? y : x; }\n")
+    kir_rp_put(&out, "static inline float kir_fclamp(float x, float y, float z) { float l = x < y ? y : x; return z < l ? z : l; }\n")
+    // Use precise::fmin and precise::fmax to keep the numeric operand when the other is NaN.
+    // Fast math folds an explicit `x != x` check to false.
+    kir_rp_put(&out, "static inline float kir_nmin(float x, float y) { return precise::fmin(x, y); }\n")
+    kir_rp_put(&out, "static inline float kir_nmax(float x, float y) { return precise::fmax(x, y); }\n")
+    kir_rp_put(&out, "static inline int kir_smin(int x, int y) { return x < y ? x : y; }\n")
+    kir_rp_put(&out, "static inline int kir_smax(int x, int y) { return x > y ? x : y; }\n")
+    kir_rp_put(&out, "static inline int kir_sclamp(int x, int y, int z) { int l = x < y ? y : x; return l > z ? z : l; }\n")
+    kir_rp_put(&out, "static inline float kir_smoothstep(float x, float y, float z) { float t0 = (z - x) / (y - x); float t = t0 < 0.0f ? 0.0f : (t0 > 1.0f ? 1.0f : t0); return t * t * (3.0f - 2.0f * t); }\n")
+    // A cube map's level for gradients (dx, dy) of direction p on faces `size` texels wide: the gradients projected onto
+    // p's face by the quotient rule, rho the longer in texels (Apple GPUs ignore gradientcube's gradients, as
+    // SPIRV-Cross's agx_manual_cube_grad_fixup also finds).
+    kir_rp_put(&out, "static inline float rumi_cube_grad_lod(float3 p, float3 dx, float3 dy, float size) { float3 a = abs(p); float3 q = a.x >= a.y && a.x >= a.z ? float3(p.z, p.y, p.x) : (a.y >= a.z ? float3(p.x, p.z, p.y) : p); float3 qx = a.x >= a.y && a.x >= a.z ? float3(dx.z, dx.y, dx.x) : (a.y >= a.z ? float3(dx.x, dx.z, dx.y) : dx); float3 qy = a.x >= a.y && a.x >= a.z ? float3(dy.z, dy.y, dy.x) : (a.y >= a.z ? float3(dy.x, dy.z, dy.y) : dy); float k = 0.5f * size / (q.z * q.z); float2 gx = k * (qx.xy * q.z - q.xy * qx.z); float2 gy = k * (qy.xy * q.z - q.xy * qy.z); return log2(max(length(gx), length(gy))); }\n")
+}
+
+// The helpers a module's code calls; a geometry pipeline's vertex and geometry stages each have
+// their own (the vertex stage's in its namespace, kir_to_msl_mesh).
+func kir_msl_prelude(_ m: inout KirMsl) {
+    if m.role != kir_msl_vertex_call && m.role != kir_msl_geometry && m.role != kir_msl_tess_control && m.role != kir_msl_tess_evaluation &&
+        m.role != kir_msl_ray_call {
+        kir_msl_header(&m)
+    }
+    // A ray tracing pipeline's kernel holds them once, outside its stages' namespaces.
+    if m.role != kir_msl_ray_call { kir_msl_helpers(&m.out) }
+    let wide16 = m.wide16; let wide64 = m.wide64
+    if wide16 { kir_msl_wide_prelude(&m, "short", "ushort", 16) }
+    if m.wide8 { kir_msl_wide_prelude(&m, "char", "uchar", 8) }
+    if wide64 { kir_msl_wide_prelude(&m, "long", "ulong", 64) }
+    // A compiler barrier after each buffer store inside a loop, and each call there to a function
+    // that stores to a buffer (MSL 3.2's atomic_thread_fence without memory flags, which orders
+    // nothing in hardware): Apple's GPU compiler (metal 32023.883, macOS 26.3) otherwise hoists a
+    // load out of a loop that stores to the same address, when the loop's counter is read from a
+    // variable at its top, as SPIR-V's are, so every iteration read the value from before the
+    // loop (tests/vulkan/loop_rmw.c). After every buffer store the barrier cost the samples'
+    // GPU time up to fivefold (oit), so stores outside loops go without it. Earlier MSL versions
+    // have no such fence; their compilers are untested.
+    if m.residency {
+        kir_msl_put(&m, "template <typename T> static inline T rumi_resident(sparse_color<T> c, thread bool &r) { r = c.resident(); return c.value(); }\n")
+    }
+    if m.orders {
+        kir_msl_put(&m, "#if __METAL_VERSION__ >= 320\n#define rumi_order() atomic_thread_fence(mem_flags::mem_none, memory_order_relaxed)\n#else\n#define rumi_order()\n#endif\n")
+    }
+    // A float to a 16-bit float rounded toward zero: Metal's conversion (to nearest even) stepped
+    // one toward zero when it rounded away (an overflow to infinity becomes the largest half).
+    if m.halves {
+        kir_msl_put(&m, "static inline half kir_f2h_rtz(float x) { half h = half(x); return (x != x || abs(float(h)) <= abs(x)) ? h : as_type<half>(ushort(as_type<ushort>(h) - ushort(1))); }\n")
+    }
+    if m.matrices { kir_msl_matrix_prelude(&m) }
+    if m.subgroups { kir_msl_subgroup_prelude(&m) }
+    if m.rays { kir_msl_ray_prelude(&m) }
+    if m.dots { kir_msl_dot_prelude(&m) }
+    kir_msl_put(&m, "\n")
+}
+
+// Determinant and MatrixInverse, which Metal lacks (it has determinant alone), by cofactor
+// expansion: kir_minor removes column c and row r (Metal's matrices are column-major, m[c][r]),
+// a determinant expands along row 0, and the inverse is the adjugate over the determinant, so
+// element (row c, column r) is the cofactor of (row r, column c) over it.
+func kir_msl_matrix_prelude(_ m: inout KirMsl) {
+    kir_msl_put(&m, "static inline float kir_determinant(float2x2 m) { return m[0][0] * m[1][1] - m[1][0] * m[0][1]; }\n")
+    kir_msl_put(&m, "static inline float2x2 kir_minor(float3x3 m, int c, int r) { float2x2 n; int k = 0; for (int i = 0; i < 3; i++) { if (i == c) continue; int l = 0; for (int j = 0; j < 3; j++) { if (j == r) continue; n[k][l] = m[i][j]; l++; } k++; } return n; }\n")
+    kir_msl_put(&m, "static inline float3x3 kir_minor(float4x4 m, int c, int r) { float3x3 n; int k = 0; for (int i = 0; i < 4; i++) { if (i == c) continue; int l = 0; for (int j = 0; j < 4; j++) { if (j == r) continue; n[k][l] = m[i][j]; l++; } k++; } return n; }\n")
+    kir_msl_put(&m, "static inline float kir_determinant(float3x3 m) { float d = 0.0f; for (int c = 0; c < 3; c++) { float t = m[c][0] * kir_determinant(kir_minor(m, c, 0)); d = (c & 1) ? d - t : d + t; } return d; }\n")
+    kir_msl_put(&m, "static inline float kir_determinant(float4x4 m) { float d = 0.0f; for (int c = 0; c < 4; c++) { float t = m[c][0] * kir_determinant(kir_minor(m, c, 0)); d = (c & 1) ? d - t : d + t; } return d; }\n")
+    kir_msl_put(&m, "static inline float2x2 kir_inverse(float2x2 m) { float d = kir_determinant(m); return float2x2(float2(m[1][1] / d, -m[0][1] / d), float2(-m[1][0] / d, m[0][0] / d)); }\n")
+    kir_msl_put(&m, "static inline float3x3 kir_inverse(float3x3 m) { float d = kir_determinant(m); float3x3 v; for (int c = 0; c < 3; c++) { for (int r = 0; r < 3; r++) { float t = kir_determinant(kir_minor(m, c, r)) / d; v[r][c] = ((c + r) & 1) ? -t : t; } } return v; }\n")
+    kir_msl_put(&m, "static inline float4x4 kir_inverse(float4x4 m) { float d = kir_determinant(m); float4x4 v; for (int c = 0; c < 4; c++) { for (int r = 0; r < 4; r++) { float t = kir_determinant(kir_minor(m, c, r)) / d; v[r][c] = ((c + r) & 1) ? -t : t; } } return v; }\n")
+    // 16-bit float matrices (shaderFloat16): computed in 32 bits, the results rounded once.
+    if m.halves {
+        kir_msl_put(&m, "static inline float2x2 kir_widen(half2x2 m) { return float2x2(float2(m[0]), float2(m[1])); }\n")
+        kir_msl_put(&m, "static inline float3x3 kir_widen(half3x3 m) { return float3x3(float3(m[0]), float3(m[1]), float3(m[2])); }\n")
+        kir_msl_put(&m, "static inline float4x4 kir_widen(half4x4 m) { return float4x4(float4(m[0]), float4(m[1]), float4(m[2]), float4(m[3])); }\n")
+        kir_msl_put(&m, "static inline half kir_determinant(half2x2 m) { return half(kir_determinant(kir_widen(m))); }\n")
+        kir_msl_put(&m, "static inline half kir_determinant(half3x3 m) { return half(kir_determinant(kir_widen(m))); }\n")
+        kir_msl_put(&m, "static inline half kir_determinant(half4x4 m) { return half(kir_determinant(kir_widen(m))); }\n")
+        kir_msl_put(&m, "static inline half2x2 kir_inverse(half2x2 m) { float2x2 v = kir_inverse(kir_widen(m)); return half2x2(half2(v[0]), half2(v[1])); }\n")
+        kir_msl_put(&m, "static inline half3x3 kir_inverse(half3x3 m) { float3x3 v = kir_inverse(kir_widen(m)); return half3x3(half3(v[0]), half3(v[1]), half3(v[2])); }\n")
+        kir_msl_put(&m, "static inline half4x4 kir_inverse(half4x4 m) { float4x4 v = kir_inverse(kir_widen(m)); return half4x4(half4(v[0]), half4(v[1]), half4(v[2]), half4(v[3])); }\n")
+    }
+}
+
+// Subgroup helpers: a ballot as Vulkan's uvec4 (32 lanes in x); a shuffle from any lane, 64-bit
+// values as their two words (Metal's SIMD functions take no 64-bit types); and the operations
+// Metal lacks, or takes only from lanes all active (its scans of minima, maxima and bits, its
+// shuffles up, down and across, and clusters), as a walk over the 32 lanes combining those the
+// ballot of the active ones holds: correct in divergent control flow, at 32 shuffles each.
+func kir_msl_subgroup_prelude(_ m: inout KirMsl) {
+    // Out of line: Apple's GPU compiler (macOS 26.3.1) hoisted an inlined simd_ballot out of a
+    // divergent branch, so a ballot there counted every lane (the AIR keeps it in the branch).
+    kir_msl_put(&m, "__attribute__((noinline)) static uint4 kir_ballot(bool p) { ulong b = ulong(simd_ballot(p)); return uint4(uint(b), uint(b >> 32), 0u, 0u); }\n")
+    kir_msl_put(&m, "template <typename T> static inline T kir_shuffle(T v, ushort i) { return simd_shuffle(v, i); }\n")
+    for name in ["long", "ulong"] {
+        kir_msl_put(&m, "static inline "); kir_msl_put(&m, name); kir_msl_put(&m, " kir_shuffle("); kir_msl_put(&m, name)
+        kir_msl_put(&m, " v, ushort i) { return as_type<"); kir_msl_put(&m, name); kir_msl_put(&m, ">(simd_shuffle(as_type<uint2>(v), i)); }\n")
+    }
+    for (name, parts) in [("long2", "kir_shuffle(v.x, i), kir_shuffle(v.y, i)"), ("long3", "kir_shuffle(v.x, i), kir_shuffle(v.y, i), kir_shuffle(v.z, i)"),
+        ("long4", "kir_shuffle(v.x, i), kir_shuffle(v.y, i), kir_shuffle(v.z, i), kir_shuffle(v.w, i)"),
+        ("ulong2", "kir_shuffle(v.x, i), kir_shuffle(v.y, i)"), ("ulong3", "kir_shuffle(v.x, i), kir_shuffle(v.y, i), kir_shuffle(v.z, i)"),
+        ("ulong4", "kir_shuffle(v.x, i), kir_shuffle(v.y, i), kir_shuffle(v.z, i), kir_shuffle(v.w, i)")] {
+        kir_msl_put(&m, "static inline "); kir_msl_put(&m, name); kir_msl_put(&m, " kir_shuffle("); kir_msl_put(&m, name)
+        kir_msl_put(&m, " v, ushort i) { return "); kir_msl_put(&m, name); kir_msl_put(&m, "("); kir_msl_put(&m, parts); kir_msl_put(&m, "); }\n")
+    }
+    for (name, op) in [("sum", "(r + t)"), ("product", "(r * t)"), ("min", "min(r, t)"), ("max", "max(r, t)"), ("and", "(r & t)"), ("or", "(r | t)"), ("xor", "(r ^ t)")] {
+        kir_msl_put(&m, "template <typename T> static inline T kir_scan_"); kir_msl_put(&m, name)
+        kir_msl_put(&m, "(T v, uint lane, bool inclusive, T identity) { uint active = kir_ballot(true).x; T r = identity; for (ushort i = 0; i < 32; ++i) { T t = kir_shuffle(v, i); if (((active >> i) & 1u) != 0u && (inclusive ? uint(i) <= lane : uint(i) < lane)) r = ")
+        kir_msl_put(&m, op); kir_msl_put(&m, "; } return r; }\n")
+        kir_msl_put(&m, "template <typename T> static inline T kir_cluster_"); kir_msl_put(&m, name)
+        kir_msl_put(&m, "(T v, ushort size, uint lane, T identity) { uint active = kir_ballot(true).x; uint base = lane & ~(uint(size) - 1u); T r = identity; for (ushort i = 0; i < 32; ++i) { T t = kir_shuffle(v, i); if (((active >> i) & 1u) != 0u && uint(i) >= base && uint(i) < base + uint(size)) r = ")
+        kir_msl_put(&m, op); kir_msl_put(&m, "; } return r; }\n")
+    }
+}
